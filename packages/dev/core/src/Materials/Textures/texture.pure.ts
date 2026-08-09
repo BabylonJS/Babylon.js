@@ -1052,23 +1052,29 @@ export class Texture extends BaseTexture {
      * @returns the cloned texture
      */
     public override clone(): Texture {
+        const url = this._texture?.url || this.url;
+        const internalTexture = url ? undefined : (this._texture ?? undefined);
         const options: ITextureCreationOptions = {
             noMipmap: this._noMipmap,
             invertY: this._invertY,
             samplingMode: this.samplingMode,
             onLoad: undefined,
             onError: undefined,
-            buffer: this._texture ? this._texture._buffer : undefined,
+            buffer: this._texture?._buffer ?? this._buffer,
             deleteBuffer: this._deleteBuffer,
             format: this.textureFormat,
             mimeType: this.mimeType,
             loaderOptions: this._loaderOptions,
             creationFlags: this._creationFlags,
             useSRGBBuffer: this._useSRGBBuffer,
+            forcedExtension: this._forcedExtension,
+            internalTexture,
         };
 
         return SerializationHelper.Clone(() => {
-            const texture = new Texture(this._texture ? this._texture.url : null, this.getScene(), options);
+            const texture = new Texture(url, this.getScene() ?? this._getEngine(), options);
+            // When no URL can recreate the image, keep the backing data alive for both wrappers.
+            internalTexture?.incrementReferences();
             // the name it copies stays relative to the same root
             texture._nameRoot = this._nameRoot;
             return texture;

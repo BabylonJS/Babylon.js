@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
-import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
 
@@ -46,6 +46,24 @@ describe("Texture cache loading", () => {
         vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
+    });
+
+    it("retains a wrapped image with no load URL for both texture lifetimes", () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        const source = new Texture(null, scene, { internalTexture: image });
+        const release = vi.spyOn(engine, "_releaseTexture");
+
+        const clone = source.clone();
+
+        expect(clone).not.toBe(source);
+        expect(clone.getInternalTexture()).toBe(image);
+        expect(clone.isReady()).toBe(true);
+        clone.dispose();
+        expect(release).not.toHaveBeenCalled();
+        expect(source.isReady()).toBe(true);
+        source.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
     });
 
     it("notifies every wrapper sharing a pending internal texture when loading fails", () => {

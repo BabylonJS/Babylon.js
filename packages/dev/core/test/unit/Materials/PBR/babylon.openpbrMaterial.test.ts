@@ -1,9 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
+import { Constants } from "core/Engines/constants";
+import { Material } from "core/Materials/material";
+import { Color3 } from "core/Maths/math.color";
+import { Vector2 } from "core/Maths/math.vector";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
-import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { OpenPBRMaterial, OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { Texture } from "core/Materials/Textures/texture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Scene } from "core/scene";
 import { openpbrDirectLighting as openpbrDirectLightingGLSL } from "core/Shaders/ShadersInclude/openpbrDirectLighting";
@@ -243,6 +250,230 @@ describe("OpenPBRMaterial", () => {
                 expect(uniform.firstLinkedKey, `expected ${uniform.name} to have a cached firstLinkedKey`).not.toBe("");
                 expect(uniform.linkedProperties[uniform.firstLinkedKey], `cached firstLinkedKey on ${uniform.name} must point to a real linked property`).toBeDefined();
             }
+        });
+    });
+
+    describe("clone", () => {
+        it("preserves representative OpenPBR inputs", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColor = new Color3(0.2, 0.3, 0.4);
+            material.specularRoughness = 0.61;
+            material.specularRoughnessAnisotropy = 0.72;
+            material.geometryTangent = new Vector2(0, 1);
+            material.transmissionWeight = 0.43;
+            material.subsurfaceWeight = 0.54;
+            material.coatWeight = 0.65;
+            material.fuzzWeight = 0.76;
+            material.geometryThinWalled = 1;
+            material.geometryOpacity = 0.87;
+            material.emissionColor = new Color3(1.2, 0.4, 0.1);
+            material.thinFilmWeight = 0.98;
+
+            const clone = material.clone("clone");
+
+            expect(clone.baseColor).toEqual(material.baseColor);
+            expect(clone.baseColor).not.toBe(material.baseColor);
+            expect(clone.specularRoughness).toBe(material.specularRoughness);
+            expect(clone.specularRoughnessAnisotropy).toBe(material.specularRoughnessAnisotropy);
+            expect(clone.geometryTangent).toEqual(material.geometryTangent);
+            expect(clone.geometryTangent).not.toBe(material.geometryTangent);
+            expect(clone.transmissionWeight).toBe(material.transmissionWeight);
+            expect(clone.subsurfaceWeight).toBe(material.subsurfaceWeight);
+            expect(clone.coatWeight).toBe(material.coatWeight);
+            expect(clone.fuzzWeight).toBe(material.fuzzWeight);
+            expect(clone.geometryThinWalled).toBe(material.geometryThinWalled);
+            expect(clone.geometryOpacity).toBe(material.geometryOpacity);
+            expect(clone.emissionColor).toEqual(material.emissionColor);
+            expect(clone.thinFilmWeight).toBe(material.thinFilmWeight);
+        });
+
+        it("clones a shared OpenPBR texture only once by default", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const texture = new Texture(null, scene);
+            texture.uScale = 2;
+            const cloneTexture = vi.spyOn(texture, "clone");
+            material.baseColorTexture = texture;
+            material.geometryOpacityTexture = texture;
+            material.backgroundRefractionTexture = texture;
+
+            const clone = material.clone("clone");
+
+            expect(cloneTexture).toHaveBeenCalledTimes(1);
+            expect(clone.baseColorTexture).toBeInstanceOf(Texture);
+            expect(clone.baseColorTexture).not.toBe(texture);
+            expect(clone.baseColorTexture).toBe(clone.geometryOpacityTexture);
+            expect(clone.backgroundRefractionTexture === clone.baseColorTexture).toBe(true);
+            expect((clone.baseColorTexture as Texture).uScale).toBe(2);
+
+            const dispose = vi.spyOn(clone.baseColorTexture!, "dispose");
+            clone.dispose(false, true);
+            expect(dispose).toHaveBeenCalledTimes(1);
+        });
+
+        it("clones each OpenPBR texture binding when texture reuse is disabled", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const texture = new Texture(null, scene);
+            const cloneTexture = vi.spyOn(texture, "clone");
+            material.baseColorTexture = texture;
+            material.geometryOpacityTexture = texture;
+            material.backgroundRefractionTexture = texture;
+
+            const clone = material.clone("clone", false);
+
+            expect(cloneTexture).toHaveBeenCalledTimes(3);
+            expect(clone.backgroundRefractionTexture).toBeInstanceOf(Texture);
+            expect(clone.backgroundRefractionTexture).not.toBe(clone.baseColorTexture);
+            expect(clone.backgroundRefractionTexture).not.toBe(clone.geometryOpacityTexture);
+            expect(clone.baseColorTexture).toBeInstanceOf(Texture);
+            expect(clone.geometryOpacityTexture).toBeInstanceOf(Texture);
+            expect(clone.baseColorTexture).not.toBe(clone.geometryOpacityTexture);
+
+            const disposeBackground = vi.spyOn(clone.backgroundRefractionTexture!, "dispose");
+            clone.dispose(false, true);
+            expect(disposeBackground).toHaveBeenCalledTimes(1);
+        });
+
+        it("keeps a render target bound to the clone", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const texture = new RenderTargetTexture("render target", 16, scene);
+            const cloneTexture = vi.spyOn(texture, "clone");
+            material.baseColorTexture = texture;
+            material.backgroundRefractionTexture = texture;
+
+            const clone = material.clone("clone");
+
+            expect(clone.baseColorTexture === texture).toBe(true);
+            expect(clone.backgroundRefractionTexture === texture).toBe(true);
+            expect(cloneTexture).not.toHaveBeenCalled();
+
+            const dispose = vi.spyOn(texture, "dispose");
+            clone.dispose(false, true);
+            expect(dispose).not.toHaveBeenCalled();
+        });
+
+        it("copies distinct engine-owned textures separately", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture("color.png", engine);
+            material.geometryOpacityTexture = new Texture("opacity.png", engine);
+            const clone = material.clone("clone");
+
+            expect(clone.baseColorTexture).not.toBe(clone.geometryOpacityTexture);
+            expect(clone.baseColorTexture?.getInternalTexture()?.url).toBe("color.png");
+            expect(clone.geometryOpacityTexture?.getInternalTexture()?.url).toBe("opacity.png");
+        });
+
+        it("can load a cloned deferred texture from its original descriptor", () => {
+            scene.useDelayedTextureLoading = true;
+            const buffer = new Uint8Array([1, 2, 3, 4]);
+            const material = new OpenPBRMaterial("mat", scene);
+            const texture = new Texture("data:deferred", scene, { buffer, forcedExtension: ".png" });
+            material.baseColorTexture = texture;
+            expect(texture.getInternalTexture()).toBeNull();
+            const create = vi.spyOn(engine, "createTexture");
+            const clone = material.clone("clone");
+
+            expect(clone.baseColorTexture).toBeInstanceOf(Texture);
+            expect(clone.baseColorTexture!.getInternalTexture()).toBeNull();
+            clone.baseColorTexture!.delayLoad();
+            expect(clone.baseColorTexture!.isReady()).toBe(true);
+            expect(create.mock.lastCall?.[0]).toBe("data:deferred");
+            expect(create.mock.lastCall?.[7]).toBe(buffer);
+            expect(create.mock.lastCall?.[10]).toBe(".png");
+        });
+
+        it("shares the subsurface irradiance and depth textures", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const irradiance = new ThinTexture(null);
+            const depth = new ThinTexture(null);
+            material.sssIrradianceTexture = irradiance;
+            material.sssDepthTexture = depth;
+
+            const clone = material.clone("clone", false);
+
+            expect(clone.sssIrradianceTexture).toBe(irradiance);
+            expect(clone.sssDepthTexture).toBe(depth);
+        });
+
+        it("resolves the current G-buffer after cloning a prepared material", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.subsurfaceWeight = 0.5;
+            const mesh = new Mesh("mesh", scene);
+            const prepare = (source: OpenPBRMaterial) => {
+                const defines = new OpenPBRMaterialDefines();
+                source["_prepareDefines"](mesh, mesh, defines);
+                return defines;
+            };
+            const useGBuffer = (textures: ThinTexture[]) => {
+                Object.defineProperty(scene, "geometryBufferRenderer", {
+                    configurable: true,
+                    value: {
+                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                        getGBuffer: () => ({ textures }),
+                    },
+                });
+            };
+            useGBuffer([new ThinTexture(null), new ThinTexture(null)]);
+            expect(prepare(material).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
+
+            const clone = material.clone("clone");
+            const irradiance = new ThinTexture(null);
+            const depth = new ThinTexture(null);
+            useGBuffer([irradiance, depth]);
+            expect(prepare(clone).USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(true);
+            expect(clone.sssIrradianceTexture).toBe(irradiance);
+            expect(clone.sssDepthTexture).toBe(depth);
+
+            clone.sssIrradianceTexture = new ThinTexture(null);
+            const mixed = prepare(clone);
+            expect(mixed.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING).toBe(true);
+            expect(mixed.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(false);
+        });
+
+        it("preserves authored quality settings and environment BRDF overrides", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            const defaultBRDF = material.environmentBRDFTexture;
+            expect(defaultBRDF).not.toBeNull();
+            expect(material.clone("default").environmentBRDFTexture === defaultBRDF).toBe(true);
+
+            material.refractionHighQualityBlur = false;
+            material.sssQuality = OpenPBRMaterial.SSS_QUALITY_HIGH;
+            material.realTimeFiltering = true;
+            material.realTimeFilteringQuality = Constants.TEXTURE_FILTERING_QUALITY_HIGH;
+            material.fuzzSampleNumber = 8;
+            const customBRDF = new Texture("brdf.png", scene);
+            material.environmentBRDFTexture = customBRDF;
+            material.baseColorTexture = customBRDF;
+            const clone = material.clone("custom");
+
+            expect(clone.refractionHighQualityBlur).toBe(false);
+            expect(clone.sssQuality).toBe(OpenPBRMaterial.SSS_QUALITY_HIGH);
+            expect(clone.realTimeFiltering).toBe(true);
+            expect(clone.realTimeFilteringQuality).toBe(Constants.TEXTURE_FILTERING_QUALITY_HIGH);
+            expect(clone.fuzzSampleNumber).toBe(8);
+            expect(clone.environmentBRDFTexture === clone.baseColorTexture).toBe(true);
+            expect(clone.environmentBRDFTexture?.getInternalTexture()?.url).toBe("brdf.png");
+
+            material.environmentBRDFTexture = null;
+            expect(material.clone("disabled").environmentBRDFTexture).toBeNull();
+        });
+
+        it("preserves how packed glTF textures are read", () => {
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = new Texture(null, scene);
+            material.baseColorTexture.hasAlpha = true;
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            material._useAlphaFromBaseColorTexture = true;
+            material.baseMetalnessTexture = new Texture(null, scene);
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material._useGltfStyleAnisotropy = true;
+
+            const clone = material.clone("clone");
+
+            expect(clone._useAlphaFromBaseColorTexture).toBe(true);
+            expect(clone._useMetallicFromMetallicTextureBlue).toBe(true);
+            expect(clone._useRoughnessFromMetallicTextureGreen).toBe(true);
+            expect(clone._useGltfStyleAnisotropy).toBe(true);
         });
     });
 });
