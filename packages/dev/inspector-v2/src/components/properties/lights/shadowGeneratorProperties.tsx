@@ -173,6 +173,14 @@ export const ShadowGeneratorSetupProperties: FunctionComponent<{ context: Shadow
                         propertyPath="getShadowGenerator().normalBias"
                     />
                     <BoundProperty
+                        component={SwitchPropertyLine}
+                        label="Light-Facing Normal Bias"
+                        description="Orient normal bias away from the light on double-sided casters. Helps with inconsistent normals. Can enlarge shadows cast by closed meshes."
+                        target={shadowGenerator}
+                        propertyKey="useLightFacingNormalBias"
+                        propertyPath="getShadowGenerator().useLightFacingNormalBias"
+                    />
+                    <BoundProperty
                         component={SyncedSliderPropertyLine}
                         label="Darkness"
                         description="Darkness of the shadow (0 = no shadow, 1 = full shadow)."

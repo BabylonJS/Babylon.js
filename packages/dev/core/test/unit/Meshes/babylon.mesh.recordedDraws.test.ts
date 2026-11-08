@@ -1228,8 +1228,10 @@ describe("Mesh recorded draws", () => {
         expect(stencils[1]).not.toBe(b.stencil);
     });
 
-    it("draws in full the shadow map casters recorded before forceBackFacesOnly or useOpacityTextureForTransparentShadow changed, which the full draw sets", () => {
+    it("draws shadow casters in full when the generator's per-draw options change, then reuses them again", () => {
         const generator = new ShadowGenerator(256, new DirectionalLight("sun", new Vector3(0, -1, 0), scene));
+        generator.normalBias = 0.1;
+        material.backFaceCulling = false;
         vi.spyOn(engine, "_recordsDraws", "get").mockReturnValue(true);
         const replay = vi.spyOn(engine, "_replayRecordedDraw").mockReturnValue(true);
         // the full draws go through with an effect that takes any value (without uniform buffers, the mesh's values are set on the
@@ -1273,6 +1275,12 @@ describe("Mesh recorded draws", () => {
         expect(replay).toHaveBeenCalledTimes(3);
         frame();
         expect(replay).toHaveBeenCalledTimes(4);
+        // Toggling just the normal bias orientation selects a different depth shader variant.
+        generator.useLightFacingNormalBias = true;
+        frame();
+        expect(replay).toHaveBeenCalledTimes(4);
+        frame();
+        expect(replay).toHaveBeenCalledTimes(5);
     });
     it("needs a full draw after code of the user ran around a draw of another mesh in the frame, which can change a shared material in place (A, B, C)", () => {
         vi.spyOn(engine, "_recordsDraws", "get").mockReturnValue(true);
