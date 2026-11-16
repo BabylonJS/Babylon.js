@@ -180,6 +180,10 @@ export class MaterialDefines {
                 }
             }
         }
+
+        // The defines text (and with it the effect's cache key) must depend only on which defines are set, not on the order they were
+        // added in: a material that gains a light later would otherwise compile a second effect for the same shader
+        this._keys.sort();
     }
 
     /**
