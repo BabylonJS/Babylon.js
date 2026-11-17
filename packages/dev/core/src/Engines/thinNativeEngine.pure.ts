@@ -365,7 +365,9 @@ function ResolveRawUploadLayout(data: ArrayBufferView, texelCount: number, layou
  */
 const _AllAttachmentsMask = 0xff;
 
-/** @internal */
+/**
+ * Native engine for rendering with or without a Scene.
+ */
 export class ThinNativeEngine extends ThinEngine {
     // This must match the protocol version in NativeEngine.cpp
     private static readonly PROTOCOL_VERSION = 9;
@@ -702,6 +704,36 @@ export class ThinNativeEngine extends ThinEngine {
         this.onNewSceneAddedObservable.add((scene) => {
             this._wrapSceneRenderWithCommandScope(scene);
         });
+    }
+
+    /**
+     * Begins a synchronous command scope for rendering without a Scene. Encoded commands are submitted
+     * in order when {@link endCommandScope} is called; outside a scope they are submitted individually.
+     * Scopes cannot be nested, including with a Scene render, and beginning an active scope throws.
+     * End a successfully started scope even when rendering throws, and do not leave it open across
+     * asynchronous work. If both rendering and submission fail, handle both errors explicitly to
+     * preserve the rendering error.
+     * @example
+     * ```ts
+     * engine.beginCommandScope();
+     * try {
+     *     render();
+     * } finally {
+     *     engine.endCommandScope();
+     * }
+     * ```
+     */
+    public beginCommandScope(): void {
+        this._commandBufferEncoder.beginCommandScope();
+    }
+
+    /**
+     * Ends the active command scope and submits its encoded commands, including commands encoded before
+     * a rendering exception. Calling this without an active scope throws. If submission throws, the
+     * scope is still closed, but the result of the native submission is not guaranteed.
+     */
+    public endCommandScope(): void {
+        this._commandBufferEncoder.endCommandScope();
     }
 
     /**

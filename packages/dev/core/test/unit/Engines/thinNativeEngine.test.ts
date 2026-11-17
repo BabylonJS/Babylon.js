@@ -415,6 +415,34 @@ describe("ThinNativeEngine", () => {
     });
 
     describe("command scope", () => {
+        const createEngineWithEncoder = () => {
+            const engine = Object.create(ThinNativeEngine.prototype) as ThinNativeEngine;
+            const commands: number[] = [];
+            const submissions: number[][] = [];
+            vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
+                writeNativeData: (data: Uint32Array) => commands.push(...data),
+                writeFloat32: (value: number) => commands.push(value),
+            } as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            vi.stubGlobal("_native", {
+                Engine: class {
+                    public static PROTOCOL_VERSION = -1;
+                    public static COMMAND_SETSCISSOR = new Uint32Array([42]);
+                    public setCommandDataStream() {}
+                    public submitCommands() {
+                        submissions.push(commands.splice(0));
+                    }
+                },
+            });
+            onTestFinished(() => {
+                vi.unstubAllGlobals();
+                vi.restoreAllMocks();
+            });
+
+            const internals = engine as unknown as { _initializeNativeEngine: (adaptToDeviceRatio: boolean) => void };
+            expect(() => internals._initializeNativeEngine(false)).toThrow("Protocol version mismatch");
+            return { engine, submissions };
+        };
+
         const createEngineWithScope = (onSubmit?: () => void) => {
             const engine = Object.create(ThinNativeEngine.prototype) as TestCommandScopeEngine;
             let active = false;
@@ -437,6 +465,113 @@ describe("ThinNativeEngine", () => {
 
             return engine;
         };
+
+        it("submits commands immediately outside a scope and in order when the scope ends", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+
+            engine.enableScissor(1, 2, 3, 4);
+            engine.beginCommandScope();
+            engine.enableScissor(5, 6, 7, 8);
+            engine.disableScissor();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+
+            engine.endCommandScope();
+            engine.enableScissor(9, 10, 11, 12);
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 5, 6, 7, 8, 42, 0, 0, 0, 0],
+                [42, 9, 10, 11, 12],
+            ]);
+        });
+
+        it("rejects nested scopes, including scene renders, without ending the active scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const render = vi.fn();
+            const scene = { render };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            engine.beginCommandScope();
+            engine.enableScissor(1, 2, 3, 4);
+            expect(() => engine.beginCommandScope()).toThrow("Command scope already active");
+            expect(() => scene.render()).toThrow("Command scope already active");
+            expect(render).not.toHaveBeenCalled();
+            expect(submissions).toEqual([]);
+            engine.endCommandScope();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
+        it("continues to batch scene renders without an explicit scope", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    engine.disableScissor();
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+        });
+
+        it("submits encoded commands after a render exception and permits later frames", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            expect(() => scene.render()).toThrow(renderError);
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("allows scene-less callers to close a scope after an exception", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const renderError = new Error("render failed");
+
+            expect(() => {
+                engine.beginCommandScope();
+                try {
+                    engine.enableScissor(1, 2, 3, 4);
+                    throw renderError;
+                } finally {
+                    engine.endCommandScope();
+                }
+            }).toThrow(renderError);
+
+            engine.beginCommandScope();
+            engine.disableScissor();
+            engine.endCommandScope();
+            expect(submissions).toEqual([
+                [42, 1, 2, 3, 4],
+                [42, 0, 0, 0, 0],
+            ]);
+        });
+
+        it("closes the scope even if native submission throws", () => {
+            const { engine } = createEngineWithEncoder();
+            const native = (engine as unknown as { _engine: { submitCommands: () => void } })._engine;
+            const submitError = new Error("submit failed");
+            vi.spyOn(native, "submitCommands").mockImplementationOnce(() => {
+                throw submitError;
+            });
+
+            engine.beginCommandScope();
+            expect(() => engine.endCommandScope()).toThrow(submitError);
+            expect(() => engine.beginCommandScope()).not.toThrow();
+            expect(() => engine.endCommandScope()).not.toThrow();
+        });
 
         it("closes the command scope when the scene render throws, so later frames still work", () => {
             const engine = createEngineWithScope();
