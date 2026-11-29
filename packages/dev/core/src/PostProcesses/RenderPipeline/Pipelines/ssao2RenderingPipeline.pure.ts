@@ -374,7 +374,13 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
         this._syncNormalsInWorldSpace();
 
         this._originalColorPostProcess = new PassPostProcess("SSAOOriginalSceneColor", 1.0, null, Texture.BILINEAR_SAMPLINGMODE, scene.getEngine(), undefined, this._textureType);
-        this._originalColorPostProcess.onBeforeRenderObservable.add(() => {
+        this._originalColorPostProcess.samples = this.textureSamples;
+        this._createSSAOPostProcess(1.0, textureType);
+        // Give the SSAO pass the active camera, and the shader variant for that camera, when it is activated. The post-process
+        // manager activates each pass before the previous one is applied, so this also runs on frames where the original color
+        // pass is skipped because its effect is still compiling; without a camera, ThinSSAO2PostProcess.bind returns before
+        // binding its uniforms and random texture. Set the camera before updateEffect(): the SSAO defines read its mode.
+        this._ssaoPostProcess.onActivateObservable.add(() => {
             this._syncNormalsInWorldSpace();
             const camera = this._scene.activeCamera;
             this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
@@ -383,8 +389,6 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
                 this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
             }
         });
-        this._originalColorPostProcess.samples = this.textureSamples;
-        this._createSSAOPostProcess(1.0, textureType);
         this._createBlurPostProcess(ssaoRatio, blurRatio, this._textureType);
         this._createSSAOCombinePostProcess(blurRatio, this._textureType);
 
@@ -563,11 +567,6 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
         this._ssaoPostProcess.autoClear = false;
 
         this._ssaoPostProcess.onApply = (effect: Effect) => {
-            // The original color pass also sets the camera, but its effect compiles independently and may not be
-            // ready yet, in which case it is skipped for this frame. Without a camera, ThinSSAO2PostProcess.bind
-            // returns before binding its uniforms and random texture.
-            this._thinSSAORenderingPipeline._ssaoPostProcess.camera = this._scene.activeCamera;
-
             if (this._geometryBufferRenderer) {
                 effect.setTexture("depthSampler", this._geometryBufferRenderer.getGBuffer().textures[0]);
                 effect.setTexture("normalSampler", this._geometryBufferRenderer.getGBuffer().textures[1]);

@@ -1,3 +1,4 @@
+import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
@@ -122,16 +123,24 @@ describe("ThinSSAO2PostProcess", () => {
         pipeline.dispose(true);
     });
 
-    it("should bind the random texture when the SSAO pass runs before the original color pass", () => {
-        // The SSAO and original-color effects compile independently. On WebGPU the SSAO effect can be ready on a
-        // frame where the original-color pass is not, so the SSAO pass must not rely on that pass to receive its camera.
+    it.each([
+        { mode: Camera.PERSPECTIVE_CAMERA, name: "a perspective" },
+        { mode: Camera.ORTHOGRAPHIC_CAMERA, name: "an orthographic" },
+    ])("should prepare the SSAO pass for $name camera when the original color pass is skipped", ({ mode }) => {
+        // The SSAO and original-color effects compile independently, so the SSAO effect can be ready on a frame where the
+        // original-color pass is skipped. The post-process manager still activates the SSAO pass, then applies it.
         engine._features.supportSSAO2 = true;
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        camera.mode = mode;
         scene.activeCamera = camera;
         const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, [camera]);
         const thinPostProcess = getSSAO2PostProcess(pipeline);
         const ssaoPostProcess = (pipeline as unknown as { _ssaoPostProcess: PostProcess })._ssaoPostProcess;
         vi.spyOn(scene.prePassRenderer!, "getRenderTarget").mockReturnValue({ textures: [] } as unknown as PrePassRenderTarget);
+        let definesAtUpdate: string | undefined;
+        vi.spyOn(thinPostProcess, "updateEffect").mockImplementation(() => {
+            definesAtUpdate = (thinPostProcess as unknown as { _getDefinesForSSAO(): string })._getDefinesForSSAO();
+        });
 
         const effect = {
             dispose: vi.fn(),
@@ -148,10 +157,17 @@ describe("ThinSSAO2PostProcess", () => {
         (thinPostProcess as unknown as { _drawWrapper: { effect: typeof effect } })._drawWrapper.effect = effect;
         vi.spyOn(thinPostProcess, "isReady").mockReturnValue(true);
 
+        ssaoPostProcess.activate(camera);
         expect(ssaoPostProcess.apply()).toBe(effect);
 
-        expect(effect.setTexture).toHaveBeenCalledWith("randomSampler", expect.anything());
         expect(thinPostProcess.camera === camera).toBe(true);
+        expect(effect.setTexture).toHaveBeenCalledWith("randomSampler", expect.anything());
+        if (mode === Camera.ORTHOGRAPHIC_CAMERA) {
+            expect(definesAtUpdate).toContain("#define ORTHOGRAPHIC_CAMERA");
+            expect(effect.setFloat4).toHaveBeenCalledWith("viewport", expect.any(Number), expect.any(Number), expect.any(Number), expect.any(Number));
+        } else {
+            expect(definesAtUpdate ?? "").not.toContain("#define ORTHOGRAPHIC_CAMERA");
+        }
 
         pipeline.dispose();
     });
