@@ -36,28 +36,28 @@
             #ifdef LIGHT_FALLOFF_GLTF{X}
                 preInfo{X}.attenuation = computeDistanceLightFalloff_GLTF(preInfo{X}.lightDistanceSquared, light{X}.vLightFalloff.y);
                 #ifdef IESLIGHTTEXTURE{X}
-                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X});
+                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X}, iesLightTexture{X}Sampler);
                 #else
                     preInfo{X}.attenuation *= computeDirectionalLightFalloff_GLTF(light{X}.vLightDirection.xyz, preInfo{X}.L, light{X}.vLightFalloff.z, light{X}.vLightFalloff.w);
                 #endif
             #elif defined(LIGHT_FALLOFF_PHYSICAL{X})
                 preInfo{X}.attenuation = computeDistanceLightFalloff_Physical(preInfo{X}.lightDistanceSquared);
                 #ifdef IESLIGHTTEXTURE{X}
-                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X});
+                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X}, iesLightTexture{X}Sampler);
                 #else
                     preInfo{X}.attenuation *= computeDirectionalLightFalloff_Physical(light{X}.vLightDirection.xyz, preInfo{X}.L, light{X}.vLightDirection.w);
                 #endif
             #elif defined(LIGHT_FALLOFF_STANDARD{X})
                 preInfo{X}.attenuation = computeDistanceLightFalloff_Standard(preInfo{X}.lightOffset, light{X}.vLightFalloff.x);
                 #ifdef IESLIGHTTEXTURE{X}
-                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X});
+                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X}, iesLightTexture{X}Sampler);
                 #else
                     preInfo{X}.attenuation *= computeDirectionalLightFalloff_Standard(light{X}.vLightDirection.xyz, preInfo{X}.L, light{X}.vLightDirection.w, light{X}.vLightData.w);
                 #endif
             #else
                 preInfo{X}.attenuation = computeDistanceLightFalloff(preInfo{X}.lightOffset, preInfo{X}.lightDistanceSquared, light{X}.vLightFalloff.x, light{X}.vLightFalloff.y);
                 #ifdef IESLIGHTTEXTURE{X}
-                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X});
+                    preInfo{X}.attenuation *= computeDirectionalLightFalloff_IES(light{X}.vLightDirection.xyz, preInfo{X}.L, iesLightTexture{X}, iesLightTexture{X}Sampler);
                 #else
                     preInfo{X}.attenuation *= computeDirectionalLightFalloff(light{X}.vLightDirection.xyz, preInfo{X}.L, light{X}.vLightDirection.w, light{X}.vLightData.w, light{X}.vLightFalloff.z, light{X}.vLightFalloff.w);
                 #endif
