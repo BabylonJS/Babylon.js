@@ -632,7 +632,7 @@
         },
         {
             "title": "OpenPBR IES Spot Profile",
-            "playgroundId": "#BUQBKA#0",
+            "playgroundId": "#BUQBKA#1",
             "referenceImage": "openpbr-ies-spot-profile.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Lights", "PBR", "Textures"]
