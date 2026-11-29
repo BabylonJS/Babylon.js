@@ -631,6 +631,13 @@
             "dependsOn": ["Lights", "Loaders", "glTF"]
         },
         {
+            "title": "OpenPBR IES Spot Profile",
+            "playgroundId": "#BUQBKA#0",
+            "referenceImage": "openpbr-ies-spot-profile.png",
+            "excludedEngines": ["webgl1"],
+            "dependsOn": ["Lights", "PBR", "Textures"]
+        },
+        {
             "title": "Gaussian Splatting NME",
             "playgroundId": "#WXWJKN#4",
             "referenceImage": "gsplat-nme.png",
