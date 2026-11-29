@@ -213,6 +213,7 @@ export class PrePassRenderer {
     ];
 
     private _isDirty: boolean = true;
+    private _cameraForUpdate: Nullable<Camera> = null;
 
     /**
      * The render target where the scene is directly rendered
@@ -928,12 +929,27 @@ export class PrePassRenderer {
      * Makes sure that the prepass renderer is up to date if it has been dirtified.
      */
     public update() {
-        if (this._isDirty) {
-            this._update();
+        this._updateForCamera(this._getCameraForUpdate());
+    }
+
+    /**
+     * Checks prepass requirements for a camera that is about to render.
+     * @internal
+     * @param camera The camera whose post-processes are used for the scene prepass
+     */
+    public _updateForCamera(camera: Nullable<Camera>): void {
+        if (this._isDirty || this._cameraForUpdate !== camera) {
+            this._update(camera);
         }
     }
 
-    private _update() {
+    private _getCameraForUpdate(): Nullable<Camera> {
+        // In a multi-camera render the first camera determines the scene prepass.
+        return this._scene.activeCameras?.[0] ?? this._scene.activeCamera;
+    }
+
+    private _update(camera = this._getCameraForUpdate()) {
+        this._cameraForUpdate = camera;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
@@ -959,15 +975,7 @@ export class PrePassRenderer {
             if (this.renderTargets[i].renderTargetTexture) {
                 postProcesses = this._getPostProcessesSource(this.renderTargets[i]);
             } else {
-                // When there are multiple active cameras, we have to choose one. We assume it's the first one and not scene.activeCamera, because in a number of cases,
-                // _update() will be called from an async method, meaning the active camera will be the last one in the list of active cameras,
-                // which is generally not the right camera to use for the prepass setup.
-                const camera = this._scene.activeCameras && this._scene.activeCameras.length > 0 ? this._scene.activeCameras[0] : this._scene.activeCamera;
-                if (!camera) {
-                    continue;
-                }
-
-                postProcesses = camera._postProcesses;
+                postProcesses = this._cameraForUpdate?._postProcesses;
             }
 
             if (!postProcesses) {
