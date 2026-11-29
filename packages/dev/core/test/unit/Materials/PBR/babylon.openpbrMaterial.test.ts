@@ -366,7 +366,7 @@ describe("OpenPBRMaterial", () => {
             scene.useDelayedTextureLoading = true;
             const buffer = new Uint8Array([1, 2, 3, 4]);
             const material = new OpenPBRMaterial("mat", scene);
-            const texture = new Texture("data:deferred", scene, { buffer, forcedExtension: ".png" });
+            const texture = new Texture("data:deferred", scene, { buffer, format: Constants.TEXTUREFORMAT_R, forcedExtension: ".png" });
             material.baseColorTexture = texture;
             expect(texture.getInternalTexture()).toBeNull();
             const create = vi.spyOn(engine, "createTexture");
@@ -378,7 +378,26 @@ describe("OpenPBRMaterial", () => {
             expect(clone.baseColorTexture!.isReady()).toBe(true);
             expect(create.mock.lastCall?.[0]).toBe("data:deferred");
             expect(create.mock.lastCall?.[7]).toBe(buffer);
+            expect(create.mock.lastCall?.[9]).toBe(Constants.TEXTUREFORMAT_R);
             expect(create.mock.lastCall?.[10]).toBe(".png");
+        });
+
+        it.each(["https://example.invalid/texture.png", "data:image/png;base64,AA=="])("loads a cloned deferred texture with a serialized name of %s", (name) => {
+            scene.useDelayedTextureLoading = true;
+            const texture = Texture.Parse({ name, url: "" }, scene, "");
+            expect(texture).toBeInstanceOf(Texture);
+            expect((texture as Texture).url).toBe("");
+            expect(texture!.delayLoadState).toBe(Constants.DELAYLOADSTATE_NOTLOADED);
+
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = texture;
+            const create = vi.spyOn(engine, "createTexture");
+            const clonedTexture = material.clone("clone").baseColorTexture!;
+            expect(clonedTexture.getInternalTexture()).toBeNull();
+
+            clonedTexture.delayLoad();
+            expect(create.mock.lastCall?.[0]).toBe(name);
+            expect(clonedTexture.isReady()).toBe(true);
         });
 
         it("shares the subsurface irradiance and depth textures", () => {

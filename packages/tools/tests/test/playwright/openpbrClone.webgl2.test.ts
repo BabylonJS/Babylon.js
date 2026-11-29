@@ -11,10 +11,17 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
         try {
             const scene = new B.Scene(engine);
             const size = 4;
-            const mrt = new B.MultiRenderTarget("live attachment", size, 2, scene, { generateDepthBuffer: false });
-            engine.bindFramebuffer(mrt.renderTarget!);
-            engine.clear(new B.Color4(1, 0, 0, 1), true, false, false);
-            engine.unBindFramebuffer(mrt.renderTarget!);
+            const mrt = new B.MultiRenderTarget("live attachment", size, 2, scene, { generateDepthTexture: true });
+            const gl = engine.getRenderingCanvas()!.getContext("webgl2")!;
+            const clearAttachments = (depth: number) => {
+                engine.bindFramebuffer(mrt.renderTarget!);
+                engine.clear(new B.Color4(1, 0, 0, 1), true, false, false);
+                gl.clearDepth(depth);
+                gl.clear(gl.DEPTH_BUFFER_BIT);
+                gl.clearDepth(1);
+                engine.unBindFramebuffer(mrt.renderTarget!);
+            };
+            clearAttachments(0.25);
 
             const canvas = document.createElement("canvas");
             canvas.width = canvas.height = size;
@@ -34,6 +41,7 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
 
             const material = new B.OpenPBRMaterial("source", scene);
             material.baseColorTexture = mrt.textures[0];
+            material.geometryThicknessTexture = mrt.depthTexture;
             material.geometryOpacityTexture = canvasTexture;
             material.emissionColorTexture = dynamicTexture;
             const clone = material.clone("clone");
@@ -57,13 +65,18 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
             const attachment = await sample(clone.baseColorTexture);
             const canvasPixel = await sample(clone.geometryOpacityTexture);
             const dynamicPixel = await sample(clone.emissionColorTexture);
+            const depth = (await sample(clone.geometryThicknessTexture))[0];
+            mrt.resize(size * 2);
+            clearAttachments(0.75);
+            const resizedDepth = (await sample(clone.geometryThicknessTexture))[0];
             paintDynamicTexture("yellow");
             const updatedDynamicPixel = await sample(clone.emissionColorTexture);
             clone.dispose(false, true);
             const sourceAttachment = await sample(material.baseColorTexture);
+            const sourceDepth = (await sample(material.geometryThicknessTexture))[0];
             const sourceCanvasPixel = await sample(material.geometryOpacityTexture);
             const sourceDynamicPixel = await sample(material.emissionColorTexture);
-            return { attachment, canvasPixel, dynamicPixel, updatedDynamicPixel, sourceAttachment, sourceCanvasPixel, sourceDynamicPixel };
+            return { attachment, canvasPixel, dynamicPixel, updatedDynamicPixel, depth, resizedDepth, sourceAttachment, sourceDepth, sourceCanvasPixel, sourceDynamicPixel };
         } finally {
             engine.dispose();
         }
@@ -74,7 +87,10 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
         canvasPixel: [0, 255, 0, 255],
         dynamicPixel: [0, 0, 255, 255],
         updatedDynamicPixel: [255, 255, 0, 255],
+        depth: 64,
+        resizedDepth: 191,
         sourceAttachment: [255, 0, 0, 255],
+        sourceDepth: 191,
         sourceCanvasPixel: [0, 255, 0, 255],
         sourceDynamicPixel: [255, 255, 0, 255],
     });

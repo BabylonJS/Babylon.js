@@ -787,6 +787,11 @@ export class Texture extends BaseTexture {
         return true;
     }
 
+    private _getDelayLoadUrl(): Nullable<string> {
+        // Serialized textures can leave url empty and store the URL in name.
+        return !this.url && (this.name.indexOf("://") > 0 || this.name.startsWith("data:")) ? this.name : this.url;
+    }
+
     /**
      * Finish the loading sequence of a texture flagged as delayed load.
      * @internal
@@ -801,14 +806,7 @@ export class Texture extends BaseTexture {
             return;
         }
 
-        let url = this.url;
-
-        if (!url && (this.name.indexOf("://") > 0 || this.name.startsWith("data:"))) {
-            // Some textures are serialized with an empty url and use name instead for storing the url.
-            // When created without delayed load, the url is set properly because it is passed to the constructor and the texture is created right away.
-            // But when created with delayed load, the url property is overwritten to "" (because it is the value in the serialized data) when the properties are parsed (see SerializationHelper.Parse).
-            url = this.name;
-        }
+        const url = this._getDelayLoadUrl();
 
         this.delayLoadState = Constants.DELAYLOADSTATE_LOADED;
         this._texture = this._getFromCache(url, this._noMipmap, this.samplingMode, this._invertY, this._useSRGBBuffer, this.isCube);
@@ -1052,7 +1050,8 @@ export class Texture extends BaseTexture {
      * @returns the cloned texture
      */
     public override clone(): Texture {
-        const url = this._texture?.url || this.url;
+        const loadUrl = this.delayLoadState === Constants.DELAYLOADSTATE_NOTLOADED ? this._getDelayLoadUrl() : this.url;
+        const url = this._texture?.url || loadUrl;
         const internalTexture = url ? undefined : (this._texture ?? undefined);
         const options: ITextureCreationOptions = {
             noMipmap: this._noMipmap,
@@ -1062,7 +1061,7 @@ export class Texture extends BaseTexture {
             onError: undefined,
             buffer: this._texture?._buffer ?? this._buffer,
             deleteBuffer: this._deleteBuffer,
-            format: this.textureFormat,
+            format: this._texture ? this.textureFormat : (this._format ?? undefined),
             mimeType: this.mimeType,
             loaderOptions: this._loaderOptions,
             creationFlags: this._creationFlags,

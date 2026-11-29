@@ -2251,6 +2251,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     texture.isRenderTarget ||
                     source === InternalTextureSource.RenderTarget ||
                     source === InternalTextureSource.MultiRenderTarget ||
+                    source === InternalTextureSource.Depth ||
+                    source === InternalTextureSource.DepthStencil ||
                     source === InternalTextureSource.Dynamic;
                 copy = isLiveTexture ? texture : (texture.clone() ?? texture);
                 if (copy === texture) {
