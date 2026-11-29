@@ -31,6 +31,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _referenceSpace: XRReferenceSpace;
     private _baseLayerWrapper: Nullable<WebXRLayerWrapper>;
     private _baseLayerRTTProvider: Nullable<WebXRLayerRenderTargetTextureProvider>;
+    private readonly _plainLayerProviders = new Map<XRWebGLLayer, WebXRLayerRenderTargetTextureProvider>();
     private _graphicsBinding: Nullable<WebXRGraphicsBinding> = null;
     private _xrNavigator: any;
     private _sessionMode: XRSessionMode;
@@ -434,12 +435,14 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     }
                 } finally {
                     try {
-                        // Dispose the base layer's render target textures, or every session leaves them (and the
-                        // GPU objects they own) in the scene. The browser does not let us delete an XRWebGLLayer's
-                        // opaque framebuffer, so its provider detaches it first. A base layer owned by the
-                        // WebXRLayers feature was already disposed when the feature detached.
-                        this._baseLayerRTTProvider?.dispose();
+                        if (this.isNative) {
+                            this._baseLayerRTTProvider?.dispose();
+                        }
+                        for (const provider of this._plainLayerProviders.values()) {
+                            provider.dispose();
+                        }
                     } finally {
+                        this._plainLayerProviders.clear();
                         this._baseLayerRTTProvider = null;
                         this._baseLayerWrapper = null;
                         this._graphicsBinding = null;
@@ -582,11 +585,20 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @internal
      */
     public _setBaseLayerWrapper(baseLayerWrapper: Nullable<WebXRLayerWrapper>): void {
+        if (this._baseLayerWrapper === baseLayerWrapper) {
+            return;
+        }
         if (this.isNative) {
             this._baseLayerRTTProvider?.dispose();
         }
         this._baseLayerWrapper = baseLayerWrapper;
-        this._baseLayerRTTProvider = this._baseLayerWrapper?.createRenderTargetTextureProvider(this) || null;
+        if (!this.isNative && baseLayerWrapper instanceof WebXRWebGLLayerWrapper) {
+            const provider = this._plainLayerProviders.get(baseLayerWrapper.layer) ?? baseLayerWrapper.createRenderTargetTextureProvider(this);
+            this._plainLayerProviders.set(baseLayerWrapper.layer, provider);
+            this._baseLayerRTTProvider = provider;
+        } else {
+            this._baseLayerRTTProvider = baseLayerWrapper?.createRenderTargetTextureProvider(this) || null;
+        }
     }
 
     /**
@@ -601,7 +613,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @param state state to set
      */
     public updateRenderState(state: XRRenderStateInit): void {
-        if (state.baseLayer) {
+        if (state.baseLayer && state.baseLayer !== this._baseLayerWrapper?.layer) {
             this._setBaseLayerWrapper(this.isNative ? new NativeXRLayerWrapper(state.baseLayer) : new WebXRWebGLLayerWrapper(state.baseLayer));
         }
 

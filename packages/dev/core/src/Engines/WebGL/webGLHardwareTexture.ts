@@ -18,7 +18,11 @@ export class WebGLHardwareTexture implements IHardwareTextureWrapper {
         return this._webGLTexture;
     }
 
-    constructor(existingTexture: Nullable<WebGLTexture> = null, context: WebGLRenderingContext) {
+    constructor(
+        existingTexture: Nullable<WebGLTexture> = null,
+        context: WebGLRenderingContext,
+        private readonly _ownsTexture = true
+    ) {
         this._context = context;
         if (!existingTexture) {
             existingTexture = context.createTexture();
@@ -63,7 +67,7 @@ export class WebGLHardwareTexture implements IHardwareTextureWrapper {
     public release() {
         this.releaseMSAARenderBuffers();
 
-        if (this._webGLTexture) {
+        if (this._ownsTexture && this._webGLTexture) {
             this._context.deleteTexture(this._webGLTexture);
         }
         this.reset();

@@ -5,7 +5,6 @@
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
-import { WebXRWebGLLayerWrapper } from "core/XR/webXRWebGLLayer";
 import {
     WebGPUXREngineNotCompatibleErrorMessage,
     WebGPUXRNotSupportedErrorMessage,
@@ -628,6 +627,7 @@ describe("WebXRSessionManager", () => {
         it("does not leave the XRWebGLLayer render target in the scene after each session", async () => {
             let endHandler: (() => void) | undefined;
             const requestSession = vi.fn().mockImplementation(async () => ({
+                updateRenderState: vi.fn(),
                 addEventListener: (type: string, cb: () => void) => {
                     if (type === "end") {
                         endHandler = cb;
@@ -642,12 +642,20 @@ describe("WebXRSessionManager", () => {
             for (let session = 0; session < 3; session++) {
                 await sessionManager.initializeSessionAsync("immersive-vr", {});
                 expect(sessionManager.isNative).toBe(false);
-                sessionManager._setBaseLayerWrapper(new WebXRWebGLLayerWrapper(layer));
+                sessionManager.updateRenderState({ baseLayer: layer });
                 const renderTargetTexture = sessionManager.getRenderTargetTextureForEye("left");
                 expect(scene.textures).toContain(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: layer });
+                expect(sessionManager.getRenderTargetTextureForEye("right")).toBe(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: { ...layer } as XRWebGLLayer });
+                const replacement = sessionManager.getRenderTargetTextureForEye("left");
+                expect(replacement).not.toBe(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: layer });
+                expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(renderTargetTexture);
 
                 endHandler!();
                 expect(scene.textures).not.toContain(renderTargetTexture);
+                expect(scene.textures).not.toContain(replacement);
             }
 
             expect(scene.textures.length).toBe(texturesBefore);

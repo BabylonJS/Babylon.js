@@ -3,6 +3,7 @@
  */
 
 import { NullEngine } from "core/Engines";
+import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
 import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
@@ -11,6 +12,8 @@ import { type WebXRLayerWrapper } from "core/XR/webXRLayerWrapper";
 import { WebXRLayerRenderTargetTextureProvider } from "core/XR/webXRRenderTargetTextureProvider";
 import { WebXRWebGLLayerRenderTargetTextureProvider, type WebXRWebGLLayerWrapper } from "core/XR/webXRWebGLLayer";
 import { WebXRWebGLRenderTargetTextureProvider } from "core/XR/webXRWebGLRenderTargetTextureProvider";
+import { WebXRProjectionLayerWrapper } from "core/XR/features/Layers/WebXRProjectionLayer";
+import { type WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Minimal concrete provider that exposes the protected API-agnostic hook for testing.
@@ -114,7 +117,11 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             lockstepMaxSteps: 1,
         });
         gl = { deleteFramebuffer: vi.fn(), deleteTexture: vi.fn() };
+        Object.assign(gl, { framebufferTexture2D: vi.fn(), bindFramebuffer: vi.fn() });
         (engine as any)._gl = gl;
+        vi.spyOn(engine, "_createHardwareRenderTargetWrapper").mockImplementation(
+            (multi, cube, size) => new WebGLRenderTargetWrapper(multi, cube, size, engine, gl as unknown as WebGLRenderingContext)
+        );
         scene = new Scene(engine);
     });
 
@@ -155,6 +162,9 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(wrapper._depthStencilTextureArray).toBe(xrDepthStencilTexture);
             expect(gl.deleteFramebuffer).not.toHaveBeenCalled();
             expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
+            provider.dispose();
+            expect(gl.deleteFramebuffer.mock.calls).toEqual([[provider.shellFramebuffer]]);
+            expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
         });
 
         it("keeps the shell's depth/stencil array when the XR layer provides none", () => {
@@ -162,10 +172,32 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
 
             expect(wrapper._depthStencilTextureArray).toBe(provider.shellDepthStencilTextureArray);
             expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray]]);
+            provider.dispose();
+            expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
         });
     });
 
     describe("WebXRWebGLLayerRenderTargetTextureProvider.dispose", () => {
+        it("replaces only the resized eye and reuses targets with colorTextureWidth/Height", () => {
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: {} };
+            const wrapper = new WebXRProjectionLayerWrapper({} as XRProjectionLayer, false, { getViewSubImage: () => subImage } as unknown as XRWebGLBinding);
+            const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame: {} } as unknown as WebXRSessionManager);
+            const left = { eye: "left" } as XRView;
+            const right = { eye: "right" } as XRView;
+            const first = provider.getRenderTargetTextureForView(left);
+            const other = provider.getRenderTargetTextureForView(right);
+            expect(provider.getRenderTargetTextureForView(left)).toBe(first);
+            subImage.colorTextureWidth = 8;
+            const replacement = provider.getRenderTargetTextureForView(left);
+            expect(replacement).not.toBe(first);
+            expect(scene.textures).not.toContain(first);
+            expect(scene.textures).toContain(other);
+            provider.dispose();
+            expect(scene.textures).not.toContain(replacement);
+            expect(scene.textures).not.toContain(other);
+            expect(gl.deleteTexture).not.toHaveBeenCalledWith(subImage.colorTexture);
+        });
+
         it("removes its render target from the scene without deleting the XRWebGLLayer's framebuffer", () => {
             const xrFramebuffer = { name: "XRWebGLLayer framebuffer" } as WebGLFramebuffer;
             const layer = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: xrFramebuffer } as XRWebGLLayer;
@@ -177,17 +209,9 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(scene.textures).toContain(renderTargetTexture);
             expect(wrapper._framebuffer).toBe(xrFramebuffer);
 
-            // A WebGL render target wrapper deletes whatever framebuffer it still holds when it is disposed.
-            let framebufferWhenDisposed: unknown = "never disposed";
-            const disposeWrapper = wrapper.dispose.bind(wrapper);
-            wrapper.dispose = (...args: unknown[]) => {
-                framebufferWhenDisposed = wrapper._framebuffer;
-                disposeWrapper(...args);
-            };
-
+            // A scene may dispose its RTT before the asynchronous XR end callback runs.
+            renderTargetTexture.dispose();
             provider.dispose();
-
-            expect(framebufferWhenDisposed).toBeNull();
             expect(scene.textures).not.toContain(renderTargetTexture);
             expect(scene.textures.length).toBe(texturesBefore);
             expect(gl.deleteFramebuffer).not.toHaveBeenCalledWith(xrFramebuffer);

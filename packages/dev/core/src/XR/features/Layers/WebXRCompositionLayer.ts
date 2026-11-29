@@ -393,6 +393,7 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
     LayerTypeT extends WebXRSupportedLayerType = WebXRLayerType,
 > extends WebXRWebGLRenderTargetTextureProvider<LayerTypeT> {
     protected _lastSubImages = new Map<XREye, XRWebGLSubImage>();
+    private readonly _targetsByEye = new Map<XREye, RenderTargetTexture>();
     private _compositionLayer: XRCompositionLayer;
     /**
      * Fires every time a new render target texture is created (either for eye, for view, or for the entire frame)
@@ -409,13 +410,12 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
     }
 
     protected _getRenderTargetForSubImage(subImage: XRWebGLSubImage, eye: XREye = "none") {
-        const lastSubImage = this._lastSubImages.get(eye);
-        const eyeIndex = eye == "right" ? 1 : 0;
+        let target = this._targetsByEye.get(eye);
 
         const colorTextureWidth = subImage.colorTextureWidth ?? subImage.textureWidth;
         const colorTextureHeight = subImage.colorTextureHeight ?? subImage.textureHeight;
 
-        if (!this._renderTargetTextures[eyeIndex] || lastSubImage?.textureWidth !== colorTextureWidth || lastSubImage?.textureHeight !== colorTextureHeight) {
+        if (!target || target.getRenderWidth() !== colorTextureWidth || target.getRenderHeight() !== colorTextureHeight) {
             let depthStencilTexture;
             const depthStencilTextureWidth = subImage.depthStencilTextureWidth ?? colorTextureWidth;
             const depthStencilTextureHeight = subImage.depthStencilTextureHeight ?? colorTextureHeight;
@@ -423,24 +423,28 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
                 depthStencilTexture = subImage.depthStencilTexture;
             }
 
-            this._renderTargetTextures[eyeIndex] = this._createRenderTargetTexture(
-                colorTextureWidth,
-                colorTextureHeight,
-                null,
-                subImage.colorTexture,
-                depthStencilTexture,
-                this.layerWrapper.isMultiview
-            );
+            const previous = target;
+            target = this._createRenderTargetTexture(colorTextureWidth, colorTextureHeight, null, subImage.colorTexture, depthStencilTexture, this.layerWrapper.isMultiview);
 
+            this._targetsByEye.set(eye, target);
+            if (previous) {
+                this._destroyRenderTargetTexture(previous);
+            }
             this._framebufferDimensions = {
                 framebufferWidth: colorTextureWidth,
                 framebufferHeight: colorTextureHeight,
             };
-            this.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: this._renderTargetTextures[eyeIndex], eye });
+            this.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: target, eye });
         }
 
         this._lastSubImages.set(eye, subImage);
-        return this._renderTargetTextures[eyeIndex];
+        return target;
+    }
+
+    public override dispose(): void {
+        this._targetsByEye.clear();
+        this._lastSubImages.clear();
+        super.dispose();
     }
     private _getSubImageForEye(eye?: XREye): Nullable<XRWebGLSubImage> {
         const currentFrame = this._xrSessionManager.currentFrame;

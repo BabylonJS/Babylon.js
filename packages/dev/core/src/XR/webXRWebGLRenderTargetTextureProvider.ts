@@ -21,7 +21,7 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
         const internalTexture = new InternalTexture(this._engine, InternalTextureSource.Unknown, true);
         internalTexture.width = textureSize.width;
         internalTexture.height = textureSize.height;
-        internalTexture._hardwareTexture = new WebGLHardwareTexture(texture, gl);
+        internalTexture._hardwareTexture = new WebGLHardwareTexture(texture, gl, false);
         internalTexture.isReady = true;
         return internalTexture;
     }
@@ -42,6 +42,7 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
 
         const renderTargetTexture = this._createRenderTargetTextureShell(width, height, !!multiview);
         const renderTargetWrapper = renderTargetTexture.renderTarget as WebGLRenderTargetWrapper;
+        renderTargetWrapper._externalAttachments = { framebuffer, color: multiview ? colorTexture : undefined, depth: multiview ? depthStencilTexture : undefined };
         // The shell comes with GPU objects of its own: a framebuffer and, for multiview, a color and a depth/stencil
         // texture array. Whichever of them is replaced below by the object the XR layer provides is referenced by
         // nothing else afterwards, so it is deleted here. Otherwise it stays allocated until the context is lost.
