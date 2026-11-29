@@ -22,7 +22,7 @@ import { WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.p
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { WebGPUShaderProcessingContext } from "./WebGPU/webgpuShaderProcessingContext";
 import { Tools } from "../Misc/tools.pure";
-import { WebGPUTextureHelper } from "./WebGPU/webgpuTextureHelper";
+import { type IDecodedPixels, WebGPUTextureHelper } from "./WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "./WebGPU/webgpuTextureManager";
 import { AbstractEngine, type ISceneLike, type AbstractEngineOptions } from "./abstractEngine.pure";
 import { EngineStore } from "./engineStore";
@@ -2875,7 +2875,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     continuationCallback: () => void
                 ) => boolean
             ) => {
-                const imageBitmap = img as ImageBitmap | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
+                const imageBitmap = img as ImageBitmap | IDecodedPixels | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
 
                 texture.baseWidth = imageBitmap.width;
                 texture.baseHeight = imageBitmap.height;
@@ -2891,21 +2891,28 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     // the texture could have been created before reaching this point so don't recreate it if already existing
                     const gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, imageBitmap.width, imageBitmap.height, undefined, creationFlags);
 
-                    if (WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
-                        this._textureHelper.updateTexture(
-                            imageBitmap,
-                            texture,
-                            imageBitmap.width,
-                            imageBitmap.height,
-                            texture.depth,
-                            gpuTextureWrapper.format,
-                            0,
-                            0,
-                            invertY,
-                            false,
-                            0,
-                            0
-                        );
+                    if (WebGPUTextureHelper.IsImageBitmap(imageBitmap) || WebGPUTextureHelper.IsDecodedPixels(imageBitmap)) {
+                        try {
+                            this._textureHelper.updateTexture(
+                                imageBitmap,
+                                texture,
+                                imageBitmap.width,
+                                imageBitmap.height,
+                                texture.depth,
+                                gpuTextureWrapper.format,
+                                0,
+                                0,
+                                invertY,
+                                false,
+                                0,
+                                0
+                            );
+                        } catch (e) {
+                            // A fallback load reuses this internal texture and only uploads into a GPU texture it creates itself.
+                            texture._hardwareTexture = null;
+                            this._textureHelper.releaseHardwareTexture(gpuTextureWrapper);
+                            throw e;
+                        }
                         if (!noMipmap && !isCompressed) {
                             this._generateMipmaps(texture, this._uploadEncoder);
                         }
@@ -3421,7 +3428,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
         }
 
-        if (image instanceof HTMLImageElement) {
+        if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
             // eslint-disable-next-line no-throw-literal
             throw "WebGPU engine: HTMLImageElement not supported in _uploadImageToTexture!";
         }

@@ -6,6 +6,21 @@ import { Constants } from "../constants";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type IHardwareTextureWrapper } from "../../Materials/Textures/hardwareTextureWrapper";
 
+/**
+ * Decoded pixels: a platform ImageData, or a decoder record shaped like one.
+ * @internal
+ */
+export interface IDecodedPixels {
+    /** The width in pixels */
+    width: number;
+    /** The height in pixels */
+    height: number;
+    /** The pixels, four bytes per pixel in RGBA order */
+    data: ArrayBufferView;
+    /** The color space of the pixels; sRGB when undefined */
+    colorSpace?: PredefinedColorSpace;
+}
+
 /** @internal */
 export class WebGPUTextureHelper {
     public static ComputeNumMipmapLevels(width: number, height: number, depth = 1) {
@@ -313,6 +328,38 @@ export class WebGPUTextureHelper {
 
     public static IsImageBitmap(imageBitmap: ImageBitmap | { width: number; height: number }): imageBitmap is ImageBitmap {
         return (imageBitmap as ImageBitmap).close !== undefined;
+    }
+
+    /**
+     * Checks for decoded pixels: a platform ImageData, or a decoder record with the same width, height and data.
+     * @param image the object to check
+     * @returns true if image has integer dimensions and an array buffer view of pixels
+     */
+    public static IsDecodedPixels(image: unknown): image is IDecodedPixels {
+        const pixels = image as Partial<IDecodedPixels> | undefined;
+        return ArrayBuffer.isView(pixels?.data) && Number.isInteger(pixels.width) && Number.isInteger(pixels.height);
+    }
+
+    /**
+     * Checks for an ImageData of the platform, from any realm, as opposed to a decoder record shaped like one.
+     * @param image the object to check
+     * @returns true if the platform's ImageData data getter accepts image
+     */
+    public static IsPlatformImageData(image: unknown): image is ImageData {
+        if (typeof ImageData === "undefined") {
+            return false;
+        }
+        const getData = Object.getOwnPropertyDescriptor(ImageData.prototype, "data")?.get;
+        if (!getData) {
+            return false;
+        }
+        try {
+            // Platform attribute getters reject objects that are not platform ImageData, whatever their realm.
+            getData.call(image);
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     public static IsImageBitmapArray(imageBitmap: ImageBitmap[] | { width: number; height: number }): imageBitmap is ImageBitmap[] {
