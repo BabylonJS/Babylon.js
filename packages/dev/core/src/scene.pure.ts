@@ -5861,6 +5861,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Restore back buffer
             this.activeCamera = currentActiveCamera;
+            // A camera switch can change which post-processes need the prepass.
+            this.prePassRenderer?.update();
             if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(this._activeCamera, false);
             }
