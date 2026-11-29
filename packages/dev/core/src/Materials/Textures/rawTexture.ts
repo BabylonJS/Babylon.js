@@ -2,6 +2,8 @@ import { Texture } from "./texture.pure";
 import { Constants } from "../../Engines/constants";
 import { type Nullable } from "../../types";
 import { type AbstractEngine } from "../../Engines/abstractEngine";
+import { type BaseTexture } from "./baseTexture.pure";
+import { SerializationHelper } from "../../Misc/decorators.serialization";
 
 import { type Scene } from "../../scene";
 
@@ -101,32 +103,63 @@ export class RawTexture extends Texture {
     }
 
     /**
-     * Clones the texture.
+     * Clones the texture. The clone shares this texture's data on the GPU, so updates to either are visible through both.
      * @returns the cloned texture
      */
     public override clone(): Texture {
-        if (!this._texture) {
+        const internalTexture = this._texture;
+        if (!internalTexture) {
             return super.clone();
         }
 
-        const rawTexture = new RawTexture(
-            null,
-            this.getSize().width,
-            this.getSize().height,
-            this.format,
-            this.getScene(),
-            this._texture.generateMipMaps,
-            this._invertY,
-            this.samplingMode,
-            this._texture.type,
-            this._texture._creationFlags,
-            this._useSRGBBuffer
-        );
-
-        rawTexture._texture = this._texture;
-        this._texture.incrementReferences();
-
-        return rawTexture;
+        // Take the clone's reference first, so an observer that disposes this texture while the clone is constructed cannot release the data.
+        internalTexture.incrementReferences();
+        let rawTexture = null as Nullable<RawTexture>;
+        let uniqueId = 0;
+        let hidesIrradiance = false;
+        let irradianceTexture: Nullable<BaseTexture> = null;
+        try {
+            const clone = SerializationHelper.Clone(() => {
+                rawTexture = new RawTexture(
+                    null,
+                    internalTexture.width,
+                    internalTexture.height,
+                    this.format,
+                    this.getScene() ?? this._getEngine(),
+                    internalTexture.generateMipMaps,
+                    this._invertY,
+                    this.samplingMode,
+                    internalTexture.type,
+                    internalTexture._creationFlags,
+                    this._useSRGBBuffer
+                );
+                uniqueId = rawTexture.uniqueId;
+                // Share this texture's data instead of the empty storage the constructor allocated.
+                rawTexture.releaseInternalTexture();
+                rawTexture._texture = internalTexture;
+                // The settings copy that follows would clone the irradiance texture and store the copy on the shared
+                // internal texture, replacing it for this texture too, so hide it from that copy.
+                irradianceTexture = internalTexture._irradianceTexture;
+                internalTexture._irradianceTexture = null;
+                hidesIrradiance = true;
+                return rawTexture;
+            }, this);
+            // The settings copy may carry over this texture's unique ID; keep the one the scene assigned to the clone.
+            clone.uniqueId = uniqueId;
+            return clone;
+        } catch (e) {
+            // Release the clone's reference, through the clone if it was constructed.
+            if (rawTexture) {
+                rawTexture.dispose();
+            } else {
+                internalTexture.dispose();
+            }
+            throw e;
+        } finally {
+            if (hidesIrradiance) {
+                internalTexture._irradianceTexture = irradianceTexture;
+            }
+        }
     }
 
     public override isReady(): boolean {

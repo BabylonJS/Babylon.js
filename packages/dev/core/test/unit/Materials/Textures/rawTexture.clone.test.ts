@@ -1,0 +1,222 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { Texture } from "core/Materials/Textures/texture";
+import { SerializationHelper } from "core/Misc/decorators.serialization";
+import { Scene } from "core/scene";
+
+describe("RawTexture.clone", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine({
+            renderHeight: 256,
+            renderWidth: 256,
+            textureSize: 256,
+            deterministicLockstep: false,
+            lockstepMaxSteps: 1,
+        });
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        engine.dispose();
+    });
+
+    const createSource = (sceneOrEngine: Scene | NullEngine = scene) =>
+        new RawTexture(
+            new Uint8Array(2 * 4 * 4),
+            2,
+            4,
+            Constants.TEXTUREFORMAT_RGBA,
+            sceneOrEngine,
+            false,
+            true,
+            Texture.NEAREST_SAMPLINGMODE,
+            Constants.TEXTURETYPE_UNSIGNED_BYTE
+        );
+
+    it("shares the source's internal texture and releases the storage it does not use", () => {
+        const source = createSource();
+        const createRawTexture = vi.spyOn(engine, "createRawTexture");
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+
+        const clone = source.clone();
+
+        expect(clone).toBeInstanceOf(RawTexture);
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        expect(createRawTexture).toHaveBeenCalledOnce();
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(createRawTexture.mock.results[0].value);
+    });
+
+    it("releases the shared internal texture once, after both textures are disposed", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        const clone = source.clone();
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+
+        clone.dispose();
+
+        expect(releaseTexture).not.toHaveBeenCalled();
+        expect(source.getInternalTexture()).toBe(internalTexture);
+
+        source.dispose();
+
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("keeps the shared internal texture when the source is disposed first", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        const clone = source.clone();
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+
+        source.dispose();
+
+        expect(releaseTexture).not.toHaveBeenCalled();
+        expect(clone.getInternalTexture()).toBe(internalTexture);
+
+        clone.dispose();
+
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("gives a raw texture created while the clone is constructed its own storage", () => {
+        const source = createSource();
+        let created: RawTexture | undefined;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            created = new RawTexture(new Uint8Array(4), 1, 1, Constants.TEXTUREFORMAT_RGBA, scene);
+        });
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        expect(created!.getInternalTexture()).not.toBe(source.getInternalTexture());
+        expect(created!.getSize()).toEqual({ width: 1, height: 1 });
+    });
+
+    it("keeps the shared data when an observer disposes the source during construction", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+        engine.onBeforeTextureInitObservable.addOnce(() => source.dispose());
+
+        const clone = source.clone();
+
+        expect(releaseTexture).not.toHaveBeenCalledWith(internalTexture);
+        expect(clone.getInternalTexture()).toBe(internalTexture);
+        releaseTexture.mockClear();
+
+        clone.dispose();
+
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("shows observers the irradiance texture and keeps one they assign during construction", () => {
+        const source = createSource();
+        source.irradianceTexture = createSource();
+        const replacement = createSource();
+        let observed: unknown;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            observed = source.irradianceTexture;
+            source.irradianceTexture = replacement;
+        });
+        const irradiance = source.irradianceTexture;
+
+        const clone = source.clone();
+
+        expect(observed).toBe(irradiance);
+        expect(source.irradianceTexture).toBe(replacement);
+        expect(clone.irradianceTexture).toBe(replacement);
+    });
+
+    it("leaves the source's irradiance texture on both textures", () => {
+        const source = createSource();
+        const irradiance = createSource();
+        source.irradianceTexture = irradiance;
+        const textureCount = scene.textures.length;
+
+        const clone = source.clone();
+
+        expect(source.irradianceTexture).toBe(irradiance);
+        expect(clone.irradianceTexture).toBe(irradiance);
+        // Only the clone itself is added; the irradiance texture is not copied.
+        expect(scene.textures.length).toBe(textureCount + 1);
+    });
+
+    it("keeps the clone's own unique ID when unique IDs are copied", () => {
+        const source = createSource();
+        const allowLoadingUniqueId = SerializationHelper.AllowLoadingUniqueId;
+        SerializationHelper.AllowLoadingUniqueId = true;
+        try {
+            const clone = source.clone();
+
+            expect(clone.uniqueId).not.toBe(source.uniqueId);
+            expect(scene.getTextureByUniqueId(clone.uniqueId)).toBe(clone);
+        } finally {
+            SerializationHelper.AllowLoadingUniqueId = allowLoadingUniqueId;
+        }
+    });
+
+    it("releases the clone's reference when copying the settings fails", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        source.metadata = {
+            slice: () => {
+                throw new Error("copy failed");
+            },
+        };
+        const textureCount = scene.textures.length;
+
+        expect(() => source.clone()).toThrow("copy failed");
+
+        expect(scene.textures.length).toBe(textureCount);
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+        source.dispose();
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("copies the source's texture settings", () => {
+        const source = createSource();
+        source.name = "source";
+        source.wrapU = Texture.WRAP_ADDRESSMODE;
+        source.wrapV = Texture.MIRROR_ADDRESSMODE;
+        source.level = 0.5;
+        source.coordinatesIndex = 1;
+        source.uScale = 2;
+        source.vOffset = 0.25;
+        source.hasAlpha = true;
+        source.anisotropicFilteringLevel = 8;
+
+        const clone = source.clone() as RawTexture;
+
+        expect(clone.name).toBe("source");
+        expect(clone.wrapU).toBe(Texture.WRAP_ADDRESSMODE);
+        expect(clone.wrapV).toBe(Texture.MIRROR_ADDRESSMODE);
+        expect(clone.level).toBe(0.5);
+        expect(clone.coordinatesIndex).toBe(1);
+        expect(clone.uScale).toBe(2);
+        expect(clone.vOffset).toBe(0.25);
+        expect(clone.hasAlpha).toBe(true);
+        expect(clone.anisotropicFilteringLevel).toBe(8);
+        expect(clone.format).toBe(Constants.TEXTUREFORMAT_RGBA);
+        expect(clone.samplingMode).toBe(Texture.NEAREST_SAMPLINGMODE);
+        expect(clone.invertY).toBe(true);
+        expect(clone.getSize()).toEqual({ width: 2, height: 4 });
+    });
+
+    it("belongs to the source's engine when the source has no scene", () => {
+        const source = createSource(engine);
+
+        const clone = source.clone() as RawTexture;
+
+        expect(clone.getScene()).toBeNull();
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        const updateRawTexture = vi.spyOn(engine, "updateRawTexture");
+        clone.update(new Uint8Array(2 * 4 * 4));
+        expect(updateRawTexture.mock.calls[0][0]).toBe(source.getInternalTexture());
+    });
+});
