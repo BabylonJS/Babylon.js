@@ -1299,6 +1299,16 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         return renderer?.getGBuffer().textures[renderer.getTextureIndex(type)] ?? null;
     }
 
+    /**
+     * Whether scattering samples the irradiance and depth textures, which the prepass cannot.
+     * @param prePass whether the effect renders into the prepass
+     * @returns true when scattering is enabled and both inputs resolve
+     */
+    private _usesScatteringTextures(prePass: boolean): boolean {
+        const scattering = this.subsurfaceWeight > 0 || (this.transmissionWeight > 0 && this.transmissionDepth > 0);
+        return !prePass && scattering && !!this.sssIrradianceTexture && !!this.sssDepthTexture;
+    }
+
     private _propertyList: { [name: string]: Property<any> };
     private _uniformsList: { [name: string]: Uniform } = {};
     /**
@@ -1813,7 +1823,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     private _backgroundRefractionTexture: Nullable<BaseTexture> = null;
     private _ownedBackgroundRefractionTexture: Nullable<BaseTexture> = null;
-    private _borrowedCloneTextures?: Set<BaseTexture>;
+    private _borrowedCloneTextures?: WeakSet<BaseTexture>;
     /**
      * Set the texture used for refraction of the background of transparent materials
      * @internal
@@ -2256,7 +2266,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                     source === InternalTextureSource.Dynamic;
                 copy = isLiveTexture ? texture : (texture.clone() ?? texture);
                 if (copy === texture) {
-                    (clone._borrowedCloneTextures ??= new Set()).add(texture);
+                    (clone._borrowedCloneTextures ??= new WeakSet()).add(texture);
                 }
                 textureClones?.set(texture, copy);
             }
@@ -2414,6 +2424,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const defines = <OpenPBRMaterialDefines>subMesh.materialDefines;
         if (this._isReadyForSubMesh(subMesh)) {
             return true;
+        }
+
+        // Implicit scattering inputs come and go with the scene's geometry buffer, which no setter observes.
+        if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING !== this._usesScatteringTextures(defines.PREPASS)) {
+            defines.markAsTexturesDirty();
         }
 
         const scene = this.getScene();
@@ -3437,9 +3452,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         defines.TRANSMISSION_SLAB = this.transmissionWeight > 0;
         defines.TRANSMISSION_SLAB_VOLUME = this.transmissionWeight > 0 && this.transmissionDepth > 0;
         defines.SUBSURFACE_SLAB = this.subsurfaceWeight > 0;
-        // The irradiance and depth inputs are unavailable during the prepass.
-        defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING =
-            !defines.PREPASS && (defines.SUBSURFACE_SLAB || defines.TRANSMISSION_SLAB_VOLUME) && !!this.sssIrradianceTexture && !!this.sssDepthTexture;
+        defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING = this._usesScatteringTextures(defines.PREPASS);
         defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING && !this._sssIrradianceTexture;
         defines.FUZZ = this.fuzzWeight > 0 && MaterialFlags.ReflectionTextureEnabled;
         defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;

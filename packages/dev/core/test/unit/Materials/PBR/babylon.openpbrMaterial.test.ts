@@ -4,8 +4,10 @@ import { type Engine } from "core/Engines/engine";
 import { Constants } from "core/Engines/constants";
 import { Material } from "core/Materials/material";
 import { Color3 } from "core/Maths/math.color";
-import { Vector2 } from "core/Maths/math.vector";
+import { Vector2, Vector3 } from "core/Maths/math.vector";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Mesh } from "core/Meshes/mesh";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { SubMesh } from "core/Meshes/subMesh";
 import { OpenPBRMaterial, OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
@@ -446,6 +448,51 @@ describe("OpenPBRMaterial", () => {
             const mixed = prepare(clone);
             expect(mixed.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING).toBe(true);
             expect(mixed.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER).toBe(false);
+        });
+
+        it("rebuilds a compiled effect when the G-buffer scattering inputs appear or disappear", async () => {
+            new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const material = new OpenPBRMaterial("mat", scene);
+            material.subsurfaceWeight = 0.5;
+            // Report readiness only once the effect for the current inputs has compiled.
+            material.allowShaderHotSwapping = false;
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = material;
+            const subMesh = mesh.subMeshes[0];
+            const setGBuffer = (textures: ThinTexture[] | null) => {
+                Object.defineProperty(scene, "geometryBufferRenderer", {
+                    configurable: true,
+                    value: textures && {
+                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                        getGBuffer: () => ({ textures }),
+                    },
+                });
+            };
+            const nextFrame = async () => {
+                scene.incrementRenderId();
+                await material.forceCompilationAsync(mesh);
+                expect(material.isReadyForSubMesh(mesh, subMesh)).toBe(true);
+                return subMesh.effect!;
+            };
+
+            setGBuffer(null);
+            const withoutGBuffer = await nextFrame();
+            expect(withoutGBuffer.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+
+            const readyTexture = () => {
+                const texture = new ThinTexture(null);
+                vi.spyOn(texture, "isReady").mockReturnValue(true);
+                return texture;
+            };
+            setGBuffer([readyTexture(), readyTexture()]);
+            const withGBuffer = await nextFrame();
+            expect(withGBuffer).not.toBe(withoutGBuffer);
+            expect(withGBuffer.defines).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+            expect(await nextFrame()).toBe(withGBuffer);
+
+            setGBuffer(null);
+            const afterGBuffer = await nextFrame();
+            expect(afterGBuffer.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
         });
 
         it("preserves authored quality settings and environment BRDF overrides", () => {

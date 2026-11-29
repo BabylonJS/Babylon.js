@@ -59,7 +59,9 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
                 const observer = copy.onApplyObservable.add(() => copy.effect.setTexture("source", texture));
                 renderer.render(copy, output);
                 copy.onApplyObservable.remove(observer);
-                return Array.from((await output.readPixels())!.slice(0, 4));
+                const pixel = new Uint8Array(4);
+                await output.readPixels(0, 0, pixel, true, false, 0, 0, 1, 1);
+                return Array.from(pixel);
             };
 
             const attachment = await sample(clone.baseColorTexture);
