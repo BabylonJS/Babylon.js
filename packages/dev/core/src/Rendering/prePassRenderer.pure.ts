@@ -545,11 +545,11 @@ export class PrePassRenderer {
             // Consecutive overlay cameras accumulate color on one destination. Rig views
             // can select different slices of the same wrapper and must start independently.
             const shared = !camera.isRigCamera && !camera._multiviewTexture && frame === this._lastCameraFrame && outputId === this._lastCameraOutputId;
-            if (shared) {
-                this._engine.clear(null, false, true, true);
-            } else {
-                this._clearAuxiliaryAttachments();
+            this._clearAuxiliaryAttachments();
+            if (!shared) {
                 this._scene._clear(output?.clearColor);
+            } else if (this._scene.autoClearDepthAndStencil) {
+                this._engine.clear(null, false, true, true);
             }
             this._lastCameraFrame = camera.isRigCamera || camera._multiviewTexture ? -1 : frame;
             this._lastCameraOutputId = outputId;

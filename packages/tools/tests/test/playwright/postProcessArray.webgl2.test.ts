@@ -25,7 +25,7 @@ test("Scene.render isolates camera pre-pass inputs and preserves the last drawab
                     engine.clear(new B.Color4(0, 0, 1, 1), true, true, true);
                 });
                 const pass = new B.PassPostProcess("copy", 1, camera);
-                pass._prePassEffectConfiguration = { name: "camera normals", enabled: false, texturesRequired: [B.Constants.PREPASS_NORMAL_TEXTURE_TYPE] };
+                pass._prePassEffectConfiguration = { name: "camera reflectivity", enabled: false, texturesRequired: [B.Constants.PREPASS_REFLECTIVITY_TEXTURE_TYPE] };
                 return pass;
             });
             const prepass = scene.enablePrePassRenderer()!;
@@ -79,8 +79,36 @@ test("Scene.render isolates camera pre-pass inputs and preserves the last drawab
                 });
             };
             const accumulated = drawCanvas();
+            const gl = canvas.getContext("webgl2")!;
+            const index = prepass.getIndex(B.Constants.PREPASS_REFLECTIVITY_TEXTURE_TYPE);
+            const reflectivity: number[] = [];
+            const depthStencilClears: boolean[] = [];
+            const clear = engine.clear.bind(engine);
+            engine.clear = (color, backBuffer, depth, stencil) => {
+                if (scene.activeCamera === cameras[1] && engine._currentRenderTarget === prepass.defaultRT.renderTarget && !backBuffer && depth && stencil) {
+                    depthStencilClears.push(scene.autoClearDepthAndStencil);
+                }
+                clear(color, backBuffer, depth, stencil);
+            };
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                if (scene.activeCamera === cameras[0]) {
+                    const attachments = gl.getParameter(gl.MAX_DRAW_BUFFERS);
+                    const previous = Array.from({ length: attachments }, (_, i) => gl.getParameter(gl.DRAW_BUFFER0 + i));
+                    gl.drawBuffers(Array.from({ length: index + 1 }, (_, i) => (i === index ? gl.COLOR_ATTACHMENT0 + i : gl.NONE)));
+                    gl.clearBufferfv(gl.COLOR, index, [1, 0, 0, 1]);
+                    gl.drawBuffers(previous);
+                }
+                const previous = gl.getParameter(gl.READ_BUFFER);
+                gl.readBuffer(gl.COLOR_ATTACHMENT0 + index);
+                const pixel = new Uint8Array(4);
+                gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                gl.readBuffer(previous);
+                reflectivity.push(pixel[0]);
+            });
+            drawCanvas();
+            scene.autoClearDepthAndStencil = false;
             drawLeft = false;
-            return { single, pair, pending: notifications, before, after, accumulated, nextFrame: drawCanvas() };
+            return { single, pair, pending: notifications, before, after, accumulated, nextFrame: drawCanvas(), reflectivity, depthStencilClears };
         } finally {
             engine.dispose();
         }
@@ -99,6 +127,8 @@ test("Scene.render isolates camera pre-pass inputs and preserves the last drawab
         ],
     ]);
     expect(result.after).toEqual(result.before);
+    expect.soft(result.reflectivity).toEqual([255, 0, 255, 0]);
+    expect.soft(result.depthStencilClears).toEqual([true]);
     expect.soft(result.accumulated).toEqual([
         [255, 0, 0],
         [0, 255, 0],
