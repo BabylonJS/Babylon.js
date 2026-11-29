@@ -100,9 +100,9 @@ describe("WebXRWebGPUProjectionLayer", () => {
         it.each([true, false])("only disposes the shell depth attachment when the sub-image supplies a replacement (%s)", (suppliesDepth) => {
             const shellDepth = new InternalTexture(engine, InternalTextureSource.Depth, true);
             const dispose = vi.spyOn(shellDepth, "dispose");
-            const createTarget = engine.createRenderTargetTexture.bind(engine);
+            const createTarget = engine.createRenderTargetTexture;
             vi.spyOn(engine, "createRenderTargetTexture").mockImplementation((size, options) => {
-                const target = createTarget(size, options);
+                const target = createTarget.call(engine, size, options);
                 target.setDepthStencilTexture(shellDepth);
                 return target;
             });
@@ -304,7 +304,7 @@ describe("WebXRWebGPUProjectionLayer", () => {
             expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, true, true, true);
         });
 
-        it("the per-eye clear observer does not re-clear color when a second scene renders through the same rig cameras", () => {
+        it.each([true, false])("respects the second scene's depth/stencil clear policy (%s) on the same eye", (clearDepthStencil) => {
             // Regression: UtilityLayerRenderer renders a second Scene through the same XR rig cameras within one
             // XR frame. Every Scene.render calls Scene._checkCameraRenderTarget, which resets
             // RenderTargetTexture._cleared for those cameras' targets, so a _cleared-based guard is defeated and
@@ -330,12 +330,17 @@ describe("WebXRWebGPUProjectionLayer", () => {
             // UtilityLayerRenderer's second scene, same engine frame, same rig cameras.
             const utilityScene = new Scene(engine);
             utilityScene.autoClear = false;
+            utilityScene.autoClearDepthAndStencil = clearDepthStencil;
             (utilityScene as any)._checkCameraRenderTarget(xrCamera);
             expect(rtt._cleared).toBe(false); // the _cleared guard really is defeated by the second render
 
             (utilityScene as any)._clearFrameBuffer(eyeCamera);
             // Color must NOT be cleared again: that is what wiped the frame on device.
-            expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, false, true, true);
+            if (clearDepthStencil) {
+                expect(clearSpy).toHaveBeenLastCalledWith(scene.clearColor, false, true, true);
+            } else {
+                expect(clearSpy).toHaveBeenCalledTimes(1);
+            }
 
             utilityScene.dispose();
         });
