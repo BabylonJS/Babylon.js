@@ -563,6 +563,11 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
         this._ssaoPostProcess.autoClear = false;
 
         this._ssaoPostProcess.onApply = (effect: Effect) => {
+            // The original color pass also sets the camera, but its effect compiles independently and may not be
+            // ready yet, in which case it is skipped for this frame. Without a camera, ThinSSAO2PostProcess.bind
+            // returns before binding its uniforms and random texture.
+            this._thinSSAORenderingPipeline._ssaoPostProcess.camera = this._scene.activeCamera;
+
             if (this._geometryBufferRenderer) {
                 effect.setTexture("depthSampler", this._geometryBufferRenderer.getGBuffer().textures[0]);
                 effect.setTexture("normalSampler", this._geometryBufferRenderer.getGBuffer().textures[1]);

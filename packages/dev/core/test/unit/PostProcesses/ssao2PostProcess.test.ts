@@ -1,10 +1,12 @@
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { type PostProcess } from "core/PostProcesses/postProcess";
 import { SSAO2RenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline";
 import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
 import { ThinSSAO2PostProcess } from "core/PostProcesses/thinSSAO2PostProcess";
+import { type PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -118,6 +120,40 @@ describe("ThinSSAO2PostProcess", () => {
         expect(postProcess.normalsInWorldSpace).toBe(false);
 
         pipeline.dispose(true);
+    });
+
+    it("should bind the random texture when the SSAO pass runs before the original color pass", () => {
+        // The SSAO and original-color effects compile independently. On WebGPU the SSAO effect can be ready on a
+        // frame where the original-color pass is not, so the SSAO pass must not rely on that pass to receive its camera.
+        engine._features.supportSSAO2 = true;
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, [camera]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = (pipeline as unknown as { _ssaoPostProcess: PostProcess })._ssaoPostProcess;
+        vi.spyOn(scene.prePassRenderer!, "getRenderTarget").mockReturnValue({ textures: [] } as unknown as PrePassRenderTarget);
+
+        const effect = {
+            dispose: vi.fn(),
+            _bindTexture: vi.fn(),
+            setArray3: vi.fn(),
+            setFloat: vi.fn(),
+            setFloat2: vi.fn(),
+            setFloat4: vi.fn(),
+            setVector2: vi.fn(),
+            setMatrix: vi.fn(),
+            setMatrix3x3: vi.fn(),
+            setTexture: vi.fn(),
+        };
+        (thinPostProcess as unknown as { _drawWrapper: { effect: typeof effect } })._drawWrapper.effect = effect;
+        vi.spyOn(thinPostProcess, "isReady").mockReturnValue(true);
+
+        expect(ssaoPostProcess.apply()).toBe(effect);
+
+        expect(effect.setTexture).toHaveBeenCalledWith("randomSampler", expect.anything());
+        expect(thinPostProcess.camera === camera).toBe(true);
+
+        pipeline.dispose();
     });
 
     it("should sync late prepass normal-space changes", () => {
