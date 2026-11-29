@@ -118,6 +118,12 @@ export class RawTexture extends Texture {
         let uniqueId = 0;
         let hidesIrradiance = false;
         let irradianceTexture: Nullable<BaseTexture> = null;
+        const restoreIrradiance = () => {
+            if (hidesIrradiance) {
+                internalTexture._irradianceTexture = irradianceTexture;
+                hidesIrradiance = false;
+            }
+        };
         try {
             const clone = SerializationHelper.Clone(() => {
                 rawTexture = new RawTexture(
@@ -134,31 +140,25 @@ export class RawTexture extends Texture {
                     this._useSRGBBuffer
                 );
                 uniqueId = rawTexture.uniqueId;
-                // Share this texture's data instead of the empty storage the constructor allocated.
+                // Release the empty storage the constructor allocated. The clone shares this texture's internal texture
+                // once its own settings are copied, so the copy cannot write to settings stored on the shared texture.
                 rawTexture.releaseInternalTexture();
-                rawTexture._texture = internalTexture;
-                // The settings copy that follows would clone the irradiance texture and store the copy on the shared
-                // internal texture, replacing it for this texture too, so hide it from that copy.
+                // The copy would also clone the irradiance texture, which the shared texture already holds for both.
                 irradianceTexture = internalTexture._irradianceTexture;
                 internalTexture._irradianceTexture = null;
                 hidesIrradiance = true;
                 return rawTexture;
             }, this);
+            restoreIrradiance();
+            clone._texture = internalTexture;
             // The settings copy may carry over this texture's unique ID; keep the one the scene assigned to the clone.
             clone.uniqueId = uniqueId;
             return clone;
         } catch (e) {
-            // Release the clone's reference, through the clone if it was constructed.
-            if (rawTexture) {
-                rawTexture.dispose();
-            } else {
-                internalTexture.dispose();
-            }
+            restoreIrradiance();
+            (rawTexture as Nullable<RawTexture>)?.dispose();
+            internalTexture.dispose();
             throw e;
-        } finally {
-            if (hidesIrradiance) {
-                internalTexture._irradianceTexture = irradianceTexture;
-            }
         }
     }
 

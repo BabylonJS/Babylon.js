@@ -115,6 +115,18 @@ describe("RawTexture.clone", () => {
         expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
     });
 
+    it("keeps settings stored on the shared texture when an observer disposes the source during construction", () => {
+        const source = createSource();
+        source.gammaSpace = false;
+        source.lodGenerationScale = 0.35;
+        engine.onBeforeTextureInitObservable.addOnce(() => source.dispose());
+
+        const clone = source.clone();
+
+        expect(clone.gammaSpace).toBe(false);
+        expect(clone.lodGenerationScale).toBe(0.35);
+    });
+
     it("shows observers the irradiance texture and keeps one they assign during construction", () => {
         const source = createSource();
         source.irradianceTexture = createSource();
@@ -177,6 +189,31 @@ describe("RawTexture.clone", () => {
         const releaseTexture = vi.spyOn(engine, "_releaseTexture");
         source.dispose();
         expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("releases the shared texture with its irradiance texture when a failed copy held the last reference", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        const irradiance = createSource();
+        source.irradianceTexture = irradiance;
+        // Engines dispose the irradiance texture stored on an internal texture when they release it.
+        let irradianceAtRelease: unknown;
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture").mockImplementation((texture) => {
+            if (texture === internalTexture) {
+                irradianceAtRelease = texture._irradianceTexture;
+            }
+        });
+        source.metadata = {
+            slice: () => {
+                source.dispose();
+                throw new Error("copy failed");
+            },
+        };
+
+        expect(() => source.clone()).toThrow("copy failed");
+
+        expect(releaseTexture).toHaveBeenCalledWith(internalTexture);
+        expect(irradianceAtRelease).toBe(irradiance);
     });
 
     it("copies the source's texture settings", () => {
