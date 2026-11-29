@@ -175,6 +175,17 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             provider.dispose();
             expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
         });
+
+        it("preserves borrowed texture arrays across framebuffer-only disposal and releases their references on full disposal", () => {
+            const wrapper = provider.create(null, xrColorTexture, xrDepthStencilTexture, true).renderTarget as WebGLRenderTargetWrapper;
+            wrapper.dispose(true);
+            expect(wrapper._colorTextureArray).toBe(xrColorTexture);
+            expect(wrapper._depthStencilTextureArray).toBe(xrDepthStencilTexture);
+            wrapper.dispose(false);
+            expect(wrapper._externalAttachments).toBeUndefined();
+            expect(gl.deleteTexture).not.toHaveBeenCalledWith(xrColorTexture);
+            expect(gl.deleteTexture).not.toHaveBeenCalledWith(xrDepthStencilTexture);
+        });
     });
 
     describe("WebXRWebGLLayerRenderTargetTextureProvider.dispose", () => {

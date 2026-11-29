@@ -325,6 +325,9 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             this._MSAAFramebuffer = null;
         }
 
+        if (!disposeOnlyFramebuffers) {
+            this._externalAttachments = undefined;
+        }
         super.dispose(disposeOnlyFramebuffers);
     }
 }
