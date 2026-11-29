@@ -85,11 +85,12 @@ base_color = vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
     base_color *= vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+// Opaque materials must not write the alpha of vertex or instance colors.
+#if (defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)) && (defined(ALPHABLEND) || defined(ALPHATEST))
     alpha *= vColor.a;
 #endif
 base_color *= vec3(vBaseWeight);
-alpha = vBaseColor.a;
+alpha *= vBaseColor.a;
 base_metalness = vReflectanceInfo.x;
 base_diffuse_roughness = vBaseDiffuseRoughness;
 specular_roughness = vReflectanceInfo.y;
@@ -118,7 +119,9 @@ geometry_thickness = vGeometryThickness;
 // _____________________________ Alpha Information _______________________________
 #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
     alpha *= baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+#endif
+
+#ifdef GEOMETRY_OPACITY
     alpha *= opacityFromTexture.r;
     alpha *= vGeometryOpacityInfos.y;
 #endif

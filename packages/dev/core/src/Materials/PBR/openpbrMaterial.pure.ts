@@ -2158,7 +2158,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @returns whether or not the alpha value of the albedo texture should be used for alpha blending.
      */
     protected _shouldUseAlphaFromBaseColorTexture(): boolean {
-        return this._hasAlphaChannel() && this._transparencyMode !== Material.MATERIAL_OPAQUE && !this.geometryOpacityTexture;
+        return this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture && this._transparencyMode !== Material.MATERIAL_OPAQUE;
     }
 
     /**
@@ -3395,7 +3395,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
         // Attribs
-        PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== Material.MATERIAL_OPAQUE);
+        // Vertex alpha is gated by the blend and alpha test defines in the shader, which follow transparencyMode changes.
+        PrepareDefinesForAttributes(mesh, defines, true, true, true, true);
 
         // External config
         this._callbackPluginEventPrepareDefines(this._eventInfo);
