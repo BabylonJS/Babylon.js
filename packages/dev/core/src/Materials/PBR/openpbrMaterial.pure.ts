@@ -1296,7 +1296,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     private _getGBufferTexture(type: number): Nullable<ThinTexture> {
         const renderer = this.getScene().geometryBufferRenderer;
-        return renderer?.getGBuffer().textures[renderer.getTextureIndex(type)] ?? null;
+        if (!renderer) {
+            return null;
+        }
+        // A disabled output keeps its last index, which can now hold another output.
+        const enabled = type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? renderer.enableIrradiance : renderer.enableScreenspaceDepth;
+        return enabled ? (renderer.getGBuffer().textures[renderer.getTextureIndex(type)] ?? null) : null;
     }
 
     /**

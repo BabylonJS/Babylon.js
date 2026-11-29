@@ -97,3 +97,57 @@ test("OpenPBR clones can sample live texture bindings", async ({ page }) => {
         sourceDynamicPixel: [255, 255, 0, 255],
     });
 });
+
+test("OpenPBR ignores G-buffer scattering outputs once they are disabled", async ({ page }) => {
+    await page.goto(getGlobalConfig().baseUrl + "/empty.html");
+    await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+
+    const result = await page.evaluate(() => {
+        const B = window.BABYLON;
+        const engine = new B.Engine(document.createElement("canvas"));
+        try {
+            const scene = new B.Scene(engine);
+            new B.FreeCamera("camera", new B.Vector3(0, 0, -5), scene);
+            const material = new B.OpenPBRMaterial("material", scene);
+            const renderer = scene.enableGeometryBufferRenderer()!;
+            const irradianceType = B.GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE;
+            const depthType = B.GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE;
+            const output = (type: number) => renderer.getGBuffer().textures[renderer.getTextureIndex(type)];
+            const enableBoth = () => {
+                renderer.enableScreenspaceDepth = true;
+                renderer.enableIrradiance = true;
+            };
+
+            enableBoth();
+            const bothEnabled = {
+                depth: material.sssDepthTexture === output(depthType),
+                irradiance: material.sssIrradianceTexture === output(irradianceType),
+            };
+
+            // Irradiance moves into the depth output's old index, which the renderer still reports for depth.
+            renderer.enableScreenspaceDepth = false;
+            const depthDisabled = {
+                staleDepthIndexHoldsIrradiance: output(depthType) === output(irradianceType),
+                depth: material.sssDepthTexture,
+                irradiance: material.sssIrradianceTexture === output(irradianceType),
+            };
+
+            enableBoth();
+            renderer.enableIrradiance = false;
+            const irradianceDisabled = {
+                irradiance: material.sssIrradianceTexture,
+                depth: material.sssDepthTexture === output(depthType),
+            };
+
+            return { bothEnabled, depthDisabled, irradianceDisabled };
+        } finally {
+            engine.dispose();
+        }
+    });
+
+    expect(result).toEqual({
+        bothEnabled: { depth: true, irradiance: true },
+        depthDisabled: { staleDepthIndexHoldsIrradiance: true, depth: null, irradiance: true },
+        irradianceDisabled: { irradiance: null, depth: true },
+    });
+});

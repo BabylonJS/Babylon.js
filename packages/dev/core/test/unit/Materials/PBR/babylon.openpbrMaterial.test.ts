@@ -428,6 +428,8 @@ describe("OpenPBRMaterial", () => {
                 Object.defineProperty(scene, "geometryBufferRenderer", {
                     configurable: true,
                     value: {
+                        enableIrradiance: true,
+                        enableScreenspaceDepth: true,
                         getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
                         getGBuffer: () => ({ textures }),
                     },
@@ -459,11 +461,25 @@ describe("OpenPBRMaterial", () => {
             const mesh = CreateBox("box", {}, scene);
             mesh.material = material;
             const subMesh = mesh.subMeshes[0];
-            const setGBuffer = (textures: ThinTexture[] | null) => {
+            const readyTexture = () => {
+                const texture = new ThinTexture(null);
+                vi.spyOn(texture, "isReady").mockReturnValue(true);
+                return texture;
+            };
+            const depth = readyTexture();
+            const irradiance = readyTexture();
+            // Stands in for GeometryBufferRenderer: screen-space depth comes before irradiance, and a disabled output keeps
+            // its last index, which the next enabled output may now use.
+            const setGBuffer = (outputs: { depth: boolean; irradiance: boolean } | null) => {
+                const textures = outputs ? [...(outputs.depth ? [depth] : []), ...(outputs.irradiance ? [irradiance] : [])] : [];
+                const depthIndex = 0;
+                const irradianceIndex = outputs?.depth ? 1 : 0;
                 Object.defineProperty(scene, "geometryBufferRenderer", {
                     configurable: true,
-                    value: textures && {
-                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? 0 : 1),
+                    value: outputs && {
+                        enableIrradiance: outputs.irradiance,
+                        enableScreenspaceDepth: outputs.depth,
+                        getTextureIndex: (type: number) => (type === GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE ? irradianceIndex : depthIndex),
                         getGBuffer: () => ({ textures }),
                     },
                 });
@@ -479,16 +495,25 @@ describe("OpenPBRMaterial", () => {
             const withoutGBuffer = await nextFrame();
             expect(withoutGBuffer.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
 
-            const readyTexture = () => {
-                const texture = new ThinTexture(null);
-                vi.spyOn(texture, "isReady").mockReturnValue(true);
-                return texture;
-            };
-            setGBuffer([readyTexture(), readyTexture()]);
+            setGBuffer({ depth: true, irradiance: true });
             const withGBuffer = await nextFrame();
             expect(withGBuffer).not.toBe(withoutGBuffer);
             expect(withGBuffer.defines).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
             expect(await nextFrame()).toBe(withGBuffer);
+
+            // Disabling depth alone moves irradiance into the depth output's old index.
+            setGBuffer({ depth: false, irradiance: true });
+            expect(material.sssDepthTexture).toBeNull();
+            expect(material.sssIrradianceTexture).toBe(irradiance);
+            const withoutDepth = await nextFrame();
+            expect(withoutDepth.defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
+
+            setGBuffer({ depth: true, irradiance: true });
+            expect((await nextFrame()).defines).toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER");
+
+            setGBuffer({ depth: true, irradiance: false });
+            expect(material.sssIrradianceTexture).toBeNull();
+            expect((await nextFrame()).defines).not.toContain("#define USE_IRRADIANCE_TEXTURE_FOR_SCATTERING");
 
             setGBuffer(null);
             const afterGBuffer = await nextFrame();
