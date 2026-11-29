@@ -305,6 +305,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     /**
      * Sets the specular weight texture of the OpenPBR material.
      * If the same texture is used for specular color, optimizes by using alpha channel for weight.
+     * glTF stores the specular weight in the alpha channel, so a separate texture is read from alpha too.
      * @param value The specular weight texture or null
      */
     public set specularWeightTexture(value: Nullable<BaseTexture>) {
@@ -313,6 +314,9 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
             this._material._useSpecularWeightFromSpecularColorTexture = true;
             this._material._useSpecularWeightFromAlpha = true;
         } else {
+            if (value) {
+                this._material._useSpecularWeightFromAlpha = true;
+            }
             this._material.specularWeightTexture = value;
         }
     }

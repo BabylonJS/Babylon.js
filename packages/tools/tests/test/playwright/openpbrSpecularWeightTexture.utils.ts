@@ -1,0 +1,88 @@
+import { expect, test } from "@playwright/test";
+import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { type Nullable } from "core/types";
+
+// OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
+const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+
+/**
+ * Renders an OpenPBR plane whose only visible term is the specular highlight of a directional light,
+ * and checks that a specular weight texture assigned without a specular color texture scales it.
+ * @param engineName the engine to run the test with ("webgl2" or "webgpu")
+ */
+export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" | "webgpu") {
+    test(`OpenPBR applies a specular weight texture without a specular color texture (${engineName})`, async ({ page }) => {
+        await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
+        await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
+        await page.waitForSelector("#babylon-canvas");
+        await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+        await page.evaluate(evaluateInitEngine, { engineName });
+
+        try {
+            const pixels = await page.evaluate(async () => {
+                const BABYLON = window.BABYLON;
+                const scene = new BABYLON.Scene(window.engine!);
+                scene.clearColor = new BABYLON.Color4(0, 0, 0, 1);
+                const camera = new BABYLON.FreeCamera("camera", new BABYLON.Vector3(0, 0, -2), scene);
+                camera.setTarget(BABYLON.Vector3.Zero());
+                // The light points along the view direction, so the center of the plane reflects it straight back.
+                const light = new BABYLON.DirectionalLight("light", new BABYLON.Vector3(0, 0, 1), scene);
+                light.intensity = 1;
+                const plane = BABYLON.MeshBuilder.CreatePlane("plane", { size: 4 }, scene);
+
+                const size = 16;
+                const target = new BABYLON.RenderTargetTexture("target", size, scene);
+                target.activeCamera = camera;
+                target.renderList = [plane];
+
+                // The weight is read from the red channel, or from alpha as glTF stores it. These texels have a red weight
+                // of 0 and an alpha weight of 1, or the reverse, so reading the wrong channel shows.
+                const redZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([0, 255, 255, 255]), 1, 1, scene);
+                const alphaZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 0]), 1, 1, scene);
+
+                const renderCenter = async (specularWeight: number, specularWeightTexture: Nullable<InstanceType<typeof BABYLON.BaseTexture>>, weightInAlpha = false) => {
+                    const material = new BABYLON.OpenPBRMaterial("material", scene);
+                    // A black base color leaves only the specular lobe.
+                    material.baseColor = BABYLON.Color3.Black();
+                    material.specularRoughness = 0.3;
+                    material.specularWeight = specularWeight;
+                    material.specularWeightTexture = specularWeightTexture;
+                    material._useSpecularWeightFromAlpha = weightInAlpha;
+                    plane.material = material;
+
+                    while (!target.isReadyForRendering()) {
+                        await new Promise((resolve) => setTimeout(resolve, 16));
+                    }
+                    target.render();
+                    const pixel = new Uint8Array(4);
+                    await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
+                    material.dispose();
+                    return Array.from(pixel);
+                };
+
+                return {
+                    uniformFull: await renderCenter(1, null),
+                    uniformZero: await renderCenter(0, null),
+                    redZero: await renderCenter(1, redZero),
+                    redFull: await renderCenter(1, alphaZero),
+                    alphaZero: await renderCenter(1, alphaZero, true),
+                    alphaFull: await renderCenter(1, redZero, true),
+                };
+            });
+
+            // The highlight must be visible, or the comparisons below prove nothing.
+            expect(pixels.uniformFull[0], JSON.stringify(pixels)).toBeGreaterThan(pixels.uniformZero[0] + 64);
+            const expectClose = (actual: number[], expected: number[], message: string) => {
+                for (let channel = 0; channel < 3; channel++) {
+                    expect(Math.abs(actual[channel] - expected[channel]), `${message}: ${JSON.stringify(pixels)}`).toBeLessThanOrEqual(2);
+                }
+            };
+            expectClose(pixels.redZero, pixels.uniformZero, "a zero weight in red removes the specular highlight");
+            expectClose(pixels.redFull, pixels.uniformFull, "a full weight in red keeps the specular highlight");
+            expectClose(pixels.alphaZero, pixels.uniformZero, "a zero weight in alpha removes the specular highlight");
+            expectClose(pixels.alphaFull, pixels.uniformFull, "a full weight in alpha keeps the specular highlight");
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+}
