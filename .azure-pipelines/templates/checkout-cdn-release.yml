@@ -1,0 +1,26 @@
+# =============================================================================
+# Template: Check out the release tag served by the production CDN
+#
+# Jobs that test against https://cdn.babylonjs.com must use the tests and
+# reference images of the same release. Running master's tests against the
+# released engine fails every test added for a fix that has not shipped yet.
+# Use this step right after `checkout: self` and before `npm ci`.
+# =============================================================================
+
+parameters:
+    - name: cdnBaseUrl
+      type: string
+      default: "https://cdn.babylonjs.com"
+
+steps:
+    - bash: |
+          set -euo pipefail
+          VERSION=$(curl -fsSL "${{ parameters.cdnBaseUrl }}/babylon.js" | grep -oE 'get Version\(\)\{return"[^"]+"' | head -n 1 | sed -E 's/.*return"([^"]+)"/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "##[error]Could not read the engine version from ${{ parameters.cdnBaseUrl }}/babylon.js"
+            exit 1
+          fi
+          echo "CDN serves Babylon.js $VERSION; checking out tag $VERSION"
+          git fetch --no-tags --depth=1 origin "+refs/tags/${VERSION}:refs/tags/${VERSION}"
+          git checkout --force "refs/tags/${VERSION}"
+      displayName: "Check out the release tag served by the CDN"
