@@ -132,8 +132,9 @@ function inlineSvgComponentsPlugin(): Plugin {
                 return null;
             }
             const prefix = path.basename(id).replace(/[^\w-]/g, "_") + "__";
+            // Only the root element's content is rendered, so anything outside it (XML declaration,
+            // leading comments) is ignored; comments inside it are inert in the inlined markup.
             const svg = (await readFile(id, "utf8"))
-                .replace(/<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->/g, "")
                 .replace(/\bid="([^"]+)"/g, `id="${prefix}$1"`)
                 .replace(/url\(#([^)]+)\)/g, `url(#${prefix}$1)`)
                 .replace(/(\b(?:xlink:)?href)="#([^"]+)"/g, `$1="#${prefix}$2"`)
