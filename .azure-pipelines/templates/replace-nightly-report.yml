@@ -1,0 +1,57 @@
+# =============================================================================
+# Template: Replace a nightly or weekly report at a stable URL
+#
+# The previous report is deleted only when a new report exists and passes the
+# public-report validator, so a run that fails before Playwright produces a
+# report keeps the last useful one. The URL is logged only after a successful
+# upload.
+# =============================================================================
+
+parameters:
+    - name: name
+      type: string
+    - name: deployPath
+      type: string
+    - name: condition
+      type: string
+      default: "failed()"
+
+steps:
+    - bash: |
+          set -euo pipefail
+          for dir in packages/tools/tests/playwright-report playwright-report; do
+            if test -d "$dir"; then
+              node "$(Build.SourcesDirectory)/.azure-pipelines/scripts/validate-public-report.mjs" "$dir"
+              echo "##vso[task.setvariable variable=NewReportReady]true"
+              exit 0
+            fi
+          done
+          echo "No new ${{ parameters.name }} report was produced; keeping the previous report."
+      displayName: "Check new ${{ parameters.name }} report"
+      condition: ${{ parameters.condition }}
+      continueOnError: true
+      env:
+          BROWSERSTACK_USERNAME: $(BROWSERSTACK_USERNAME)
+          BROWSERSTACK_ACCESS_KEY: $(BROWSERSTACK_ACCESS_KEY)
+
+    - script: |
+          curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=${{ parameters.deployPath }}" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+      displayName: "Delete previous ${{ parameters.name }} report"
+      condition: and(${{ parameters.condition }}, eq(variables['NewReportReady'], 'true'))
+      continueOnError: true
+
+    - template: upload-test-results.yml
+      parameters:
+          reportDir: "packages/tools/tests/playwright-report"
+          fallbackReportDir: "playwright-report"
+          deployPath: "${{ parameters.deployPath }}"
+          displayName: "Upload ${{ parameters.name }} report"
+          condition: "and(${{ parameters.condition }}, eq(variables['NewReportReady'], 'true'))"
+          continueOnError: true
+          successVariable: "NewReportUploaded"
+
+    - bash: |
+          echo "##[section]${{ parameters.name }} report URL"
+          echo "  $(SNAPSHOT_CDN_URL)/${{ parameters.deployPath }}/index.html"
+      displayName: "Log ${{ parameters.name }} report URL"
+      condition: and(${{ parameters.condition }}, eq(variables['NewReportUploaded'], 'true'))

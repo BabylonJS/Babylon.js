@@ -1,9 +1,18 @@
 # =============================================================================
 # Template: Check out the release tag served by the production CDN
 #
-# Jobs that test against https://cdn.babylonjs.com must use the tests and
-# reference images of the same release. Running master's tests against the
-# released engine fails every test added for a fix that has not shipped yet.
+# Jobs that test against the production CDN must use the tests and reference
+# images of the same release. Running master's tests against the released
+# engine fails every test added for a fix that has not shipped yet.
+#
+# The step resolves the stable version once, checks out its tag, and sets
+# CdnReleaseBaseUrl to the immutable versioned CDN folder for that release.
+# Use $(CdnReleaseBaseUrl) as CDN_BASE_URL so the browser loads the same build
+# as the checked-out tests, even if the unversioned CDN changes during the run.
+#
+# Pipeline-owned files under .azure-pipelines (for example the public report
+# validator) are restored from the pipeline revision after the tag checkout.
+#
 # Use this step right after `checkout: self` and before `npm ci`.
 # =============================================================================
 
@@ -15,12 +24,42 @@ parameters:
 steps:
     - bash: |
           set -euo pipefail
-          VERSION=$(curl -fsSL "${{ parameters.cdnBaseUrl }}/babylon.js" | grep -oE 'get Version\(\)\{return"[^"]+"' | head -n 1 | sed -E 's/.*return"([^"]+)"/\1/')
-          if [ -z "$VERSION" ]; then
-            echo "##[error]Could not read the engine version from ${{ parameters.cdnBaseUrl }}/babylon.js"
+
+          CDN_BASE_URL="${{ parameters.cdnBaseUrl }}"
+          ENGINE_FILE="$(Agent.TempDirectory)/cdn-babylon.js"
+
+          read_version() {
+            grep -oE 'get Version\(\)\{return"[^"]+"' "$1" | head -n 1 | sed -E 's/.*return"([^"]+)"/\1/' || true
+          }
+
+          if ! curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 10 --retry-all-errors -o "$ENGINE_FILE" "$CDN_BASE_URL/babylon.js"; then
+            echo "##[error]Could not download $CDN_BASE_URL/babylon.js"
             exit 1
           fi
-          echo "CDN serves Babylon.js $VERSION; checking out tag $VERSION"
+
+          VERSION=$(read_version "$ENGINE_FILE")
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "##[error]$CDN_BASE_URL/babylon.js does not report a stable engine version (found: '${VERSION}')"
+            exit 1
+          fi
+
+          RELEASE_BASE_URL="$CDN_BASE_URL/v$VERSION"
+          if ! curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 10 --retry-all-errors -o "$ENGINE_FILE" "$RELEASE_BASE_URL/babylon.js"; then
+            echo "##[error]Could not download $RELEASE_BASE_URL/babylon.js"
+            exit 1
+          fi
+          RELEASE_VERSION=$(read_version "$ENGINE_FILE")
+          if [ "$RELEASE_VERSION" != "$VERSION" ]; then
+            echo "##[error]$RELEASE_BASE_URL/babylon.js reports version '${RELEASE_VERSION}', expected '$VERSION'"
+            exit 1
+          fi
+          rm -f "$ENGINE_FILE"
+
+          PIPELINE_REVISION=$(git rev-parse HEAD)
+          echo "CDN serves Babylon.js $VERSION; checking out tag $VERSION and testing $RELEASE_BASE_URL"
           git fetch --no-tags --depth=1 origin "+refs/tags/${VERSION}:refs/tags/${VERSION}"
           git checkout --force "refs/tags/${VERSION}"
+          git checkout "$PIPELINE_REVISION" -- .azure-pipelines
+
+          echo "##vso[task.setvariable variable=CdnReleaseBaseUrl]$RELEASE_BASE_URL"
       displayName: "Check out the release tag served by the CDN"
