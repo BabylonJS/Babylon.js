@@ -5135,6 +5135,28 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    /**
+     * Clears the target of a camera, binding it first if asked
+     * @param camera the camera
+     * @param bind whether to bind the target (else it is bound already)
+     */
+    private _bindAndClearCameraFrameBuffer(camera: Camera, bind: boolean): void {
+        const multiviewTarget = camera._renderingMultiview ? camera.outputRenderTarget : null;
+        const skipInitialClear = multiviewTarget ? multiviewTarget.skipInitialClear : true;
+        if (multiviewTarget && this.autoClear) {
+            this._defaultFrameBufferCleared = false;
+            multiviewTarget.skipInitialClear = false;
+        }
+        if (bind) {
+            this._bindFrameBuffer(camera);
+        } else {
+            this._clearFrameBuffer(camera);
+        }
+        if (multiviewTarget) {
+            multiviewTarget.skipInitialClear = skipInitialClear;
+        }
+    }
+
     private _clearFrameBuffer(camera: Nullable<Camera>) {
         // we assume the framebuffer currently bound is the right one
         if (camera && camera._multiviewTexture) {
@@ -5185,18 +5207,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.resetCachedMaterial();
         this._renderId++;
 
+        // The camera's target is cleared after the camera's render targets render (shadow maps, a refraction background): clearing
+        // it first ends its render pass before them, which makes a tiled GPU store the target and load it back. Snapshot rendering
+        // records the passes as they are bound, so it keeps the clear here.
+        let clearPending = false;
         if (!this.prePass && bindFrameBuffer) {
-            let skipInitialClear = true;
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                skipInitialClear = camera.outputRenderTarget.skipInitialClear;
-                if (this.autoClear) {
-                    this._defaultFrameBufferCleared = false;
-                    camera.outputRenderTarget.skipInitialClear = false;
-                }
-            }
-            this._bindFrameBuffer(this._activeCamera);
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                camera.outputRenderTarget.skipInitialClear = skipInitialClear;
+            if (engine.snapshotRendering) {
+                this._bindAndClearCameraFrameBuffer(camera, true);
+            } else {
+                this._bindFrameBuffer(this._activeCamera, false);
+                clearPending = true;
             }
         }
 
@@ -5304,6 +5324,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (needRebind && !this.prePass) {
             this._bindFrameBuffer(this._activeCamera, false);
             this.updateTransformMatrix();
+        }
+        if (clearPending) {
+            this._bindAndClearCameraFrameBuffer(camera, false);
         }
 
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
