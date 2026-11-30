@@ -801,14 +801,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @param options Defines the options passed to the engine to create the GPU context dependencies
      * @returns a promise that resolves with the created engine
      */
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    public static CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
+    public static async CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
         const engine = new WebGPUEngine(canvas, options);
 
-        return new Promise((resolve) => {
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            engine.initAsync(options.glslangOptions, options.twgslOptions).then(() => resolve(engine));
-        });
+        try {
+            await engine.initAsync(options.glslangOptions, options.twgslOptions);
+            return engine;
+        } catch (error) {
+            engine.dispose();
+            throw error;
+        }
     }
 
     /**
@@ -895,7 +897,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
-     * Initializes the WebGPU context and dependencies.
+     * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
      * @param glslangOptions Defines the GLSLang compiler options if necessary
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
@@ -906,10 +908,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         return (
-            navigator
-                .gpu!.requestAdapter(this._options)
+            // The pure import path does not register the clear shaders until they are explicitly loaded.
+            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
                 // eslint-disable-next-line github/no-then
-                .then(async (adapter: GPUAdapter | null | undefined) => {
+                .then(async ([adapter]) => {
                     if (!adapter) {
                         // eslint-disable-next-line no-throw-literal
                         throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
@@ -1010,7 +1012,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     }
                 })
                 // eslint-disable-next-line github/no-then
-                .then(() => {
+                .then(async () => {
                     this._initializeLimits();
 
                     this._bufferManager = new WebGPUBufferManager(this, this._device);
@@ -1068,6 +1070,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._textureHelper.setCommandEncoder(this._uploadEncoder);
 
                     this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
+                    await this._clearQuad.whenReadyAsync();
                     this._defaultDrawContext = this.createDrawContext()!;
                     this._currentDrawContext = this._defaultDrawContext;
                     this._defaultMaterialContext = this.createMaterialContext()!;
