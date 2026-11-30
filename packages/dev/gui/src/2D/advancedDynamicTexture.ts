@@ -475,6 +475,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
 
         if (!this.useStandalone) {
             this._renderObserver = scene.onBeforeCameraRenderObservable.add((camera: Camera) => this._checkUpdate(camera));
+            // Updates this texture, does not draw into the camera's target
+            scene._observersNotDrawingIntoCameraTarget.add(this._renderObserver);
         }
 
         /** Whenever a control is added or removed to the root, we have to recheck the camera projection as it can have changed  */

@@ -334,6 +334,7 @@ export class PerfCollectionStrategy {
             const onBeforeRenderTargetsObserver = scene.onBeforeRenderTargetsRenderObservable.add(() => {
                 startTime = PrecisionDate.Now;
             });
+            scene._observersNotDrawingIntoCameraTarget.add(onBeforeRenderTargetsObserver);
 
             const onAfterRenderTargetsObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
                 timeTaken = PrecisionDate.Now - startTime;
