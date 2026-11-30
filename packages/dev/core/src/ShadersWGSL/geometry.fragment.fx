@@ -124,9 +124,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #include<clipPlaneFragment>
 
     #ifdef ALPHATEST
-        if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < uniforms.alphaCutOff) {
-            discard;
-        }
+        #ifdef ALPHAFROMRED
+            if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r < uniforms.alphaCutOff) {
+                discard;
+            }
+        #else
+            if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < uniforms.alphaCutOff) {
+                discard;
+            }
+        #endif
     #endif
 
     var normalOutput: vec3f;

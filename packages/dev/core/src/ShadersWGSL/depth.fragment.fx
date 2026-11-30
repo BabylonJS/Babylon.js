@@ -24,9 +24,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #include<clipPlaneFragment>
 
 #ifdef ALPHATEST
-	if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a * uniforms.alphaTestFactor < uniforms.alphaCutOff) {
-		discard;
-	}
+	#ifdef ALPHAFROMRED
+		if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r * uniforms.alphaTestFactor < uniforms.alphaCutOff) {
+			discard;
+		}
+	#else
+		if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a * uniforms.alphaTestFactor < uniforms.alphaCutOff) {
+			discard;
+		}
+	#endif
 #endif
 
 #ifdef STORE_CAMERASPACE_Z

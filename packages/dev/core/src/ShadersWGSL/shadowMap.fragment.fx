@@ -18,9 +18,13 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #ifdef ALPHATEXTURE
     var opacityMap: vec4f = textureSample(diffuseSampler, diffuseSamplerSampler, fragmentInputs.vUV);
     
-    var alphaFromAlphaTexture: f32 = opacityMap.a;
+    #ifdef ALPHAFROMRED
+        var alphaFromAlphaTexture: f32 = opacityMap.r;
+    #else
+        var alphaFromAlphaTexture: f32 = opacityMap.a;
+    #endif
 
-    #if SM_SOFTTRANSPARENTSHADOW == 1
+    #if SM_SOFTTRANSPARENTSHADOW == 1 && !defined(ALPHAFROMRED)
         if (uniforms.softTransparentShadowSM.y == 1.0) {
             opacityMap = vec4f(opacityMap.rgb *  vec3f(0.3, 0.59, 0.11), opacityMap.a);
             alphaFromAlphaTexture = opacityMap.x + opacityMap.y + opacityMap.z;

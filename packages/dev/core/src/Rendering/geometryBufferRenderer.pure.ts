@@ -839,9 +839,15 @@ export class GeometryBufferRenderer {
         if (material) {
             let needUv = false;
             // Alpha test
-            if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+            const needAlphaTest = material.needAlphaTestingForMesh(mesh);
+            const redChannelAlphaTexture = needAlphaTest ? material._getRedChannelAlphaTestTexture() : null;
+            const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
+            if (alphaTexture) {
                 defines.push("#define ALPHATEST");
-                defines.push(`#define ALPHATEST_UV${material.getAlphaTestTexture().coordinatesIndex + 1}`);
+                defines.push(`#define ALPHATEST_UV${alphaTexture.coordinatesIndex + 1}`);
+                if (redChannelAlphaTexture) {
+                    defines.push("#define ALPHAFROMRED");
+                }
                 needUv = true;
             }
 
@@ -1536,7 +1542,7 @@ export class GeometryBufferRenderer {
 
                 // Alpha test
                 if (material.needAlphaTestingForMesh(effectiveMesh)) {
-                    const alphaTexture = material.getAlphaTestTexture();
+                    const alphaTexture = material._getRedChannelAlphaTestTexture() ?? material.getAlphaTestTexture();
                     if (alphaTexture) {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());

@@ -1548,6 +1548,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * Gets the texture whose red channel holds the alpha that the material alpha tests. getAlphaTestTexture() does not
+     * return such a texture, because the passes that use it read the alpha channel. The shadow generator, the depth
+     * renderer and the geometry buffer renderer can read the red channel, and use this texture first.
+     * @returns the texture whose red channel the alpha test reads, or null if the alpha test does not read a red channel
+     * @internal
+     */
+    public _getRedChannelAlphaTestTexture(): Nullable<BaseTexture> {
+        return null;
+    }
+
+    /**
      * Marks the material to indicate that it needs to be re-calculated
      * @param forceMaterialDirty - Forces the material to be marked as dirty for all components (same as this.markAsDirty(Material.AllDirtyFlag)). You should use this flag if the material is frozen and you want to force a recompilation.
      */

@@ -1787,7 +1787,12 @@ export class ShadowGenerator implements IShadowGenerator {
             const needAlphaTesting = material.needAlphaTestingForMesh(mesh);
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
-                if (this.useOpacityTextureForTransparentShadow) {
+                // A texture whose red channel the material alpha tests is its opacity texture, whatever useOpacityTextureForTransparentShadow
+                const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                const alphaFromRed = !!redChannelTexture;
+                if (redChannelTexture) {
+                    this._opacityTexture = redChannelTexture;
+                } else if (this.useOpacityTextureForTransparentShadow) {
                     this._opacityTexture = (material as any).opacityTexture;
                 } else {
                     this._opacityTexture = material.getAlphaTestTexture();
@@ -1800,6 +1805,9 @@ export class ShadowGenerator implements IShadowGenerator {
                     const alphaCutOff = (material as any).alphaCutOff ?? ShadowGenerator.DEFAULT_ALPHA_CUTOFF;
 
                     defines.push("#define ALPHATEXTURE");
+                    if (alphaFromRed) {
+                        defines.push("#define ALPHAFROMRED");
+                    }
                     if (needAlphaTesting) {
                         defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                     }

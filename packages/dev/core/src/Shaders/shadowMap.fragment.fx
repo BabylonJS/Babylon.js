@@ -17,9 +17,13 @@ void main(void)
 #ifdef ALPHATEXTURE
     vec4 opacityMap = texture2D(diffuseSampler, vUV);
     
-    float alphaFromAlphaTexture = opacityMap.a;
+    #ifdef ALPHAFROMRED
+        float alphaFromAlphaTexture = opacityMap.r;
+    #else
+        float alphaFromAlphaTexture = opacityMap.a;
+    #endif
 
-    #if SM_SOFTTRANSPARENTSHADOW == 1
+    #if SM_SOFTTRANSPARENTSHADOW == 1 && !defined(ALPHAFROMRED)
         if (softTransparentShadowSM.y == 1.0) {
             opacityMap.rgb = opacityMap.rgb * vec3(0.3, 0.59, 0.11);
             alphaFromAlphaTexture = opacityMap.x + opacityMap.y + opacityMap.z;

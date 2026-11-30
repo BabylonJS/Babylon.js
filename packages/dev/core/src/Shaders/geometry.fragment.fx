@@ -124,8 +124,13 @@ void main() {
     #include<clipPlaneFragment>
 
     #ifdef ALPHATEST
-        if (texture2D(diffuseSampler, vUV).a < alphaCutOff)
-            discard;
+        #ifdef ALPHAFROMRED
+            if (texture2D(diffuseSampler, vUV).r < alphaCutOff)
+                discard;
+        #else
+            if (texture2D(diffuseSampler, vUV).a < alphaCutOff)
+                discard;
+        #endif
     #endif
 
     vec3 normalOutput;
