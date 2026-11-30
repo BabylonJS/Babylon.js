@@ -4,6 +4,7 @@ const fs = require("fs");
 const glob = require("glob");
 const generateChangelog = require("./generateChangelog");
 const { runCommand, getCurrentVersion } = require("./versionUtils");
+const { synchronizeMcpRegistryVersions } = require("./updateMcpRegistryVersions");
 
 const branchName = process.argv[2];
 
@@ -196,6 +197,8 @@ async function main() {
 
     // update package.json
     updatePackages(version);
+    // update MCP registry manifests from their adjacent, newly versioned package.json files
+    synchronizeMcpRegistryVersions(baseDirectory);
     // update engine version
     await updateEngineVersion(version);
     // update CDN version in Tools and ktx2Decoder

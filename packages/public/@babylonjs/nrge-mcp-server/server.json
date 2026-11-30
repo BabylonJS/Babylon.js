@@ -1,0 +1,24 @@
+{
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "com.babylonjs/nrge",
+    "description": "MCP server for AI-driven Node Render Graph Editor operations in Babylon.js",
+    "title": "Babylon.js Node Render Graph Editor MCP Server",
+    "websiteUrl": "https://www.babylonjs.com",
+    "repository": {
+        "url": "https://github.com/BabylonJS/Babylon.js",
+        "source": "github",
+        "subfolder": "packages/tools/nrge-mcp-server"
+    },
+    "version": "9.38.0",
+    "packages": [
+        {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@babylonjs/nrge-mcp-server",
+            "version": "9.38.0",
+            "transport": {
+                "type": "stdio"
+            }
+        }
+    ]
+}

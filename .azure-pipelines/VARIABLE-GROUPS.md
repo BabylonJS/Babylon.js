@@ -117,15 +117,23 @@ Linked by: ci-monorepo, ci-playground-sandbox, ci-graph-tools, cd-cdn-deploy, cd
 
 ## Variable Group: `NPM_Publish`
 
-npm registry credentials used to publish packages.
+Release registry credentials used to publish packages and stable MCP Registry
+entries.
 
-| Variable    | Description                            |
-| ----------- | -------------------------------------- |
-| `NPM_TOKEN` | npm registry auth token for publishing |
+| Variable          | Description                                                                                                         |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `NPM_TOKEN`       | npm registry auth token for publishing                                                                              |
+| `MCP_PRIVATE_KEY` | **Secret** private key used by `mcp-publisher login dns --domain babylonjs.com`; never store this value in the repo |
 
 Linked by: cd-publish (retired; manual fallback only). Stable and preview npm
 releases are published by the internal engine release pipeline, so
 `cd-cdn-deploy` must not link this group.
+
+Mark `MCP_PRIVATE_KEY` as secret in Azure DevOps. The active internal engine
+release pipeline must provide the same named secret to the repo-owned command;
+the retired YAML fallback reads it from this variable group. The matching MCP
+DNS ownership TXT record must be configured at the `babylonjs.com` apex before
+the first registry publication.
 
 ### Secret Variables (per-pipeline)
 
@@ -154,15 +162,21 @@ match.
 
 ## Stable Release Flow
 
-1. The internal engine release pipeline publishes the npm packages, pushes the
-   `Version update X` commit and annotated tag `X` to master, and creates the
-   GitHub release `X` with the `cdnSnapshot.zip` asset. Preview releases create
-   no tag or GitHub release.
-2. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
+1. The active internal engine release pipeline publishes the npm packages. For
+   stable master releases only, it must then run the repo-owned
+   `npm run publish:mcp-registry` step from the versioned release checkout with
+   `MCP_PRIVATE_KEY` supplied as a secret pipeline environment variable. The
+   step validates all seven `server.json` manifests, authenticates for
+   `babylonjs.com`, and publishes each manifest only after npm publication.
+   Preview releases must never run this step.
+2. The internal pipeline pushes the `Version update X` commit and annotated tag
+   `X` to master, and creates the GitHub release `X` with the `cdnSnapshot.zip`
+   asset. Preview releases create no tag or GitHub release.
+3. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
    the release asset, validates it, uploads it to `cdn/master/v<version>`, and
    verifies `https://cdn.babylonjs.com/v<version>/`. It can be rerun manually
    with the `version` parameter.
-3. A successful deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
+4. A successful deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
    ("Monorepo CI"). Both check out the latest version tag on master. Tools CD
    deploys the tools (including the Playground), and Monorepo CI builds and
    deploys the general CDN (`cdn/master`). Runs triggered from a release tag
@@ -170,7 +184,9 @@ match.
    `cdn/master`.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
-a manual emergency fallback.
+a manual emergency fallback. Its master-only stable path runs the same
+repo-owned MCP Registry publication command immediately after stable npm
+publication; it never runs for preview publication.
 
 ## Linking the Variable Group
 

@@ -4,15 +4,17 @@
 
 ## Included Servers
 
-| Server                   | Dispatcher name | Direct binary                        | Purpose                                                                  |
-| ------------------------ | --------------- | ------------------------------------ | ------------------------------------------------------------------------ |
-| Node Material Editor     | `nme`           | `babylonjs-nme-mcp-server`           | Node Material graph authoring and import/export workflows.               |
-| Node Geometry Editor     | `nge`           | `babylonjs-nge-mcp-server`           | Node Geometry graph authoring and export/import workflows.               |
-| Node Render Graph Editor | `nrge`          | `babylonjs-nrge-mcp-server`          | Node Render Graph authoring and render-pipeline export/import workflows. |
-| Node Particle Editor     | `npe`           | `babylonjs-npe-mcp-server`           | Node Particle graph authoring and export/import workflows.               |
-| GUI Editor               | `gui`           | `babylonjs-gui-mcp-server`           | Babylon.js GUI authoring, layout, export/import, and snippet flows.      |
-| Flow Graph Editor        | `flow-graph`    | `babylonjs-flow-graph-mcp-server`    | Flow Graph authoring and coordinator JSON export/import workflows.       |
-| Smart Filters Editor     | `smart-filters` | `babylonjs-smart-filters-mcp-server` | Smart Filters graph authoring and export/import workflows.               |
+Each server is available through this aggregate package and as a standalone npm package.
+
+| Server                   | Standalone npm package                                                                                     | MCP Registry name                        | Dispatcher      | Aggregate binary                     |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------- | ------------------------------------ |
+| Node Material Editor     | [`@babylonjs/nme-mcp-server`](https://www.npmjs.com/package/@babylonjs/nme-mcp-server)                     | `com.babylonjs/nme`           | `nme`           | `babylonjs-nme-mcp-server`           |
+| Node Geometry Editor     | [`@babylonjs/nge-mcp-server`](https://www.npmjs.com/package/@babylonjs/nge-mcp-server)                     | `com.babylonjs/nge`           | `nge`           | `babylonjs-nge-mcp-server`           |
+| Node Render Graph Editor | [`@babylonjs/nrge-mcp-server`](https://www.npmjs.com/package/@babylonjs/nrge-mcp-server)                   | `com.babylonjs/nrge`          | `nrge`          | `babylonjs-nrge-mcp-server`          |
+| Node Particle Editor     | [`@babylonjs/npe-mcp-server`](https://www.npmjs.com/package/@babylonjs/npe-mcp-server)                     | `com.babylonjs/npe`           | `npe`           | `babylonjs-npe-mcp-server`           |
+| GUI Editor               | [`@babylonjs/gui-mcp-server`](https://www.npmjs.com/package/@babylonjs/gui-mcp-server)                     | `com.babylonjs/gui`           | `gui`           | `babylonjs-gui-mcp-server`           |
+| Flow Graph Editor        | [`@babylonjs/flow-graph-mcp-server`](https://www.npmjs.com/package/@babylonjs/flow-graph-mcp-server)       | `com.babylonjs/flow-graph`    | `flow-graph`    | `babylonjs-flow-graph-mcp-server`    |
+| Smart Filters Editor     | [`@babylonjs/smart-filters-mcp-server`](https://www.npmjs.com/package/@babylonjs/smart-filters-mcp-server) | `com.babylonjs/smart-filters` | `smart-filters` | `babylonjs-smart-filters-mcp-server` |
 
 ## Run With npx
 

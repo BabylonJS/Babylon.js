@@ -1,0 +1,24 @@
+{
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "com.babylonjs/gui",
+    "description": "MCP server for AI-driven Babylon.js GUI layout and design",
+    "title": "Babylon.js GUI MCP Server",
+    "websiteUrl": "https://www.babylonjs.com",
+    "repository": {
+        "url": "https://github.com/BabylonJS/Babylon.js",
+        "source": "github",
+        "subfolder": "packages/tools/gui-mcp-server"
+    },
+    "version": "9.38.0",
+    "packages": [
+        {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@babylonjs/gui-mcp-server",
+            "version": "9.38.0",
+            "transport": {
+                "type": "stdio"
+            }
+        }
+    ]
+}

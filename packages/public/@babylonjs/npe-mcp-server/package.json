@@ -1,0 +1,44 @@
+{
+    "name": "@babylonjs/npe-mcp-server",
+    "version": "9.38.0",
+    "description": "MCP server for AI-driven Node Particle Editor operations in Babylon.js",
+    "type": "module",
+    "bin": {
+        "babylonjs-npe-mcp-server": "dist/npe-mcp-server.js"
+    },
+    "mcpName": "com.babylonjs/npe",
+    "files": [
+        "dist/**/*.*",
+        "README.md",
+        "server.json"
+    ],
+    "scripts": {
+        "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/npe-mcp-server && npm run copy:server",
+        "clean": "rimraf dist",
+        "copy:server": "node ../mcp-servers/scripts/copyMcpServerPackage.mjs npe",
+        "prepack": "npm run build"
+    },
+    "engines": {
+        "node": "^20.19.0 || >=22.13.0 <23.0.0 || >=24.0.0 <25.0.0"
+    },
+    "keywords": [
+        "3D",
+        "javascript",
+        "html5",
+        "webgl",
+        "babylon.js",
+        "mcp",
+        "model-context-protocol",
+        "node-particle"
+    ],
+    "license": "Apache-2.0",
+    "homepage": "https://www.babylonjs.com",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/BabylonJS/Babylon.js.git",
+        "directory": "packages/public/@babylonjs/npe-mcp-server"
+    },
+    "bugs": {
+        "url": "https://github.com/BabylonJS/Babylon.js/issues"
+    }
+}

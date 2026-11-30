@@ -14,7 +14,7 @@
 # Variable groups:
 #   - BabylonJS-CI-Infrastructure
 #   - BabylonJS-Deployment (DEPLOY_TOKEN, DEPLOYMENT_SERVER)
-#   - NPM_Publish (NPM_TOKEN)
+#   - NPM_Publish (NPM_TOKEN, MCP_PRIVATE_KEY)
 #
 # Secret variables (configure in pipeline UI):
 #   - GitHubPAT
@@ -204,6 +204,15 @@ jobs:
           - script: npm publish -ws --access=public
             displayName: "publish latest stable (master branch)"
             condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
+
+          - script: |
+                set -euo pipefail
+                set +x
+                npm run publish:mcp-registry
+            displayName: "publish stable MCP Registry entries (master branch)"
+            condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
+            env:
+                MCP_PRIVATE_KEY: $(MCP_PRIVATE_KEY)
 
           - script: npm publish -ws --tag preview
             displayName: "publish preview (preview branch)"
