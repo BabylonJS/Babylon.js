@@ -170,6 +170,8 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
         }
 
         this._bindUnboundFramebuffer(rtWrapper._MSAAFramebuffer ?? rtWrapper._framebuffer);
+        // replaces what bindMultiviewFramebuffer attached
+        rtWrapper._attachedMultiviewTextures = null;
 
         rtWrapper._generateStencilBuffer = hasStencil;
         rtWrapper._depthStencilTextureWithStencil = hasStencil;
@@ -243,6 +245,8 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
         }
 
         this._bindUnboundFramebuffer(rtWrapper._MSAAFramebuffer ?? rtWrapper._framebuffer);
+        // replaces what bindMultiviewFramebuffer attached
+        rtWrapper._attachedMultiviewTextures = null;
 
         if (rtWrapper.texture) {
             rtWrapper.texture.samples = samples;

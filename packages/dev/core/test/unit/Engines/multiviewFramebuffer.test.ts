@@ -7,8 +7,10 @@ import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWr
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { Scene } from "core/scene";
+import { Constants } from "core/Engines/constants";
 
 import "core/Engines/Extensions/engine.multiview";
+import "core/Engines/Extensions/engine.renderTarget";
 
 // The WebGL calls the engine makes to bind a multiview target, recorded by name
 interface IRecordingGL {
@@ -24,6 +26,8 @@ function CreateRecordingGL(): IRecordingGL {
         COLOR_ATTACHMENT0: 0x8ce0,
         DEPTH_ATTACHMENT: 0x8d00,
         DEPTH_STENCIL_ATTACHMENT: 0x821a,
+        STENCIL_ATTACHMENT: 0x8d20,
+        RENDERBUFFER: 0x8d41,
         TEXTURE_2D: 0x0de1,
         TEXTURE_2D_ARRAY: 0x8c1a,
         RGBA8: 0x8058,
@@ -34,8 +38,8 @@ function CreateRecordingGL(): IRecordingGL {
         (...args: unknown[]) => {
             calls.push(`${name}(${args.map((arg) => (typeof arg === "object" && arg ? ((arg as { name?: string }).name ?? "object") : String(arg))).join(", ")})`);
         };
-    const textures = ["color0", "depth0"];
-    return {
+    const textures = ["color0", "depth0", "depthStencil"];
+    const gl: IRecordingGL = {
         calls,
         ...constants,
         createFramebuffer: () => ({ name: "framebuffer" }),
@@ -48,8 +52,12 @@ function CreateRecordingGL(): IRecordingGL {
         bindFramebuffer: record("bindFramebuffer"),
         framebufferTexture2D: record("framebufferTexture2D"),
         framebufferTextureLayer: record("framebufferTextureLayer"),
+        framebufferRenderbuffer: record("framebufferRenderbuffer"),
+        createRenderbuffer: () => ({ name: "renderbuffer" }),
         viewport: record("viewport"),
     };
+    // Other calls (texture parameters and storage, renderbuffer storage) do nothing
+    return new Proxy(gl, { get: (target, key) => (key in target ? target[key as string] : typeof key === "string" && /^[a-z]/.test(key) ? () => {} : undefined) });
 }
 
 describe("Multiview framebuffer binding (WebGL)", () => {
@@ -128,6 +136,21 @@ describe("Multiview framebuffer binding (WebGL)", () => {
         texture._hardwareTexture = { underlyingResource: { name: "texture2D" } } as any;
         wrapper.setTexture(texture, 0, false);
 
+        expect(Bind()).toEqual([`attachMultisampleMultiview(${gl.COLOR_ATTACHMENT0}, color0)`, `attachMultisampleMultiview(${gl.DEPTH_STENCIL_ATTACHMENT}, depth0)`]);
+        expect(Bind()).toEqual([]);
+    });
+
+    it("attaches the texture arrays again after a depth/stencil buffer was attached to the framebuffer", () => {
+        engine.getCaps().depthTextureExtension = true;
+        engine._createDepthStencilTexture = ThinEngine.prototype._createDepthStencilTexture;
+        Bind();
+        gl.calls.length = 0;
+        // a fresh target: there is no depth/stencil buffer to replace
+        expect(wrapper._depthStencilBuffer).toBeNull();
+        wrapper.createDepthStencilTexture(0, true, true, 1, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8);
+
+        // the target has no depth buffer of its own: a stencil buffer
+        expect(gl.calls).toContain(`framebufferRenderbuffer(${gl.FRAMEBUFFER}, ${gl.STENCIL_ATTACHMENT}, ${gl.RENDERBUFFER}, renderbuffer)`);
         expect(Bind()).toEqual([`attachMultisampleMultiview(${gl.COLOR_ATTACHMENT0}, color0)`, `attachMultisampleMultiview(${gl.DEPTH_STENCIL_ATTACHMENT}, depth0)`]);
         expect(Bind()).toEqual([]);
     });
