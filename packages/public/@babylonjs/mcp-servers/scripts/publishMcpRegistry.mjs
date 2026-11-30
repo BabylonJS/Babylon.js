@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { mcpServerCatalog } from "./mcpServerCatalog.mjs";
+import { NpmRegistryUrl, validateMcpRegistryMetadata } from "./validateMcpRegistryMetadata.mjs";
 
 export const McpPublisherVersion = "1.8.1";
 export const McpRegistryDomain = "babylonjs.com";
+export const McpRegistryUrl = "https://registry.modelcontextprotocol.io";
 
 const PublisherChecksums = {
     "darwin-amd64": "88126981225e7714fcc6b7a10cdba4a80ae5901e9740a8c06d0d5195c8bc294c",
@@ -19,12 +20,13 @@ const PublisherChecksums = {
 const ScriptDirectory = dirname(fileURLToPath(import.meta.url));
 const DefaultRepositoryRoot = resolve(ScriptDirectory, "../../../../..");
 
-const runCommand = (command, args, options = {}) => {
+export const runCommand = (command, args, options = {}) => {
     const result = spawnSync(command, args, {
         cwd: options.cwd,
         env: options.env ?? process.env,
+        input: options.input,
         shell: false,
-        stdio: "inherit",
+        stdio: [options.input ? "pipe" : "inherit", "inherit", "inherit"],
     });
     if (result.error) {
         throw result.error;
@@ -34,26 +36,27 @@ const runCommand = (command, args, options = {}) => {
     }
 };
 
-const getPublisherPlatform = () => {
-    const architecture = process.arch === "x64" ? "amd64" : process.arch;
-    const key = `${process.platform}-${architecture}`;
-    const checksum = PublisherChecksums[key];
+export const getPublisherPlatform = (platform = process.platform, arch = process.arch) => {
+    const architecture = arch === "x64" ? "amd64" : arch;
+    const checksum = PublisherChecksums[`${platform}-${architecture}`];
     if (!checksum) {
-        throw new Error(`mcp-publisher ${McpPublisherVersion} is not configured for ${process.platform}/${process.arch}`);
+        throw new Error(`mcp-publisher ${McpPublisherVersion} is not configured for ${platform}/${arch}`);
     }
-    return { architecture, checksum, platform: process.platform };
+    return { architecture, checksum, platform };
 };
 
-const downloadPublisher = async (repositoryRoot) => {
-    const { architecture, checksum, platform } = getPublisherPlatform();
-    const installationDirectory = resolve(repositoryRoot, ".build", "mcp-publisher", McpPublisherVersion, `${platform}-${architecture}`);
-    const publisherPath = resolve(installationDirectory, "mcp-publisher");
+const getInstallationDirectory = (installationRoot, { platform, architecture }) => resolve(installationRoot, McpPublisherVersion, `${platform}-${architecture}`);
+
+/**
+ * Downloads the pinned mcp-publisher release and extracts it only after its SHA-256 matches the pinned checksum.
+ * The verified archive is streamed into tar, so unverified network data never reaches the file system.
+ */
+export const downloadMcpPublisher = async ({ installationRoot, publisherPlatform = getPublisherPlatform(), fetchImpl = fetch, run = runCommand }) => {
+    const { architecture, checksum, platform } = publisherPlatform;
     const archiveName = `mcp-publisher_${platform}_${architecture}.tar.gz`;
-    const archivePath = resolve(installationDirectory, archiveName);
     const downloadUrl = `https://github.com/modelcontextprotocol/registry/releases/download/v${McpPublisherVersion}/${archiveName}`;
 
-    await mkdir(installationDirectory, { recursive: true });
-    const response = await fetch(downloadUrl);
+    const response = await fetchImpl(downloadUrl);
     if (!response.ok) {
         throw new Error(`Failed to download ${downloadUrl}: ${response.status} ${response.statusText}`);
     }
@@ -64,22 +67,59 @@ const downloadPublisher = async (repositoryRoot) => {
         throw new Error(`Checksum mismatch for ${archiveName}: expected ${checksum}, received ${actualChecksum}`);
     }
 
-    await writeFile(archivePath, archive);
-    runCommand("tar", ["-xzf", archivePath, "-C", installationDirectory]);
+    const installationDirectory = getInstallationDirectory(installationRoot, publisherPlatform);
+    const publisherPath = resolve(installationDirectory, "mcp-publisher");
+    await mkdir(installationDirectory, { recursive: true });
+    run("tar", ["-xzf", "-", "-C", installationDirectory, "mcp-publisher"], { input: archive });
     await chmod(publisherPath, 0o755);
     return publisherPath;
 };
 
-export const getMcpRegistryPackageDirectories = (repositoryRoot = DefaultRepositoryRoot) =>
-    mcpServerCatalog.map(({ publicPackageName }) => resolve(repositoryRoot, "packages/public/@babylonjs", publicPackageName.replace("@babylonjs/", "")));
+const projectServer = (server) => ({
+    name: server.name,
+    version: server.version,
+    title: server.title ?? null,
+    description: server.description,
+    websiteUrl: server.websiteUrl ?? null,
+    repository: server.repository ? { url: server.repository.url, source: server.repository.source, subfolder: server.repository.subfolder ?? null } : null,
+    packages: (server.packages ?? []).map((entry) => ({
+        registryType: entry.registryType,
+        registryBaseUrl: entry.registryBaseUrl ?? (entry.registryType === "npm" ? NpmRegistryUrl : null),
+        identifier: entry.identifier,
+        version: entry.version,
+        transport: entry.transport?.type ?? null,
+    })),
+});
 
-export const createMcpRegistryPublishCommands = (repositoryRoot, publisherPath, privateKey) => [
+/**
+ * Determines whether a server version still needs publishing. Registry versions are immutable, so an
+ * already-published version is skipped only when its metadata matches the local manifest.
+ * @returns "missing" when the version must be published, "published" when an identical version exists
+ */
+export const getMcpRegistryPublicationState = async (serverJson, fetchImpl = fetch) => {
+    const url = `${McpRegistryUrl}/v0.1/servers/${encodeURIComponent(serverJson.name)}/versions/${encodeURIComponent(serverJson.version)}`;
+    const response = await fetchImpl(url);
+    if (response.status === 404) {
+        return "missing";
+    }
+    if (!response.ok) {
+        throw new Error(`Failed to query ${url}: ${response.status} ${response.statusText}`);
+    }
+
+    const published = (await response.json())?.server;
+    if (JSON.stringify(projectServer(published ?? {})) !== JSON.stringify(projectServer(serverJson))) {
+        throw new Error(`${serverJson.name}@${serverJson.version} is already published with different metadata; registry versions are immutable`);
+    }
+    return "published";
+};
+
+export const createMcpRegistryPublishCommands = (repositoryRoot, publisherPath, privateKey, packageDirectories) => [
     {
         command: publisherPath,
         args: ["login", "dns", "--domain", McpRegistryDomain, "--private-key", privateKey],
         cwd: repositoryRoot,
     },
-    ...getMcpRegistryPackageDirectories(repositoryRoot).map((cwd) => ({
+    ...packageDirectories.map((cwd) => ({
         command: publisherPath,
         args: ["publish"],
         cwd,
@@ -91,30 +131,48 @@ export const formatPublishCommand = ({ command, args, cwd }) => {
     return `(cd ${cwd} && ${[command, ...safeArgs].join(" ")})`;
 };
 
-export const publishMcpRegistry = async ({ dryRun = false, repositoryRoot = DefaultRepositoryRoot } = {}) => {
-    const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
-    runCommand(npmCommand, ["run", "validate:mcp-registry"], { cwd: repositoryRoot });
+export const publishMcpRegistry = async ({
+    dryRun = false,
+    repositoryRoot = DefaultRepositoryRoot,
+    env = process.env,
+    fetchImpl = fetch,
+    run = runCommand,
+    publisherPlatform = getPublisherPlatform(),
+    installationRoot = resolve(repositoryRoot, ".build", "mcp-publisher"),
+    log = console.log,
+} = {}) => {
+    const entries = await validateMcpRegistryMetadata(repositoryRoot);
+    const pendingDirectories = [];
+    for (const { directoryName, serverJson } of entries) {
+        if ((await getMcpRegistryPublicationState(serverJson, fetchImpl)) === "published") {
+            log(`Skipping ${serverJson.name}@${serverJson.version}: already published with matching metadata.`);
+        } else {
+            pendingDirectories.push(resolve(repositoryRoot, "packages/public/@babylonjs", directoryName));
+        }
+    }
+
+    if (pendingDirectories.length === 0) {
+        log("All MCP Registry entries are already published.");
+        return;
+    }
 
     if (dryRun) {
-        const { architecture, platform } = getPublisherPlatform();
-        const publisherPath = resolve(repositoryRoot, ".build", "mcp-publisher", McpPublisherVersion, `${platform}-${architecture}`, "mcp-publisher");
-        const commands = createMcpRegistryPublishCommands(repositoryRoot, publisherPath, "<MCP_PRIVATE_KEY>");
-        console.log(`Dry run: mcp-publisher v${McpPublisherVersion} would execute:`);
-        for (const command of commands) {
-            console.log(formatPublishCommand(command));
+        const publisherPath = resolve(getInstallationDirectory(installationRoot, publisherPlatform), "mcp-publisher");
+        log(`Dry run: mcp-publisher v${McpPublisherVersion} would execute:`);
+        for (const command of createMcpRegistryPublishCommands(repositoryRoot, publisherPath, "<MCP_PRIVATE_KEY>", pendingDirectories)) {
+            log(formatPublishCommand(command));
         }
         return;
     }
 
-    const privateKey = process.env.MCP_PRIVATE_KEY;
+    const privateKey = env.MCP_PRIVATE_KEY;
     if (!privateKey) {
         throw new Error("MCP_PRIVATE_KEY is required to publish MCP Registry entries");
     }
 
-    const publisherPath = await downloadPublisher(repositoryRoot);
-    const commands = createMcpRegistryPublishCommands(repositoryRoot, publisherPath, privateKey);
-    for (const command of commands) {
-        runCommand(command.command, command.args, { cwd: command.cwd });
+    const publisherPath = await downloadMcpPublisher({ installationRoot, publisherPlatform, fetchImpl, run });
+    for (const command of createMcpRegistryPublishCommands(repositoryRoot, publisherPath, privateKey, pendingDirectories)) {
+        run(command.command, command.args, { cwd: command.cwd });
     }
 };
 
