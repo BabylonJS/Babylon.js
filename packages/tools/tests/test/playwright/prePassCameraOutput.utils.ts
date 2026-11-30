@@ -12,7 +12,7 @@ import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTe
 
 type EngineName = "webgl2" | "webgpu";
 
-type Scenario = "screenshot" | "screenshotTimeout" | "alternatingCameras" | "inheritingRenderTarget";
+type Scenario = "screenshot" | "screenshotTimeout" | "alternatingCameras" | "alternatingCamerasImageProcessing" | "alternatingCamerasCustomRegistration" | "inheritingRenderTarget";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -28,6 +28,8 @@ type ScenarioResult = {
     renderedFrames?: string[];
     sameAttachments?: boolean[];
     alternatingPrePass?: PrePassState[];
+    alternatingPostProcesses?: string[][];
+    alternatingVelocity?: boolean[];
     inheritedTargetEnabledDuringCapture?: boolean[];
 };
 
@@ -50,8 +52,31 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             material.emissiveColor = new B.Color3(1, 0, 0);
             box.material = material;
 
-            const ssaoCameras = scenario === "alternatingCameras" ? [viewport, capture] : scenario === "inheritingRenderTarget" ? [capture] : [viewport];
+            const alternating = scenario === "alternatingCameras" || scenario === "alternatingCamerasImageProcessing" || scenario === "alternatingCamerasCustomRegistration";
+            if (scenario === "alternatingCamerasImageProcessing") {
+                // Image processing runs before SSAO2 on the viewport.
+                new B.ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+            }
+            const ssaoCameras = alternating ? [viewport, capture] : scenario === "inheritingRenderTarget" ? [capture] : [viewport];
             new B.SSAO2RenderingPipeline("ssao", scene, 0.5, ssaoCameras);
+            if (scenario === "alternatingCamerasCustomRegistration") {
+                // Both cameras declare the same effect, but the registration hook of the capture camera's post-process also registers velocity.
+                const declareEffect = (postProcess: InstanceType<typeof B.PostProcess>) => {
+                    postProcess._prePassEffectConfiguration = { name: "customEffect", enabled: false, texturesRequired: [B.Constants.PREPASS_DEPTH_TEXTURE_TYPE] };
+                };
+                declareEffect(new B.PassPostProcess("viewportCustom", 1, viewport));
+                const capturePostProcess = new B.PassPostProcess("captureCustom", 1, capture);
+                declareEffect(capturePostProcess);
+                capturePostProcess.setPrePassRenderer = function (prePassRenderer) {
+                    prePassRenderer.addEffectConfiguration({ name: "customVelocity", enabled: false, texturesRequired: [B.Constants.PREPASS_VELOCITY_TEXTURE_TYPE] }).enabled =
+                        true;
+                    return B.PostProcess.prototype.setPrePassRenderer.call(this, prePassRenderer);
+                };
+            }
+            if (scenario === "alternatingCamerasImageProcessing") {
+                // Image processing runs after SSAO2 on the capture camera.
+                new B.ImageProcessingPostProcess("captureImageProcessing", 1, capture);
+            }
             const prePassRenderer = scene.prePassRenderer!;
             const readPrePassState = (): PrePassState => ({
                 enabled: prePassRenderer.enabled,
@@ -81,7 +106,7 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 }
             });
 
-            const frames: { camera: string; attachments: unknown[]; prePass: PrePassState }[] = [];
+            const frames: { camera: string; attachments: unknown[]; prePass: PrePassState; velocity: boolean }[] = [];
             let frameWaiters: { count: number; resolve: () => void }[] = [];
             const waitForFrames = (count: number) => new Promise<void>((resolve) => frameWaiters.push({ count: frames.length + count, resolve }));
 
@@ -96,12 +121,13 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                     camera: scene.activeCamera!.name,
                     attachments: (prePassRenderer.defaultRT.textures ?? []).map((texture) => texture.getInternalTexture()),
                     prePass: readPrePassState(),
+                    velocity: prePassRenderer.getIndex(B.Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1,
                 });
                 frameWaiters = frameWaiters.filter((waiter) => frames.length < waiter.count || (waiter.resolve(), false));
             });
             await waitForFrames(3);
 
-            if (scenario === "alternatingCameras") {
+            if (alternating) {
                 // Both cameras use the same SSAO2 pipeline, so switching between them must keep the prepass attachments.
                 const first = frames[frames.length - 1].attachments;
                 if (first.length < 3) {
@@ -110,12 +136,14 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 const start = frames.length;
                 alternate = true;
                 await waitForFrames(6);
-                const alternating = frames.slice(start, start + 6);
-                result.renderedFrames = alternating.map((frame) => frame.camera);
-                result.sameAttachments = alternating.map(
+                const alternatingFrames = frames.slice(start, start + 6);
+                result.renderedFrames = alternatingFrames.map((frame) => frame.camera);
+                result.sameAttachments = alternatingFrames.map(
                     (frame) => frame.attachments.length === first.length && frame.attachments.every((texture, index) => texture === first[index])
                 );
-                result.alternatingPrePass = alternating.map((frame) => frame.prePass);
+                result.alternatingPrePass = alternatingFrames.map((frame) => frame.prePass);
+                result.alternatingVelocity = alternatingFrames.map((frame) => frame.velocity);
+                result.alternatingPostProcesses = [viewport, capture].map((camera) => camera._postProcesses.map((postProcess) => postProcess?.getClassName() ?? ""));
                 return result;
             }
 
@@ -241,6 +269,26 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         expect(result.renderedFrames).toEqual(["capture", "viewport", "capture", "viewport", "capture", "viewport"]);
         expect(result.sameAttachments).toEqual([true, true, true, true, true, true]);
         expect(result.alternatingPrePass).toEqual(Array(6).fill(viewportPrePass));
+    });
+
+    test(`Alternating cameras that share SSAO2 with image processing in a different order keep the prepass attachments on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "alternatingCamerasImageProcessing");
+
+        // The cameras run image processing before and after SSAO2 respectively, in the order they were set up.
+        const [viewportPostProcesses, capturePostProcesses] = result.alternatingPostProcesses!;
+        expect(viewportPostProcesses[0]).toBe("ImageProcessingPostProcess");
+        expect(capturePostProcesses[capturePostProcesses.length - 1]).toBe("ImageProcessingPostProcess");
+        expect(result.renderedFrames).toEqual(["capture", "viewport", "capture", "viewport", "capture", "viewport"]);
+        expect(result.sameAttachments).toEqual([true, true, true, true, true, true]);
+        expect(result.alternatingPrePass).toEqual(Array(6).fill(viewportPrePass));
+    });
+
+    test(`A camera post-process with a custom registration hook gets its attachments when cameras alternate on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "alternatingCamerasCustomRegistration");
+
+        // Only the capture camera registers velocity, so its frames have the velocity attachment and the viewport frames do not.
+        expect(result.renderedFrames).toEqual(["capture", "viewport", "capture", "viewport", "capture", "viewport"]);
+        expect(result.alternatingVelocity).toEqual([true, false, true, false, true, false]);
     });
 
     test(`A camera-inheriting render target uses the screenshot camera prepass on ${engineName}`, async ({ page }) => {
