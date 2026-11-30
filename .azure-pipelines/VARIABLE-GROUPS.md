@@ -155,17 +155,19 @@ match.
 ## Stable Release Flow
 
 1. Before any npm publication, the active internal engine release pipeline
-   must run `npm run verify:mcp-packages`. It packs each of the seven
-   standalone MCP server packages, checks the tarball contents, `mcpName`, and
-   bin, and completes an MCP `initialize` handshake with each packed binary.
+   must run `npm run verify:mcp-packages`. It validates the seven `server.json`
+   manifests, packs each standalone MCP server package, checks the tarball
+   contents, the packed `server.json`, `mcpName`, and bin, and completes an MCP
+   `initialize` handshake with each packed entry point.
 2. The internal pipeline publishes the npm packages, pushes the
    `Version update X` commit and annotated tag `X` to master, and creates the
    GitHub release `X` with the `cdnSnapshot.zip` asset. Preview releases create
    no tag or GitHub release.
 3. For stable master releases only, and only after step 2 has completed, the
-   internal pipeline must run `npm run publish:mcp-registry` from a checkout of
-   tag `X` (with dependencies installed) and `MCP_PRIVATE_KEY` supplied as a
-   secret environment variable. The step validates all seven `server.json`
+   internal pipeline must run the guarded MCP Registry step shown in
+   "Publishing or retrying MCP Registry entries" below, with `MCP_PRIVATE_KEY`
+   supplied as a secret environment variable. The first attempt and any retry
+   use the same step. It validates all seven `server.json`
    manifests, skips versions already published with identical metadata,
    authenticates for `babylonjs.com`, and publishes the rest. The key is passed
    only to the publisher's login process, never on a command line. Preview
@@ -195,12 +197,13 @@ store it in the repository. The matching DNS ownership TXT record
 (`v=MCPv1; k=ed25519; p=<public key>`) must be configured at the
 `babylonjs.com` apex before the first registry publication.
 
-### Retrying MCP Registry publication
+### Publishing or retrying MCP Registry entries
 
-The tag `X` is the retained input for a Registry-only retry: the seven
+The tag `X` is the retained input for MCP Registry publication: the seven
 `server.json` manifests at that tag describe exactly the npm versions that
-were released. To retry after a Registry outage, login failure, or missing
-secret, without re-running the release, run this as one pipeline script step:
+were released. Run this as one pipeline script step after step 2 of the stable
+release flow. Run the same step again to retry after a Registry outage, login
+failure, or missing secret, without re-running the release:
 
 ```sh
 set -euo pipefail
@@ -214,8 +217,8 @@ npm run publish:mcp-registry
 `set -e` stops the script if any command fails, so publication only runs after
 a successful checkout of the exact tag and a successful `npm ci`. Supply
 `MCP_PRIVATE_KEY` from a pipeline secret through the step's environment, not on
-the command line. Run this on an isolated, ephemeral agent. Versions already published with identical metadata are skipped, so
-the command is safe to repeat; a version that exists with different metadata
+the command line. Run this on an isolated, ephemeral agent. Versions already
+published with identical metadata are skipped, so the step is safe to repeat; a version that exists with different metadata
 fails instead of being overwritten (Registry versions are immutable). Use
 `npm run publish:mcp-registry:dry-run` first to see which entries are pending.
 
