@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { resolveNpmCli, runNpm, verifyInitializeHandshakeAsync } from "../../../../public/@babylonjs/mcp-servers/scripts/verifyMcpServerPackages.mjs";
+import { assertNodeShebangAsync, resolveNpmCli, runNpm, verifyInitializeHandshakeAsync } from "../../../../public/@babylonjs/mcp-servers/scripts/verifyMcpServerPackages.mjs";
 
 const temporaryDirectories: string[] = [];
 const createTemporaryDirectory = (name = "babylonjs mcp verify ") => {
@@ -56,6 +56,17 @@ describe("MCP package verification", () => {
 
         await expect(verifyInitializeHandshakeAsync(entryPoint, "hung-server", { cwd: directory, timeoutMs: 1000 })).rejects.toThrow("did not answer initialize within 1000 ms");
         expect(isRunning(readPid())).toBe(false);
+    });
+
+    it("accepts a packed bin with a Node shebang and rejects one without it", async () => {
+        const directory = createTemporaryDirectory();
+        const withShebang = join(directory, "with-shebang.js");
+        const withoutShebang = join(directory, "without-shebang.js");
+        writeFileSync(withShebang, "#!/usr/bin/env node\nconsole.log(1);\n");
+        writeFileSync(withoutShebang, "console.log(1);\n");
+
+        await expect(assertNodeShebangAsync(withShebang, "good-bin")).resolves.toBeUndefined();
+        await expect(assertNodeShebangAsync(withoutShebang, "bad-bin")).rejects.toThrow("bad-bin bin");
     });
 
     it("runs npm without a shell so paths with spaces stay one argument", () => {

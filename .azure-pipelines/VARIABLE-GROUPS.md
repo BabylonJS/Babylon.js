@@ -164,10 +164,10 @@ match.
    GitHub release `X` with the `cdnSnapshot.zip` asset. Preview releases create
    no tag or GitHub release.
 3. For stable master releases only, and only after step 2 has completed, the
-   internal pipeline must run the guarded MCP Registry step shown in
+   internal pipeline must run the two guarded MCP Registry steps shown in
    "Publishing or retrying MCP Registry entries" below, with `MCP_PRIVATE_KEY`
-   supplied as a secret environment variable. The first attempt and any retry
-   use the same step. It validates all seven `server.json`
+   mapped only to the publish step. The first attempt and any retry use the
+   same steps. It validates all seven `server.json`
    manifests, skips versions already published with identical metadata,
    authenticates for `babylonjs.com`, and publishes the rest. The key is passed
    only to the publisher's login process, never on a command line. Preview
@@ -191,19 +191,22 @@ MCP Registry steps; those belong to the internal engine release pipeline.
 ### MCP Registry secret
 
 The internal engine release pipeline must provide `MCP_PRIVATE_KEY` as a secret
-environment variable to `npm run publish:mcp-registry`. It holds the hex
-Ed25519 private key for `mcp-publisher login dns --domain babylonjs.com`; never
-store it in the repository. The matching DNS ownership TXT record
-(`v=MCPv1; k=ed25519; p=<public key>`) must be configured at the
+environment variable to the MCP Registry publish step only (step B below). It
+holds the hex Ed25519 private key for `mcp-publisher login dns --domain
+babylonjs.com`; never store it in the repository. The matching DNS ownership TXT
+record (`v=MCPv1; k=ed25519; p=<public key>`) must be configured at the
 `babylonjs.com` apex before the first registry publication.
 
 ### Publishing or retrying MCP Registry entries
 
 The tag `X` is the retained input for MCP Registry publication: the seven
 `server.json` manifests at that tag describe exactly the npm versions that
-were released. Run this as one pipeline script step after step 2 of the stable
-release flow. Run the same step again to retry after a Registry outage, login
-failure, or missing secret, without re-running the release:
+were released. Run these two pipeline steps after step 2 of the stable release
+flow. Run the same two steps again to retry after a Registry outage, login
+failure, or missing secret, without re-running the release.
+
+Step A prepares the exact tag. Do not map `MCP_PRIVATE_KEY` to this step, so
+checkout, `npm ci`, and its lifecycle scripts never see the key:
 
 ```sh
 set -euo pipefail
@@ -211,15 +214,26 @@ git fetch --tags origin
 git checkout --detach "refs/tags/X"
 test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/X^{commit}")"
 npm ci
-npm run publish:mcp-registry
 ```
 
-`set -e` stops the script if any command fails, so publication only runs after
-a successful checkout of the exact tag and a successful `npm ci`. Supply
-`MCP_PRIVATE_KEY` from a pipeline secret through the step's environment, not on
-the command line. Run this on an isolated, ephemeral agent. Versions already
-published with identical metadata are skipped, so the step is safe to repeat; a version that exists with different metadata
-fails instead of being overwritten (Registry versions are immutable). Use
+Step B publishes. Run it only if step A succeeded (the default `succeeded()`
+condition in Azure DevOps), and map `MCP_PRIVATE_KEY` from the pipeline secret
+to this step only. It checks the checkout again and starts the publisher
+directly with Node, so no other npm process receives the key:
+
+```sh
+set -euo pipefail
+test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/X^{commit}")"
+node packages/public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs
+```
+
+`set -e` stops each step if any command fails, so publication only runs after a
+successful checkout of the exact tag and a successful `npm ci`. Never pass the
+key on the command line. Inside step B, the publisher passes the key only to
+its login process. Run both steps on an isolated, ephemeral agent. Versions
+already published with identical metadata are skipped, so the steps are safe to
+repeat; a version that exists with different metadata fails instead of being
+overwritten (Registry versions are immutable). Use
 `npm run publish:mcp-registry:dry-run` first to see which entries are pending.
 
 ## Linking the Variable Group

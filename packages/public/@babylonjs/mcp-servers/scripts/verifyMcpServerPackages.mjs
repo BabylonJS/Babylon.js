@@ -48,6 +48,21 @@ export const runNpm = (args, cwd, npmCli = resolveNpmCli()) => {
     return result.stdout;
 };
 
+const NodeShebang = /^#!\/usr\/bin\/env node\r?\n/u;
+
+/**
+ * Checks that a packed bin starts with a Node shebang. The handshake runs the entry point with Node
+ * directly, so it would not notice a missing shebang, which npm needs to run the bin on Unix.
+ * @param {string} entryPoint Path of the packed bin target.
+ * @param {string} label Name used in error messages.
+ */
+export const assertNodeShebangAsync = async (entryPoint, label) => {
+    const source = await readFile(entryPoint, "utf8");
+    if (!NodeShebang.test(source)) {
+        throw new Error(`${label} bin ${entryPoint} must start with "#!/usr/bin/env node"`);
+    }
+};
+
 const extractTarball = (tarball, destination) => {
     const result = spawnSync("tar", ["-xzf", tarball, "-C", destination], { encoding: "utf8", shell: false });
     if (result.status !== 0) {
@@ -154,6 +169,7 @@ export const verifyMcpServerPackagesAsync = async ({ repositoryRoot = DefaultRep
             }
 
             const entryPoint = join(packageRoot, Object.values(manifest.bin)[0]);
+            await assertNodeShebangAsync(entryPoint, server.standaloneBinName);
             const protocolVersion = await verifyInitializeHandshakeAsync(entryPoint, server.standaloneBinName, { cwd: extractDirectory });
             log(`Verified ${packResult.filename}: ${server.standaloneBinName} answered initialize (protocol ${protocolVersion}).`);
         }
