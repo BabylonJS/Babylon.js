@@ -39,7 +39,7 @@ describe("RawTexture.clone", () => {
             Constants.TEXTURETYPE_UNSIGNED_BYTE
         );
 
-    it("shares the source's internal texture and releases the storage it does not use", () => {
+    it("shares the source's internal texture without allocating or releasing storage", () => {
         const source = createSource();
         const createRawTexture = vi.spyOn(engine, "createRawTexture");
         const releaseTexture = vi.spyOn(engine, "_releaseTexture");
@@ -48,8 +48,8 @@ describe("RawTexture.clone", () => {
 
         expect(clone).toBeInstanceOf(RawTexture);
         expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
-        expect(createRawTexture).toHaveBeenCalledOnce();
-        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(createRawTexture.mock.results[0].value);
+        expect(createRawTexture).not.toHaveBeenCalled();
+        expect(releaseTexture).not.toHaveBeenCalled();
     });
 
     it("releases the shared internal texture once, after both textures are disposed", () => {
@@ -86,6 +86,7 @@ describe("RawTexture.clone", () => {
 
     it("gives a raw texture created while the clone is constructed its own storage", () => {
         const source = createSource();
+        const createRawTexture = vi.spyOn(engine, "createRawTexture");
         let created: RawTexture | undefined;
         engine.onBeforeTextureInitObservable.addOnce(() => {
             created = new RawTexture(new Uint8Array(4), 1, 1, Constants.TEXTUREFORMAT_RGBA, scene);
@@ -94,8 +95,20 @@ describe("RawTexture.clone", () => {
         const clone = source.clone();
 
         expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
-        expect(created!.getInternalTexture()).not.toBe(source.getInternalTexture());
+        expect(createRawTexture).toHaveBeenCalledOnce();
+        expect(created!.getInternalTexture()).toBe(createRawTexture.mock.results[0].value);
         expect(created!.getSize()).toEqual({ width: 1, height: 1 });
+    });
+
+    it("gives a raw texture created after a clone its own storage", () => {
+        const source = createSource();
+        source.clone();
+        const createRawTexture = vi.spyOn(engine, "createRawTexture");
+
+        const created = new RawTexture(new Uint8Array(4), 1, 1, Constants.TEXTUREFORMAT_RGBA, scene);
+
+        expect(createRawTexture).toHaveBeenCalledOnce();
+        expect(created.getInternalTexture()).toBe(createRawTexture.mock.results[0].value);
     });
 
     it("keeps the shared data when an observer disposes the source during construction", () => {
@@ -145,6 +158,32 @@ describe("RawTexture.clone", () => {
         expect(clone.irradianceTexture).toBe(replacement);
     });
 
+    it("shows the irradiance texture to a settings copy that reads and replaces it, and does not clone it", () => {
+        const source = createSource();
+        const irradiance = createSource();
+        source.irradianceTexture = irradiance;
+        const existingClone = source.clone();
+        const replacement = createSource();
+        const observed: unknown[] = [];
+        source.metadata = {
+            slice: () => {
+                observed.push(source.irradianceTexture, existingClone.irradianceTexture);
+                source.irradianceTexture = replacement;
+                return {};
+            },
+        };
+        const textureCount = scene.textures.length;
+
+        const clone = source.clone();
+
+        expect(observed).toEqual([irradiance, irradiance]);
+        expect(source.irradianceTexture).toBe(replacement);
+        expect(existingClone.irradianceTexture).toBe(replacement);
+        expect(clone.irradianceTexture).toBe(replacement);
+        // Only the clone itself is added; neither irradiance texture is copied.
+        expect(scene.textures.length).toBe(textureCount + 1);
+    });
+
     it("leaves the source's irradiance texture on both textures", () => {
         const source = createSource();
         const irradiance = createSource();
@@ -184,6 +223,29 @@ describe("RawTexture.clone", () => {
         const textureCount = scene.textures.length;
 
         expect(() => source.clone()).toThrow("copy failed");
+
+        expect(scene.textures.length).toBe(textureCount);
+        const releaseTexture = vi.spyOn(engine, "_releaseTexture");
+        source.dispose();
+        expect(releaseTexture).toHaveBeenCalledExactlyOnceWith(internalTexture);
+    });
+
+    it("releases the clone's reference when copying the settings fails and disposing the clone throws", () => {
+        const source = createSource();
+        const internalTexture = source.getInternalTexture()!;
+        engine.onBeforeTextureInitObservable.addOnce((texture) => {
+            texture.onDisposeObservable.add(() => {
+                throw new Error("dispose failed");
+            });
+        });
+        source.metadata = {
+            slice: () => {
+                throw new Error("copy failed");
+            },
+        };
+        const textureCount = scene.textures.length;
+
+        expect(() => source.clone()).toThrow();
 
         expect(scene.textures.length).toBe(textureCount);
         const releaseTexture = vi.spyOn(engine, "_releaseTexture");
