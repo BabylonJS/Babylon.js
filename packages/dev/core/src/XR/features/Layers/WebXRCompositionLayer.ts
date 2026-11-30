@@ -427,6 +427,8 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
         if (
             !current ||
             !target ||
+            // The application disposed the target directly.
+            !target.renderTarget ||
             target.getRenderWidth() !== colorTextureWidth ||
             target.getRenderHeight() !== colorTextureHeight ||
             current.hasDepthStencil !== hasDepthStencil

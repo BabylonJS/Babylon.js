@@ -6,6 +6,7 @@ import { NullEngine } from "core/Engines";
 import { WebGLHardwareTexture } from "core/Engines/WebGL/webGLHardwareTexture";
 import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
 import { WebXRLayerRenderTargetTextureProvider as BaseProvider } from "core/XR/webXRRenderTargetTextureProvider";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
@@ -285,6 +286,50 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
                 expect(deletedTextures()).not.toContain(color);
                 expect(deletedTextures()).not.toContain(depthStencil);
             }
+        });
+
+        it("keeps a depth/stencil texture the application installed, and never deletes the XR layer's", () => {
+            const handles = [1, 2].map((frame) => ({ color: { name: `color ${frame}` } as WebGLTexture, depthStencil: { name: `depth/stencil ${frame}` } as WebGLTexture }));
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: handles[0].color, depthStencilTexture: handles[0].depthStencil };
+            const provider = createProvider(subImage);
+            const target = provider.getRenderTargetTextureForView(left)!;
+            const ownedTexture = { name: "application depth/stencil" } as WebGLTexture;
+            vi.spyOn(engine, "createDepthStencilTexture").mockImplementation(() => {
+                const texture = new InternalTexture(engine, InternalTextureSource.DepthStencil);
+                texture._hardwareTexture = new WebGLHardwareTexture(ownedTexture, gl as unknown as WebGLRenderingContext);
+                return texture;
+            });
+            const owned = target.renderTarget!.createDepthStencilTexture();
+
+            subImage.colorTexture = handles[1].color;
+            subImage.depthStencilTexture = handles[1].depthStencil;
+            expect(provider.getRenderTargetTextureForView(left)).toBe(target);
+            expect(target.renderTarget!._depthStencilTexture).toBe(owned);
+            expect(owned._hardwareTexture!.underlyingResource).toBe(ownedTexture);
+
+            provider.dispose();
+            expect(deletedTextures().filter((texture) => texture === ownedTexture)).toHaveLength(1);
+            for (const { color, depthStencil } of handles) {
+                expect(deletedTextures()).not.toContain(color);
+                expect(deletedTextures()).not.toContain(depthStencil);
+            }
+        });
+
+        it("replaces a target the application disposed", () => {
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: { name: "color" }, depthStencilTexture: { name: "depth/stencil" } };
+            const provider = createProvider(subImage);
+            const disposed = provider.getRenderTargetTextureForView(left)!;
+            disposed.dispose();
+
+            const target = provider.getRenderTargetTextureForView(left)!;
+            expect(target).not.toBe(disposed);
+            expect(target.renderTarget).not.toBeNull();
+            expect(target.getInternalTexture()!._hardwareTexture!.underlyingResource).toBe(subImage.colorTexture);
+            expect(target.renderTarget!._depthStencilTexture!._hardwareTexture!.underlyingResource).toBe(subImage.depthStencilTexture);
+            expect(provider.getRenderTargetTextureForView(left)).toBe(target);
+            provider.dispose();
+            expect(deletedTextures()).not.toContain(subImage.colorTexture);
+            expect(deletedTextures()).not.toContain(subImage.depthStencilTexture);
         });
 
         it("rebuilds the target when the depth/stencil texture appears or goes away", () => {

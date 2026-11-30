@@ -13,6 +13,9 @@ import { type WebXRLayerType, type WebXRSupportedLayerType } from "./webXRLayerW
  * @internal
  */
 export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends WebXRSupportedLayerType = WebXRLayerType> extends WebXRLayerRenderTargetTextureProvider<LayerTypeT> {
+    /** The internal textures wrapping the XR layer's textures, per render target. */
+    private readonly _borrowedTextures = new WeakMap<RenderTargetTexture, { color?: InternalTexture; depthStencil?: InternalTexture }>();
+
     private _createInternalTexture(textureSize: { width: number; height: number }, texture: WebGLTexture): InternalTexture {
         const gl = (this._engine as ThinEngine)._gl;
         if (!gl) {
@@ -56,6 +59,7 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
             renderTargetWrapper._framebuffer = framebuffer;
         }
 
+        const borrowedTextures: { color?: InternalTexture; depthStencil?: InternalTexture } = {};
         // Create internal texture
         if (colorTexture) {
             if (multiview) {
@@ -67,6 +71,7 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
                 const internalTexture = this._createInternalTexture(textureSize, colorTexture);
                 renderTargetWrapper.setTexture(internalTexture, 0);
                 renderTargetTexture._texture = internalTexture;
+                borrowedTextures.color = internalTexture;
             }
         }
 
@@ -77,10 +82,11 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
                 }
                 renderTargetWrapper._depthStencilTextureArray = depthStencilTexture;
             } else {
-                renderTargetWrapper._depthStencilTexture = this._createInternalTexture(textureSize, depthStencilTexture);
+                renderTargetWrapper._depthStencilTexture = borrowedTextures.depthStencil = this._createInternalTexture(textureSize, depthStencilTexture);
             }
         }
 
+        this._borrowedTextures.set(renderTargetTexture, borrowedTextures);
         renderTargetTexture.disableRescaling();
 
         this._renderTargetTextures.push(renderTargetTexture);
@@ -93,7 +99,8 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
      * at the textures the XR layer provides this frame, keeping the render target. A runtime can hand out another image of
      * its swapchain on every frame, at the same size. The new textures must have the size of the previous ones, and must
      * replace textures the render target already borrows: a change of size, or a depth/stencil texture that appears or goes
-     * away, needs a new render target.
+     * away, needs a new render target. An attachment the application replaced (for example with
+     * `renderTarget.createDepthStencilTexture()`) is the application's, and is kept.
      * @param renderTargetTexture the render target to update
      * @param colorTexture the color texture (or texture array, for multiview) of this frame
      * @param depthStencilTexture the depth/stencil texture (or texture array, for multiview) of this frame, if any
@@ -104,26 +111,28 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
         if (multiview) {
             // The texture arrays are attached to the framebuffer at every bind, and the wrapper must not delete them.
             const externalAttachments = renderTargetWrapper._externalAttachments;
-            if (colorTexture && externalAttachments?.color) {
+            if (colorTexture && externalAttachments?.color && renderTargetWrapper._colorTextureArray === externalAttachments.color) {
                 renderTargetWrapper._colorTextureArray = externalAttachments.color = colorTexture;
             }
-            if (depthStencilTexture && externalAttachments?.depth) {
+            if (depthStencilTexture && externalAttachments?.depth && renderTargetWrapper._depthStencilTextureArray === externalAttachments.depth) {
                 renderTargetWrapper._depthStencilTextureArray = externalAttachments.depth = depthStencilTexture;
             }
             return;
         }
 
+        const borrowedTextures = this._borrowedTextures.get(renderTargetTexture);
         const color = renderTargetTexture._texture;
         const colorHardwareTexture = color?._hardwareTexture as Nullable<WebGLHardwareTexture> | undefined;
-        if (color && colorTexture && colorHardwareTexture && colorHardwareTexture.underlyingResource !== colorTexture) {
+        if (color && color === borrowedTextures?.color && colorTexture && colorHardwareTexture && colorHardwareTexture.underlyingResource !== colorTexture) {
             colorHardwareTexture.set(colorTexture);
             // The color texture is attached to the framebuffer when it is set, not at every bind.
             renderTargetWrapper.setTexture(color, 0, false);
         }
 
         // The depth/stencil texture is attached to the framebuffer at every bind.
-        const depthStencilHardwareTexture = renderTargetWrapper._depthStencilTexture?._hardwareTexture as Nullable<WebGLHardwareTexture> | undefined;
-        if (depthStencilTexture && depthStencilHardwareTexture) {
+        const depthStencil = renderTargetWrapper._depthStencilTexture;
+        const depthStencilHardwareTexture = depthStencil?._hardwareTexture as Nullable<WebGLHardwareTexture> | undefined;
+        if (depthStencilTexture && depthStencil === borrowedTextures?.depthStencil && depthStencilHardwareTexture) {
             depthStencilHardwareTexture.set(depthStencilTexture);
         }
     }
