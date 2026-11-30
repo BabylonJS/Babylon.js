@@ -740,7 +740,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         });
         xrController.onDisposeObservable.addOnce(() => {
             this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-            this._xrSessionManager.runInXRFrame(() => {
+            this._releaseOnNextFrame(() => {
                 if (controllerData.pick && !controllerData.finalPointerUpTriggered && downTriggered && !this._options.disablePointerUpOnTouchOut) {
                     this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
                     controllerData.finalPointerUpTriggered = true;
@@ -919,7 +919,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pointerId: controllerData.id,
                 pointerType: "xr",
             };
-            this._xrSessionManager.runInXRFrame(() => {
+            this._releaseOnNextFrame(() => {
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                 this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
                 controllerData.finalPointerUpTriggered = true;
@@ -938,6 +938,32 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // while keeping the scene for the next session. Dispose now so the meshes and their materials are not held.
             this._disposeDetachedController(xrControllerUniqueId, controllerData);
         }
+    }
+
+    /**
+     * Applies a controller's final pointer release on the next XR frame, or when the session ends if that comes first. The
+     * frame observable outlives the session, so a release left there would otherwise reach the first frame of a later session.
+     * Outside a session the release is skipped, as runInXRFrame does.
+     * @param release the release to apply
+     */
+    private _releaseOnNextFrame(release: () => void): void {
+        const sessionManager = this._xrSessionManager;
+        if (sessionManager.inXRFrameLoop) {
+            release();
+            return;
+        }
+        if (!sessionManager.inXRSession) {
+            return;
+        }
+        let frameObserver: Nullable<Observer<XRFrame>> = null;
+        let cleanupObserver: Nullable<Observer<void>> = null;
+        const run = () => {
+            sessionManager.onXRFrameObservable.remove(frameObserver);
+            sessionManager._onSessionCleanupObservable.remove(cleanupObserver);
+            release();
+        };
+        frameObserver = sessionManager.onXRFrameObservable.addOnce(run);
+        cleanupObserver = sessionManager._onSessionCleanupObservable.addOnce(run);
     }
 
     /**

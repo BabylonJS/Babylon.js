@@ -558,11 +558,44 @@ describe("WebXRControllerPointerSelection", () => {
             feature.detach();
             fireEnd();
 
-            // ...is not applied by a later frame. The pointer the controller held down is released once, by the detach.
+            // ...is not applied by a later frame. The pointer the controller held down is released once, by the detach,
+            // when the session ends rather than in the first frame of a later session.
+            expect(pointerUp).toHaveBeenCalledTimes(1);
             frame();
             frame();
             expect(pointerDown).toHaveBeenCalledTimes(1);
             expect(pointerUp).toHaveBeenCalledTimes(1);
+        });
+
+        it("releases a screen pointer removed during the session when the session ends, not in a later session's frame", async () => {
+            const { fireEnd } = await startSession();
+            const { feature, xrInput } = createAttachedFeature();
+            const inputSource = createInputSource("screen-0", "none");
+            inputSource.inputSource.targetRayMode = "screen";
+            inputSource.inputSource.gamepad = undefined;
+            inputSource.onDisposeObservable = new Observable();
+            inputSource.getWorldPointerRayToRef = vi.fn();
+            xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+            const controllerData = (feature as any)._controllers["screen-0"];
+            controllerData.pick = new PickingInfo();
+            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+            const pointerUp = vi.spyOn(scene, "simulatePointerUp").mockImplementation(() => scene);
+            const frame = () => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+
+            // A touch puts the pointer down on the next frame.
+            frame();
+            expect(pointerDown).toHaveBeenCalledTimes(1);
+
+            // The touch ends: WebXRInput removes the input source and disposes it, and the session ends before another frame.
+            xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
+            inputSource.onDisposeObservable.notifyObservers(inputSource);
+            fireEnd();
+            expect(pointerUp).toHaveBeenCalledTimes(1);
+
+            // A later frame releases nothing again.
+            frame();
+            expect(pointerUp).toHaveBeenCalledTimes(1);
+            feature.dispose();
         });
 
         it("disposes only the old gaze pair when the feature is detached and attached again before the next frame", () => {
