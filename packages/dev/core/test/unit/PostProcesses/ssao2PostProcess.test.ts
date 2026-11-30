@@ -1,6 +1,7 @@
 import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { EffectWrapper } from "core/Materials/effectRenderer";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { type PostProcess } from "core/PostProcesses/postProcess";
 import { SSAO2RenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline";
@@ -20,13 +21,12 @@ function getSSAOPostProcess(pipeline: SSAO2RenderingPipeline): PostProcess {
     return (pipeline as unknown as { _ssaoPostProcess: PostProcess })._ssaoPostProcess;
 }
 
-// Gives the SSAO pass a ready mock effect, and records the defines of each updateEffect() call instead of creating an effect.
+// Gives the SSAO pass a ready mock effect. updateEffect() still runs, but creates the mock effect instead of compiling one, and
+// records its defines.
 function mockReadySSAOEffect(scene: Scene, thinPostProcess: ThinSSAO2PostProcess) {
     vi.spyOn(scene.prePassRenderer!, "getRenderTarget").mockReturnValue({ textures: [] } as unknown as PrePassRenderTarget);
     const definesAtUpdate: string[] = [];
-    const updateEffect = vi.spyOn(thinPostProcess, "updateEffect").mockImplementation(() => {
-        definesAtUpdate.push((thinPostProcess as unknown as { _getDefinesForSSAO(): string })._getDefinesForSSAO());
-    });
+    const updateEffect = vi.spyOn(thinPostProcess, "updateEffect");
 
     const effect = {
         dispose: vi.fn(),
@@ -42,6 +42,17 @@ function mockReadySSAOEffect(scene: Scene, thinPostProcess: ThinSSAO2PostProcess
     };
     (thinPostProcess as unknown as { _drawWrapper: { effect: typeof effect } })._drawWrapper.effect = effect;
     vi.spyOn(thinPostProcess, "isReady").mockReturnValue(true);
+
+    const engine = scene.getEngine();
+    const createEffect = engine.createEffect.bind(engine);
+    vi.spyOn(engine, "createEffect").mockImplementation(((...args: Parameters<typeof engine.createEffect>) => {
+        const [baseName, options] = args;
+        if (typeof baseName === "object" && (baseName as { fragment?: string }).fragment === ThinSSAO2PostProcess.FragmentUrl) {
+            definesAtUpdate.push((options as { defines: string }).defines);
+            return effect;
+        }
+        return createEffect(...args);
+    }) as typeof engine.createEffect);
 
     return { effect, updateEffect, definesAtUpdate };
 }
@@ -197,8 +208,8 @@ describe("ThinSSAO2PostProcess", () => {
         const { effect, updateEffect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
         let ready = true;
         vi.spyOn(thinPostProcess, "isReady").mockImplementation(() => ready);
-        updateEffect.mockImplementation(() => {
-            definesAtUpdate.push((thinPostProcess as unknown as { _getDefinesForSSAO(): string })._getDefinesForSSAO());
+        updateEffect.mockImplementation(function (this: ThinSSAO2PostProcess) {
+            ThinSSAO2PostProcess.prototype.updateEffect.call(this);
             ready = false;
         });
 
@@ -247,6 +258,99 @@ describe("ThinSSAO2PostProcess", () => {
         expect(definesAtUpdate[0]).not.toContain("#define ORTHOGRAPHIC_CAMERA");
 
         pipeline.dispose();
+    });
+
+    it("should rebuild the SSAO effect for the drawing camera after another camera changes mode and the effect is rebuilt", () => {
+        // Camera A draws with the perspective variant, then switches to orthographic. An epsilon change rebuilds the effect while
+        // the SSAO pass still holds camera A, so the new effect is the orthographic variant. Perspective camera B, drawing next,
+        // must not bind its perspective uniforms to that variant.
+        engine._features.supportSSAO2 = true;
+        const cameraA = new FreeCamera("a", new Vector3(0, 0, -10), scene);
+        const cameraB = new FreeCamera("b", new Vector3(0, 0, -10), scene);
+        const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, [cameraA, cameraB]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = getSSAOPostProcess(pipeline);
+        const { effect, updateEffect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
+        const isOrthographicVariant = () => definesAtUpdate.at(-1)!.includes("#define ORTHOGRAPHIC_CAMERA");
+
+        scene.activeCamera = cameraA;
+        ssaoPostProcess.activate(cameraA);
+        expect(ssaoPostProcess.apply()).toBe(effect);
+        expect(isOrthographicVariant()).toBe(false);
+
+        cameraA.mode = Camera.ORTHOGRAPHIC_CAMERA;
+        pipeline.epsilon = 0.05;
+        expect(isOrthographicVariant()).toBe(true);
+
+        effect.setFloat.mockClear();
+        scene.activeCamera = cameraB;
+        ssaoPostProcess.activate(cameraB);
+        expect(ssaoPostProcess.apply()).toBe(effect);
+
+        expect(thinPostProcess.camera === cameraB).toBe(true);
+        expect(isOrthographicVariant()).toBe(false);
+        expect(effect.setFloat).toHaveBeenCalledWith("xViewport", expect.any(Number));
+
+        // Camera B keeps the perspective variant on later draws.
+        updateEffect.mockClear();
+        ssaoPostProcess.activate(cameraB);
+        expect(ssaoPostProcess.apply()).toBe(effect);
+        expect(updateEffect).not.toHaveBeenCalled();
+
+        pipeline.dispose();
+    });
+
+    it("should rebuild the effect for the camera mode when another update built the other variant", () => {
+        // The camera turns orthographic, an epsilon change rebuilds the effect as the orthographic variant, and the camera turns
+        // perspective again before the next draw: the effect must go back to the perspective variant.
+        const postProcess = new ThinSSAO2PostProcess("ssao", scene);
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        postProcess.camera = camera;
+        const isOrthographicVariant = () => postProcess.drawWrapper.effect!.defines.includes("#define ORTHOGRAPHIC_CAMERA");
+
+        postProcess.updateEffectForCameraMode();
+        expect(isOrthographicVariant()).toBe(false);
+
+        camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
+        postProcess.epsilon = 0.05;
+        expect(isOrthographicVariant()).toBe(true);
+
+        camera.mode = Camera.PERSPECTIVE_CAMERA;
+        postProcess.updateEffectForCameraMode();
+        expect(isOrthographicVariant()).toBe(false);
+
+        const updateEffect = vi.spyOn(postProcess, "updateEffect");
+        postProcess.updateEffectForCameraMode();
+        expect(updateEffect).not.toHaveBeenCalled();
+
+        postProcess.dispose();
+        camera.dispose();
+    });
+
+    it("should draw the SSAO pass with the shader code processing registered for it", () => {
+        // The thin pipeline builds the effect under the pipeline name before the SSAO pass renames it "ssao", and the processing
+        // can be registered after the pipeline is created: the first draw rebuilds the effect, even for a perspective camera.
+        engine._features.supportSSAO2 = true;
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const pipeline = new SSAO2RenderingPipeline("ssaoPipeline", scene, 1, [camera]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = getSSAOPostProcess(pipeline);
+        const { effect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
+        EffectWrapper.RegisterShaderCodeProcessing("ssao", {
+            defineCustomBindings: (_name, defines) => `${defines ?? ""}\n#define CUSTOM_SSAO`,
+        });
+        try {
+            ssaoPostProcess.activate(camera);
+            expect(ssaoPostProcess.apply()).toBe(effect);
+
+            expect(thinPostProcess.name).toBe("ssao");
+            expect(definesAtUpdate).toHaveLength(1);
+            expect(definesAtUpdate[0]).toContain("#define CUSTOM_SSAO");
+        } finally {
+            EffectWrapper.RegisterShaderCodeProcessing("ssao");
+            pipeline.dispose();
+        }
     });
 
     it("should sync late prepass normal-space changes", () => {

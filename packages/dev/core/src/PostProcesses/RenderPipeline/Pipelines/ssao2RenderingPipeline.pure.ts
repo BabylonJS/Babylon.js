@@ -336,7 +336,7 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     private _blurHPostProcess: PostProcess;
     private _blurVPostProcess: PostProcess;
     private _ssaoCombinePostProcess: PostProcess;
-    private _currentCameraMode = -1;
+    private _isSSAOEffectPrepared = false;
 
     /**
      * Gets active scene
@@ -505,14 +505,21 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     // pass is skipped while its effect compiles, and the SSAO effect may already be ready; without a camera,
     // ThinSSAO2PostProcess.bind returns before binding its uniforms and random texture. Not when the SSAO pass is activated:
     // an intermediate camera activates it without applying it, so cameras of different modes sharing the pipeline would
-    // switch the shader variant every frame. Set the camera before updateEffect(): the defines read its mode.
+    // switch the shader variant every frame. Set the camera before any effect update: the defines read its mode. The first draw
+    // rebuilds the effect, which the thin pipeline built under the pipeline name before the SSAO pass renamed it "ssao", so that
+    // shader code processing registered for "ssao" applies. Later draws compare the camera's mode with the mode the effect was
+    // built for, not with the last camera's: other effect updates (epsilon, samples) build the variant of whatever camera the
+    // SSAO pass holds.
     private _prepareSSAOEffect(): void {
-        this._syncNormalsInWorldSpace();
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
         const camera = this._scene.activeCamera;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
-        if (camera && this._currentCameraMode !== camera.mode) {
-            this._currentCameraMode = camera.mode;
-            this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
+        ssaoPostProcess.camera = camera;
+        this._syncNormalsInWorldSpace();
+        if (camera && !this._isSSAOEffectPrepared) {
+            this._isSSAOEffectPrepared = true;
+            ssaoPostProcess.updateEffect();
+        } else {
+            ssaoPostProcess.updateEffectForCameraMode();
         }
     }
 
