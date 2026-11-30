@@ -1,0 +1,59 @@
+# Playground next: ESM delivery spike
+
+Status: recommendation awaiting product sign-off. No CDN, snapshot, CI, or legacy Playground publishing change is included.
+
+## Decision to approve
+
+Use two delivery paths:
+
+1. **Babylon framework packages:** self-hosted, versioned, module-shaped bundles for stable, preview, snapshot, and local builds. Secondary bundles must consume the same core instance as the core bundle.
+2. **Other browser ESM packages:** exact-pinned esm.sh URLs, with raw jsDelivr ESM as the fallback. This includes `@babylonjs/lite-gl`.
+
+Prototype these URLs behind the opt-in preview. Keep the local bundle base configurable, with port `1374` as the default. Publishing the framework bundles remains a separate approval and PR.
+
+## Measurements
+
+Measured 2026-11-30 in headless Chromium from Germany with `@babylonjs/*@9.38.0` and `@babylonjs/lite-gl@1.26.0`. These are import completion or failure timings, not first-frame timings. The committed script reproduces the unbundled esm.sh and jsDelivr configurations; the bundled result came from a separate exploratory import map.
+
+Run `node packages/tools/playground/src/next/resolve/spike/measureDelivery.mjs` from the repository root with Playwright Chromium installed. Optional arguments are the framework version, Lite GL version, and provider (`esm.sh` or `jsDelivr`). The script reports request counts and encoded bytes for both the cold load and the same-context warm rerun; the table uses cold counts and bytes.
+
+| Candidate               |      Cold completion | Warm rerun | Requests | Encoded bytes | Result                                                                            |
+| ----------------------- | -------------------: | ---------: | -------: | ------------: | --------------------------------------------------------------------------------- |
+| esm.sh bundled          | 2.24 s until failure |     0.23 s |        8 |       2.55 MB | Secondary deep imports were unresolved when core was externalized.                |
+| esm.sh exact, unbundled |              93.21 s |     1.93 s |    3,861 |      36.30 MB | Loaded, but root and secondary build variants produced different core identities. |
+| jsDelivr `+esm`         |  ~51 s until failure |      ~51 s |        1 |             0 | `@babylonjs/core@9.38.0/+esm` returned HTTP 500.                                  |
+
+The CDN results rule out third-party transformation for Babylon itself:
+
+- Correct side-effect registration and `instanceof` behavior require one core module identity across core, loaders, GUI, materials, and Inspector.
+- Babylon core has no `exports` map and supports deep subpath imports. Transforming root and deep modules independently creates duplicate singleton/class identities.
+- Raw package ESM avoids transformation mismatch, but requires thousands of requests and a complete transitive peer import map. Inspector adds React, Fluent, editor, and other Babylon peers.
+- Both esm.sh (`X-TypeScript-Types`) and jsDelivr expose exact package declarations suitable for the editor.
+- `@babylonjs/lite-gl@1.26.0` loaded from exact-pinned esm.sh and exposed `createGLEngine`.
+
+## Existing evidence
+
+BabylonJS/Babylon.js#18603 demonstrated a self-hosted single-file core bundle at about 7.0 MB raw / 1.57 MB gzip, externalized core from secondary bundles, and wired stable/snapshot/local URL selection. Its published snapshot has expired, so its size and wiring evidence were reused rather than represented as a fresh network measurement. The earlier implementation self-registered globals; Playground next needs module-shaped exports while retaining the same shared-core invariant.
+
+BabylonJS/Babylon-Lite#944 independently reduced the self-hosted Lite engine's eager graph from 159 requests to 3 while preserving lazy chunks. This supports a small self-hosted eager bundle graph rather than a raw module tree.
+
+## Proposed resolver policy
+
+- Stable framework versions are immutable and resolve below `https://cdn.babylonjs.com/v<version>/esm/`.
+- Preview, snapshot references, and local builds are marked mutable.
+- Local framework bundles default to `http://<host>:1374/esm/`; the resolver option can replace that base without changing resolution rules.
+- Third-party packages resolve their current exact npm version once, then the execution snapshot records the exact version and immutable URL.
+- Explicit URL mappings are preserved but marked mutable.
+- Node builtins, unresolved local imports, absolute local paths, and mixed stable Babylon versions are rejected before execution.
+
+## Publishing follow-up
+
+After approval, prototype module-shaped bundles locally and validate:
+
+- loaders/glTF registration;
+- shared class/singleton identity across core, GUI, materials, loaders, and Inspector;
+- stable, preview, snapshot, and local URL layouts;
+- declaration profile alignment;
+- cold and warm browser measurements against the local port `1374` server.
+
+Only then should a separate PR propose production build and CDN publishing changes.
