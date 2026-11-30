@@ -1,0 +1,229 @@
+import { type IDisposable } from "core/index";
+import { Observable } from "core/Misc/observable";
+import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
+
+import { type DocumentOrigin, type IDocumentMetadata, type IPlaygroundDocument, type RuntimeProfile, DocumentFormatVersion, ExecutionContractVersion } from "../contracts/document";
+import { type IExecutionSnapshot, type IRunError, type RunState } from "../contracts/runner";
+import {
+    type IConsoleEntry,
+    type IDocumentService,
+    type IEditorDiagnostic,
+    type IEditorService,
+    type IResolverService,
+    type IRunService,
+    type ISaveResult,
+    DocumentServiceIdentity,
+    EditorServiceIdentity,
+    ResolverServiceIdentity,
+    RunServiceIdentity,
+} from "../contracts/services";
+
+/**
+ * In-memory stand-ins for the preview services. They let each stream build and test against the
+ * contracts before the real implementations exist. When a stream lands its real service, it
+ * replaces the matching mock in `main.tsx`. Mocks never touch the network or the snippet server.
+ */
+
+const MockBabylonTemplate = `import { ArcRotateCamera, HemisphericLight, MeshBuilder, Scene, Vector3 } from "@babylonjs/core";
+
+export const createScene = (engine, canvas) => {
+    const scene = new Scene(engine);
+    const camera = new ArcRotateCamera("camera", -Math.PI / 2, Math.PI / 2.5, 6, Vector3.Zero(), scene);
+    camera.attachControl(canvas, true);
+    new HemisphericLight("light", new Vector3(0, 1, 0), scene);
+    MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
+    MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
+    return scene;
+};
+`;
+
+function CreateMockDocument(runtime: RuntimeProfile): IPlaygroundDocument {
+    return {
+        formatVersion: DocumentFormatVersion,
+        executionContract: ExecutionContractVersion,
+        runtime,
+        language: "JS",
+        entry: "index.js",
+        // eslint-disable-next-line @typescript-eslint/naming-convention
+        files: { "index.js": MockBabylonTemplate },
+        backend: "auto",
+        framework: { channel: "stable", version: "0.0.0-mock" },
+        imports: {},
+    };
+}
+
+export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService], []> = {
+    friendlyName: "Mock Playground Document Service",
+    produces: [DocumentServiceIdentity],
+    factory: () => {
+        const onChanged = new Observable<void>();
+        let document = CreateMockDocument("babylon-esm");
+        let metadata: IDocumentMetadata = { name: "", description: "", tags: "" };
+        let origin: DocumentOrigin = { kind: "new" };
+        let isDirty = false;
+        let nextId = 1;
+
+        const saveAsync = async (): Promise<ISaveResult> => {
+            const id = origin.kind === "snippet" ? origin.id : `MOCK${nextId++}`;
+            const revision = origin.kind === "snippet" ? String(Number(origin.revision) + 1) : "0";
+            origin = { kind: "snippet", id, revision, legacyFormat: false };
+            isDirty = false;
+            onChanged.notifyObservers();
+            return { id, revision };
+        };
+
+        return {
+            get document() {
+                return document;
+            },
+            get metadata() {
+                return metadata;
+            },
+            get origin() {
+                return origin;
+            },
+            get isDirty() {
+                return isDirty;
+            },
+            onChanged,
+            newDocument: (runtime) => {
+                document = CreateMockDocument(runtime);
+                origin = { kind: "new" };
+                isDirty = false;
+                onChanged.notifyObservers();
+            },
+            loadSnippetAsync: async (id) => {
+                const [snippetId, revision = "0"] = id.split("#");
+                document = CreateMockDocument("babylon-esm");
+                origin = { kind: "snippet", id: snippetId, revision, legacyFormat: false };
+                isDirty = false;
+                onChanged.notifyObservers();
+            },
+            setFileContent: (path, content) => {
+                document = { ...document, files: { ...document.files, [path]: content } };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            setMetadata: (partial) => {
+                metadata = { ...metadata, ...partial };
+                isDirty = true;
+                onChanged.notifyObservers();
+            },
+            saveAsync,
+            forkAsync: async () => {
+                origin = { kind: "new" };
+                return await saveAsync();
+            },
+            dispose: () => onChanged.clear(),
+        } satisfies IDocumentService & IDisposable;
+    },
+};
+
+export const MockEditorServiceDefinition: ServiceDefinition<[IEditorService], [IDocumentService]> = {
+    friendlyName: "Mock Playground Editor Service",
+    produces: [EditorServiceIdentity],
+    consumes: [DocumentServiceIdentity],
+    factory: (documentService) => {
+        const onDiagnosticsChanged = new Observable<void>();
+        const onActiveFileChanged = new Observable<void>();
+        let activeFile: string | undefined = documentService.document.entry;
+        const diagnostics: IEditorDiagnostic[] = [];
+
+        return {
+            get activeFile() {
+                return activeFile;
+            },
+            get diagnostics() {
+                return diagnostics;
+            },
+            onDiagnosticsChanged,
+            onActiveFileChanged,
+            reveal: (file) => {
+                activeFile = file;
+                onActiveFileChanged.notifyObservers();
+            },
+            formatAsync: async () => {},
+            dispose: () => {
+                onDiagnosticsChanged.clear();
+                onActiveFileChanged.clear();
+            },
+        } satisfies IEditorService & IDisposable;
+    },
+};
+
+export const MockResolverServiceDefinition: ServiceDefinition<[IResolverService], []> = {
+    friendlyName: "Mock Playground Resolver Service",
+    produces: [ResolverServiceIdentity],
+    factory: () => {
+        return {
+            createSnapshotAsync: async (document): Promise<IExecutionSnapshot> => {
+                return {
+                    runtime: document.runtime,
+                    backend: document.backend,
+                    framework: document.framework,
+                    entry: document.entry,
+                    modules: { ...document.files },
+                    importMap: { ...document.imports },
+                    assetBase: document.assetBase,
+                };
+            },
+        } satisfies IResolverService;
+    },
+};
+
+export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
+    friendlyName: "Mock Playground Run Service",
+    produces: [RunServiceIdentity],
+    factory: () => {
+        const onChanged = new Observable<void>();
+        let state: RunState = "idle";
+        let errors: IRunError[] = [];
+        let console: IConsoleEntry[] = [];
+        let fps: number | undefined;
+        let nextConsoleId = 0;
+
+        const setState = (next: RunState) => {
+            state = next;
+            fps = next === "running" ? 60 : undefined;
+            onChanged.notifyObservers();
+        };
+
+        return {
+            get state() {
+                return state;
+            },
+            get errors() {
+                return errors;
+            },
+            get console() {
+                return console;
+            },
+            get fps() {
+                return fps;
+            },
+            onChanged,
+            attach: (container) => {
+                const placeholder = container.ownerDocument.createElement("div");
+                placeholder.dataset.testid = "playground-next-mock-runner";
+                container.appendChild(placeholder);
+                return () => placeholder.remove();
+            },
+            runAsync: async (snapshot) => {
+                errors = [];
+                setState("preparing");
+                console = [...console, { id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
+                setState("running");
+            },
+            stopAsync: async () => setState("stopped"),
+            clearConsole: () => {
+                console = [];
+                onChanged.notifyObservers();
+            },
+            setInspectorVisibleAsync: async () => {},
+            dispose: () => onChanged.clear(),
+        } satisfies IRunService & IDisposable;
+    },
+};
+
+/** All mock services, in dependency order. */
+export const MockServiceDefinitions = [MockDocumentServiceDefinition, MockEditorServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition] as const;
