@@ -17,8 +17,10 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
         await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
         await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
         await page.waitForSelector("#babylon-canvas");
-        await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+        // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
+        await page.waitForFunction(() => !!window.BABYLON?.Engine);
         await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
+        await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
         await page.evaluate(evaluateInitEngine, { engineName });
 
         try {
