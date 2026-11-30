@@ -16,6 +16,7 @@ export class CompilationError {
           };
     lineNumber?: number;
     columnNumber?: number;
+    previewUrl?: string;
 }
 
 export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponentProps, { error: Nullable<CompilationError> }> {
@@ -30,6 +31,9 @@ export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponen
     }
 
     private _onClick() {
+        if (this.state.error?.previewUrl) {
+            return;
+        }
         if (this.state.error && this.state.error.lineNumber && this.state.error.columnNumber) {
             const position = {
                 lineNumber: this.state.error.lineNumber,
@@ -51,6 +55,12 @@ export class ErrorDisplayComponent extends React.Component<IErrorDisplayComponen
                 {typeof this.state.error === "string" && this.state.error}
                 {this.state.error.lineNumber && this.state.error.columnNumber && `Error at [${this.state.error.lineNumber}, ${this.state.error.columnNumber}]: `}
                 {this.state.error.message && (typeof this.state.error.message === "string" ? this.state.error.message : this.state.error.message.messageText)}
+                {this.state.error.previewUrl && (
+                    <>
+                        {" "}
+                        <a href={this.state.error.previewUrl}>Open in Playground Preview</a>
+                    </>
+                )}
             </div>
         );
     }

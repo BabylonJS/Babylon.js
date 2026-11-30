@@ -29,7 +29,8 @@ vi.mock(
 const mockFetchSnippet = vi.fn();
 const mockParseSnippetResponse = vi.fn();
 
-vi.mock("@tools/snippet-loader", () => ({
+vi.mock("@tools/snippet-loader", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@tools/snippet-loader")>()),
     FetchSnippet: (...args: unknown[]) => mockFetchSnippet(...args),
     ParseSnippetResponse: (...args: unknown[]) => mockParseSnippetResponse(...args),
 }));
@@ -39,7 +40,7 @@ vi.mock("../../src/tools/localSession", () => ({
 }));
 
 import { Observable } from "@dev/core";
-import { type IPlaygroundSnippetResult, type ISnippetServerResponse, type IV2Manifest, type IRuntimeFeatures } from "@tools/snippet-loader";
+import { PlaygroundDocumentRequiresPreviewError, type IPlaygroundSnippetResult, type ISnippetServerResponse, type IV2Manifest, type IRuntimeFeatures } from "@tools/snippet-loader";
 import { ReadLastLocal } from "../../src/tools/localSession";
 import { type Mock } from "vitest";
 
@@ -62,12 +63,13 @@ function createMockGlobalState() {
         importsMap: {} as Record<string, string>,
         entryFilePath: "index.js",
         loadingCodeInProgress: false,
+        unsupportedPlaygroundDocument: false,
 
         onLoadRequiredObservable: new Observable<string>(),
         onLocalLoadRequiredObservable: new Observable<void>(),
         onDisplayWaitRingObservable: new Observable<boolean>(),
         onCodeLoaded: new Observable<string>(),
-        onErrorObservable: new Observable<{ message: string }>(),
+        onErrorObservable: new Observable<{ message: string; previewUrl?: string }>(),
         onV2HydrateRequiredObservable: new Observable<IV2Manifest>(),
         onMetadataUpdatedObservable: new Observable<void>(),
         onEngineChangedObservable: new Observable<string | void>(),
@@ -236,8 +238,8 @@ describe("LoadManager", () => {
     /**
      * Helper that waits for the error observable instead of hydration.
      */
-    async function loadViaHashExpectError(hash: string, globalState: ReturnType<typeof createMockGlobalState>): Promise<{ message: string }> {
-        const errorPromise = new Promise<{ message: string }>((resolve) => {
+    async function loadViaHashExpectError(hash: string, globalState: ReturnType<typeof createMockGlobalState>): Promise<{ message: string; previewUrl?: string }> {
+        const errorPromise = new Promise<{ message: string; previewUrl?: string }>((resolve) => {
             globalState.onErrorObservable.add(resolve);
         });
 
@@ -253,6 +255,29 @@ describe("LoadManager", () => {
     // -------------------------------------------------------------------
 
     describe("loading via FetchSnippet", () => {
+        it("offers a preview link without hydrating, running, or retaining a save target", async () => {
+            const globalState = createMockGlobalState();
+            const hydrate = vi.fn();
+            const loadCode = vi.fn();
+            const waitRing = vi.fn();
+            globalState.onV2HydrateRequiredObservable.add(hydrate);
+            globalState.onCodeLoaded.add(loadCode);
+            globalState.onDisplayWaitRingObservable.add(waitRing);
+            mockFetchSnippet.mockResolvedValueOnce({});
+            mockParseSnippetResponse.mockRejectedValueOnce(new PlaygroundDocumentRequiresPreviewError());
+
+            const error = await loadViaHashExpectError("#PREVIEW#7", globalState);
+
+            expect(error).toEqual({ message: "This snippet requires Playground Preview.", previewUrl: "http://localhost:1338/next/index.html#PREVIEW#7" });
+            expect(location.hash).toBe("#PREVIEW#7");
+            expect(globalState.currentSnippetToken).toBe("");
+            expect(globalState.unsupportedPlaygroundDocument).toBe(true);
+            expect(globalState.loadingCodeInProgress).toBe(false);
+            expect(waitRing).toHaveBeenLastCalledWith(false, expect.anything());
+            expect(hydrate).not.toHaveBeenCalled();
+            expect(loadCode).not.toHaveBeenCalled();
+        });
+
         it("fetches and processes a V2 multi-file snippet", async () => {
             const globalState = createMockGlobalState();
 

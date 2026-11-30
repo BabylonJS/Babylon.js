@@ -331,6 +331,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _requestRun(request: RunRequest) {
+        if (this.props.globalState.unsupportedPlaygroundDocument) {
+            return;
+        }
         if (request.automatic && !this._canAutoRun()) {
             if (!this._preventReentrancy) {
                 this.props.globalState.onDisplayWaitRingObservable.notifyObservers(false);

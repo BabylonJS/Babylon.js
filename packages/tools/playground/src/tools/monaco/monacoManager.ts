@@ -71,6 +71,10 @@ export class MonacoManager {
 
         globalState.onNewRequiredObservable.add(() => {
             if (Utilities.CheckSafeMode("Are you sure you want to create a new playground?")) {
+                if (globalState.unsupportedPlaygroundDocument) {
+                    globalState.unsupportedPlaygroundDocument = false;
+                    globalState.onErrorObservable.notifyObservers(null);
+                }
                 this._setNewContent();
                 this._resetEditor(true);
             }

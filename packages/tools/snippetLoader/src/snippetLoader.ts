@@ -16,6 +16,7 @@ import {
 } from "./types";
 import { FetchSnippet, DEFAULT_SNIPPET_URL } from "./fetchSnippet";
 import { DecodeBase64ToString, DetectContentType, ParseDataPayload } from "./parseDataSnippetResponse";
+import { DocumentFormatVersion } from "./document";
 
 // -----------------------------------------------------------------------
 // Lazy-loaded TypeScript compiler (Monaco's browser-safe bundle)
@@ -234,6 +235,10 @@ type PlaygroundParseResult = Omit<
     "createEngine" | "createScene" | "createEngineSource" | "sceneFunctionName" | "jsFiles" | "executedCode" | "moduleFormat" | "runtimeFeatures" | "initializeRuntimeAsync"
 >;
 
+function HasPlaygroundDocumentVersion(value: unknown): boolean {
+    return typeof value === "object" && value !== null && Object.getOwnPropertyDescriptor(value, "formatVersion")?.value === DocumentFormatVersion;
+}
+
 function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetId: string, metadata: SnippetResult["metadata"]): PlaygroundParseResult {
     // Case 1: the parsedPayload *is* a V2 manifest (loaded from local JSON export).
     if (parsedPayload.files && typeof parsedPayload.files === "object" && parsedPayload.v !== undefined) {
@@ -261,9 +266,12 @@ function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetI
         code = DecodeBase64ToString(payload.unicode);
     }
 
-    // Attempt to parse `code` as a V2 manifest JSON.
+    // Detect V3 before treating JSON files as a V2 manifest.
     try {
         const maybeV2 = JSON.parse(code);
+        if (HasPlaygroundDocumentVersion(maybeV2)) {
+            throw new PlaygroundDocumentRequiresPreviewError();
+        }
         if (maybeV2 && maybeV2.files && typeof maybeV2.files === "object") {
             const v2 = maybeV2 as IV2Manifest;
             const entry = v2.entry || (v2.language === "JS" ? "index.js" : "index.ts");
@@ -279,7 +287,10 @@ function ParsePlaygroundPayload(parsedPayload: Record<string, unknown>, snippetI
                 files: { ...v2.files },
             };
         }
-    } catch {
+    } catch (error) {
+        if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+            throw error;
+        }
         // Not a V2 manifest — treat as V1 legacy code below.
     }
 
@@ -1266,6 +1277,14 @@ function BuildFunctions(
 // Public API
 // -----------------------------------------------------------------------
 
+/** A V3 document cannot be run using the legacy snippet execution API. */
+export class PlaygroundDocumentRequiresPreviewError extends Error {
+    public constructor() {
+        super("This snippet requires Playground Preview.");
+        this.name = "PlaygroundDocumentRequiresPreviewError";
+    }
+}
+
 /**
  * Options for the {@link LoadSnippet} and {@link ParseSnippetResponse} functions.
  */
@@ -1314,6 +1333,7 @@ export interface ILoadSnippetOptions {
  * @param snippetId - Snippet identifier, e.g. `"ABC123"` or `"ABC123#2"`.
  * @param options - Optional configuration.
  * @returns A fully parsed {@link SnippetResult}.
+ * @throws {@link PlaygroundDocumentRequiresPreviewError} for V3 documents.
  *
  * @example
  * ```ts
@@ -1347,6 +1367,7 @@ export async function LoadSnippet(snippetId: string, options?: ILoadSnippetOptio
  * @param snippetId - The original snippet id (stored in the result for reference).
  * @param options - Optional configuration (e.g. custom transpile function).
  * @returns A fully parsed {@link SnippetResult}.
+ * @throws {@link PlaygroundDocumentRequiresPreviewError} for V3 documents.
  */
 export async function ParseSnippetResponse(response: ISnippetServerResponse, snippetId: string, options?: ILoadSnippetOptions): Promise<SnippetResult> {
     const metadata = {
@@ -1362,6 +1383,10 @@ export async function ParseSnippetResponse(response: ISnippetServerResponse, sni
         parsedPayload = JSON.parse(rawPayloadStr) as Record<string, unknown>;
     } catch {
         return { snippetId, type: "unknown", metadata, rawPayload: rawPayloadStr } satisfies IUnknownSnippetResult;
+    }
+
+    if (HasPlaygroundDocumentVersion(parsedPayload)) {
+        throw new PlaygroundDocumentRequiresPreviewError();
     }
 
     const contentType = DetectContentType(parsedPayload);

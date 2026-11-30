@@ -14,6 +14,9 @@ export class SaveManager {
      */
     public constructor(public globalState: GlobalState) {
         globalState.onSaveRequiredObservable.add((options) => {
+            if (globalState.unsupportedPlaygroundDocument) {
+                return;
+            }
             // If save options are provided, apply them and skip the metadata dialog.
             if (options) {
                 this.globalState.currentSnippetTitle = options.title ?? (this.globalState.currentSnippetTitle || "");
@@ -36,6 +39,9 @@ export class SaveManager {
         });
 
         globalState.onLocalSaveRequiredObservable.add(() => {
+            if (globalState.unsupportedPlaygroundDocument) {
+                return;
+            }
             if (!this.globalState.currentSnippetTitle || !this.globalState.currentSnippetDescription || !this.globalState.currentSnippetTags) {
                 this.globalState.onMetadataWindowHiddenObservable.addOnce((status) => {
                     if (status) {
@@ -81,7 +87,9 @@ export class SaveManager {
     }
 
     private _localSaveSnippet() {
-        void this._saveJsonFileAsync(PackSnippetData(this.globalState));
+        if (!this.globalState.unsupportedPlaygroundDocument) {
+            void this._saveJsonFileAsync(PackSnippetData(this.globalState));
+        }
     }
 
     private _replaceUrlSilently(newUrl: string) {
@@ -97,6 +105,9 @@ export class SaveManager {
     }
 
     private async _saveSnippetAsync() {
+        if (this.globalState.unsupportedPlaygroundDocument) {
+            return;
+        }
         const manifest = GenerateV2Manifest(this.globalState) as IV2Manifest;
         const activeEngineVersion = Utilities.ReadStringFromStore("engineVersion", "WebGL2", true);
 

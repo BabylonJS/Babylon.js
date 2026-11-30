@@ -159,6 +159,7 @@ export class GlobalState {
     public onEngineSwitchDialogRequiredObservable = new Observable<IEngineSwitchDialogRequest>();
 
     public loadingCodeInProgress = false;
+    public unsupportedPlaygroundDocument = false;
     public onCodeLoaded = new Observable<string>();
     /** URL-requested suppression that lasts until the first explicit Run. */
     public doNotRun = false;

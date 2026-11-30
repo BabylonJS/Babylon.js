@@ -198,6 +198,9 @@ export function ReadLastLocal(globalState: GlobalState): string | undefined {
     return bundle.lastLocal;
 }
 export function WriteLastLocal(globalState: GlobalState, extraSnippetOptions: ExtraSnippetOptions = {}) {
+    if (globalState.unsupportedPlaygroundDocument) {
+        return;
+    }
     const token = GetDefaultToken(globalState);
     const bundle = LoadBundleForToken(token);
     bundle.lastLocal = PackSnippetData(globalState, extraSnippetOptions);
@@ -217,6 +220,9 @@ export function RemoveFileRevisionForToken(globalState: GlobalState, token: stri
 }
 
 export function AddFileRevision(globalState: GlobalState, manifest: V2Manifest) {
+    if (globalState.unsupportedPlaygroundDocument) {
+        return;
+    }
     const token = GetDefaultToken(globalState);
     const bundle = LoadBundleForToken(token);
     const revisions = bundle.revisions ?? [];

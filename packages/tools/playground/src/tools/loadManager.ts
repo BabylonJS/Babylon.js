@@ -4,11 +4,12 @@ import { type GlobalState } from "../globalState";
 import { Utilities } from "./utilities";
 import { ReadLastLocal } from "./localSession";
 import { ManifestVersion } from "./snippet";
-import { FetchSnippet, ParseSnippetResponse, type ISnippetServerResponse, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
+import { FetchSnippet, ParseSnippetResponse, PlaygroundDocumentRequiresPreviewError, type ISnippetServerResponse, type IPlaygroundSnippetResult } from "@tools/snippet-loader";
 
 const HydrationObserverTimeoutMs = 10000;
 export class LoadManager {
     private _previousHash = "";
+    private _loadGeneration = 0;
 
     public constructor(public globalState: GlobalState) {
         // Check the url to prepopulate data
@@ -31,12 +32,41 @@ export class LoadManager {
             globalState.onDisplayWaitRingObservable.notifyObservers(true);
             const json = await this._pickJsonFileAsync();
             if (json) {
+                this._loadGeneration++;
+                this._previousHash = "";
                 location.hash = "";
+                this._clearUnsupportedDocument();
                 this._processJsonPayloadFromString(json);
             } else {
                 globalState.onDisplayWaitRingObservable.notifyObservers(false);
             }
         });
+    }
+
+    private _clearUnsupportedDocument() {
+        if (this.globalState.unsupportedPlaygroundDocument) {
+            this.globalState.unsupportedPlaygroundDocument = false;
+            this.globalState.onErrorObservable.notifyObservers(null);
+        }
+    }
+
+    private _showUnsupportedDocument(error: PlaygroundDocumentRequiresPreviewError, snippetId?: string) {
+        this._previousHash = "";
+        this.globalState.unsupportedPlaygroundDocument = true;
+        this.globalState.currentSnippetToken = "";
+        this.globalState.currentSnippetRevision = "";
+        this.globalState.loadingCodeInProgress = false;
+        this.globalState.onDisplayWaitRingObservable.notifyObservers(false);
+
+        let previewUrl: string | undefined;
+        if (snippetId) {
+            const base = new URL(location.href);
+            base.pathname = base.pathname.replace(/\/pg\/.*/, "/");
+            const preview = new URL("next/index.html", base);
+            preview.hash = snippetId.split("#").map(encodeURIComponent).join("#");
+            previewUrl = preview.href;
+        }
+        this.globalState.onErrorObservable.notifyObservers({ message: error.message, previewUrl });
     }
 
     private _notifyLoadFailure(message: string) {
@@ -146,6 +176,11 @@ export class LoadManager {
             }
             this._previousHash = pgHash;
             this._loadPlayground(pgHash.substring(1), suppressEngineSwitchDialog);
+        } else if (!location.hash) {
+            if (this._previousHash) {
+                this._loadGeneration++;
+            }
+            this._clearUnsupportedDocument();
         }
     }
 
@@ -207,8 +242,15 @@ export class LoadManager {
      * @param suppressEngineSwitchDialog - Whether to suppress the engine switch dialog
      */
     private _processJsonPayloadFromString(data: string, suppressEngineSwitchDialog = false) {
+        const generation = this._loadGeneration;
         // eslint-disable-next-line github/no-then
         void this._processJsonPayloadFromStringAsync(data, suppressEngineSwitchDialog).catch((error) => {
+            if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                if (generation === this._loadGeneration) {
+                    this._showUnsupportedDocument(error);
+                }
+                return;
+            }
             const message = error instanceof Error ? error.message : "Failed to process the playground snippet.";
             this._notifyLoadFailure(message);
         });
@@ -227,18 +269,21 @@ export class LoadManager {
     }
 
     private _loadPlayground(id: string, suppressEngineSwitchDialog = false) {
+        const generation = ++this._loadGeneration;
+        this._clearUnsupportedDocument();
         this.globalState.loadingCodeInProgress = true;
         try {
             if (id[0] === "#") {
                 id = id.substring(1);
             }
 
-            this.globalState.currentSnippetToken = id.split("#")[0];
-            this.globalState.currentSnippetRevision = id.split("#")[1] ?? "0";
-            if (!id.split("#")[1]) {
+            const [token, revision = "0"] = id.split("#");
+            if (!id.includes("#") || !revision) {
                 id += "#0";
             }
-            if (this.globalState.currentSnippetRevision === "local") {
+            if (revision === "local") {
+                this.globalState.currentSnippetToken = token;
+                this.globalState.currentSnippetRevision = revision;
                 const localRevision = ReadLastLocal(this.globalState);
                 if (localRevision) {
                     this._processJsonPayloadFromString(localRevision, suppressEngineSwitchDialog);
@@ -248,7 +293,16 @@ export class LoadManager {
 
             // Use the snippet loader to fetch and parse the snippet
             // eslint-disable-next-line github/no-then
-            void this._fetchAndProcessSnippetAsync(id, suppressEngineSwitchDialog).catch((error) => {
+            void this._fetchAndProcessSnippetAsync(id, revision, generation, suppressEngineSwitchDialog).catch((error) => {
+                if (generation !== this._loadGeneration) {
+                    return;
+                }
+                if (error instanceof PlaygroundDocumentRequiresPreviewError) {
+                    this._showUnsupportedDocument(error, `${token}#${revision || "0"}`);
+                    return;
+                }
+                this.globalState.currentSnippetToken = token;
+                this.globalState.currentSnippetRevision = revision;
                 const message = error instanceof Error ? error.message : `Failed to load playground ${id}.`;
                 this._notifyLoadFailure(message);
             });
@@ -258,14 +312,23 @@ export class LoadManager {
         }
     }
 
-    private async _fetchAndProcessSnippetAsync(id: string, suppressEngineSwitchDialog: boolean) {
+    private async _fetchAndProcessSnippetAsync(id: string, revision: string, generation: number, suppressEngineSwitchDialog: boolean) {
         const serverResponse = await FetchSnippet(id, this.globalState.SnippetServerUrl);
+        if (generation !== this._loadGeneration) {
+            return;
+        }
         const result = await ParseSnippetResponse(serverResponse, id, { moduleFormat: "esm" });
+        if (generation !== this._loadGeneration) {
+            return;
+        }
 
         if (result.type !== "playground") {
             throw new Error(`Expected a playground snippet but got "${result.type}".`);
         }
 
+        // A remote ID is not a save target until it is known to be a legacy snippet.
+        this.globalState.currentSnippetToken = id.split("#")[0];
+        this.globalState.currentSnippetRevision = revision;
         await this._processPlaygroundResultAsync(result, suppressEngineSwitchDialog);
     }
 }
