@@ -409,8 +409,9 @@ export class PrePassRenderer {
             return;
         }
 
-        // The requirements follow the render targets as long as their counts match; otherwise the next check updates the prepass anyway.
-        if (this._cameraRequirements.length === this.renderTargets.length) {
+        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise it stays, so that
+        // the next check updates the prepass, which may no longer need the attachments of that render target.
+        if (this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === PrePassRenderer._NoRequirement) {
             this._cameraRequirements.splice(index, 1);
         }
         this.renderTargets.splice(index, 1);
