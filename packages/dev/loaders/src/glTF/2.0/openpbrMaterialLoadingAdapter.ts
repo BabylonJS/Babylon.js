@@ -314,10 +314,11 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
             this._material._useSpecularWeightFromSpecularColorTexture = true;
             this._material._useSpecularWeightFromAlpha = true;
         } else {
+            // Assigning the texture resets the material to red, so select alpha afterwards.
+            this._material.specularWeightTexture = value;
             if (value) {
                 this._material._useSpecularWeightFromAlpha = true;
             }
-            this._material.specularWeightTexture = value;
         }
     }
 

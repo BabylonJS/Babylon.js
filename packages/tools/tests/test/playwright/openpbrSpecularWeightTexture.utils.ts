@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
 import { type Nullable } from "core/types";
+import { type OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
 
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
@@ -40,24 +41,53 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                 const redZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([0, 255, 255, 255]), 1, 1, scene);
                 const alphaZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 0]), 1, 1, scene);
 
-                const renderCenter = async (specularWeight: number, specularWeightTexture: Nullable<InstanceType<typeof BABYLON.BaseTexture>>, weightInAlpha = false) => {
+                // The glTF loader assigns a KHR_materials_specular texture through this adapter, which selects alpha.
+                const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
+                type Texture = Nullable<InstanceType<typeof BABYLON.BaseTexture>>;
+
+                const createMaterial = (specularWeight: number) => {
                     const material = new BABYLON.OpenPBRMaterial("material", scene);
                     // A black base color leaves only the specular lobe.
                     material.baseColor = BABYLON.Color3.Black();
                     material.specularRoughness = 0.3;
                     material.specularWeight = specularWeight;
-                    material.specularWeightTexture = specularWeightTexture;
-                    material._useSpecularWeightFromAlpha = weightInAlpha;
-                    plane.material = material;
+                    return material;
+                };
 
+                const render = async (material: InstanceType<typeof BABYLON.OpenPBRMaterial>) => {
+                    plane.material = material;
+                    // Each render is a new frame, so the material prepares its defines again.
+                    scene.incrementRenderId();
                     while (!target.isReadyForRendering()) {
                         await new Promise((resolve) => setTimeout(resolve, 16));
                     }
                     target.render();
                     const pixel = new Uint8Array(4);
                     await target.readPixels(0, 0, pixel, true, false, size / 2, size / 2, 1, 1);
-                    material.dispose();
                     return Array.from(pixel);
+                };
+
+                const renderCenter = async (specularWeight: number, specularWeightTexture: Texture, imported = false) => {
+                    const material = createMaterial(specularWeight);
+                    if (imported) {
+                        new gltf.OpenPBRMaterialLoadingAdapter(material).specularWeightTexture = specularWeightTexture;
+                    } else {
+                        material.specularWeightTexture = specularWeightTexture;
+                    }
+                    const pixel = await render(material);
+                    material.dispose();
+                    return pixel;
+                };
+
+                // An imported texture, then a texture assigned directly in its place on the same material.
+                const renderReplaced = async () => {
+                    const material = createMaterial(1);
+                    new gltf.OpenPBRMaterialLoadingAdapter(material).specularWeightTexture = alphaZero;
+                    const imported = await render(material);
+                    material.specularWeightTexture = redZero;
+                    const replaced = await render(material);
+                    material.dispose();
+                    return { imported, replaced };
                 };
 
                 return {
@@ -67,6 +97,7 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                     redFull: await renderCenter(1, alphaZero),
                     alphaZero: await renderCenter(1, alphaZero, true),
                     alphaFull: await renderCenter(1, redZero, true),
+                    ...(await renderReplaced()),
                 };
             });
 
@@ -81,6 +112,8 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
             expectClose(pixels.redFull, pixels.uniformFull, "a full weight in red keeps the specular highlight");
             expectClose(pixels.alphaZero, pixels.uniformZero, "a zero weight in alpha removes the specular highlight");
             expectClose(pixels.alphaFull, pixels.uniformFull, "a full weight in alpha keeps the specular highlight");
+            expectClose(pixels.imported, pixels.uniformZero, "an imported texture is read from alpha");
+            expectClose(pixels.replaced, pixels.uniformZero, "a texture assigned in place of an imported one is read from red");
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }

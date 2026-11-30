@@ -593,10 +593,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _specularWeight: Property<number> = new Property<number>("specular_weight", 1, "vReflectanceInfo", 4, 3);
 
     /**
-     * Weight texture of the specular lobe.
+     * Weight texture of the specular lobe, read from its red channel.
      * See OpenPBR's specs for specular_weight
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
+    @addAccessorsForMaterialProperty("_onSpecularWeightTextureChanged")
     accessor specularWeightTexture: Nullable<BaseTexture>;
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _specularWeightTexture: Sampler = new Sampler("specular_weight", "specularWeight", "SPECULAR_WEIGHT");
@@ -1571,9 +1571,20 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies that the specular weight will be read from the alpha channel.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * It applies to the current specular weight texture only: assigning another one resets it.
      * @internal
      */
     public _useSpecularWeightFromAlpha = false;
+
+    /**
+     * Called when specularWeightTexture changes. The channel choice belongs to the texture it was made for,
+     * so a newly assigned texture is read from red until its loader selects alpha.
+     * @internal
+     */
+    public _onSpecularWeightTextureChanged(): void {
+        this._useSpecularWeightFromAlpha = false;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
 
     /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
