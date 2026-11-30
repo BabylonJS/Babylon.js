@@ -334,9 +334,10 @@ export class PerfCollectionStrategy {
             const onBeforeRenderTargetsObserver = scene.onBeforeRenderTargetsRenderObservable.add(() => {
                 startTime = PrecisionDate.Now;
             });
-            scene._observersNotDrawingIntoCameraTarget.add(onBeforeRenderTargetsObserver);
+            scene._observersDrawingIntoCameraTarget.set(onBeforeRenderTargetsObserver, () => false);
 
-            const onAfterRenderTargetsObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
+            // Stops before the camera's target is cleared, which can come after its render targets
+            const onRenderTargetsRenderedObserver = scene._onRenderTargetsRenderedObservable.add(() => {
                 timeTaken = PrecisionDate.Now - startTime;
             });
 
@@ -345,7 +346,7 @@ export class PerfCollectionStrategy {
                 getData: () => timeTaken,
                 dispose: () => {
                     scene.onBeforeRenderTargetsRenderObservable.remove(onBeforeRenderTargetsObserver);
-                    scene.onAfterRenderTargetsRenderObservable.remove(onAfterRenderTargetsObserver);
+                    scene._onRenderTargetsRenderedObservable.remove(onRenderTargetsRenderedObserver);
                 },
             };
         };

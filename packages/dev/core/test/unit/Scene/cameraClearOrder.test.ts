@@ -9,9 +9,12 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceViewerCollectionStrategies";
+import { PrecisionDate } from "core/Misc/precisionDate";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Scene } from "core/scene";
 import { WebXRWebGPUProjectionLayerWrapper } from "core/XR/features/Layers/WebXRWebGPUProjectionLayer";
@@ -26,10 +29,16 @@ describe("Clear of a camera's target", () => {
     let events: string[];
     let targets: Map<unknown, string>;
     let background: RenderTargetTexture;
+    let boundLayer: number;
 
-    // The name of the target bound when an event happens: a render target's name, or "canvas".
+    // The name of the target bound when an event happens: a render target's name (and layer, for a target with layers), or "canvas".
     function Bound(): string {
-        return engine._currentRenderTarget ? (targets.get(engine._currentRenderTarget) ?? "another target") : "canvas";
+        const target = engine._currentRenderTarget;
+        if (!target) {
+            return "canvas";
+        }
+        const name = targets.get(target) ?? "another target";
+        return target.is2DArray ? `${name} layer ${boundLayer}` : name;
     }
 
     function Name(texture: RenderTargetTexture, name: string): RenderTargetTexture {
@@ -55,6 +64,13 @@ describe("Clear of a camera's target", () => {
         background = Name(new RenderTargetTexture("background", 32, scene), "background");
         background.renderList = [box];
 
+        // NullEngine ignores the layer to bind: remember it.
+        boundLayer = 0;
+        const bindFramebuffer = engine.bindFramebuffer;
+        vi.spyOn(engine, "bindFramebuffer").mockImplementation(function (this: NullEngine, rtWrapper: RenderTargetWrapper, ...rest: any[]) {
+            boundLayer = rest[5] ?? 0;
+            bindFramebuffer.call(this, rtWrapper, ...rest);
+        });
         // The render targets' own clears are left out: only the clears of the cameras' targets are in question.
         vi.spyOn(engine, "clear").mockImplementation(() => {
             if (Bound() !== "background") {
@@ -180,7 +196,7 @@ describe("Clear of a camera's target", () => {
 
         it("clears the camera's target after its render targets past observers known not to draw into it", () => {
             const observer = scene.onBeforeCameraRenderObservable.add(() => events.push(`update a texture`));
-            scene._observersNotDrawingIntoCameraTarget.add(observer);
+            scene._observersDrawingIntoCameraTarget.set(observer, () => false);
 
             expect(RenderFrame()).toEqual([
                 "clear canvas",
@@ -204,6 +220,62 @@ describe("Clear of a camera's target", () => {
             scene.render();
 
             expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "draw texture camera into output"]);
+        });
+
+        it("binds the camera's layer again before the clear when a step bound another layer of the same target", () => {
+            const layered = Name(new RenderTargetTexture("layered", { width: 32, height: 32, layers: 2 }, scene), "layered");
+            scene.activeCameras![1].outputRenderTarget = layered;
+            scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                if (camera.outputRenderTarget === layered) {
+                    layered._bindFrameBuffer(0, 1);
+                }
+                return false;
+            });
+            background.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+            scene.render();
+
+            expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear layered layer 0", "draw texture camera into layered layer 0"]);
+        });
+
+        it("restores the camera's transform before the target's clear observers run", () => {
+            // An auxiliary target of another aspect ratio, then the square camera output: a clear observer that draws with the
+            // scene's transform needs the output's projection.
+            (engine as any)._options.renderWidth = 128;
+            background.dispose();
+            background = Name(new RenderTargetTexture("background", { width: 64, height: 16 }, scene, { doNotChangeAspectRatio: false }), "background");
+            background.renderList = scene.meshes.slice();
+            scene.activeCameras![1].customRenderTargets = [background];
+            const projections: string[] = [];
+            output.onClearObservable.add(() => projections.push(`clear ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    projections.push(`draw ${scene.getProjectionMatrix().m[0].toFixed(3)}`);
+                }
+            });
+
+            RenderFrame();
+            expect(projections.length).toBe(4);
+            expect(projections[2].slice(6)).toBe(projections[3].slice(5));
+        });
+
+        it("keeps the camera's clear out of the Performance Viewer's render-target time", () => {
+            let now = 0;
+            vi.spyOn(PrecisionDate, "Now", "get").mockImplementation(() => now);
+            const clear = engine.clear as any;
+            const recordClear = clear.getMockImplementation();
+            clear.mockImplementation((...args: any[]) => {
+                // The camera output's clear takes 1000 ms, rendering the background 1 ms.
+                if (Bound() === "output") {
+                    now += 1000;
+                }
+                recordClear(...args);
+            });
+            background.onAfterRenderObservable.add(() => (now += 1));
+            const strategy = PerfCollectionStrategy.RenderTargetsStrategy()(scene);
+
+            expect(RenderFrame()).toContain("clear output");
+            expect(strategy.getData()).toBe(1);
+            strategy.dispose();
         });
     });
 });

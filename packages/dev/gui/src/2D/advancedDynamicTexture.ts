@@ -475,8 +475,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
 
         if (!this.useStandalone) {
             this._renderObserver = scene.onBeforeCameraRenderObservable.add((camera: Camera) => this._checkUpdate(camera));
-            // Updates this texture, does not draw into the camera's target
-            scene._observersNotDrawingIntoCameraTarget.add(this._renderObserver);
+            // Updates this texture and does not draw into the camera's target itself, but when it renders it runs user code (layout
+            // and render observers, controls' draw observers), which may. Linked controls can make it render in the same update.
+            scene._observersDrawingIntoCameraTarget.set(this._renderObserver, () => this._mayRenderInNextUpdate());
         }
 
         /** Whenever a control is added or removed to the root, we have to recheck the camera projection as it can have changed  */
@@ -811,6 +812,15 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         const globalViewport = this._getGlobalViewport();
         const projectedPosition = Vector3.Project(position, worldMatrix, scene.getTransformMatrix(), globalViewport);
         return new Vector3(projectedPosition.x, projectedPosition.y, projectedPosition.z);
+    }
+
+    /**
+     * Whether the next update may render this texture (and so run user code): it is dirty, or it has linked controls, whose
+     * positions the update sets
+     * @returns true if the next update may render
+     */
+    private _mayRenderInNextUpdate(): boolean {
+        return this._isDirty || this._rootContainer.isDirty || (this._isFullscreen && this._linkedControls.length > 0);
     }
 
     /** @internal */

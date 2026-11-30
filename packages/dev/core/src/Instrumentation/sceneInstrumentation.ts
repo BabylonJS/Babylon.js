@@ -461,7 +461,7 @@ export class SceneInstrumentation implements IDisposable {
                 this._cameraRenderTime.beginMonitoring();
                 Tools.StartPerformanceCounter(`Rendering camera ${camera.name}`);
             });
-            this.scene._observersNotDrawingIntoCameraTarget.add(this._onBeforeCameraRenderObserver);
+            this.scene._observersDrawingIntoCameraTarget.set(this._onBeforeCameraRenderObserver, () => false);
 
             this._onAfterCameraRenderObserver = this.scene.onAfterCameraRenderObservable.add((camera) => {
                 this._cameraRenderTime.endMonitoring(false);
