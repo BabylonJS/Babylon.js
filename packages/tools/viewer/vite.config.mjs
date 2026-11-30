@@ -3,7 +3,7 @@
 /* eslint-disable no-console */
 
 import { defineConfig, loadEnv, transformWithEsbuild } from "vite";
-import chalk from "chalk";
+import { styleText } from "util";
 import { mkdirSync, createWriteStream } from "fs";
 import { execSync } from "child_process";
 import path from "path";
@@ -41,12 +41,12 @@ const esbuildDecoratorPlugin = {
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, process.cwd());
     const source = env.source ?? "dev";
-    const rawCoverageDirectory = process.env.COVERAGE_DIR;
+    const rawCoverageDirectory = process.env.COVERAGE_DIR ?? "dist/coverage/raw";
 
     const port = env.VIEWER_PORT ?? 1342;
-    console.log(`${chalk.bold(`Web Test App`)}: ${chalk.cyan(`http://localhost:${port}/packages/tools/viewer/test/apps/web/index.html`)}`);
-    console.log(`${chalk.bold(`Analyze Verification App`)}: ${chalk.cyan(`http://localhost:${port}/packages/tools/viewer/test/apps/web/analyze.html`)}`);
-    console.log(`${chalk.bold(`Coverage App`)}: ${chalk.cyan(`http://localhost:${port}/packages/tools/viewer/test/apps/web/coverage.html`)}`);
+    console.log(`${styleText("bold", `Web Test App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/index.html`)}`);
+    console.log(`${styleText("bold", `Analyze Verification App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/analyze.html`)}`);
+    console.log(`${styleText("bold", `Coverage App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/coverage.html`)}`);
 
     return {
         root: "../../../",

@@ -1402,6 +1402,32 @@ const plugin: IPlugin = {
                 };
             },
         },
+        "no-then": {
+            meta: {
+                type: "suggestion",
+                docs: {
+                    description: "Enforce using async/await syntax over Promise.then() and Promise.catch()",
+                },
+                schema: [],
+                messages: {
+                    preferAsyncAwait: "Prefer async/await to Promise.{{method}}()",
+                },
+            },
+            create: (context: eslint.Rule.RuleContext) => {
+                return {
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const property = node.property;
+                        if (property.type === "Identifier" && (property.name === "then" || property.name === "catch")) {
+                            context.report({
+                                node: property,
+                                messageId: "preferAsyncAwait",
+                                data: { method: property.name },
+                            });
+                        }
+                    },
+                };
+            },
+        },
     },
 };
 

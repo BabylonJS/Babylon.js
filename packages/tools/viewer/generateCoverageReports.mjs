@@ -7,7 +7,7 @@ import { readFileSync } from "fs";
 import { createRequire } from "module";
 import path from "path";
 import open from "open";
-import chalk from "chalk";
+import { styleText } from "util";
 import { generateFlameChart } from "../../../scripts/folderSizeFlameChart.mjs";
 
 const [scriptPath, analyzeDirectory, coverageDirectory, originalDirectory, rawDirectory] = process.argv.slice(1);
@@ -18,7 +18,7 @@ const reportsDirectory = path.join(coverageDirectory, "reports");
 // Run nyc through the current Node executable so no shell is needed on any platform.
 const nycScript = createRequire(import.meta.url).resolve("nyc/bin/nyc.js");
 const nycArguments = ["report", "--reporter", "html", "--reporter", "json-summary", "-t", rawDirectory, "--report-dir", reportsDirectory];
-console.log(`${chalk.bold(chalk.italic(`Running command`))}: ${chalk.italic(["nyc", ...nycArguments].join(" "))}`);
+console.log(`${styleText(["bold", "italic"], `Running command`)}: ${styleText("italic", ["nyc", ...nycArguments].join(" "))}`);
 console.log();
 execFileSync(process.execPath, [nycScript, ...nycArguments], { stdio: "inherit" });
 open(`${path.join(reportsDirectory, "index.html")}`);

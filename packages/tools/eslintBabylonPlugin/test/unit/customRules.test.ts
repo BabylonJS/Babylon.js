@@ -1,14 +1,14 @@
 import { RuleTester } from "eslint";
 import * as fs from "fs";
 import * as path from "path";
-import * as tsParser from "@typescript-eslint/parser";
+import tseslint from "typescript-eslint";
 import { afterEach, describe, expect, test } from "vitest";
 import plugin from "../../src/index";
 import { SideEffectsManifestLoader } from "../../src/SideEffectsManifest";
 
 const ruleTester = new RuleTester({
     languageOptions: {
-        parser: tsParser,
+        parser: tseslint.parser,
         parserOptions: {
             ecmaVersion: "latest",
             sourceType: "module",
@@ -18,6 +18,15 @@ const ruleTester = new RuleTester({
 
 const packageSourceFile = (packageName: "core" | "gui" | "loaders" | "serializers", filename = "probe.pure.ts") =>
     path.join(process.cwd(), "packages", "dev", packageName, "src", filename);
+
+ruleTester.run("no-then", plugin.rules["no-then"], {
+    valid: [`async function f() { await p; }`, `obj.thenable = 1;`, `obj["then"];`],
+    invalid: [
+        { code: `p.then(() => {});`, errors: [{ messageId: "preferAsyncAwait", data: { method: "then" } }] },
+        { code: `p.catch(() => {});`, errors: [{ messageId: "preferAsyncAwait", data: { method: "catch" } }] },
+        { code: `p.then(a).catch(b);`, errors: [{ messageId: "preferAsyncAwait" }, { messageId: "preferAsyncAwait" }] },
+    ],
+});
 
 ruleTester.run("no-side-effect-imports-in-pure", plugin.rules["no-side-effect-imports-in-pure"], {
     valid: [

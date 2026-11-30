@@ -8,7 +8,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const chalk = require("chalk");
+const { styleText } = require("util");
 
 function stringToColorHash(str) {
     // Simple hash function
@@ -17,14 +17,12 @@ function stringToColorHash(str) {
         hash = str.charCodeAt(i) + ((hash << 5) - hash);
     }
 
-    // Convert hash to 6-digit hexadecimal string
-    let color = "#";
-    for (let i = 0; i < 3; i++) {
-        const value = (hash >> (i * 8)) & 0xff;
-        color += value.toString(16).substring(-2);
-    }
+    // Convert hash to an RGB triplet
+    return [0, 1, 2].map((i) => (hash >> (i * 8)) & 0xff);
+}
 
-    return color;
+function colorize([r, g, b], text) {
+    return process.stdout.hasColors?.(16777216) ? `\x1b[38;2;${r};${g};${b}m${text}\x1b[39m` : text;
 }
 
 function queryRollupStats(filter, maxDepth, statsFilePath) {
@@ -47,7 +45,7 @@ function queryRollupStats(filter, maxDepth, statsFilePath) {
                 for (let reference of referenceStack) {
                     const folder = path.dirname(reference);
                     const file = path.basename(reference);
-                    reference = chalk.hex(stringToColorHash(reference))(`${folder}/${chalk.bold(file)}`);
+                    reference = colorize(stringToColorHash(reference), `${folder}/${styleText("bold", file)}`);
                     console.log(reference);
                 }
                 console.log();

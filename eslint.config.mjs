@@ -6,7 +6,6 @@ import tseslint from "typescript-eslint";
 import eslintConfigPrettier from "eslint-config-prettier";
 import eslintPluginVitest from "@vitest/eslint-plugin";
 import eslintPluginJsdoc from "eslint-plugin-jsdoc";
-import eslintPluginGithub from "eslint-plugin-github";
 import eslintPluginImport from "eslint-plugin-import";
 import babylonjsPlugin from "./packages/tools/eslintBabylonPlugin/dist/index.js";
 import { LintSourceFiles, LintTestFiles } from "./scripts/lint-globs.mjs";
@@ -224,7 +223,8 @@ export default defineConfig(
         plugins: {
             babylonjs: babylonjsPlugin,
             jsdoc: eslintPluginJsdoc,
-            github: eslintPluginGithub,
+            // Registered under the legacy "github" namespace so existing `github/no-then` disable comments keep working.
+            github: { rules: { "no-then": babylonjsPlugin.rules["no-then"] } },
             import: eslintPluginImport,
         },
         settings: {
