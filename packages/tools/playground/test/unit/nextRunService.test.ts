@@ -1,0 +1,276 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { RunnerChannel, RunnerProtocolVersion, type IExecutionSnapshot, type IRunnerEnvelope, type RunnerToHostMessage } from "../../src/next/contracts/runner";
+import { ParseRunnerBootstrap } from "../../src/next/runtime/bridge";
+import { RunService } from "../../src/next/runtime/runService";
+
+const Snapshot: IExecutionSnapshot = {
+    runtime: "esm-module",
+    backend: "auto",
+    framework: { channel: "stable" },
+    entry: "index.js",
+    modules: {},
+    importMap: {},
+    resolution: { policyVersion: 1, dependencies: {} },
+};
+
+type MessagePayload<T> = T extends IRunnerEnvelope ? Omit<T, keyof IRunnerEnvelope> : never;
+
+function CreateContainer() {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    return container;
+}
+
+function GetFrame(container: HTMLElement, origin = "null") {
+    const element = container.querySelector("iframe");
+    const source = element?.contentWindow;
+    const credentials = element && ParseRunnerBootstrap(new URL(element.src).hash);
+    if (!element || !source || !credentials) {
+        throw new Error("Expected an attached runner with bootstrap credentials");
+    }
+
+    const { runId, nonce } = credentials;
+    const envelope: IRunnerEnvelope = { runId, nonce, channel: RunnerChannel, protocol: RunnerProtocolVersion };
+    const post = vi.spyOn(source, "postMessage").mockImplementation(() => {});
+    const send = (payload: MessagePayload<RunnerToHostMessage>, overrides?: Partial<MessageEventInit>) => {
+        window.dispatchEvent(new MessageEvent("message", { data: { ...envelope, ...payload }, source, origin, ...overrides }));
+    };
+    return { element, envelope, post, send };
+}
+
+function Setup() {
+    const service = new RunService("/next/runner.html");
+    const container = CreateContainer();
+    const detach = service.attach(container);
+    return { service, container, detach };
+}
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.replaceChildren();
+});
+
+describe("Playground next run service", () => {
+    it("cancels superseded starts and mounts only the newest frame after disposal", async () => {
+        const { service, container } = Setup();
+        const first = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const old = GetFrame(container);
+
+        const skipped = service.runAsync({ ...Snapshot, entry: "skipped.js" });
+        const snapshot = { ...Snapshot, entry: "latest.js" };
+        const latest = service.runAsync(snapshot);
+        await Promise.all([first, skipped]);
+
+        expect(service.state).toBe("preparing");
+        expect(container.querySelectorAll("iframe")).toHaveLength(1);
+        expect(old.element.isConnected).toBe(true);
+        old.send({ type: "ready" });
+        expect(old.post.mock.calls).toEqual([[{ ...old.envelope, type: "stop" }, "*"]]);
+        old.send({ type: "disposed" });
+        await vi.waitFor(() => expect(container.querySelector("iframe")).not.toBe(old.element));
+
+        const current = GetFrame(container);
+        expect(container.querySelectorAll("iframe")).toHaveLength(1);
+        expect(old.element.isConnected).toBe(false);
+        expect(current.envelope.runId).not.toBe(old.envelope.runId);
+        expect(current.envelope.nonce).not.toBe(old.envelope.nonce);
+        current.send({ type: "ready" });
+        current.send({ type: "ready" });
+        expect(current.post.mock.calls).toEqual([[{ ...current.envelope, type: "run", snapshot }, "*"]]);
+        current.send({ type: "state", state: "running" });
+        await latest;
+        const stop = service.stopAsync();
+        current.send({ type: "disposed" });
+        await stop;
+    });
+
+    it("stops a running frame once and ignores telemetry while waiting for disposal", async () => {
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
+        frame.send({ type: "ready" }, { origin: location.origin });
+        expect(frame.post).not.toHaveBeenCalled();
+        frame.send({ type: "ready" });
+        frame.send({ type: "state", state: "running" });
+        await start;
+        await service.setInspectorVisibleAsync(true);
+        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "setInspectorVisible", visible: true }, "*");
+
+        frame.send({ type: "stats", fps: 60 });
+        expect(service.fps).toBe(60);
+        const stop = service.stopAsync();
+        const stopAgain = service.stopAsync();
+        frame.send({ type: "state", state: "running" });
+        frame.send({ type: "stats", fps: 30 });
+        expect(service.state).toBe("stopped");
+        expect(service.fps).toBeUndefined();
+        expect(frame.post.mock.calls.filter(([message]) => message.type === "stop")).toHaveLength(1);
+        frame.send({ type: "disposed" });
+        await Promise.all([stop, stopAgain]);
+        expect(frame.element.isConnected).toBe(false);
+    });
+
+    it("cancels a pending start on detach without letting an old detach unmount a later attachment", async () => {
+        const { service, container, detach } = Setup();
+        const initialStart = service.runAsync(Snapshot);
+        detach();
+        await initialStart;
+        expect(container.querySelector("iframe")).toBeNull();
+        expect(service.state).toBe("stopped");
+
+        const nextContainer = CreateContainer();
+        const detachNext = service.attach(nextContainer);
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(nextContainer);
+        detach();
+        expect(service.state).toBe("preparing");
+        detachNext();
+        await start;
+        expect(service.state).toBe("stopped");
+        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "stop" }, "*");
+        frame.send({ type: "disposed" });
+        await service.stopAsync();
+        expect(nextContainer.querySelector("iframe")).toBeNull();
+    });
+
+    it.each(["runner error", "post failure", "timeout"])("removes the frame after a disposal %s", async (failure) => {
+        vi.useFakeTimers();
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+
+        if (failure === "post failure") {
+            frame.post.mockImplementationOnce(() => {
+                throw new Error("Failed to post stop");
+            });
+        }
+        const stop = service.stopAsync();
+        if (failure === "runner error") {
+            frame.send({ type: "error", error: { phase: "dispose", message: "Failed to clean up" } });
+        } else if (failure === "timeout") {
+            await vi.runAllTimersAsync();
+        }
+        await Promise.all([start, stop]);
+
+        expect(frame.element.isConnected).toBe(false);
+        expect(service.state).toBe("stopped");
+        expect(service.errors).toEqual([{ phase: "dispose", message: expect.stringMatching(/Failed|acknowledge/) }]);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not deliver stale or unauthenticated messages to the current run", async () => {
+        const { service, container } = Setup();
+        const initial = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const old = GetFrame(container);
+        const start = service.runAsync(Snapshot);
+        old.send({ type: "disposed" });
+        await initial;
+        await vi.waitFor(() => expect(container.querySelector("iframe")).not.toBe(old.element));
+        const frame = GetFrame(container);
+
+        frame.send({ type: "ready" }, { data: { ...old.envelope, type: "ready" } });
+        frame.send({ type: "ready" }, { origin: "https://wrong.invalid" });
+        frame.send({ type: "ready" }, { source: window });
+        expect(frame.post).not.toHaveBeenCalled();
+
+        frame.send({ type: "ready" });
+        frame.send({ type: "state", state: "running" });
+        await start;
+        old.send({ type: "state", state: "failed" });
+        old.send({ type: "console", level: "log", text: "stale" });
+        frame.send({ type: "stats", fps: 60 }, { data: { ...old.envelope, type: "stats", fps: 60 } });
+        expect(service.state).toBe("running");
+        expect(service.console).toEqual([]);
+        expect(service.fps).toBeUndefined();
+
+        const error = { phase: "runtime", message: "Current error", file: "index.js", line: 2 } as const;
+        frame.send({ type: "error", error });
+        frame.send({ type: "stats", fps: 45 });
+        frame.send({ type: "console", level: "warn", text: "Current log" });
+        expect(service.errors).toEqual([error]);
+        expect(service.fps).toBe(45);
+        expect(service.console).toEqual([{ id: expect.any(Number), timestamp: expect.any(Number), level: "warn", text: "Current log" }]);
+        service.clearConsole();
+        expect(service.console).toEqual([]);
+
+        const stop = service.stopAsync();
+        frame.send({ type: "disposed" });
+        await stop;
+    });
+
+    it.each(["error", "timeout"])("removes the frame after a startup %s", async (failure) => {
+        vi.useFakeTimers();
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+        if (failure === "error") {
+            frame.send({ type: "error", error: { phase: "load", message: "Could not clear storage" } });
+            frame.send({ type: "disposed" });
+        }
+        await vi.runAllTimersAsync();
+        await start;
+
+        expect(service.state).toBe("failed");
+        expect(service.errors[0]).toEqual({ phase: "load", message: expect.stringMatching(/timed out|clear storage/) });
+        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "stop" }, "*");
+        expect(frame.element.isConnected).toBe(false);
+    });
+
+    it("keeps the newest console entries and retires a run that reports failure", async () => {
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+        frame.send({ type: "ready" });
+        for (let i = 0; i < 201; i++) {
+            frame.send({ type: "console", level: "log", text: String(i) });
+        }
+        expect(service.console).toHaveLength(200);
+        expect(service.console[0].text).toBe("1");
+        expect(service.console.at(-1)?.text).toBe("200");
+
+        const error = { phase: "scene", message: "Scene creation failed" } as const;
+        frame.send({ type: "error", error });
+        frame.send({ type: "state", state: "failed" });
+        await start;
+        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "stop" }, "*");
+        frame.send({ type: "disposed" });
+        await service.stopAsync();
+        expect(frame.element.isConnected).toBe(false);
+        expect(service.state).toBe("failed");
+        expect(service.errors).toEqual([error]);
+    });
+
+    it("derives the exact separate origin and grants only the requested capabilities", async () => {
+        const container = CreateContainer();
+        const runnerOrigin = "https://runner.invalid";
+        const service = new RunService(`${runnerOrigin}/runner.html?preview=1`);
+        service.attach(container);
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container, runnerOrigin);
+        expect(frame.element.src).toMatch(`${runnerOrigin}/runner.html?preview=1#`);
+        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin allow-pointer-lock");
+        expect(frame.element.getAttribute("allow")).toBe("autoplay; fullscreen; gamepad; xr-spatial-tracking");
+        frame.send({ type: "ready" }, { origin: "null" });
+        expect(frame.post).not.toHaveBeenCalled();
+        frame.send({ type: "ready" });
+        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "run", snapshot: Snapshot }, runnerOrigin);
+
+        service.dispose();
+        frame.send({ type: "disposed" });
+        await Promise.all([start, service.stopAsync()]);
+        expect(frame.element.isConnected).toBe(false);
+    });
+});
