@@ -1,8 +1,10 @@
-import { BuildPlaygroundDocumentEnvelope, type ISnippetServerResponse } from "@tools/snippet-loader";
+import { BuildPlaygroundDocumentEnvelope, SaveSnippet, type ISnippetServerResponse } from "@tools/snippet-loader";
 import { describe, expect, it, vi } from "vitest";
 
 import { CreateDocumentService } from "../../src/next/document/documentService";
 import { CreateDefaultDocument } from "../../src/next/document/templates";
+import { fixtures } from "../compatibilityCorpus.json";
+import fixtureEnvelopes from "../fixtures/classicV2.json";
 
 function Snippet(code: string, extra?: Record<string, unknown>): ISnippetServerResponse {
     return { jsonPayload: JSON.stringify({ code, ...extra }), name: "Example", description: "", tags: "test" };
@@ -48,6 +50,37 @@ describe("Playground preview document service", () => {
 
         expect(service.document).toMatchObject({ runtime: "classic", language: "TS", backend: "webgpu", entry: "scene.ts", files, imports });
         expect(service.origin).toMatchObject({ revision: "0", legacyFormat: true });
+    });
+
+    it.each(fixtures)("preserves the historical semantics of V2 corpus fixture $key", async ({ key, engine }) => {
+        const envelope = fixtureEnvelopes[key as keyof typeof fixtureEnvelopes];
+        const { code, engine: storedEngine } = JSON.parse(envelope.payload);
+        const manifest = JSON.parse(code);
+        const metadata = { name: envelope.name, description: envelope.description, tags: envelope.tags };
+        const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ id: "SAVE12", version: 0 })));
+        try {
+            await SaveSnippet({ type: "playground", manifest, engine: storedEngine }, { metadata, snippetUrl: "https://example.com" });
+            expect(fetch).toHaveBeenCalledWith("https://example.com", expect.objectContaining({ method: "POST", body: JSON.stringify(envelope) }));
+        } finally {
+            fetch.mockRestore();
+        }
+
+        const service = CreateDocumentService({ fetchSnippet: async () => envelope });
+        await service.loadSnippetAsync("LOAD12#0");
+
+        expect(service.document).toMatchObject({
+            runtime: "classic",
+            backend: engine === "WebGL1" ? "webgl1" : "webgl2",
+            language: manifest.language,
+            entry: manifest.entry,
+            files: manifest.files,
+            imports: manifest.imports,
+        });
+        expect(service.origin).toMatchObject({ legacyFormat: true });
+        if (key === "hybrid") {
+            expect(service.document.files[manifest.entry]).toMatch(/import.*@babylonjs\/core/);
+            expect(service.document.files[manifest.entry]).toContain("new BABYLON.Scene(engine)");
+        }
     });
 
     it("keeps the explicit V3 runtime and sends Lite links to their own Playground", async () => {
