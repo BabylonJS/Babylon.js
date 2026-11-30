@@ -4,7 +4,7 @@ import { PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
 import { type Scene } from "../scene.pure";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { Constants } from "../Engines/constants";
-import { type PostProcess } from "../PostProcesses/postProcess.pure";
+import { PostProcess } from "../PostProcesses/postProcess.pure";
 import { type Effect } from "../Materials/effect.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { Color4 } from "../Maths/math.color.pure";
@@ -215,8 +215,9 @@ export class PrePassRenderer {
     private _isDirty: boolean = true;
     private _cameraForUpdate: Nullable<Camera> = null;
     private _inheritedCameraForUpdate: Nullable<Camera> = null;
-    private _cameraRequirements: (string | number)[] = [];
-    private _cameraRequirementsForCheck: (string | number)[] = [];
+    private _cameraRequirements: string[] = [];
+    private _cameraRequirementsForCheck: string[] = [];
+    private readonly _effectRequirements: string[] = [];
     private _hasUnknownCameraRequirements = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
@@ -986,32 +987,45 @@ export class PrePassRenderer {
     }
 
     /**
-     * Lists, for each render target, the prepass effects (with their textures) and image processing that its post-processes need.
+     * Checks if a post-process registers with the prepass renderer through a custom hook, whose requirements are unknown.
+     * @param postProcess The post-process
+     * @returns true if the post-process overrides setPrePassRenderer
+     */
+    private _hasCustomRegistration(postProcess: PostProcess): boolean {
+        return postProcess.setPrePassRenderer !== PostProcess.prototype.setPrePassRenderer;
+    }
+
+    /**
+     * Lists, for each render target, the prepass effects (with their textures) that its post-processes need and whether they include image processing.
+     * The attachments do not depend on the order of the post-processes, so it is ignored.
      * @param camera The camera used for the scene prepass
      * @param inheritedCamera The camera used by render targets that inherit the active camera
-     * @param requirements The list to fill
+     * @param requirements The list to fill, with one entry per render target
      */
-    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, requirements: (string | number)[]): void {
+    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, requirements: string[]): void {
         requirements.length = 0;
+        const effects = this._effectRequirements;
         for (let i = 0; i < this.renderTargets.length; i++) {
-            requirements.push("|");
+            effects.length = 0;
+            let hasImageProcessing = false;
             const postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera);
-            if (!postProcesses) {
-                continue;
-            }
-
-            for (let j = 0; j < postProcesses.length; j++) {
-                const postProcess = postProcesses[j];
-                const configuration = postProcess?._prePassEffectConfiguration;
-                if (configuration) {
-                    requirements.push(configuration.name);
-                    for (let k = 0; k < configuration.texturesRequired.length; k++) {
-                        requirements.push(configuration.texturesRequired[k]);
+            if (postProcesses) {
+                for (let j = 0; j < postProcesses.length; j++) {
+                    const postProcess = postProcesses[j];
+                    const configuration = postProcess?._prePassEffectConfiguration;
+                    if (configuration) {
+                        const effect = configuration.name + ":" + configuration.texturesRequired.join(",");
+                        if (effects.indexOf(effect) === -1) {
+                            effects.push(effect);
+                        }
+                    } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
+                        hasImageProcessing = true;
                     }
-                } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
-                    requirements.push("ImageProcessingPostProcess");
                 }
             }
+
+            effects.sort();
+            requirements.push((hasImageProcessing ? "imageProcessing|" : "|") + effects.join("|"));
         }
     }
 
@@ -1019,10 +1033,11 @@ export class PrePassRenderer {
      * Registers the post-processes of each render target with the prepass renderer, as a full update does.
      * @param camera The camera used for the scene prepass
      * @param inheritedCamera The camera used by render targets that inherit the active camera
-     * @returns true if a post-process registers differently from its effect configuration, so that its requirements are unknown
+     * @returns true if a post-process registers through a custom hook, so that its requirements are unknown; the hooks are not run then
      */
     private _registerPostProcesses(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): boolean {
-        let hasUnknownRequirements = false;
+        const postProcessesToRegister = this._postProcessesForUpdate;
+        postProcessesToRegister.length = 0;
         for (let i = 0; i < this.renderTargets.length; i++) {
             const postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera);
             if (!postProcesses) {
@@ -1035,15 +1050,19 @@ export class PrePassRenderer {
                     continue;
                 }
 
-                // The default registration needs the prepass exactly when the post-process has an effect configuration.
-                const hasConfiguration = !!postProcess._prePassEffectConfiguration;
-                if (postProcess.setPrePassRenderer(this) !== hasConfiguration) {
-                    hasUnknownRequirements = true;
+                // Only the default registration, which registers the effect configuration of the post-process, can be compared.
+                if (this._hasCustomRegistration(postProcess)) {
+                    return true;
                 }
+                postProcessesToRegister.push(postProcess);
             }
         }
 
-        return hasUnknownRequirements;
+        for (let i = 0; i < postProcessesToRegister.length; i++) {
+            postProcessesToRegister[i].setPrePassRenderer(this);
+        }
+
+        return false;
     }
 
     private _areMaterialsUnchanged(): boolean {
@@ -1123,13 +1142,11 @@ export class PrePassRenderer {
 
             if (postProcesses) {
                 for (let j = 0; j < postProcesses.length; j++) {
-                    const hasConfiguration = !!postProcesses[j]._prePassEffectConfiguration;
-                    const needsPrePass = postProcesses[j].setPrePassRenderer(this);
-                    if (needsPrePass) {
+                    if (postProcesses[j].setPrePassRenderer(this)) {
                         this._setRenderTargetEnabled(this.renderTargets[i], true);
                         enablePrePass = true;
                     }
-                    if (needsPrePass !== hasConfiguration) {
+                    if (this._hasCustomRegistration(postProcesses[j])) {
                         this._hasUnknownCameraRequirements = true;
                     }
                 }
