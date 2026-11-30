@@ -868,12 +868,12 @@ describe("WebXRLayers", () => {
 
             expect(feature.detach()).toBe(true);
 
-            const queue = (feature as any)._retiredLayers;
+            const queue = (sessionManager as any)._retiredLayers;
             nextFrame();
             nextFrame();
             // The quad is still in the render state in effect, so it must not be destroyed.
             expect(quadLayer.destroy).not.toHaveBeenCalled();
-            expect((feature as any)._retiredLayers).toBe(queue);
+            expect((sessionManager as any)._retiredLayers).toBe(queue);
             sessionManager.inXRSession = false;
             sessionManager.onXRSessionEnded.notifyObservers(null);
             expect(quadLayer.destroy).toHaveBeenCalledOnce();
