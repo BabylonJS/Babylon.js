@@ -143,12 +143,13 @@ geometry_thickness = vGeometryThickness;
 #endif
 
 // Base color texture alpha next to a geometry opacity texture, and vertex or instance color alpha, only affect
-// blending, after the alpha test, so they don't change which fragments an alpha test discards.
-#ifdef ALPHABLEND
+// blending, after the alpha test, so they don't change which fragments an alpha test discards. They apply only
+// when the transparency mode blends: geometry opacity also makes opaque and alpha-tested materials blend.
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
     #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
         alpha *= baseColorFromTexture.a;
     #endif
-    #if (defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)) && defined(ALPHA_FROM_VERTEX_COLOR)
+    #if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
         alpha *= vColor.a;
     #endif
 #endif

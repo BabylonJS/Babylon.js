@@ -265,7 +265,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public DEPTHPREPASS = false;
     public ALPHABLEND = false;
     public ALPHA_FROM_BASE_COLOR_TEXTURE = false;
-    public ALPHA_FROM_VERTEX_COLOR = false;
+    public TRANSPARENCY_MODE_BLENDS = false;
     public ALPHATESTVALUE = "0.5";
     public PREMULTIPLYALPHA = false;
 
@@ -3280,9 +3280,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.ALPHATESTVALUE = `${this._alphaCutOff}${this._alphaCutOff % 1 === 0 ? "." : ""}`;
             defines.PREMULTIPLYALPHA = this.alphaMode === Constants.ALPHA_PREMULTIPLIED || this.alphaMode === Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
             defines.ALPHABLEND = this.needAlphaBlendingForMesh(mesh);
-            // Vertex and instance color alpha blend only when the transparency mode blends, or is left unset. Geometry opacity
-            // also blends opaque and alpha-tested materials, which must keep ignoring that alpha.
-            defines.ALPHA_FROM_VERTEX_COLOR = this._transparencyMode == null || this._transparencyModeIsBlend;
+            // Geometry opacity also makes opaque and alpha-tested materials blend. Alpha sources that only affect blending,
+            // such as vertex and instance color alpha, apply only when the transparency mode blends or is left unset.
+            defines.TRANSPARENCY_MODE_BLENDS = this._transparencyMode == null || this._transparencyModeIsBlend;
         }
 
         if (defines._areTexturesDirty) {
@@ -3399,7 +3399,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
         // Attribs
-        // Vertex alpha is gated by ALPHA_FROM_VERTEX_COLOR in the shader, which follows transparencyMode changes.
+        // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.
         PrepareDefinesForAttributes(mesh, defines, true, true, true, true);
 
         // External config

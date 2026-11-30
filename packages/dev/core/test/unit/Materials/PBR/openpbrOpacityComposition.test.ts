@@ -70,11 +70,11 @@ describe("OpenPBR opacity composition", () => {
         ["geometry opacity alone", [], ["alpha*=vBaseColor.a"]],
         ["vertex alpha on an opaque material", ["VERTEXALPHA"], ["alpha*=vBaseColor.a"]],
         ["vertex alpha on a material whose blending geometry opacity forces", ["VERTEXALPHA", "ALPHABLEND"], ["alpha*=vBaseColor.a"]],
-        ["vertex alpha with a blending transparency mode", ["VERTEXALPHA", "ALPHABLEND", "ALPHA_FROM_VERTEX_COLOR"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
-        ["vertex alpha with a blending transparency mode but no blending", ["VERTEXALPHA", "ALPHA_FROM_VERTEX_COLOR"], ["alpha*=vBaseColor.a"]],
+        ["vertex alpha with a blending transparency mode", ["VERTEXALPHA", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
+        ["vertex alpha with a blending transparency mode but no blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a"]],
         ["instance color alpha on an opaque material", ["INSTANCESCOLOR", "INSTANCES"], ["alpha*=vBaseColor.a"]],
-        ["instance color alpha with blending", ["INSTANCESCOLOR", "INSTANCES", "ALPHABLEND", "ALPHA_FROM_VERTEX_COLOR"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
-        ["instance color without instances", ["INSTANCESCOLOR", "ALPHABLEND", "ALPHA_FROM_VERTEX_COLOR"], ["alpha*=vBaseColor.a"]],
+        ["instance color alpha with blending", ["INSTANCESCOLOR", "INSTANCES", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a", "alpha*=vColor.a"]],
+        ["instance color without instances", ["INSTANCESCOLOR", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"], ["alpha*=vBaseColor.a"]],
         ["base color texture alpha", ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE"], ["alpha*=vBaseColor.a", "alpha*=baseColorFromTexture.a"]],
         ["a geometry opacity texture", ["GEOMETRY_OPACITY"], ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"]],
         [
@@ -84,12 +84,17 @@ describe("OpenPBR opacity composition", () => {
         ],
         [
             "base color texture alpha and a geometry opacity texture",
-            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND"],
+            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "alpha*=baseColorFromTexture.a"],
         ],
         [
+            "base color texture alpha and a geometry opacity texture when only geometry opacity blends",
+            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
+        ],
+        [
             "every opacity source",
-            ["VERTEXALPHA", "BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND", "ALPHA_FROM_VERTEX_COLOR"],
+            ["VERTEXALPHA", "BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "alpha*=baseColorFromTexture.a", "alpha*=vColor.a"],
         ],
         [
@@ -97,12 +102,17 @@ describe("OpenPBR opacity composition", () => {
             ["ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHABLEND"],
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y"],
         ],
-        ["alpha testing without blending", ["VERTEXALPHA", "ALPHA_FROM_VERTEX_COLOR", "ALPHATEST"], ["alpha*=vBaseColor.a", "discard", "alpha=1.0"]],
-        ["alpha testing with blending", ["VERTEXALPHA", "ALPHA_FROM_VERTEX_COLOR", "ALPHATEST", "ALPHABLEND"], ["alpha*=vBaseColor.a", "discard", "alpha*=vColor.a"]],
+        ["alpha testing without blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS", "ALPHATEST"], ["alpha*=vBaseColor.a", "discard", "alpha=1.0"]],
+        ["alpha testing with blending", ["VERTEXALPHA", "TRANSPARENCY_MODE_BLENDS", "ALPHATEST", "ALPHABLEND"], ["alpha*=vBaseColor.a", "discard", "alpha*=vColor.a"]],
         [
-            "alpha testing both textures with blending",
-            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHATEST", "ALPHABLEND"],
+            "alpha testing both textures with a blending transparency mode",
+            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHATEST", "ALPHABLEND", "TRANSPARENCY_MODE_BLENDS"],
             ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "discard", "alpha*=baseColorFromTexture.a"],
+        ],
+        [
+            "alpha testing both textures when only geometry opacity blends",
+            ["BASE_COLOR", "ALPHA_FROM_BASE_COLOR_TEXTURE", "GEOMETRY_OPACITY", "ALPHATEST", "ALPHABLEND"],
+            ["alpha*=vBaseColor.a", "alpha*=opacityFromTexture.r", "alpha*=vGeometryOpacityInfos.y", "discard"],
         ],
     ];
 
@@ -171,7 +181,7 @@ describe("OpenPBR opacity composition", () => {
 
         // The geometry opacity texture makes every mode blend.
         expect(defines["ALPHABLEND"]).toBe(true);
-        expect(defines["ALPHA_FROM_VERTEX_COLOR"]).toBe(expected);
+        expect(defines["TRANSPARENCY_MODE_BLENDS"]).toBe(expected);
         const shaderDefines = defines
             .toString()
             .split("\n")
@@ -183,7 +193,7 @@ describe("OpenPBR opacity composition", () => {
         // Changing the mode on the prepared material refreshes the choice.
         scene.incrementRenderId();
         material.transparencyMode = expected ? Material.MATERIAL_OPAQUE : Material.MATERIAL_ALPHABLEND;
-        expect(prepareDefines(material, mesh)["ALPHA_FROM_VERTEX_COLOR"]).toBe(!expected);
+        expect(prepareDefines(material, mesh)["TRANSPARENCY_MODE_BLENDS"]).toBe(!expected);
     });
 
     it("uses base color texture alpha together with a geometry opacity texture", () => {

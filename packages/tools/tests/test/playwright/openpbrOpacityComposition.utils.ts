@@ -50,6 +50,7 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                     opaque?: boolean;
                     // Alpha tested with a cutoff of 0.75, above the planes' vertex and instance alpha.
                     alphaTest?: boolean;
+                    alphaTestAndBlend?: boolean;
                     vertexAlpha?: boolean;
                     instanceAlpha?: boolean;
                     baseColorAlpha?: boolean;
@@ -66,7 +67,9 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                         ? BABYLON.Material.MATERIAL_OPAQUE
                         : options.alphaTest
                           ? BABYLON.Material.MATERIAL_ALPHATEST
-                          : BABYLON.Material.MATERIAL_ALPHABLEND;
+                          : options.alphaTestAndBlend
+                            ? BABYLON.Material.MATERIAL_ALPHATESTANDBLEND
+                            : BABYLON.Material.MATERIAL_ALPHABLEND;
                     material.transparencyMode = transparencyMode;
                     material.alphaCutOff = 0.75;
                     if (options.baseColorAlpha) {
@@ -113,6 +116,8 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                     opaqueVertexAlphaAfterBlending: await renderAlpha({ vertexAlpha: true, opaque: true, switchMode: true }),
                     opaqueVertexAlphaWithOpacityTexture: await renderAlpha({ vertexAlpha: true, opaque: true, whiteOpacityTexture: true }),
                     alphaTestedVertexAlpha: await renderAlpha({ vertexAlpha: true, alphaTest: true }),
+                    alphaTestedBaseColorAlphaWithOpacityTexture: await renderAlpha({ baseColorAlpha: true, whiteOpacityTexture: true, alphaTest: true }),
+                    alphaTestedAndBlendedBaseColorAlphaWithOpacityTexture: await renderAlpha({ baseColorAlpha: true, whiteOpacityTexture: true, alphaTestAndBlend: true }),
                     baseColorAlpha: await renderAlpha({ baseColorAlpha: true }),
                     geometryOpacityTexture: await renderAlpha({ geometryOpacityTexture: true }),
                     baseColorAlphaAndGeometryOpacityTexture: await renderAlpha({ baseColorAlpha: true, geometryOpacityTexture: true }),
@@ -134,6 +139,9 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
             expectAlpha(alphas.opaqueVertexAlphaWithOpacityTexture, 255);
             // Vertex alpha doesn't change alpha-tested coverage: the plane is drawn, and opaque.
             expectAlpha(alphas.alphaTestedVertexAlpha, 255);
+            // Next to a geometry opacity texture, base color alpha blends only if the transparency mode blends.
+            expectAlpha(alphas.alphaTestedBaseColorAlphaWithOpacityTexture, 255);
+            expectAlpha(alphas.alphaTestedAndBlendedBaseColorAlphaWithOpacityTexture, 128);
             expectAlpha(alphas.baseColorAlpha, 128);
             expectAlpha(alphas.geometryOpacityTexture, 128);
             expectAlpha(alphas.baseColorAlphaAndGeometryOpacityTexture, 64);
