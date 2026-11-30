@@ -25,7 +25,8 @@ type Scenario =
     | "inheritingCameraSwitch"
     | "sharedRenderTarget"
     | "outputAfterDetach"
-    | "updateDuringTarget";
+    | "updateDuringTarget"
+    | "firstCameraReplaced";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -49,6 +50,7 @@ type ScenarioResult = {
     targetsDuringCapture?: RenderTargetState[];
     outputFrame?: { boundToOutput: boolean; prePass: boolean };
     prePassAtViewportDraw?: PrePassState;
+    prePassAtTargetCameraDraw?: PrePassState;
 };
 
 const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<ScenarioResult> => {
@@ -85,6 +87,8 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 ssaoCameras = [capture];
             } else if (scenario === "inheritingAfterCameraTarget") {
                 ssaoCameras = [viewport, targetCamera];
+            } else if (scenario === "firstCameraReplaced") {
+                ssaoCameras = [targetCamera];
             }
             const prePassRenderer = scene.enablePrePassRenderer()!;
             // With several custom render targets, SSAO2 is added after they rendered (below), so that they have prepass targets before the prepass is enabled.
@@ -134,6 +138,11 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             if (scenario === "updateDuringTarget") {
                 // A render target with its own camera, without post-processes.
                 createTarget("explicit", targetCamera);
+            }
+            if (scenario === "firstCameraReplaced") {
+                // The viewport, without post-processes, renders first, and a scene render target without post-processes renders before it.
+                createTarget("replacing", null).useCameraPostProcesses = false;
+                scene.activeCameras = [viewport, capture];
             }
             if (
                 scenario === "inheritingRenderTarget" ||
@@ -229,6 +238,24 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                     scene.onBeforeDrawPhaseObservable.add(() => {
                         if (dirtied && scene.activeCamera === viewport && !result.prePassAtViewportDraw) {
                             result.prePassAtViewportDraw = readPrePassState();
+                            resolve();
+                        }
+                    })
+                );
+                return result;
+            }
+
+            if (scenario === "firstCameraReplaced") {
+                // The scene render target makes the target camera, with SSAO2, the first camera, so it must draw with the SSAO2 prepass in that frame.
+                let replaced = false;
+                scene.customRenderTargets[0].onAfterRenderObservable.addOnce(() => {
+                    scene.activeCameras![0] = targetCamera;
+                    replaced = true;
+                });
+                await new Promise<void>((resolve) =>
+                    scene.onBeforeDrawPhaseObservable.add(() => {
+                        if (replaced && scene.activeCamera === targetCamera && !result.prePassAtTargetCameraDraw) {
+                            result.prePassAtTargetCameraDraw = readPrePassState();
                             resolve();
                         }
                     })
@@ -500,6 +527,12 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         const result = await runScenarioAsync(page, "updateDuringTarget");
 
         expect(result.prePassAtViewportDraw).toEqual(viewportPrePass);
+    });
+
+    test(`A first camera set by a render target draws with its prepass in the same frame on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "firstCameraReplaced");
+
+        expect(result.prePassAtTargetCameraDraw).toEqual(viewportPrePass);
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {

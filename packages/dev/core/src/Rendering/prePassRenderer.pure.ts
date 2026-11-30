@@ -387,18 +387,10 @@ export class PrePassRenderer {
             // Configure the new render target for the cameras of the current configuration rather than the camera drawing at this point.
             this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
         } else if (!this._isDirty) {
-            // A clean disabled prepass stays as it is for a render target that needs nothing from it, without updating the materials, as long as
-            // the requirements of the other render targets and the materials are those of the last update.
-            const postProcesses = this._getPostProcessesForUpdate(rt, this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
-            const requirement = this._getRequirement(postProcesses);
-            if (
-                requirement === PrePassRenderer._NoRequirement &&
-                !this._hasCustomRegistrations(postProcesses) &&
-                this._cameraRequirements.length === this.renderTargets.length - 1 &&
-                this._areMaterialsUnchanged()
-            ) {
-                this._cameraRequirements.push(requirement);
-            } else {
+            // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the other
+            // render targets and the materials need what they needed at the last update.
+            this._cameraRequirements.push(PrePassRenderer._NoRequirement);
+            if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
                 this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
             }
         }
@@ -975,11 +967,10 @@ export class PrePassRenderer {
      * Checks the prepass requirements again for the cameras of a frame, once the scene's render targets are drawn: a render target can change them
      * (for example by detaching a post-process), or update the prepass for its own camera.
      * @internal
-     * @param camera The camera used for the scene prepass
-     * @param inheritedCamera The camera used by render targets without a camera of their own
+     * @param inheritedCamera The camera used by the scene's render targets without a camera of their own
      */
-    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
-        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
+    public _updateForFrame(inheritedCamera: Nullable<Camera>): void {
+        this._updateForCameras(this._getCameraForUpdate(), inheritedCamera, this._scene.activeCameras);
     }
 
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
@@ -990,20 +981,34 @@ export class PrePassRenderer {
             }
 
             // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
-            if (!this._hasUnknownCameraRequirements && this._areMaterialsUnchanged() && !this._registerPostProcesses(camera, inheritedCamera, cameras)) {
-                this._collectCameraRequirements(camera, inheritedCamera, cameras, this._cameraRequirementsForCheck);
-                if (this._areCameraRequirementsUnchanged()) {
-                    this._cameraForUpdate = camera;
-                    this._inheritedCameraForUpdate = inheritedCamera;
-                    if (!sameCameras) {
-                        this._setCamerasForUpdate(cameras);
-                    }
-                    return;
+            if (this._meetsRequirements(camera, inheritedCamera, cameras)) {
+                this._cameraForUpdate = camera;
+                this._inheritedCameraForUpdate = inheritedCamera;
+                if (!sameCameras) {
+                    this._setCamerasForUpdate(cameras);
                 }
+                return;
             }
         }
 
         this._update(camera, inheritedCamera, cameras);
+    }
+
+    /**
+     * Checks if the current attachments and material state meet the requirements of the render targets for some cameras, which is the case
+     * when the materials are those of the last update and the post-processes of each render target need the effects they needed then.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if the requirements are met, in which case the effect configurations of the post-processes are registered
+     */
+    private _meetsRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        if (this._hasUnknownCameraRequirements || !this._areMaterialsUnchanged() || this._registerPostProcesses(camera, inheritedCamera, cameras)) {
+            return false;
+        }
+
+        this._collectCameraRequirements(camera, inheritedCamera, cameras, this._cameraRequirementsForCheck);
+        return this._areCameraRequirementsUnchanged();
     }
 
     /**
@@ -1090,24 +1095,6 @@ export class PrePassRenderer {
      */
     private _hasCustomRegistration(postProcess: PostProcess): boolean {
         return postProcess.setPrePassRenderer !== PostProcess.prototype.setPrePassRenderer;
-    }
-
-    /**
-     * Checks if a post-process of a list registers with the prepass renderer through a custom hook.
-     * @param postProcesses The post-processes
-     * @returns true if a post-process overrides setPrePassRenderer
-     */
-    private _hasCustomRegistrations(postProcesses: Nullable<Nullable<PostProcess>[]>): boolean {
-        if (postProcesses) {
-            for (let i = 0; i < postProcesses.length; i++) {
-                const postProcess = postProcesses[i];
-                if (postProcess && this._hasCustomRegistration(postProcess)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
     }
 
     /**
