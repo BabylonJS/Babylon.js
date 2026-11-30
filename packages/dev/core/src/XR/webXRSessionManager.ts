@@ -37,6 +37,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _onEngineDisposedObserver: Nullable<Observer<AbstractEngine>>;
     private _sessionCleanup: Nullable<() => void> = null;
     private _referenceSpaceInitialized = false;
+    private _requestedLayers: Nullable<XRLayer[]> = null;
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -398,6 +399,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         }
 
         this.session = session;
+        this._requestedLayers = null;
         this._referenceSpaceInitialized = false;
         this._sessionMode = xrSessionMode;
         this.inXRSession = true;
@@ -443,6 +445,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                         this._baseLayerRTTProvider = null;
                         this._baseLayerWrapper = null;
                         this._graphicsBinding = null;
+                        this._requestedLayers = null;
                     }
                 }
             }
@@ -568,6 +571,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
+     * The layers of the render state most recently requested through {@link updateRenderState}. A render state update
+     * takes effect when the next XR frame starts, so until then `session.renderState` still holds the previous layers.
+     * @internal
+     */
+    public get _requestedRenderStateLayers(): readonly XRLayer[] {
+        return this._requestedLayers ?? this.session?.renderState?.layers ?? [];
+    }
+
+    /**
      * Updates the render state of the session.
      * Note that this is deprecated in favor of WebXRSessionManager.updateRenderState().
      * @param state state to set
@@ -603,6 +615,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     public updateRenderState(state: XRRenderStateInit): void {
         if (state.baseLayer) {
             this._setBaseLayerWrapper(this.isNative ? new NativeXRLayerWrapper(state.baseLayer) : new WebXRWebGLLayerWrapper(state.baseLayer));
+            this._requestedLayers = [];
+        } else if (state.layers) {
+            this._requestedLayers = [...state.layers];
         }
 
         // eslint-disable-next-line @typescript-eslint/no-floating-promises

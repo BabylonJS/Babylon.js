@@ -191,10 +191,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
     private _layerToRTTProviderMapping: WeakMap<XRCompositionLayer, WebXRLayerRenderTargetTextureProvider<WebXRSupportedLayerType>> = new WeakMap();
     private _layerCleanupFunctions = new WeakMap<WebXRLayerWrapper<WebXRSupportedLayerType>, () => void>();
     /**
-     * Layers removed from the render state, with the XR frame (and its timestamp) that was current when they were removed.
+     * Wrappers to dispose once the session no longer uses their layers, with the last XR frame (and its timestamp) in
+     * which the session could still use them.
      */
-    private _removedLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
-    private _removedLayerObservers: Nullable<{ frame: Observer<XRFrame>; sessionEnded: Observer<unknown> }> = null;
+    private _retiredLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
+    private _removeRetirementListeners: Nullable<() => void> = null;
 
     constructor(
         _xrSessionManager: WebXRSessionManager,
@@ -274,14 +275,18 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (!super.detach()) {
             return false;
         }
-        // Detaching during a session: take the composition layers out of the render state before disposing them.
-        const projectionLayers = this._existingLayers.filter((layer) => layer.layerType === "XRProjectionLayer");
-        if (this._xrSessionManager.inXRSession && projectionLayers.length !== this._existingLayers.length) {
-            this.setXRSessionLayers(projectionLayers);
+        if (this._xrSessionManager.inXRSession) {
+            // Take the composition layers of this feature out of the latest requested render state before disposing them.
+            // Projection layers stay: the session keeps rendering through them until they are replaced or the session ends.
+            const retiring = this._existingLayers.filter((layer) => layer.layerType !== "XRProjectionLayer").map((wrappedLayer) => wrappedLayer.layer);
+            const requested = this._xrSessionManager._requestedRenderStateLayers;
+            if (requested.some((layer) => retiring.includes(layer))) {
+                this._xrSessionManager.updateRenderState({ layers: requested.filter((layer) => !retiring.includes(layer)) });
+            }
         }
         for (const layer of this._existingLayers) {
             this._layerCleanupFunctions.get(layer)?.();
-            this._disposeRemovedLayer(layer);
+            this._retireLayer(layer);
         }
         this._existingLayers.length = 0;
         for (const layer of this._fallbackLayers) {
@@ -1059,48 +1064,79 @@ export class WebXRLayers extends WebXRAbstractFeature {
         }
         this.setXRSessionLayers(this._existingLayers);
         if (dispose) {
-            this._disposeRemovedLayer(wrappedLayer);
+            this._retireLayer(wrappedLayer);
         }
         return true;
     }
 
     /**
-     * Disposes a wrapper whose layer has just been removed from the render state.
+     * Disposes a wrapper once the session no longer uses its layer.
      * `updateRenderState` takes effect when the next XR frame starts, and destroying a layer that is still in the
-     * render state in effect can crash the runtime, so during a session the wrapper is disposed in the next XR frame.
-     * @param wrappedLayer the removed layer wrapper
+     * render state in effect can crash the runtime. During a session, the wrapper is disposed when an XR frame starts
+     * after the frame in which its layer left the requested render state (and stopped being the base layer), or when
+     * the session ends. Retirement does not depend on this feature staying attached or alive.
+     * @param wrappedLayer the layer wrapper to dispose
      */
-    private _disposeRemovedLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): void {
-        if (!this._xrSessionManager.inXRSession) {
+    private _retireLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): void {
+        const sessionManager = this._xrSessionManager;
+        if (!sessionManager.inXRSession) {
             wrappedLayer.dispose();
             return;
         }
-        this._removedLayers.push({ wrappedLayer, frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
-        this._removedLayerObservers ??= {
-            frame: this._xrSessionManager.onXRFrameObservable.add((frame) => this._disposeRemovedLayers(frame)),
-            sessionEnded: this._xrSessionManager.onXRSessionEnded.add(() => this._disposeRemovedLayers(null)),
-        };
+        if (this._retiredLayers.some((retired) => retired.wrappedLayer === wrappedLayer)) {
+            return;
+        }
+        this._retiredLayers.push({ wrappedLayer, frame: sessionManager.currentFrame, timestamp: sessionManager.currentTimestamp });
+        if (!this._removeRetirementListeners) {
+            const disposeAll = () => this._disposeRetiredLayers(null);
+            const frameObserver = sessionManager.onXRFrameObservable.add((frame) => this._disposeRetiredLayers(frame));
+            const sessionEndedObserver = sessionManager.onXRSessionEnded.add(disposeAll);
+            // The session manager clears its observables when it is disposed, before the session it ends has ended.
+            const session = sessionManager.session;
+            session.addEventListener("end", disposeAll);
+            this._removeRetirementListeners = () => {
+                sessionManager.onXRFrameObservable.remove(frameObserver);
+                sessionManager.onXRSessionEnded.remove(sessionEndedObserver);
+                session.removeEventListener("end", disposeAll);
+            };
+        }
     }
 
     /**
-     * Disposes the removed layers whose removal has taken effect.
-     * @param frame the XR frame that is starting, or null to dispose every removed layer
+     * Disposes the retired wrappers that the session can no longer use.
+     * @param frame the XR frame that is starting, or null to dispose every retired wrapper
      */
-    private _disposeRemovedLayers(frame: Nullable<XRFrame>): void {
-        // A layer removed while this frame was current is still in the render state of this frame. Some hosts pass the
-        // same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
-        const timestamp = this._xrSessionManager.currentTimestamp;
-        const removedInThisFrame = (removed: { frame: Nullable<XRFrame>; timestamp: number }) => !!frame && removed.frame === frame && removed.timestamp === timestamp;
-        const pending = this._removedLayers.filter(removedInThisFrame);
-        const ready = this._removedLayers.filter((removed) => !removedInThisFrame(removed));
-        this._removedLayers = pending;
-        if (!pending.length && this._removedLayerObservers) {
-            this._xrSessionManager.onXRFrameObservable.remove(this._removedLayerObservers.frame);
-            this._xrSessionManager.onXRSessionEnded.remove(this._removedLayerObservers.sessionEnded);
-            this._removedLayerObservers = null;
+    private _disposeRetiredLayers(frame: Nullable<XRFrame>): void {
+        const sessionManager = this._xrSessionManager;
+        // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        const timestamp = sessionManager.currentTimestamp;
+        const requested = frame ? sessionManager._requestedRenderStateLayers : [];
+        const baseLayerWrapper = frame ? sessionManager._getBaseLayerWrapper() : null;
+        const ready: Array<WebXRLayerWrapper<WebXRSupportedLayerType>> = [];
+        this._retiredLayers = this._retiredLayers.filter((retired) => {
+            if (!frame) {
+                ready.push(retired.wrappedLayer);
+                return false;
+            }
+            if (retired.wrappedLayer === baseLayerWrapper || requested.includes(retired.wrappedLayer.layer)) {
+                // Still in use in this frame.
+                retired.frame = frame;
+                retired.timestamp = timestamp;
+                return true;
+            }
+            if (retired.frame === frame && retired.timestamp === timestamp) {
+                // Left the render state during this frame, so it is still in the render state of this frame.
+                return true;
+            }
+            ready.push(retired.wrappedLayer);
+            return false;
+        });
+        if (!this._retiredLayers.length && this._removeRetirementListeners) {
+            this._removeRetirementListeners();
+            this._removeRetirementListeners = null;
         }
-        for (const removed of ready) {
-            removed.wrappedLayer.dispose();
+        for (const wrappedLayer of ready) {
+            wrappedLayer.dispose();
         }
     }
 
@@ -1228,7 +1264,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
      */
     public override dispose(): void {
         super.dispose();
-        this._disposeRemovedLayers(null);
+        // During a session, retired layers are disposed once the session stops using them, even after this.
+        if (!this._xrSessionManager.inXRSession) {
+            this._disposeRetiredLayers(null);
+        }
     }
 
     protected _onXRFrame(_xrFrame: XRFrame): void {

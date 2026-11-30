@@ -4,6 +4,7 @@
 
 import { NullEngine } from "core/Engines/nullEngine";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
 import { Logger } from "core/Misc/logger";
@@ -154,12 +155,12 @@ describe("WebXRLayers", () => {
 
     function initializeSession(): ReturnType<typeof vi.fn> {
         const updateRenderState = vi.fn();
-        sessionManager.session = {
+        sessionManager.session = Object.assign(new EventTarget(), {
             enabledFeatures: ["layers"],
             renderState: {},
             updateRenderState,
             end: vi.fn(),
-        } as unknown as XRSession;
+        }) as unknown as XRSession;
         sessionManager.inXRSession = true;
         sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
         sessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
@@ -671,13 +672,53 @@ describe("WebXRLayers", () => {
             expect(liveObservers(sessionManager.onXRSessionEnded)).toBe(sessionEndedObservers);
         });
 
-        it("destroys a removed layer when the feature is disposed before the next frame", () => {
+        it("still waits for the next frame to destroy a removed layer when the feature is disposed during the session", () => {
             const { feature, wrapper, quadLayer } = attachWithQuadLayer();
             startFrame();
 
             feature.removeLayer(wrapper);
             feature.dispose();
 
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        // WebXRFeaturesManager.disableFeature detaches and disposes the feature in the same call.
+        it.each(["next frame", "session end"])("waits for the %s to destroy layers when the feature is disabled during the session", (boundary) => {
+            const { feature, quadLayer } = attachWithQuadLayer();
+            startFrame();
+
+            feature.detach();
+            feature.dispose();
+
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+            if (boundary === "next frame") {
+                startFrame();
+            } else {
+                sessionManager.inXRSession = false;
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+            }
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("destroys a removed layer when the session ends after the session manager was disposed", async () => {
+            const { feature, wrapper, quadLayer } = attachWithQuadLayer();
+            const ownedTransformNode = wrapper.transformNode;
+            startFrame();
+
+            feature.removeLayer(wrapper);
+            // Disposing the session manager starts ending the session and clears its observables before the session has ended.
+            const session = sessionManager.session;
+            sessionManager.dispose();
+            await Promise.resolve();
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+            session.dispatchEvent(new Event("end"));
+
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(ownedTransformNode.isDisposed()).toBe(true);
+            session.dispatchEvent(new Event("end"));
             expect(quadLayer.destroy).toHaveBeenCalledOnce();
         });
 
@@ -691,6 +732,74 @@ describe("WebXRLayers", () => {
             expect(quadLayer.destroy).not.toHaveBeenCalled();
             startFrame();
             expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("keeps layers it did not create in the latest requested render state when detached during a session", () => {
+            const { feature, projectionLayer, quadLayer, updateRenderState } = attachWithQuadLayer();
+            startFrame();
+            const appLayer = { destroy: vi.fn() };
+            // Requested in this frame, so not in session.renderState until the next frame starts.
+            sessionManager.updateRenderState({ layers: [projectionLayer, quadLayer, appLayer] as unknown as XRLayer[] });
+
+            feature.detach();
+
+            expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer, appLayer]);
+            startFrame();
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+            expect(appLayer.destroy).not.toHaveBeenCalled();
+        });
+
+        it("keeps the projection layer the session renders through until it is replaced when detached during a session", () => {
+            const projectionLayers = [
+                { textureWidth: 512, textureHeight: 512 },
+                { textureWidth: 512, textureHeight: 512 },
+            ];
+            const subImage = {
+                colorTexture: { width: 512, height: 512 },
+                depthStencilTexture: { width: 512, height: 512 },
+                viewport: { x: 0, y: 0, width: 512, height: 512 },
+                getViewDescriptor: () => ({ baseArrayLayer: 0 }),
+            };
+            const nativeBinding = {
+                createProjectionLayer: vi.fn(() => projectionLayers[nativeBinding.createProjectionLayer.mock.calls.length - 1]),
+                getViewSubImage: vi.fn(() => subImage),
+                getSubImage: vi.fn(() => subImage),
+                getPreferredColorFormat: vi.fn(() => "rgba8unorm"),
+            };
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return nativeBinding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            (engine as any).wrapWebGPUTexture = (texture: { width: number; height: number }) => {
+                const internalTexture = new InternalTexture(engine, InternalTextureSource.External, true);
+                internalTexture.width = internalTexture.baseWidth = texture.width;
+                internalTexture.height = internalTexture.baseHeight = texture.height;
+                return internalTexture;
+            };
+            (engine as any).updateWrappedWebGPUTexture = vi.fn();
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+            startFrame();
+            const leftEye = { eye: "left" } as XRView;
+            const eyeTarget = sessionManager.getRenderTargetTextureForView(leftEye)!;
+            expect(eyeTarget).not.toBeNull();
+            const disposeEyeTarget = vi.spyOn(eyeTarget, "dispose");
+
+            feature.detach();
+            startFrame();
+            startFrame();
+
+            expect(disposeEyeTarget).not.toHaveBeenCalled();
+            expect(sessionManager.getRenderTargetTextureForView(leftEye)).toBe(eyeTarget);
+
+            // Attaching again replaces the projection layer: the previous one is released once the next frame starts.
+            feature.attach();
+            expect(disposeEyeTarget).not.toHaveBeenCalled();
+            startFrame();
+            expect(disposeEyeTarget).toHaveBeenCalledOnce();
+            expect(sessionManager.getRenderTargetTextureForView(leftEye)).not.toBe(eyeTarget);
         });
 
         it("destroys layers immediately when detached after the session ended", () => {
