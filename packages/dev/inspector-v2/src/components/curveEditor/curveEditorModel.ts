@@ -86,7 +86,7 @@ export type CurveEditorSourceCapabilities = {
     canEditClipLength: boolean;
     /** Whether keys at either end of a curve can be deleted. */
     canDeleteBoundaryKeys: boolean;
-    /** Whether keys at either end of a curve can be retimed. */
+    /** Whether keys at either end of a curve can be retimed by dragging. */
     canEditBoundaryKeyFrames: boolean;
     /** Whether deleting the final key from a curve is allowed. */
     canDeleteLastKey: boolean;

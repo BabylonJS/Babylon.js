@@ -364,8 +364,8 @@ export const CurveEditorProvider: FunctionComponent<PropsWithChildren<CurveEdito
         if (source.animations.length === 0 || isPlaying) {
             return;
         }
-        moveToFrame(activeFrame);
-    }, [source, isPlaying, moveToFrame, activeFrame]);
+        moveToFrame(source.playback.getCurrentFrame());
+    }, [source, isPlaying, moveToFrame]);
 
     const clearSelection = useCallback(() => {
         setActiveKeyPoints([]);

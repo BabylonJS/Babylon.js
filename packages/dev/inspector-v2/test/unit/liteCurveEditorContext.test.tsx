@@ -54,7 +54,7 @@ function CreateEasedLiteSource(easing: AnimationEasing, frame = 0) {
     const engine = engineData as unknown as EngineContext;
     goToFrame(group, frame, engine);
     const source = CreateLiteCurveEditorSource(group, engine, { evaluateAnimationTrack, getAnimationGroupTracks, setAnimationTrackKeys });
-    return { target, group, source };
+    return { target, group, source, engine };
 }
 
 describe("Lite curve-editor track selection", () => {
@@ -241,6 +241,76 @@ describe("Lite curve-editor track selection", () => {
         expect(container.querySelector("output")?.textContent).toBe("42");
         await act(async () => play?.(true));
         expect(playback.play).toHaveBeenLastCalledWith(true, expect.any(Number), expect.any(Number), 42);
+        await act(async () => root.unmount());
+    });
+
+    it("allows numeric retiming of the first native key without crossing its neighbor", async () => {
+        const native = new Animation("track", "value", 30, Animation.ANIMATIONTYPE_FLOAT);
+        native.setKeys([
+            { frame: 10, value: 0 },
+            { frame: 30, value: 1 },
+        ]);
+        const animation = CreateBabylonCurveEditorAnimation(native)!;
+        const source: ICurveEditorSource = {
+            animations: [animation],
+            initialActiveAnimations: [animation],
+            playback: { play: () => {}, stop: () => {}, moveToFrame: () => {}, getCurrentFrame: () => 0 },
+            clipDuration: 30,
+            capabilities: {
+                canEditClipLength: true,
+                canDeleteBoundaryKeys: false,
+                canEditBoundaryKeyFrames: false,
+                canDeleteLastKey: false,
+                constrainKeyFrames: false,
+            },
+        };
+        let context!: ReturnType<typeof useCurveEditor>;
+        const Probe = () => {
+            context = useCurveEditor();
+            return null;
+        };
+        const root = createRoot(container);
+        await act(async () =>
+            root.render(
+                <CurveEditorProvider source={source}>
+                    <Probe />
+                    <Graph width={300} height={200} />
+                </CurveEditorProvider>
+            )
+        );
+        await act(async () => context.actions.prepare());
+        await act(async () => context.actions.setActiveKeyPoints([{ curve: new CurveData("#fff", animation), keyId: 0 }]));
+        await act(async () => context.observables.onFrameManuallyEntered.notifyObservers(5));
+        expect(native.getKeys()[0].frame).toBe(5);
+        await act(async () => context.observables.onFrameManuallyEntered.notifyObservers(35));
+        expect(native.getKeys()[0].frame).toBeLessThan(30);
+        expect(native.getKeys()[1].frame).toBe(30);
+        await act(async () => root.unmount());
+    });
+
+    it("preserves an external Lite seek when editing a paused key", async () => {
+        const { target, group, source, engine } = CreateEasedLiteSource((gradient) => gradient);
+        let context!: ReturnType<typeof useCurveEditor>;
+        const Probe = () => {
+            context = useCurveEditor();
+            return null;
+        };
+        const root = createRoot(container);
+        await act(async () =>
+            root.render(
+                <CurveEditorProvider source={source}>
+                    <Probe />
+                    <Graph width={300} height={200} />
+                </CurveEditorProvider>
+            )
+        );
+        await act(async () => context.actions.prepare());
+        await act(async () => context.actions.setActiveKeyPoints([{ curve: new CurveData("#fff", source.animations[0], 0), keyId: 1 }]));
+        goToFrame(group, 15, engine);
+        await act(async () => context.observables.onValueManuallyEntered.notifyObservers(20));
+        expect(group.currentTime).toBeCloseTo(0.5);
+        expect(context.state.activeFrame).toBeCloseTo(15);
+        expect(target.value).toBeCloseTo(10);
         await act(async () => root.unmount());
     });
 

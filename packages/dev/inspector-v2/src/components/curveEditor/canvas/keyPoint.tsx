@@ -402,7 +402,7 @@ export const KeyPointComponent: React.FunctionComponent<IKeyPointComponentProps>
             if (selectedState === SelectionState.None) {
                 return;
             }
-            if ((!state.capabilities.canEditBoundaryKeyFrames && keyId === 0) || (state.lockLastFrameFrame && keyId === curve.keys.length - 1)) {
+            if (state.lockLastFrameFrame && keyId === curve.keys.length - 1) {
                 return;
             }
             const spacing = Math.abs(invertX(currentXRef.current + 0.01) - invertX(currentXRef.current));
