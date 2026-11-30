@@ -4,16 +4,17 @@ import { expect, test } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
 import { type WebGPUEngine } from "core/Engines/webgpuEngine";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
-// The nightly suites run these tests against the published build on the production CDN, which does not have this fix yet.
-test.skip(!!process.env.CDN_BASE_URL?.startsWith("https://cdn.babylonjs.com"), "Tests a fix that is not in the published build yet");
-
-test("WebGPU uploads decoded ImageData, with and without copyExternalImageToTexture", async ({ page }) => {
+test.beforeEach(async ({ page }) => {
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.WebGPUEngine);
+    await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
     await page.evaluate(evaluateInitEngine, { engineName: "webgpu" });
+});
 
+test("WebGPU uploads decoded ImageData, with and without copyExternalImageToTexture", async ({ page }) => {
     try {
         const result = await page.evaluate(async () => {
             const BABYLON = window.BABYLON;
@@ -221,11 +222,6 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
 
 test("WebGPU expands .env faces that the host decodes to ImageData", async ({ page }) => {
     const envData = fs.readFileSync(path.resolve(__dirname, "../../../playground/public/textures/environment.env")).toString("base64");
-    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
-    await page.waitForSelector("#babylon-canvas");
-    await page.waitForFunction(() => !!window.BABYLON?.WebGPUEngine);
-    await page.evaluate(evaluateInitEngine, { engineName: "webgpu" });
-
     try {
         const result = await page.evaluate(async (envData) => {
             const BABYLON = window.BABYLON;
@@ -314,11 +310,6 @@ test("WebGPU expands .env faces that the host decodes to ImageData", async ({ pa
 });
 
 test("WebGPU rebuilds textures of decoded pixels after the device is lost", async ({ page }) => {
-    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
-    await page.waitForSelector("#babylon-canvas");
-    await page.waitForFunction(() => !!window.BABYLON?.WebGPUEngine);
-    await page.evaluate(evaluateInitEngine, { engineName: "webgpu" });
-
     try {
         const result = await page.evaluate(async () => {
             const BABYLON = window.BABYLON;
@@ -403,11 +394,6 @@ test("WebGPU rebuilds textures of decoded pixels after the device is lost", asyn
 });
 
 test("WebGPU reports decoded-pixel buffers it can't upload as failed loads", async ({ page }) => {
-    await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
-    await page.waitForSelector("#babylon-canvas");
-    await page.waitForFunction(() => !!window.BABYLON?.WebGPUEngine);
-    await page.evaluate(evaluateInitEngine, { engineName: "webgpu" });
-
     try {
         const result = await page.evaluate(async () => {
             const BABYLON = window.BABYLON;
