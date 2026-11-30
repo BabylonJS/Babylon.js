@@ -611,9 +611,9 @@ describe("WebXRLayers", () => {
             return { feature, wrapper, projectionLayer, quadLayer, updateRenderState };
         }
 
-        function startFrame(): XRFrame {
-            const frame = { getViewerPose: vi.fn() } as unknown as XRFrame;
+        function startFrame(frame = { getViewerPose: vi.fn() } as unknown as XRFrame): XRFrame {
             sessionManager.currentFrame = frame;
+            sessionManager.currentTimestamp += 1000 / 72;
             sessionManager.onXRFrameObservable.notifyObservers(frame);
             return frame;
         }
@@ -643,6 +643,18 @@ describe("WebXRLayers", () => {
         // Observable.remove unregisters on a timeout; count the observers that remain registered.
         const liveObservers = (observable: { observers: Array<{ _willBeUnregistered: boolean }> }) =>
             observable.observers.filter((observer) => !observer._willBeUnregistered).length;
+
+        it("destroys a removed layer on the next frame when the host passes the same XRFrame object to every frame", () => {
+            const { feature, wrapper, quadLayer } = attachWithQuadLayer();
+            const reusedFrame = startFrame();
+
+            feature.removeLayer(wrapper);
+            sessionManager.onXRFrameObservable.notifyObservers(reusedFrame);
+            expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+            startFrame(reusedFrame);
+            expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        });
 
         it("destroys a removed layer when the session ends before the next frame", () => {
             const { feature, wrapper, quadLayer } = attachWithQuadLayer();

@@ -191,9 +191,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
     private _layerToRTTProviderMapping: WeakMap<XRCompositionLayer, WebXRLayerRenderTargetTextureProvider<WebXRSupportedLayerType>> = new WeakMap();
     private _layerCleanupFunctions = new WeakMap<WebXRLayerWrapper<WebXRSupportedLayerType>, () => void>();
     /**
-     * Layers removed from the render state, with the XR frame that was current when they were removed.
+     * Layers removed from the render state, with the XR frame (and its timestamp) that was current when they were removed.
      */
-    private _removedLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame> }> = [];
+    private _removedLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
     private _removedLayerObservers: Nullable<{ frame: Observer<XRFrame>; sessionEnded: Observer<unknown> }> = null;
 
     constructor(
@@ -1075,7 +1075,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             wrappedLayer.dispose();
             return;
         }
-        this._removedLayers.push({ wrappedLayer, frame: this._xrSessionManager.currentFrame });
+        this._removedLayers.push({ wrappedLayer, frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
         this._removedLayerObservers ??= {
             frame: this._xrSessionManager.onXRFrameObservable.add((frame) => this._disposeRemovedLayers(frame)),
             sessionEnded: this._xrSessionManager.onXRSessionEnded.add(() => this._disposeRemovedLayers(null)),
@@ -1087,9 +1087,12 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * @param frame the XR frame that is starting, or null to dispose every removed layer
      */
     private _disposeRemovedLayers(frame: Nullable<XRFrame>): void {
-        // A layer removed while this frame was current is still in the render state of this frame.
-        const pending = frame ? this._removedLayers.filter((removed) => removed.frame === frame) : [];
-        const ready = frame ? this._removedLayers.filter((removed) => removed.frame !== frame) : this._removedLayers;
+        // A layer removed while this frame was current is still in the render state of this frame. Some hosts pass the
+        // same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        const timestamp = this._xrSessionManager.currentTimestamp;
+        const removedInThisFrame = (removed: { frame: Nullable<XRFrame>; timestamp: number }) => !!frame && removed.frame === frame && removed.timestamp === timestamp;
+        const pending = this._removedLayers.filter(removedInThisFrame);
+        const ready = this._removedLayers.filter((removed) => !removedInThisFrame(removed));
         this._removedLayers = pending;
         if (!pending.length && this._removedLayerObservers) {
             this._xrSessionManager.onXRFrameObservable.remove(this._removedLayerObservers.frame);
