@@ -69,13 +69,12 @@ export class WebGPUClearQuad {
         }
 
         await new Promise<void>((resolve, reject) => {
-            const compiled = effect.onCompileObservable.addOnce(() => {
+            const failed = effect.onErrorObservable.addOnce(() => {
+                reject(new Error(`WebGPU clear quad effect failed to initialize: ${effect.getCompilationError()}`));
+            });
+            effect.executeWhenCompiled(() => {
                 failed.remove(true);
                 resolve();
-            });
-            const failed = effect.onErrorObservable.addOnce(() => {
-                compiled.remove(true);
-                reject(new Error(`WebGPU clear quad effect failed to initialize: ${effect.getCompilationError()}`));
             });
         });
     }

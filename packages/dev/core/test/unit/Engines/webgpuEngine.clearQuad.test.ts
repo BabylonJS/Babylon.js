@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { EngineStore } from "core/Engines/engineStore";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { type Effect } from "core/Materials/effect.pure";
 import { Deferred } from "core/Misc/deferred";
+import { Observable } from "core/Misc/observable.pure";
 
 function MockWebGPU() {
     const device = {
@@ -31,6 +33,11 @@ function MockWebGPU() {
     return device;
 }
 
+function CreateEngineWithoutSwapChain(): WebGPUEngine {
+    const engine = new WebGPUEngine(document.createElement("canvas"));
+    return Object.assign(engine, { _initializeContextAndSwapChain: vi.fn(), _initializeMainAttachments: vi.fn(), resize: vi.fn() });
+}
+
 describe("WebGPUEngine clear quad initialization", () => {
     afterEach(() => {
         for (const engine of EngineStore.Instances.slice()) {
@@ -50,8 +57,7 @@ describe("WebGPUEngine clear quad initialization", () => {
         });
 
         const device = MockWebGPU();
-        const engine = new WebGPUEngine(document.createElement("canvas"));
-        Object.assign(engine, { _initializeContextAndSwapChain: vi.fn(), _initializeMainAttachments: vi.fn(), resize: vi.fn() });
+        const engine = CreateEngineWithoutSwapChain();
 
         const initialized = vi.fn();
         const initialization = (async () => {
@@ -69,6 +75,28 @@ describe("WebGPUEngine clear quad initialization", () => {
 
         expect(device.createShaderModule).toHaveBeenCalledWith(expect.objectContaining({ label: "vertex" }));
         expect(device.createShaderModule).toHaveBeenCalledWith(expect.objectContaining({ label: "fragment" }));
+    });
+
+    it("completes initAsync when the clear effect becomes ready during error observer registration", async () => {
+        MockWebGPU();
+        const engine = CreateEngineWithoutSwapChain();
+        const becameReady = vi.fn();
+        vi.spyOn(engine, "createEffect").mockImplementation((...args) => {
+            const effect = WebGPUEngine.prototype.createEffect.call(engine, ...args);
+            // Report the synchronously compiled WGSL effect as pending until observer setup.
+            const isReady = vi.spyOn(effect, "isReady").mockReturnValue(false);
+            effect.onErrorObservable = new Observable<Effect>(() => {
+                isReady.mockRestore();
+                effect.onCompileObservable.notifyObservers(effect);
+                effect.onCompileObservable.clear();
+                becameReady();
+            });
+            return effect;
+        });
+
+        await engine.initAsync();
+
+        expect(becameReady).toHaveBeenCalledOnce();
     });
 
     it("rejects creation and releases the engine when clear quad preparation fails", async () => {
