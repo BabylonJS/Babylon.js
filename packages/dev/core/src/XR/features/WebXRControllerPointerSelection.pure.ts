@@ -209,7 +209,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             detached?: boolean;
             teardownObserver?: Nullable<Observer<Scene>>;
             // the same teardown, run when the session ends first: the feature may be detached by then and hear of nothing else
-            teardownOnSessionEndObserver?: Nullable<Observer<unknown>>;
+            teardownOnSessionEndObserver?: Nullable<Observer<void>>;
+            // select events waiting for the next XR frame, dropped when the controller is detached
+            pendingSelectObservers?: Set<Observer<XRFrame>>;
         };
     } = {};
     private _scene: Scene;
@@ -816,9 +818,18 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 xrController.onMotionControllerInitObservable.add(init);
             }
         } else {
-            // use the select and squeeze events
+            // use the select and squeeze events, applied on the next XR frame
+            const pendingSelectObservers = new Set<Observer<XRFrame>>();
+            controllerData.pendingSelectObservers = pendingSelectObservers;
+            const onNextFrame = (callback: () => void) => {
+                const observer = this._xrSessionManager.onXRFrameObservable.addOnce(() => {
+                    pendingSelectObservers.delete(observer);
+                    callback();
+                });
+                pendingSelectObservers.add(observer);
+            };
             const selectStartListener = (event: XRInputSourceEvent) => {
-                this._xrSessionManager.onXRFrameObservable.addOnce(() => {
+                onNextFrame(() => {
                     this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                     if (controllerData.xrController && event.inputSource === controllerData.xrController.inputSource && controllerData.pick) {
                         this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
@@ -830,7 +841,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             };
 
             const selectEndListener = (event: XRInputSourceEvent) => {
-                this._xrSessionManager.onXRFrameObservable.addOnce(() => {
+                onNextFrame(() => {
                     this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                     if (controllerData.xrController && event.inputSource === controllerData.xrController.inputSource && controllerData.pick) {
                         this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
@@ -893,6 +904,14 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 }
             }
         }
+        if (controllerData.pendingSelectObservers) {
+            // A select received just before the detach would otherwise reach a later frame, possibly of a later session,
+            // with this controller's stale pick. The final pointer up below is the one release a detached controller sends.
+            for (const observer of controllerData.pendingSelectObservers) {
+                this._xrSessionManager.onXRFrameObservable.remove(observer);
+            }
+            controllerData.pendingSelectObservers.clear();
+        }
 
         if (!controllerData.finalPointerUpTriggered && controllerData.pointerDownTriggered) {
             // Stay safe and fire a pointerup, in case it wasn't already triggered
@@ -909,9 +928,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.
             // If the session ends first, no further frame is guaranteed (see below), so the session end runs the teardown.
+            // The manager's cleanup observable also runs it when the application disposes XR (which clears onXRSessionEnded
+            // before the asynchronous session end) and keeps the scene.
             const teardown = () => this._disposeDetachedController(xrControllerUniqueId, controllerData);
             controllerData.teardownObserver = this._xrSessionManager.scene.onBeforeRenderObservable.addOnce(teardown);
-            controllerData.teardownOnSessionEndObserver = this._xrSessionManager.onXRSessionEnded.addOnce(teardown);
+            controllerData.teardownOnSessionEndObserver = this._xrSessionManager._onSessionCleanupObservable.addOnce(teardown);
         } else {
             // Once the session is over, no further frame is guaranteed: an application may stop its render loop on exit
             // while keeping the scene for the next session. Dispose now so the meshes and their materials are not held.
@@ -932,7 +953,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             controllerData.teardownObserver = null;
         }
         if (controllerData.teardownOnSessionEndObserver) {
-            this._xrSessionManager.onXRSessionEnded.remove(controllerData.teardownOnSessionEndObserver);
+            this._xrSessionManager._onSessionCleanupObservable.remove(controllerData.teardownOnSessionEndObserver);
             controllerData.teardownOnSessionEndObserver = null;
         }
         if (this._controllers[xrControllerUniqueId] === controllerData) {

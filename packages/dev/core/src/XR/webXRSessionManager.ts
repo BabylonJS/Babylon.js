@@ -67,6 +67,13 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public onXRSessionEnded: Observable<any> = new Observable<any>();
     /**
+     * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
+     * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session.
+     * @internal
+     */
+    public readonly _onSessionCleanupObservable = new Observable<void>();
+    /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
     public onXRSessionInit: Observable<XRSession> = new Observable<XRSession>();
@@ -417,8 +424,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
-                // Notify frame observers
-                this.onXRSessionEnded.notifyObservers(null);
+                try {
+                    // Notify frame observers
+                    this.onXRSessionEnded.notifyObservers(null);
+                } finally {
+                    this._onSessionCleanupObservable.notifyObservers();
+                }
             } finally {
                 try {
                     if (engine && !engine.isDisposed) {

@@ -7,6 +7,7 @@ import { type Material } from "core/Materials/material";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
+import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
 
@@ -377,6 +378,44 @@ describe("WebXRControllerPointerSelection", () => {
             return removals;
         }
 
+        /**
+         * Starts a session the way an application does. The session's `end()` resolves either after delivering the
+         * session's end event, or without it, in which case the manager's own cleanup runs once `end()` settles.
+         */
+        async function startSession(endFiresEvent = true) {
+            let endListener: (() => void) | undefined;
+            const sessionListeners = new Map<string, (event: any) => void>();
+            const session = {
+                addEventListener: (type: string, listener: any) => {
+                    if (type === "end") {
+                        endListener = listener;
+                    } else {
+                        sessionListeners.set(type, listener);
+                    }
+                },
+                removeEventListener: (type: string, listener: any) => {
+                    if (sessionListeners.get(type) === listener) {
+                        sessionListeners.delete(type);
+                    }
+                },
+                // A runtime delivers the end event later, not from inside end().
+                end: vi.fn(async () => {
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    if (endFiresEvent) {
+                        endListener?.();
+                    }
+                }),
+            };
+            (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            return { sessionListeners, fireEnd: () => endListener!() };
+        }
+
+        /** Spies on the disposal of a controller's two meshes. */
+        function spyOnMeshDisposal(controllerData: { laserPointer: any; selectionMesh: any }) {
+            return [vi.spyOn(controllerData.laserPointer, "dispose"), vi.spyOn(controllerData.selectionMesh, "dispose")];
+        }
+
         it("disposes each material once when the input source is removed and the feature detaches before the next frame", () => {
             const { feature, xrInput } = createAttachedFeature();
             sessionManager.inXRSession = true;
@@ -407,6 +446,7 @@ describe("WebXRControllerPointerSelection", () => {
             const laserPointerMaterial = laserPointer.material;
             const selectionMeshMaterial = selectionMesh.material;
             const removals = countMaterialRemovals();
+            const meshDisposals = spyOnMeshDisposal({ laserPointer, selectionMesh });
 
             // The input source goes away during the session, so its teardown waits for the next frame...
             xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
@@ -428,25 +468,28 @@ describe("WebXRControllerPointerSelection", () => {
             scene.onBeforeRenderObservable.notifyObservers(scene);
             expect(removals.get(laserPointerMaterial)).toBe(1);
             expect(removals.get(selectionMeshMaterial)).toBe(1);
+            for (const dispose of meshDisposals) {
+                expect(dispose).toHaveBeenCalledTimes(1);
+            }
         });
 
-        it("releases the meshes and materials when the feature detaches during the session and the session ends without another frame", () => {
+        it("releases the meshes and materials when the feature detaches during the session and the session ends without another frame", async () => {
+            const { fireEnd } = await startSession();
             const { feature, xrInput } = createAttachedFeature();
-            sessionManager.inXRSession = true;
             const inputSource = createInputSource("ctrl-right", "right");
             xrInput.onControllerAddedObservable.notifyObservers(inputSource);
             const { laserPointer, selectionMesh } = (feature as any)._controllers["ctrl-right"];
             const laserPointerMaterial = laserPointer.material;
             const selectionMeshMaterial = selectionMesh.material;
             const removals = countMaterialRemovals();
+            const meshDisposals = spyOnMeshDisposal({ laserPointer, selectionMesh });
 
             // Detached during the session: the teardown waits for the next frame, and the feature hears of no more input sources.
             feature.detach();
             expect(scene.materials).toContain(laserPointerMaterial);
 
             // The session ends first, and the application stops rendering.
-            sessionManager.inXRSession = false;
-            sessionManager.onXRSessionEnded.notifyObservers(null);
+            fireEnd();
 
             expect(scene.meshes).not.toContain(laserPointer);
             expect(scene.meshes).not.toContain(selectionMesh);
@@ -457,6 +500,69 @@ describe("WebXRControllerPointerSelection", () => {
             scene.onBeforeRenderObservable.notifyObservers(scene);
             expect(removals.get(laserPointerMaterial)).toBe(1);
             expect(removals.get(selectionMeshMaterial)).toBe(1);
+            for (const dispose of meshDisposals) {
+                expect(dispose).toHaveBeenCalledTimes(1);
+            }
+        });
+
+        it.each([
+            ["the session's end event", true],
+            ["the manager's own cleanup, without an end event", false],
+        ])("releases the meshes and materials when XR is disposed during the session, through %s", async (_, endFiresEvent) => {
+            await startSession(endFiresEvent);
+            const { feature, xrInput } = createAttachedFeature();
+            xrInput.onControllerAddedObservable.notifyObservers(createInputSource("ctrl-right", "right"));
+            const { laserPointer, selectionMesh } = (feature as any)._controllers["ctrl-right"];
+            const laserPointerMaterial = laserPointer.material;
+            const selectionMeshMaterial = selectionMesh.material;
+            const removals = countMaterialRemovals();
+            const meshDisposals = spyOnMeshDisposal({ laserPointer, selectionMesh });
+
+            // Detached during the session, then the application disposes XR, keeps the scene and renders no more frames.
+            // dispose() clears the session manager's observables before the asynchronous session end completes.
+            feature.detach();
+            sessionManager.dispose();
+            await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+
+            expect(scene.meshes).not.toContain(laserPointer);
+            expect(scene.meshes).not.toContain(selectionMesh);
+            expect(removals.get(laserPointerMaterial)).toBe(1);
+            expect(removals.get(selectionMeshMaterial)).toBe(1);
+            for (const dispose of meshDisposals) {
+                expect(dispose).toHaveBeenCalledTimes(1);
+            }
+        });
+
+        it("drops a select queued for the next frame when the controller is detached, but keeps the final pointer up", async () => {
+            const { sessionListeners, fireEnd } = await startSession();
+            const { feature, xrInput } = createAttachedFeature();
+            // Without a gamepad, a tracked pointer selects through the session's select events.
+            const inputSource = createInputSource("ctrl-right", "right");
+            inputSource.inputSource.gamepad = undefined;
+            inputSource.getWorldPointerRayToRef = vi.fn();
+            xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+            const controllerData = (feature as any)._controllers["ctrl-right"];
+            controllerData.pick = new PickingInfo();
+            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+            const pointerUp = vi.spyOn(scene, "simulatePointerUp").mockImplementation(() => scene);
+            const frame = () => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+
+            // While attached, a select is applied on the next frame.
+            sessionListeners.get("selectstart")!({ inputSource: inputSource.inputSource });
+            frame();
+            expect(pointerDown).toHaveBeenCalledTimes(1);
+
+            // A select queued just before the controller is detached and the session ends...
+            sessionListeners.get("selectend")!({ inputSource: inputSource.inputSource });
+            sessionListeners.get("selectstart")!({ inputSource: inputSource.inputSource });
+            feature.detach();
+            fireEnd();
+
+            // ...is not applied by a later frame. The pointer the controller held down is released once, by the detach.
+            frame();
+            frame();
+            expect(pointerDown).toHaveBeenCalledTimes(1);
+            expect(pointerUp).toHaveBeenCalledTimes(1);
         });
 
         it("disposes only the old gaze pair when the feature is detached and attached again before the next frame", () => {
