@@ -6,6 +6,7 @@ import { Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { Logger } from "core/Misc/logger";
+import { ShaderStore } from "core/Engines/shaderStore";
 
 describe("Effect shader preparation", () => {
     let engine: NullEngine;
@@ -118,6 +119,213 @@ describe("Effect shader preparation", () => {
         expect(reduce).toHaveBeenCalledOnce();
         expect(effect.getCompilationError()).toBe("");
         expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("prepares the sources again without the define a fallback removes", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        // The first program fails, as one using more samplers than the hardware has would.
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("FRAGMENT shader texture image units count exceeds MAX_TEXTURE_IMAGE_UNITS(16)");
+        });
+
+        const effect = new Effect(
+            {
+                vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                fragmentSource: `void main() {
+#ifdef OPTIONAL
+    gl_FragColor = vec4(0.25);
+#else
+    gl_FragColor = vec4(0.75);
+#endif
+}`,
+            },
+            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks } as unknown as IEffectCreationOptions,
+            engine
+        );
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(prepare).toHaveBeenCalledTimes(2);
+        // The preprocessor resolves the defines when the sources are prepared, so the retry only drops the feature
+        // if they are prepared again.
+        const sourcesOf = (call: unknown[]) => call.filter((argument) => typeof argument === "string").join("\n");
+        expect(sourcesOf(prepare.mock.calls[0])).toContain("vec4(0.25)");
+        expect(sourcesOf(prepare.mock.calls[1])).not.toContain("vec4(0.25)");
+        expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
+        expect(effect.fragmentSourceCode).not.toContain("vec4(0.25)");
+    });
+
+    it("prepares the sources it already loaded again, without loading them a second time", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const store = ShaderStore.GetShadersStore();
+        store["fallbackReuseVertexShader"] = "void main() { gl_Position = vec4(0.0); }";
+        store["fallbackReuseFragmentShader"] = `void main() {
+#ifdef OPTIONAL
+    gl_FragColor = vec4(0.25);
+#else
+    gl_FragColor = vec4(0.75);
+#endif
+}`;
+        // The first program fails, and the shaders are gone from the store by the time the effect retries.
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            delete store["fallbackReuseVertexShader"];
+            delete store["fallbackReuseFragmentShader"];
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        const effect = new Effect(
+            "fallbackReuse",
+            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks } as unknown as IEffectCreationOptions,
+            engine
+        );
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
+        expect(effect.fragmentSourceCode).not.toContain("vec4(0.25)");
+        // The shader name survives the retry.
+        expect(effect.fragmentSourceCode).toContain("SHADER_NAME fragment:fallbackReuse");
+    });
+
+    it("prepares the sources again for the integer vertex inputs it was prepared for", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        // Processing contexts as the Native and WebGPU engines give, the first one asking for an integer input.
+        const first: { vertexBufferKindToNumberOfComponents: { [kind: string]: number } } = { vertexBufferKindToNumberOfComponents: { matricesIndices: 4 } };
+        const retries: { vertexBufferKindToNumberOfComponents: { [kind: string]: number } }[] = [];
+        vi.spyOn(engine, "_getShaderProcessingContext")
+            .mockReturnValueOnce(first)
+            .mockImplementation(() => {
+                retries.push({ vertexBufferKindToNumberOfComponents: {} });
+                return retries[retries.length - 1];
+            });
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            // The WebGPU shader processors clear the integer inputs from the context once they have prepared the sources.
+            first.vertexBufferKindToNumberOfComponents = {};
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        const effect = createEffect();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(retries).toHaveLength(1);
+        expect(retries[0].vertexBufferKindToNumberOfComponents).toEqual({ matricesIndices: 4 });
+    });
+
+    it("tries the remaining fallbacks when a retry's defines fail to prepare", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        fallbacks.addFallback(1, "SECOND");
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+        const onError = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
+
+        // Preparing the sources rejects SECOND without OPTIONAL, the variant the first fallback leaves.
+        const effect = createEffect({
+            defines: "#define OPTIONAL\n#define SECOND",
+            processCodeAfterIncludes: (_shaderType: string, code: string, defines?: string[]) => {
+                if (defines?.includes("#define SECOND") && !defines.includes("#define OPTIONAL")) {
+                    throw new Error("SECOND requires OPTIONAL");
+                }
+                return code;
+            },
+        });
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(prepare).toHaveBeenCalledTimes(2);
+        expect(effect.defines).not.toContain("#define SECOND");
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    // Preparing the sources rejects every variant without OPTIONAL.
+    const requireOptional = (_shaderType: string, code: string, defines?: string[]) => {
+        if (!defines?.includes("#define OPTIONAL")) {
+            throw new Error("The shader requires OPTIONAL");
+        }
+        return code;
+    };
+
+    it("is neither ready nor pending once the last fallback of a ready effect fails to prepare", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const effect = createEffect({ processCodeAfterIncludes: requireOptional });
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        // Compiling the ready effect again fails, and so does preparing the variant its fallback leaves.
+        effect._prepareEffect();
+        await vi.waitFor(() => expect(effect.allFallbacksProcessed()).toBe(true));
+
+        expect(effect.isReady()).toBe(false);
+        expect(effect.getPipelineContext()).toBeNull();
+        expect(effect._isShaderCodeProcessingPending).toBe(false);
+    });
+
+    it("ignores a fallback that fails to prepare once the effect is disposed", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+        const onError = vi.fn();
+        engine.onEffectErrorObservable.add(onError);
+        let disposed = false;
+
+        const effect = createEffect({
+            processCodeAfterIncludes: (shaderType: string, code: string, defines?: string[]) => {
+                if (!defines?.includes("#define OPTIONAL") && !disposed) {
+                    // The effect is disposed while its fallback is being prepared.
+                    disposed = true;
+                    effect.dispose();
+                }
+                return requireOptional(shaderType, code, defines);
+            },
+            // Defers the first preparation, and the retry that follows it, until createEffect returns.
+            extraInitializationsAsync: async () => {},
+        });
+        await vi.waitFor(() => expect(disposed).toBe(true));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(onError).not.toHaveBeenCalled();
+        expect(effect._isShaderCodeProcessingPending).toBe(false);
+    });
+
+    it("compiles its prepared sources again for a fallback rank that leaves the defines unchanged", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        // Rank 1 has no fallback.
+        fallbacks.addFallback(2, "SECOND");
+        const prepare = vi
+            .spyOn(engine, "_preparePipelineContextAsync")
+            .mockImplementationOnce(() => {
+                throw new Error("Optional shader feature is unsupported");
+            })
+            .mockImplementationOnce(() => {
+                throw new Error("Optional shader feature is unsupported");
+            });
+        const processCodeAfterIncludes = vi.fn((_shaderType: string, code: string) => code);
+
+        const effect = createEffect({ defines: "#define OPTIONAL\n#define SECOND", processCodeAfterIncludes });
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        expect(prepare).toHaveBeenCalledTimes(3);
+        // The sources are prepared for the original defines and for the first fallback, once for each shader.
+        expect(processCodeAfterIncludes).toHaveBeenCalledTimes(4);
+        expect(effect.defines).toContain("#define SECOND");
+    });
+
+    it("compiles again as before when it was restored from a cached pipeline and has no sources to prepare", async () => {
+        const effect = createEffect({ existingPipelineContext: engine.createPipelineContext(null) });
+        expect(effect._rawVertexSourceCode).toBe("");
+        expect(effect._rawFragmentSourceCode).toBe("");
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        // As the engine rebuilds its effects after a context loss.
+        effect._prepareEffect();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+
+        // The retry does not wait for sources it cannot load.
+        expect(effect._isShaderCodeProcessingPending).toBe(false);
+        expect(effect.defines).not.toContain("#define OPTIONAL");
     });
 
     it("handles an asynchronous pipeline preparation failure (as WebGPU reports them) like a synchronous one", async () => {

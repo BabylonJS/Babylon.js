@@ -297,6 +297,10 @@ export class Effect implements IDisposable {
 
     private static _BaseCache: { [key: number]: DataBuffer } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
+    /** The integer vertex inputs the sources were last prepared for: the WebGPU shader processors clear them from the processing context. */
+    private _integerVertexInputs: Nullable<{ [kind: string]: number }> = null;
+    /** The defines the current prepared sources were prepared with. */
+    private _preparedSourcesDefines: Nullable<string> = null;
 
     private _processCodeAfterIncludes: ShaderCustomProcessingFunction | undefined = undefined;
     private _processFinalCode: Nullable<ShaderCustomProcessingFunction> = null;
@@ -441,7 +445,8 @@ export class Effect implements IDisposable {
         shaderProcessor: Nullable<IShaderProcessor> = null,
         keepExistingPipelineContext = false,
         shaderProcessingContext: Nullable<_IShaderProcessingContext> = null,
-        extraInitializationsAsync?: () => Promise<void>
+        extraInitializationsAsync?: () => Promise<void>,
+        shaderSources: IShaderPath | string = this.name
     ) {
         if (extraInitializationsAsync) {
             await extraInitializationsAsync();
@@ -451,9 +456,12 @@ export class Effect implements IDisposable {
         }
 
         this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
+        const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
+        this._integerVertexInputs = integerVertexInputs ? { ...integerVertexInputs } : null;
+        const defines = this.defines;
 
         const processorOptions: _IProcessingOptions = {
-            defines: this.defines.split("\n"),
+            defines: defines.split("\n"),
             indexParameters: this._indexParameters,
             isFragment: false,
             shouldUseHighPrecisionShader: this._engine._shouldUseHighPrecisionShader,
@@ -471,7 +479,7 @@ export class Effect implements IDisposable {
 
         _ProcessShaderCode(
             processorOptions,
-            this.name,
+            shaderSources,
             this._processFinalCode,
             (migratedVertexCode, migratedFragmentCode) => {
                 if (this.isDisposed) {
@@ -480,6 +488,7 @@ export class Effect implements IDisposable {
 
                 this._vertexSourceCode = migratedVertexCode;
                 this._fragmentSourceCode = migratedFragmentCode;
+                this._preparedSourcesDefines = defines;
                 this._isShaderCodeProcessingPending = false;
                 this._prepareEffect(keepExistingPipelineContext);
             },
@@ -922,6 +931,32 @@ export class Effect implements IDisposable {
         return [code, errorLine];
     }
 
+    /**
+     * The prepared sources have the preprocessor resolved with the defines they were prepared with, so a define
+     * fallback only takes effect once the sources are prepared again. This prepares the sources the effect already
+     * loaded, with its current defines and the integer vertex inputs it was prepared for.
+     */
+    private _prepareSourcesAgainForFallback() {
+        const name = typeof this.name === "string" ? { spectorName: this.name } : this.name;
+        const loadedSources = { ...name, vertexSource: this._rawVertexSourceCode, fragmentSource: this._rawFragmentSourceCode };
+        const processingContext = this._engine._getShaderProcessingContext(this._shaderLanguage, false);
+        if (processingContext && this._integerVertexInputs) {
+            processingContext.vertexBufferKindToNumberOfComponents = { ...this._integerVertexInputs };
+        }
+        // The previous pipeline is gone: the effect is ready again once the retry compiles.
+        this._isReady = false;
+        this._isShaderCodeProcessingPending = true;
+        // eslint-disable-next-line github/no-then
+        void this._processShaderCodeAsync(null, false, processingContext, undefined, loadedSources).catch((error) => {
+            this._isShaderCodeProcessingPending = false;
+            if (this._isDisposed) {
+                return;
+            }
+            // Preparing the sources can depend on the defines, so the remaining fallbacks may still produce a variant that prepares.
+            this._processCompilationErrors(error);
+        });
+    }
+
     private _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true) {
         this._compilationError = typeof e?.stack === "string" ? e.stack : (e?.message ?? String(e));
         const attributesNames = this._attributesNames;
@@ -981,7 +1016,12 @@ export class Effect implements IDisposable {
                 this._allFallbacksProcessed = false;
                 Logger.Error("Trying next fallback.");
                 this.defines = fallbacks.reduce(this.defines, this);
-                this._prepareEffect();
+                if (this.defines !== this._preparedSourcesDefines && this._rawVertexSourceCode && this._rawFragmentSourceCode) {
+                    this._prepareSourcesAgainForFallback();
+                } else {
+                    // The prepared sources already have these defines, or the effect was restored from a cached pipeline and has no sources to prepare again.
+                    this._prepareEffect();
+                }
             } else {
                 // Sorry we did everything we can
                 this._allFallbacksProcessed = true;
