@@ -127,9 +127,12 @@ describe("Alpha test in the depth passes", () => {
             scene.enableDepthRenderer();
             const setFloat = vi.spyOn(Effect.prototype, "setFloat");
 
+            // Count only the depth renderer's effect, so a cutoff bound by another pass can't satisfy the test.
+            const depthCutOffs = () =>
+                setFloat.mock.calls.filter(([name], call) => name === "alphaCutOff" && (setFloat.mock.contexts[call] as Effect).name === "depth").map(([, value]) => value);
             await vi.waitFor(() => {
                 scene.render();
-                expect(setFloat.mock.calls.filter(([name]) => name === "alphaCutOff").map(([, value]) => value)).toContain(0.25);
+                expect(depthCutOffs()).toContain(0.25);
             });
         });
     });
