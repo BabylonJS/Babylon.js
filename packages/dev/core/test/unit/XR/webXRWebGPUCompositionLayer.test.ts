@@ -4,6 +4,7 @@
 
 import { NullEngine } from "core/Engines/nullEngine";
 import { WebGPUHardwareTexture } from "core/Engines/WebGPU/webgpuHardwareTexture";
+import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { WebGPUEngine } from "core/Engines/webgpuEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Viewport } from "core/Maths/math.viewport";
@@ -234,6 +235,29 @@ describe("WebXRWebGPUCompositionLayerRenderTargetTextureProvider", () => {
             for (const texture of [...first, ...next]) {
                 expect(texture.destroy).not.toHaveBeenCalled();
             }
+        });
+
+        it("keep a borrowed texture alive while the Babylon-owned MSAA texture of the same wrapper is destroyed once", () => {
+            const borrowed = createCompositorTexture("color", 512, 256);
+            const msaa = createCompositorTexture("color-msaa", 512, 256);
+            // The WebGPU engine releases textures at the end of the frame, through its texture manager's deferred queue.
+            const textureManager = Object.assign(Object.create(WebGPUTextureManager.prototype), {
+                _deferredReleaseTextures: [],
+                createMSAATexture: vi.fn(() => msaa),
+            }) as WebGPUTextureManager;
+            (engine as any)._textureHelper = textureManager;
+            vi.spyOn(engine, "_releaseTexture").mockImplementation((texture) => textureManager.releaseTexture(texture));
+            const internalTexture = (engine as unknown as WebGPUEngine).wrapWebGPUTexture(borrowed, false);
+            const hardwareTexture = internalTexture._hardwareTexture as WebGPUHardwareTexture;
+            expect(hardwareTexture.getMSAATexture(4)).toBe(msaa);
+
+            internalTexture.dispose();
+            expect(msaa.destroy).not.toHaveBeenCalled();
+            textureManager.destroyDeferredTextures();
+            textureManager.destroyDeferredTextures();
+
+            expect(borrowed.destroy).not.toHaveBeenCalled();
+            expect(msaa.destroy).toHaveBeenCalledOnce();
         });
 
         it("leaves the engine's own textures destroyed on release", () => {
