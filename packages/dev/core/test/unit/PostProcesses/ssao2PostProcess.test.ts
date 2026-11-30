@@ -184,6 +184,39 @@ describe("ThinSSAO2PostProcess", () => {
         pipeline.dispose();
     });
 
+    it("should select the orthographic SSAO variant before checking that the SSAO effect is ready", () => {
+        // updateEffect() replaces the effect, so the variant must be selected before apply() checks readiness: otherwise the
+        // pass would draw once with the previous (perspective) effect.
+        engine._features.supportSSAO2 = true;
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
+        scene.activeCamera = camera;
+        const pipeline = new SSAO2RenderingPipeline("ssao", scene, 1, [camera]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = getSSAOPostProcess(pipeline);
+        const { effect, updateEffect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
+        let ready = true;
+        vi.spyOn(thinPostProcess, "isReady").mockImplementation(() => ready);
+        updateEffect.mockImplementation(() => {
+            definesAtUpdate.push((thinPostProcess as unknown as { _getDefinesForSSAO(): string })._getDefinesForSSAO());
+            ready = false;
+        });
+
+        ssaoPostProcess.activate(camera);
+        expect(ssaoPostProcess.apply()).toBeNull();
+        expect(effect.setTexture).not.toHaveBeenCalled();
+
+        ready = true;
+        ssaoPostProcess.activate(camera);
+        expect(ssaoPostProcess.apply()).toBe(effect);
+
+        expect(updateEffect).toHaveBeenCalledTimes(1);
+        expect(definesAtUpdate[0]).toContain("#define ORTHOGRAPHIC_CAMERA");
+        expect(effect.setTexture).toHaveBeenCalledWith("randomSampler", expect.anything());
+
+        pipeline.dispose();
+    });
+
     it("should not update the SSAO effect for a camera that activates the SSAO pass without applying it", () => {
         // An intermediate camera only activates the second pass of its chain (the SSAO pass) and does not apply it, so a
         // pipeline shared with an orthographic intermediate camera must keep the perspective variant of the presenting camera.
