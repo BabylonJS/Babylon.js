@@ -91,6 +91,25 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.defaultRT.enabled).toBe(true);
     });
 
+    it("updates a clean disabled prepass for an existing render target whose camera changed when a new render target adds no requirement", () => {
+        const effectCamera = new FreeCamera("effect", Vector3.Zero(), scene);
+        addEffect(effectCamera, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const existing = new RenderTargetTexture("existing", 16, scene);
+        existing.useCameraPostProcesses = true;
+        existing._prePassRenderTarget = prePassRenderer._createRenderTarget("existing_prePassRTT", existing);
+        prePassRenderer.update();
+        expect(prePassRenderer.enabled).toBe(false);
+        // Changing the camera of a render target does not mark the prepass as dirty.
+        existing.activeCamera = effectCamera;
+
+        const target = new RenderTargetTexture("target", 16, scene);
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(existing._prePassRenderTarget.enabled).toBe(true);
+        expect(target._prePassRenderTarget.enabled).toBe(false);
+    });
+
     it("keeps one requirement per render target when render targets are created and disposed", () => {
         prePassRenderer.update();
         for (let i = 0; i < 3; i++) {
