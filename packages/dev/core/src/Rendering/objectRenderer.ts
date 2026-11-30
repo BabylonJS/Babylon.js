@@ -689,6 +689,7 @@ export class ObjectRenderer {
 
     private _defaultRenderListPrepared: boolean;
     private _currentSceneCamera: Nullable<Camera> = null;
+    private _currentTransformIsStereo = false;
     private _currentViewPassId = Constants.RENDERPASS_MAIN;
 
     /**
@@ -700,6 +701,8 @@ export class ObjectRenderer {
         const camera: Nullable<Camera> = this.activeCamera ?? this._scene.activeCamera;
 
         this._currentSceneCamera = this._scene.activeCamera;
+        // the pass sets the matrices of a single view: the views of a multiview camera are set again after it
+        this._currentTransformIsStereo = this._scene._transformIsStereo;
 
         if (this._useUBO) {
             // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
@@ -750,7 +753,10 @@ export class ObjectRenderer {
         // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
         scene._activeCamera = this._currentSceneCamera;
         if (this._currentSceneCamera) {
-            if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
+            if (this._currentTransformIsStereo) {
+                // both views, their UBO and the frustum covering both eyes
+                scene.updateTransformMatrix();
+            } else if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
                 scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
             }
             this._engine.setViewport(this._currentSceneCamera.viewport);

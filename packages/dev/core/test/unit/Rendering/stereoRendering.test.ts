@@ -16,6 +16,9 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { Frustum } from "core/Maths/math.frustum";
+import { Constants } from "core/Engines/constants";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
@@ -35,6 +38,7 @@ import "core/Shaders/shadowMap.fragment";
 import "core/Shaders/shadowMap.vertex";
 import "core/Shaders/depthBoxBlur.fragment";
 import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
+import "core/Shaders/pass.fragment";
 
 // A stereo rig built the way WebXRCamera builds it: rig cameras with frozen, asymmetric per-eye projections (the outer half of each
 // eye's field of view is wider), and the parent at the head with the left eye's projection. With multiview, the parent renders both
@@ -57,12 +61,27 @@ function OffCenterProjection(tanLeft: number, tanRight: number, tanUp: number, t
     return Matrix.FromArray(m);
 }
 
-function CreateRig(scene: Scene, multiview: boolean): IRig {
+interface IEyeOptions {
+    near: number;
+    far: number;
+    // rotation about the vertical axis (a canted display)
+    yaw: number;
+}
+
+const DefaultEyes: IEyeOptions[] = [
+    { near: 0.1, far: 100, yaw: 0 },
+    { near: 0.1, far: 100, yaw: 0 },
+];
+
+function CreateRig(scene: Scene, multiview: boolean, eyeOptions = DefaultEyes): IRig {
     const head = new Vector3(0, 1.6, 0);
-    const near = 0.1;
-    const far = 100;
+    const near = eyeOptions[0].near;
+    const far = eyeOptions[0].far;
     const tan = (degrees: number) => Math.tan((degrees * Math.PI) / 180);
-    const projections = [OffCenterProjection(tan(50), tan(40), tan(45), tan(50), near, far), OffCenterProjection(tan(40), tan(50), tan(45), tan(50), near, far)];
+    const projections = [
+        OffCenterProjection(tan(50), tan(40), tan(45), tan(50), eyeOptions[0].near, eyeOptions[0].far),
+        OffCenterProjection(tan(40), tan(50), tan(45), tan(50), eyeOptions[1].near, eyeOptions[1].far),
+    ];
 
     const parent = new FreeCamera("xr", head.clone(), scene);
     parent.minZ = near;
@@ -71,8 +90,9 @@ function CreateRig(scene: Scene, multiview: boolean): IRig {
     parent.cameraRigMode = Camera.RIG_MODE_CUSTOM;
     const [left, right] = [-1, 1].map((side, index) => {
         const eye = new TargetCamera(`eye${index}`, head.add(new Vector3(side * 0.032, 0, 0)), scene);
-        eye.minZ = near;
-        eye.maxZ = far;
+        eye.minZ = eyeOptions[index].near;
+        eye.maxZ = eyeOptions[index].far;
+        eye.rotation.y = eyeOptions[index].yaw;
         eye.isRigCamera = true;
         eye.rigParent = parent;
         eye.freezeProjectionMatrix(projections[index]);
@@ -146,6 +166,71 @@ describe("Stereo rendering", () => {
             expect(scene.getTransformMatrix().asArray()).toEqual(left.getViewMatrix().multiply(left.getProjectionMatrix()).asArray());
         });
 
+        // The right plane of the frustum: the right eye's when both eyes are set
+        function RightPlane(view: Matrix, projection: Matrix): number[] {
+            const plane = Frustum.GetPlanes(view.multiply(projection))[3];
+            return [plane.normal.x, plane.normal.y, plane.normal.z, plane.d];
+        }
+
+        function SceneRightPlane(): number[] {
+            const plane = scene.frustumPlanes[3];
+            return [plane.normal.x, plane.normal.y, plane.normal.z, plane.d];
+        }
+
+        it("writes the UBO and the frustum of the views set when only the number of views changes", () => {
+            const { left, right } = CreateRig(scene, true);
+            scene._createMultiviewUbo();
+            const [viewL, projectionL, viewR, projectionR] = [left.getViewMatrix(), left.getProjectionMatrix(), right.getViewMatrix(), right.getProjectionMatrix()];
+            const singleViewUpdate = vi.spyOn(scene._singleViewSceneUbo, "updateMatrix");
+            const multiviewUpdate = vi.spyOn(scene._multiviewSceneUbo!, "updateMatrix");
+            scene.setTransformMatrix(viewL, projectionL, viewR, projectionR);
+
+            // the same left eye, alone
+            singleViewUpdate.mockClear();
+            scene.setTransformMatrix(viewL, projectionL);
+            expect(scene.getSceneUniformBuffer()).toBe(scene._singleViewSceneUbo);
+            expect(singleViewUpdate).toHaveBeenCalledWith("viewProjection", scene.getTransformMatrix());
+            expect(SceneRightPlane()).toEqual(RightPlane(viewL, projectionL));
+
+            // both eyes again, with the same matrices
+            multiviewUpdate.mockClear();
+            scene.setTransformMatrix(viewL, projectionL, viewR, projectionR);
+            expect(scene.getSceneUniformBuffer()).toBe(scene._multiviewSceneUbo);
+            expect(multiviewUpdate).toHaveBeenCalledWith("viewProjectionR", scene._transformMatrixR);
+            expect(SceneRightPlane()).toEqual(RightPlane(viewR, projectionR));
+        });
+
+        it("sets both views again after a render target renders in multiview", () => {
+            const { left, right } = CreateRig(scene, true);
+            scene._createMultiviewUbo();
+            scene.updateTransformMatrix();
+            const target = new RenderTargetTexture("target", 64, scene);
+            target.renderList = [CreateBox("wall", { size: 1 }, scene)];
+
+            // as an observer of the camera can before the meshes of the camera are selected
+            target.render();
+
+            expect(scene.getSceneUniformBuffer()).toBe(scene._multiviewSceneUbo);
+            expect(scene.getTransformMatrix().asArray()).toEqual(left.getViewMatrix().multiply(left.getProjectionMatrix()).asArray());
+            expect(scene._transformMatrixR.asArray()).toEqual(right.getViewMatrix().multiply(right.getProjectionMatrix()).asArray());
+            expect(SceneRightPlane()).toEqual(RightPlane(right.getViewMatrix(), right.getProjectionMatrix()));
+        });
+
+        it("reports multiview only while uniform buffers are used", () => {
+            const caps = engine.getCaps();
+            const multiview = caps.multiview;
+            // a WebGL2 engine whose uniform buffers are disabled after it is created
+            const supportsUniformBuffers = vi.spyOn(engine, "supportsUniformBuffers", "get");
+
+            supportsUniformBuffers.mockReturnValue(false);
+            engine.disableUniformBuffers = true;
+            expect(caps.multiview).toBeNull();
+
+            supportsUniformBuffers.mockReturnValue(true);
+            engine.disableUniformBuffers = false;
+            expect(caps.multiview).toBe(multiview);
+        });
+
         it("declares the uniforms of the WGSL scene struct in the multiview scene UBO", () => {
             Object.defineProperty(engine, "isWebGPU", { value: true });
             scene._createMultiviewUbo();
@@ -214,6 +299,48 @@ describe("Stereo rendering", () => {
             }
         });
 
+        // Points of each eye's frustum, as a receiver selects its cascade: with the view depth of the eye it renders for, or with
+        // multiview with the left eye's for both eyes (the view matrix of the multiview scene UBO)
+        it.each([
+            ["multiview", true],
+            ["per eye", false],
+        ])("holds what each receiver selects, whatever the clip range and direction of each eye (%s)", (_name, multiview) => {
+            const rig = CreateRig(scene, multiview, [
+                { near: 0.1, far: 100, yaw: -0.15 },
+                { near: 0.3, far: 60, yaw: 0.2 },
+            ]);
+            const shadows = CreateShadows();
+            const cascades = ComputeCascades(shadows, multiview ? rig.parent : rig.left);
+            const breaks: number[] = (shadows as any)._viewSpaceFrustumsZ;
+            const lengths: number[] = (shadows as any)._frustumLengths;
+            const depthOf = (point: Vector3, camera: Camera) => Vector3.TransformCoordinates(point, camera.getViewMatrix()).z;
+
+            let checked = 0;
+            for (const eye of [rig.left, rig.right]) {
+                const selecting = multiview ? rig.left : eye;
+                const inverse = Matrix.Invert(eye.getTransformationMatrix());
+                for (const x of [-1, -0.5, 0, 0.5, 1]) {
+                    for (const y of [-1, 0, 1]) {
+                        const nearPoint = Vector3.TransformCoordinates(new Vector3(x, y, -1), inverse);
+                        const farPoint = Vector3.TransformCoordinates(new Vector3(x, y, 1), inverse);
+                        for (let step = 0; step <= 200; step++) {
+                            const point = Vector3.Lerp(nearPoint, farPoint, (step / 200) * 0.25);
+                            const depth = depthOf(point, selecting);
+                            const cascade = breaks.findIndex((end, index) => depth >= end - lengths[index] && depth <= end);
+                            if (cascade < 0) {
+                                continue;
+                            }
+                            const position = Vector3.TransformCoordinates(point, cascades[cascade]);
+                            expect(Math.abs(position.x), `${eye.name} cascade ${cascade}`).toBeLessThanOrEqual(1 + Texel);
+                            expect(Math.abs(position.y), `${eye.name} cascade ${cascade}`).toBeLessThanOrEqual(1 + Texel);
+                            checked++;
+                        }
+                    }
+                }
+            }
+            expect(checked).toBeGreaterThan(1000);
+        });
+
         it("gives both eyes the same cascades, whichever camera of the rig renders", () => {
             const rig = CreateRig(scene, false);
             const shadows = CreateShadows();
@@ -230,23 +357,48 @@ describe("Stereo rendering", () => {
     });
 
     describe("render targets of the scene's camera", () => {
-        function CreateTarget(): RenderTargetTexture {
-            const target = new RenderTargetTexture("background", 64, scene, true);
+        beforeEach(() => {
+            // NullEngine has no GL context to generate the mipmaps of the layers with
+            vi.spyOn(engine, "generateMipmaps").mockImplementation(() => {});
+        });
+
+        // a capture sampled per eye, as transmission owns it
+        function CreateTarget(options?: { eyeLayers?: boolean; type?: number }): RenderTargetTexture {
+            const target = new RenderTargetTexture("background", 64, scene, { generateMipMaps: true, type: options?.type });
             target.renderList = [CreateBox("wall", { size: 1 }, scene)];
+            target._renderEyeLayersInMultiview = options?.eyeLayers ?? true;
             return target;
         }
 
-        function RenderAndRecordPasses(target: RenderTargetTexture): Array<{ camera: Camera | null; multiviewUbo: boolean }> {
+        function RenderAndRecordPasses(target: RenderTargetTexture, useCameraPostProcess = false): Array<{ camera: Camera | null; multiviewUbo: boolean }> {
             const passes: Array<{ camera: Camera | null; multiviewUbo: boolean }> = [];
             const observer = target.onBeforeRenderObservable.add(() => {
                 passes.push({ camera: scene.activeCamera, multiviewUbo: scene.getSceneUniformBuffer().getUniformNames().includes("viewProjectionR") });
             });
-            target.render();
+            target.render(useCameraPostProcess);
             target.onBeforeRenderObservable.remove(observer);
             return passes;
         }
 
-        it("renders the view of each eye, in a layer, when a material samples it per eye in multiview", () => {
+        function CreateGlass(kind: string, target: RenderTargetTexture): Material {
+            if (kind === "OpenPBRMaterial") {
+                const material = new OpenPBRMaterial("glass", scene);
+                material.transmissionWeight = 1;
+                material.backgroundRefractionTexture = target;
+                return material;
+            }
+            const material = new PBRMaterial("glass", scene);
+            material.subSurface.isRefractionEnabled = true;
+            material.subSurface.refractionTexture = target;
+            return material;
+        }
+
+        const Glasses = [
+            ["OpenPBRMaterial", "REFRACTED_BACKGROUND_EYE_LAYERS", "backgroundRefractionSampler"],
+            ["PBRMaterial", "SS_REFRACTIONMAP_EYE_LAYERS", "refractionSampler"],
+        ];
+
+        it("renders the view of each eye, in a layer, when its owner asks for them in multiview", () => {
             const rig = CreateRig(scene, true);
             const target = CreateTarget();
             scene.updateTransformMatrix();
@@ -258,19 +410,22 @@ describe("Stereo rendering", () => {
                 { camera: rig.left, multiviewUbo: false },
                 { camera: rig.right, multiviewUbo: false },
             ]);
-            expect(GetMultiviewEyeLayers(target, true)?.getInternalTexture()).toBe(target._eyeLayersTexture!.getInternalTexture());
+            expect(GetMultiviewEyeLayers(target, true)).toBe(target._eyeLayersTexture);
             expect(target._eyeLayersTexture!.getInternalTexture()!.width).toBe(64);
             expect((target as any)._eyeLayers.renderTarget.layers).toBe(2);
             expect(scene.activeCamera).toBe(rig.parent);
         });
 
-        it("renders the view of the left eye in multiview otherwise", () => {
+        it.each(Glasses)("renders itself with the view of the left eye in multiview otherwise, even when %s samples it", (kind, define) => {
             const rig = CreateRig(scene, true);
-            const target = CreateTarget();
+            const target = CreateTarget({ eyeLayers: false });
+            const mesh = CreateMesh(scene, CreateGlass(kind, target));
             scene.updateTransformMatrix();
+            CompiledDefines(mesh);
 
             expect(RenderAndRecordPasses(target)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
             expect(target._eyeLayersTexture).toBeNull();
+            expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
         });
 
         it("renders every layer of a texture array (a cascaded shadow map) with the view of the left eye in multiview", () => {
@@ -279,8 +434,8 @@ describe("Stereo rendering", () => {
             target.renderList = [CreateBox("caster", { size: 1 }, scene)];
             // as a WebGL engine creates it (NullEngine does not flag texture arrays)
             target.getInternalTexture()!.is2DArray = true;
+            target._renderEyeLayersInMultiview = true;
             scene.updateTransformMatrix();
-            GetMultiviewEyeLayers(target, true);
 
             expect(RenderAndRecordPasses(target)).toEqual([
                 { camera: rig.left, multiviewUbo: false },
@@ -294,18 +449,15 @@ describe("Stereo rendering", () => {
             const rig = CreateRig(scene, false);
             const target = CreateTarget();
             scene.activeCamera = rig.right;
-            GetMultiviewEyeLayers(target, true);
 
             expect(RenderAndRecordPasses(target)).toEqual([{ camera: rig.right, multiviewUbo: false }]);
             expect(target._eyeLayersTexture).toBeNull();
         });
 
-        it("renders the view of each eye in turn when the camera renders one eye at a time (WebGPU, WebXR without multiview)", () => {
+        it("renders the view of each eye in turn, for a material that samples the texture itself, when the camera renders one eye at a time", () => {
             const rig = CreateRig(scene, false);
             const target = CreateTarget();
-            const glass = new PBRMaterial("glass", scene);
-            glass.subSurface.isRefractionEnabled = true;
-            glass.subSurface.refractionTexture = target;
+            const glass = CreateGlass("PBRMaterial", target);
             const mesh = CreateMesh(scene, glass);
             mesh.position.set(0, 1.6, 2);
             const passes: Array<Camera | null> = [];
@@ -320,6 +472,9 @@ describe("Stereo rendering", () => {
             expect(target._eyeLayersTexture).toBeNull();
             scene.activeCamera = rig.left;
             const defines = CompiledDefines(mesh);
+            // the refraction is shaded: the stereo defines are absent from a compiled effect, not from a missing one
+            expect(mesh.subMeshes[0].effect?.isReady()).toBe(true);
+            expect(defines).toContain("#define SS_REFRACTION");
             expect(defines).not.toContain("#define MULTIVIEW");
             expect(defines).not.toContain("#define SS_REFRACTIONMAP_EYE_LAYERS");
         });
@@ -329,7 +484,6 @@ describe("Stereo rendering", () => {
             const target = CreateTarget();
             scene.updateTransformMatrix();
             const singleViewUbo = scene._singleViewSceneUbo;
-            GetMultiviewEyeLayers(target, true);
 
             target.render();
 
@@ -337,40 +491,140 @@ describe("Stereo rendering", () => {
             expect(scene._singleViewSceneUbo).not.toBe(scene._multiviewSceneUbo);
         });
 
-        it.each([
-            [
-                "OpenPBRMaterial",
-                "REFRACTED_BACKGROUND_EYE_LAYERS",
-                (s: Scene, target: RenderTargetTexture) => {
-                    const material = new OpenPBRMaterial("glass", s);
-                    material.transmissionWeight = 1;
-                    material.backgroundRefractionTexture = target;
-                    return material;
-                },
-            ],
-            [
-                "PBRMaterial",
-                "SS_REFRACTIONMAP_EYE_LAYERS",
-                (s: Scene, target: RenderTargetTexture) => {
-                    const material = new PBRMaterial("glass", s);
-                    material.subSurface.isRefractionEnabled = true;
-                    material.subSurface.refractionTexture = target;
-                    return material;
-                },
-            ],
-        ])("makes %s sample the view of each eye from the layers in multiview", (_name, define, create) => {
+        it.each(Glasses)("makes %s sample the view of each eye from the layers in multiview", (kind, define) => {
             CreateRig(scene, true);
             const target = CreateTarget();
-            const mesh = CreateMesh(scene, create(scene, target));
+            const mesh = CreateMesh(scene, CreateGlass(kind, target));
             scene.updateTransformMatrix();
 
-            // the material asks for the layers; the target renders them the next time it renders
+            // the layers are there once the target renders
             expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
             target.render();
 
             const defines = CompiledDefines(mesh);
             expect(defines).toContain("#define MULTIVIEW");
             expect(defines).toContain(`#define ${define}`);
+        });
+
+        it.each(Glasses)("makes a frozen %s sample the layers once they are rendered, and stop when they go", (kind, define) => {
+            CreateRig(scene, true);
+            const target = CreateTarget();
+            const material = CreateGlass(kind, target);
+            const mesh = CreateMesh(scene, material);
+            scene.updateTransformMatrix();
+            CompiledDefines(mesh);
+            material.freeze();
+
+            target.render();
+            expect(CompiledDefines(mesh)).toContain(`#define ${define}`);
+
+            // a post process of the texture renders to the texture itself
+            target.addPostProcess(new PassPostProcess("pass", 1, null, undefined, engine));
+            target.render();
+            expect(target._eyeLayersTexture).toBeNull();
+            expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
+        });
+
+        it("renders the layers the first time it renders in multiview, before any material samples it", () => {
+            CreateRig(scene, true);
+            const target = CreateTarget();
+            target.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+            scene.customRenderTargets.push(target);
+            scene.render();
+            scene.render();
+
+            expect(target._eyeLayersTexture).not.toBeNull();
+            const mesh = CreateMesh(scene, CreateGlass("PBRMaterial", target));
+            expect(CompiledDefines(mesh)).toContain("#define SS_REFRACTIONMAP_EYE_LAYERS");
+        });
+
+        it.each(Glasses)("binds to %s the sampler of the effect that draws, while the next variant compiles", (kind, define, sampler) => {
+            CreateRig(scene, true);
+            const target = CreateTarget();
+            const material = CreateGlass(kind, target);
+            const mesh = CreateMesh(scene, material);
+            scene.updateTransformMatrix();
+            const subMesh = mesh.subMeshes[0];
+            CompiledDefines(mesh);
+            const previousEffect = subMesh.effect!;
+            target.render();
+            // the defines select the variant with layers; the previous variant still draws (hot swapping keeps it until the next is ready)
+            (subMesh.materialDefines as any)[define] = true;
+            const bound: unknown[] = [];
+            vi.spyOn(previousEffect, "setTexture").mockImplementation((name, texture) => {
+                if (name === sampler) {
+                    bound.push(texture);
+                }
+            });
+
+            material.bindForSubMesh(mesh.getWorldMatrix(), mesh, subMesh);
+
+            expect(bound).toEqual([target]);
+        });
+
+        it.each([
+            ["a half float", Constants.TEXTURETYPE_HALF_FLOAT, false],
+            ["an 8-bit", Constants.TEXTURETYPE_UNSIGNED_BYTE, false],
+            ["a full float", Constants.TEXTURETYPE_FLOAT, true],
+        ])("samples the layers of %s capture in high precision only if it needs it", (_name, type, highp) => {
+            CreateRig(scene, true);
+            const target = CreateTarget({ type });
+            const meshes = [CreateMesh(scene, CreateGlass("OpenPBRMaterial", target)), CreateMesh(scene, CreateGlass("PBRMaterial", target))];
+            scene.updateTransformMatrix();
+            target.render();
+
+            expect(CompiledDefines(meshes[0]).includes("#define REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP")).toBe(highp);
+            expect(CompiledDefines(meshes[1]).includes("#define SS_REFRACTIONMAP_EYE_LAYERS_HIGHP")).toBe(highp);
+        });
+
+        it("falls back to the view of the left eye when the camera's post processes render it", () => {
+            const rig = CreateRig(scene, true);
+            const target = CreateTarget();
+            scene.updateTransformMatrix();
+            target.render();
+
+            expect(RenderAndRecordPasses(target, true)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
+            expect(target._eyeLayersTexture).toBeNull();
+        });
+
+        it("renders the layers into a texture array of its own, with the samples of the texture", () => {
+            CreateRig(scene, true);
+            const colorAttachment = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+            const target = new RenderTargetTexture("background", 64, scene, { colorAttachment });
+            target.renderList = [CreateBox("wall", { size: 1 }, scene)];
+            target._renderEyeLayersInMultiview = true;
+            // as transmission sets them after creating the texture
+            const samples = vi.spyOn(target, "samples", "get").mockReturnValue(4);
+            const create = vi.spyOn(engine, "createRenderTargetTexture");
+            scene.updateTransformMatrix();
+
+            target.render();
+            const eyeLayers = (target as any)._eyeLayers.renderTarget;
+            expect(create).toHaveBeenCalledTimes(1);
+            expect(create.mock.calls[0][0]).toEqual({ width: 64, height: 64, layers: 2 });
+            expect(create.mock.calls[0][1]).not.toHaveProperty("colorAttachment");
+            expect(create.mock.calls[0][1]).toMatchObject({ samples: 4 });
+            expect(target._eyeLayersTexture!.getInternalTexture()).not.toBe(colorAttachment);
+
+            const setSamples = vi.spyOn(eyeLayers, "setSamples");
+            samples.mockReturnValue(2);
+            target.render();
+            expect(setSamples).toHaveBeenCalledWith(2);
+        });
+
+        it("generates the mipmaps of the layers once, after the last eye", () => {
+            CreateRig(scene, true);
+            const target = CreateTarget();
+            scene.updateTransformMatrix();
+            target.render();
+            const unbinds = vi.spyOn(engine, "unBindFramebuffer");
+            const mipmaps = vi.mocked(engine.generateMipmaps);
+            mipmaps.mockClear();
+
+            target.render();
+
+            expect(unbinds.mock.calls.map((call) => call[1])).toEqual([true, true]);
+            expect(mipmaps.mock.calls).toEqual([[target._eyeLayersTexture!.getInternalTexture()]]);
         });
     });
 });

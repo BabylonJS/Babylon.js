@@ -437,17 +437,21 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     private _dontDisposeObjectRenderer = false;
     private _eyeLayers: Nullable<{ renderTarget: RenderTargetWrapper; texture: ThinTexture }> = null;
 
+    // the eye layers are being rendered: their mipmaps are generated once, after the last eye
+    private _renderingEyeLayers = false;
+
     /**
      * @internal
-     * Set by the materials that sample this texture in screen space for each eye (a refraction background): when a camera renders
-     * both eyes at once (multiview), the texture then renders each eye's view in a layer of _eyeLayersTexture.
+     * Set by the owner of a capture that materials sample in screen space for each eye (the opaque background of transmission), when
+     * nothing else uses the texture itself: when a camera renders both eyes at once (multiview), the texture then renders each eye's
+     * view in a layer of _eyeLayersTexture instead of rendering itself, which keeps the image it rendered last.
      */
     public _renderEyeLayersInMultiview = false;
 
     /**
      * @internal
-     * The views of the eyes of the last multiview camera that rendered this texture, one per layer, if _renderEyeLayersInMultiview is set.
-     * Each eye's view is rendered with the matrices of that eye.
+     * The views of the eyes of the multiview camera that rendered this texture last, one per layer, if it rendered them (see
+     * _renderEyeLayersInMultiview): null once it renders without them. Each eye's view is rendered with the matrices of that eye.
      */
     public get _eyeLayersTexture(): Nullable<ThinTexture> {
         return this._eyeLayers?.texture ?? null;
@@ -1150,7 +1154,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this.onBeforeBindObservable.notifyObservers(this);
 
         const eyes = this._getMultiviewEyes();
-        if (eyes && this._canRenderEyeLayers()) {
+        if (eyes && this._canRenderEyeLayers(useCameraPostProcess)) {
             this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
             this.onAfterUnbindObservable.notifyObservers(this);
             if (engine._debugPopGroup) {
@@ -1159,7 +1163,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             return;
         }
 
-        // without eye layers, the texture holds the view of the left eye
+        // without eye layers, the texture holds the view of the left eye; the materials stop sampling layers rendered before
+        this._disposeEyeLayers();
         if (eyes) {
             this._objectRenderer.activeCamera = eyes[0];
         }
@@ -1212,14 +1217,16 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         return output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
     }
 
-    private _canRenderEyeLayers(): boolean {
-        return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager;
+    // The post processes of a texture or of a camera render to the texture itself: they have no eye layers
+    private _canRenderEyeLayers(useCameraPostProcess: boolean): boolean {
+        return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager && !useCameraPostProcess;
     }
 
     private _renderEyeLayers(eyes: Camera[], useCameraPostProcess: boolean, dumpForDebug: boolean): void {
         const scene = this.getScene()!;
         const eyeLayers = this._getEyeLayersRenderTarget(eyes.length);
         const renderTarget = this._renderTarget;
+        this._renderingEyeLayers = true;
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
                 this._objectRenderer.activeCamera = eyes[eye];
@@ -1235,31 +1242,61 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         } finally {
             this._renderTarget = renderTarget;
             this._objectRenderer.activeCamera = null;
+            this._renderingEyeLayers = false;
+        }
+
+        // once for all the layers
+        if (eyeLayers.texture?.generateMipMaps) {
+            scene.getEngine().generateMipmaps(eyeLayers.texture);
         }
     }
 
     private _getEyeLayersRenderTarget(layers: number): RenderTargetWrapper {
         const width = this.getRenderWidth();
         const height = this.getRenderHeight();
+        // the samples of the texture, which can change after it is created
+        const samples = this.samples;
         const current = this._eyeLayers?.renderTarget;
         if (current && (current.width !== width || current.height !== height || current.layers !== layers)) {
             this._disposeEyeLayers();
         }
         if (!this._eyeLayers) {
+            // a texture array of its own, never an attachment supplied for the texture
+            const { colorAttachment: _colorAttachment, noColorAttachment: _noColorAttachment, ...options } = this._renderTargetOptions;
             const renderTarget = this.getScene()!
                 .getEngine()
-                .createRenderTargetTexture({ width, height, layers }, { ...this._renderTargetOptions, label: `${this.name} (eyes)` });
+                .createRenderTargetTexture({ width, height, layers }, { ...options, samples, label: `${this.name} (eyes)` });
             const texture = new ThinTexture(renderTarget.texture);
             texture.wrapU = Constants.TEXTURE_CLAMP_ADDRESSMODE;
             texture.wrapV = Constants.TEXTURE_CLAMP_ADDRESSMODE;
             this._eyeLayers = { renderTarget, texture };
+            this._markMaterialsDirty();
+        } else if (this._eyeLayers.renderTarget.samples !== samples) {
+            this._eyeLayers.renderTarget.setSamples(samples);
         }
         return this._eyeLayers.renderTarget;
     }
 
     private _disposeEyeLayers(): void {
-        this._eyeLayers?.renderTarget.dispose();
+        if (!this._eyeLayers) {
+            return;
+        }
+        this._eyeLayers.renderTarget.dispose();
         this._eyeLayers = null;
+        this._markMaterialsDirty();
+    }
+
+    // The materials sampling this texture compile and bind another sampler when the eye layers appear or go, frozen or not
+    private _markMaterialsDirty(): void {
+        const materials = this.getScene()?.materials;
+        if (!materials) {
+            return;
+        }
+        for (const material of materials) {
+            if (material.hasTexture(this)) {
+                material.markDirty(true);
+            }
+        }
     }
 
     private _bestReflectionRenderTargetDimension(renderDimension: number, scale: number): number {
@@ -1292,7 +1329,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         if (!this._renderTarget) {
             return;
         }
-        engine.unBindFramebuffer(this._renderTarget, this.isCube, () => {
+        engine.unBindFramebuffer(this._renderTarget, this.isCube || this._renderingEyeLayers, () => {
             this.onAfterRenderObservable.notifyObservers(faceIndex);
         });
     }

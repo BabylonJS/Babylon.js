@@ -42,6 +42,8 @@ import {
     PrepareDefinesForMisc,
     PrepareDefinesForMultiview,
     GetMultiviewEyeLayers,
+    EffectHasDefine,
+    EyeLayersNeedHighPrecision,
     PrepareDefinesForOIT,
     PrepareDefinesForPrePass,
     PrepareUniformsAndSamplersList,
@@ -399,6 +401,11 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
      * The background texture holds the view of each eye in a layer (multiview).
      */
     public REFRACTED_BACKGROUND_EYE_LAYERS = false;
+
+    /**
+     * The layers of the background are sampled in high precision (a full float capture).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = false;
 
     /**
      * Refraction of direct lights.
@@ -2673,9 +2680,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 if (defines.REFRACTED_BACKGROUND) {
+                    // the sampler of the effect drawing, which can be the previous variant while the next one compiles
                     ubo.setTexture(
                         "backgroundRefractionSampler",
-                        defines.REFRACTED_BACKGROUND_EYE_LAYERS ? (this._backgroundRefractionTexture as RenderTargetTexture)._eyeLayersTexture : this._backgroundRefractionTexture
+                        (defines.MULTIVIEW || defines.REFRACTED_BACKGROUND_EYE_LAYERS) && EffectHasDefine(effect, "REFRACTED_BACKGROUND_EYE_LAYERS")
+                            ? (this._backgroundRefractionTexture as RenderTargetTexture)._eyeLayersTexture
+                            : this._backgroundRefractionTexture
                     );
                     ubo.updateMatrix("backgroundRefractionMatrix", this._backgroundRefractionTexture!.getReflectionTextureMatrix());
                     TmpVectors.Vector3[1].set(Math.log2(this._backgroundRefractionTexture!.getSize().width), 0, 0);
@@ -2811,7 +2821,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
 
-        if (this._radianceTexture === texture) {
+        if (this._radianceTexture === texture || this._backgroundRefractionTexture === texture) {
             return true;
         }
 
@@ -3400,9 +3410,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
         // In multiview, a background rendered for the scene's camera holds the view of each eye in a layer
-        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND && GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW);
-        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers) {
+        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND ? GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW) : null;
+        const backgroundEyeLayersHighp = EyeLayersNeedHighPrecision(backgroundEyeLayers);
+        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers || defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP !== backgroundEyeLayersHighp) {
             defines.REFRACTED_BACKGROUND_EYE_LAYERS = !!backgroundEyeLayers;
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = backgroundEyeLayersHighp;
             defines.markAsUnprocessed();
         }
 

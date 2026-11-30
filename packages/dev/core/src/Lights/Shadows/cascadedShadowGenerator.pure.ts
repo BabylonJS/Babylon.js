@@ -37,6 +37,20 @@ const ZeroVec = /*#__PURE__*/ Vector3.Zero();
 const Tmpv1 = /*#__PURE__*/ new Vector3();
 const Tmpv2 = /*#__PURE__*/ new Vector3();
 const TmpMatrix = /*#__PURE__*/ new Matrix();
+// the corners of an eye's frustum (near plane, then far plane), and their view depths
+const StereoFrustumCorners = /*#__PURE__*/ [0, 1, 2, 3, 4, 5, 6, 7].map(() => new Vector3());
+const StereoFrustumDepths = /*#__PURE__*/ new Array<number>(8);
+// the pairs of corners of the 12 edges of a frustum
+const FrustumEdges = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7];
+
+// Copies a point at an index of a list of points, which grows as needed, and returns the next index
+function AddPoint(points: Vector3[], index: number, point: Vector3): number {
+    if (index === points.length) {
+        points.push(new Vector3());
+    }
+    points[index].copyFrom(point);
+    return index + 1;
+}
 
 // The cascades a receiving shader can read (vPositionFromLight{X}_0 to _3): the size of the arrays in the cascades buffer
 const CascadesUboSize = 4;
@@ -297,6 +311,8 @@ export class CascadedShadowGenerator extends ShadowGenerator {
     private _lightSizeUVCorrection: Array<number>;
     private _depthCorrection: Array<number>;
     private _frustumCornersWorldSpace: Array<Array<Vector3>>;
+    // the number of points of each cascade's slice in _frustumCornersWorldSpace (8 for one view)
+    private _frustumCornerCounts: Array<number>;
     private _frustumCenter: Array<Vector3>;
     private _shadowCameraPos: Array<Vector3>;
 
@@ -668,44 +684,87 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         }
     }
 
-    /**
-     * Gets the cameras whose views the cascades must cover: the eyes of a stereo rig (whether the rig renders the eyes one after
-     * the other or both at once with multiview, and whichever of its cameras is rendering), else the camera itself.
-     * @param camera the camera the cascades are computed for
-     * @returns the cameras of the views
-     */
-    private _getViewCameras(camera: Camera): Camera[] {
-        const rig = camera.rigParent ?? camera;
-        return rig._rigCameras.length > 1 ? rig._rigCameras : [camera];
-    }
-
-    // Get the 8 points of the slice of each view's frustum in world space: the cascades of a stereo rig cover both eyes, and are
-    // the same for both eyes
+    // Get the points of the slice of the view frustum in world space. The cascades of a stereo rig cover the slices of both eyes,
+    // and are the same for both eyes.
     private _computeFrustumInWorldSpace(cascadeIndex: number): void {
         const camera = this._getCamera();
         if (!camera) {
             return;
         }
 
-        const views = this._getViewCameras(camera);
-        const corners = this._frustumCornersWorldSpace[cascadeIndex];
-        const cornerCount = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
-        while (corners.length < views.length * cornerCount) {
-            corners.push(new Vector3());
+        const rig = camera.rigParent ?? camera;
+        if (rig._rigCameras.length > 1) {
+            this._computeStereoFrustumSlicesInWorldSpace(rig, cascadeIndex);
+            return;
         }
-        corners.length = views.length * cornerCount;
 
-        for (let viewIndex = 0; viewIndex < views.length; ++viewIndex) {
-            this._computeViewFrustumSliceInWorldSpace(views[viewIndex], cascadeIndex, viewIndex * cornerCount);
+        const prevSplitDist = this._cascades[cascadeIndex].prevBreakDistance,
+            splitDist = this._cascades[cascadeIndex].breakDistance;
+        const corners = this._frustumCornersWorldSpace[cascadeIndex];
+
+        this._computeViewFrustumInWorldSpace(camera, corners, 0);
+        this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
+
+        // Get the corners of the current cascade slice of the view frustum
+        for (let cornerIndex = 0; cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
+            Tmpv1.copyFrom(corners[cornerIndex + 4]).subtractInPlace(corners[cornerIndex]);
+            Tmpv2.copyFrom(Tmpv1).scaleInPlace(prevSplitDist); // near corner ray
+            Tmpv1.scaleInPlace(splitDist); // far corner ray
+
+            Tmpv1.addInPlace(corners[cornerIndex]);
+
+            corners[cornerIndex + 4].copyFrom(Tmpv1);
+            corners[cornerIndex].addInPlace(Tmpv2);
         }
     }
 
-    private _computeViewFrustumSliceInWorldSpace(camera: Camera, cascadeIndex: number, firstCorner: number): void {
-        const prevSplitDist = this._cascades[cascadeIndex].prevBreakDistance,
-            splitDist = this._cascades[cascadeIndex].breakDistance;
-
-        const isNDCHalfZRange = this._scene.getEngine().isNDCHalfZRange;
+    // The slice of a cascade is the part of each eye's frustum whose view depth, as the receivers select their cascade, is between the
+    // breaks of the cascade. A receiver selects with the view depth of the eye it renders for, but with multiview with that of the left
+    // eye for both eyes (the scene UBO carries one view matrix). The slice is bounded by the depths themselves, not by a fraction of each
+    // eye's clip range, so that it holds what the receivers select whatever the clip range and the direction of each eye.
+    private _computeStereoFrustumSlicesInWorldSpace(rig: Camera, cascadeIndex: number): void {
+        const eyes = rig._rigCameras;
+        const output = rig.outputRenderTarget;
+        const multiview = !!output && output.getViewCount() > 1;
+        const far = this._viewSpaceFrustumsZ[cascadeIndex];
+        const near = far - this._frustumLengths[cascadeIndex];
+        const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
         const corners = this._frustumCornersWorldSpace[cascadeIndex];
+        const frustum = StereoFrustumCorners;
+        const depths = StereoFrustumDepths;
+        let count = 0;
+
+        for (let eyeIndex = 0; eyeIndex < eyes.length; ++eyeIndex) {
+            const eye = eyes[eyeIndex];
+            this._computeViewFrustumInWorldSpace(eye, frustum, 0);
+            const view = (multiview ? eyes[0] : eye).getViewMatrix().m;
+            for (let cornerIndex = 0; cornerIndex < frustum.length; ++cornerIndex) {
+                const corner = frustum[cornerIndex];
+                depths[cornerIndex] = depthSign * (corner.x * view[2] + corner.y * view[6] + corner.z * view[10] + view[14]);
+                if (depths[cornerIndex] >= near && depths[cornerIndex] <= far) {
+                    count = AddPoint(corners, count, corner);
+                }
+            }
+            // where the edges of the frustum cross the depths of the breaks
+            for (let edge = 0; edge < FrustumEdges.length; edge += 2) {
+                const a = FrustumEdges[edge],
+                    b = FrustumEdges[edge + 1];
+                for (let bound = 0; bound < 2; ++bound) {
+                    const depth = bound ? far : near;
+                    if ((depths[a] - depth) * (depths[b] - depth) < 0) {
+                        Vector3.LerpToRef(frustum[a], frustum[b], (depth - depths[a]) / (depths[b] - depths[a]), Tmpv1);
+                        count = AddPoint(corners, count, Tmpv1);
+                    }
+                }
+            }
+        }
+
+        this._frustumCornerCounts[cascadeIndex] = count;
+    }
+
+    // Get the 8 corners of the view frustum of a camera in world space: the near plane's, then the far plane's, in the same order
+    private _computeViewFrustumInWorldSpace(camera: Camera, corners: Vector3[], firstCorner: number): void {
+        const isNDCHalfZRange = this._scene.getEngine().isNDCHalfZRange;
 
         camera.getViewMatrix(); // make sure the transformation matrix we get when calling 'getTransformationMatrix()' is calculated with an up to date view matrix
 
@@ -732,18 +791,6 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             }
             Vector3.TransformCoordinatesToRef(Tmpv1, invViewProj, corners[firstCorner + cornerIndex]);
         }
-
-        // Get the corners of the current cascade slice of the view frustum
-        for (let cornerIndex = firstCorner; cornerIndex < firstCorner + CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
-            Tmpv1.copyFrom(corners[cornerIndex + 4]).subtractInPlace(corners[cornerIndex]);
-            Tmpv2.copyFrom(Tmpv1).scaleInPlace(prevSplitDist); // near corner ray
-            Tmpv1.scaleInPlace(splitDist); // far corner ray
-
-            Tmpv1.addInPlace(corners[cornerIndex]);
-
-            corners[cornerIndex + 4].copyFrom(Tmpv1);
-            corners[cornerIndex].addInPlace(Tmpv2);
-        }
     }
 
     private _computeCascadeFrustum(cascadeIndex: number): void {
@@ -757,17 +804,19 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             return;
         }
 
+        const cornerCount = this._frustumCornerCounts[cascadeIndex];
+
         // Calculate the centroid of the view frustum slice
-        for (let cornerIndex = 0; cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+        for (let cornerIndex = 0; cornerIndex < cornerCount; ++cornerIndex) {
             this._frustumCenter[cascadeIndex].addInPlace(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex]);
         }
 
-        this._frustumCenter[cascadeIndex].scaleInPlace(1 / this._frustumCornersWorldSpace[cascadeIndex].length);
+        this._frustumCenter[cascadeIndex].scaleInPlace(1 / cornerCount);
 
         if (this.stabilizeCascades) {
             // Calculate the radius of a bounding sphere surrounding the frustum corners
             let sphereRadius = 0;
-            for (let cornerIndex = 0; cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+            for (let cornerIndex = 0; cornerIndex < cornerCount; ++cornerIndex) {
                 const dist = this._frustumCornersWorldSpace[cascadeIndex][cornerIndex].subtractToRef(this._frustumCenter[cascadeIndex], Tmpv1).length();
                 sphereRadius = Math.max(sphereRadius, dist);
             }
@@ -785,7 +834,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             Matrix.LookAtLHToRef(lightCameraPos, Tmpv1, UpDir, TmpMatrix); // matrix = lightView
 
             // Calculate an AABB around the frustum corners
-            for (let cornerIndex = 0; cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+            for (let cornerIndex = 0; cornerIndex < cornerCount; ++cornerIndex) {
                 Vector3.TransformCoordinatesToRef(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex], TmpMatrix, Tmpv1);
 
                 this._cascadeMinExtents[cascadeIndex].minimizeInPlace(Tmpv1);
@@ -924,6 +973,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         this._frustumCenter = [];
         this._shadowCameraPos = [];
         this._frustumCornersWorldSpace = [];
+        this._frustumCornerCounts = [];
 
         for (let cascadeIndex = 0; cascadeIndex < this._numCascades; ++cascadeIndex) {
             this._cascades[cascadeIndex] = {
@@ -939,6 +989,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             this._frustumCenter[cascadeIndex] = new Vector3();
             this._shadowCameraPos[cascadeIndex] = new Vector3();
             this._frustumCornersWorldSpace[cascadeIndex] = new Array(CascadedShadowGenerator._FrustumCornersNdcSpace.length);
+            this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
 
             for (let i = 0; i < CascadedShadowGenerator._FrustumCornersNdcSpace.length; ++i) {
                 this._frustumCornersWorldSpace[cascadeIndex][i] = new Vector3();

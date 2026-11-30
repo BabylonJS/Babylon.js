@@ -1392,23 +1392,57 @@ export function PrepareDefinesForMultiview(scene: Scene, defines: any) {
 }
 
 /**
- * Gets the view of each eye that a render target texture rendered for a camera rendering both eyes at once (multiview), one
- * per layer, and asks the texture to render them. A texture sampled in screen space (a refraction background) must be sampled
- * per eye from these layers in multiview: the texture holds the view of a single eye otherwise.
+ * Gets the view of each eye that a render target texture rendered for a camera rendering both eyes at once (multiview), one per layer.
+ * A texture sampled in screen space (a refraction background) must be sampled per eye from these layers in multiview: the texture holds
+ * the view of a single eye otherwise. The texture renders them when its owner asks it to (see RenderTargetTexture._renderEyeLayersInMultiview).
  * @param texture the texture sampled in screen space
  * @param multiview whether the material renders both eyes at once (the MULTIVIEW define)
- * @returns the layers, or null if the texture is not a render target rendering the scene's camera, or has not rendered them yet
+ * @returns the layers, or null if the texture is not a render target that rendered them the last time it rendered
  */
 export function GetMultiviewEyeLayers(texture: Nullable<BaseTexture>, multiview: boolean): Nullable<ThinTexture> {
     if (!multiview || !texture || !texture.isRenderTarget || texture.isCube) {
         return null;
     }
-    const renderTarget = texture as RenderTargetTexture;
-    if (renderTarget.activeCamera || renderTarget._renderEyeLayersInMultiview === undefined) {
-        return null;
+    return (texture as RenderTargetTexture)._eyeLayersTexture ?? null;
+}
+
+// For each define, whether the effects were compiled with it
+const EffectDefineCaches = /*#__PURE__*/ new Map<string, WeakMap<Effect, boolean>>();
+
+/**
+ * @internal
+ * Tells whether an effect was compiled with a define. The defines of a material can already select the variant that replaces its
+ * effect while it still draws with the previous one (shader hot swapping), so what the material binds must follow the effect.
+ * @param effect the effect
+ * @param define the name of the define
+ * @returns whether the effect was compiled with the define
+ */
+export function EffectHasDefine(effect: Nullable<Effect>, define: string): boolean {
+    if (!effect) {
+        return false;
     }
-    renderTarget._renderEyeLayersInMultiview = true;
-    return renderTarget._eyeLayersTexture;
+    let cache = EffectDefineCaches.get(define);
+    if (!cache) {
+        cache = new WeakMap();
+        EffectDefineCaches.set(define, cache);
+    }
+    let hasDefine = cache.get(effect);
+    if (hasDefine === undefined) {
+        hasDefine = effect.defines.indexOf(`#define ${define}\n`) !== -1;
+        cache.set(effect, hasDefine);
+    }
+    return hasDefine;
+}
+
+/**
+ * @internal
+ * Tells whether eye layers (see GetMultiviewEyeLayers) are sampled in high precision: those of a full float capture are, to keep its
+ * range. A half float or 8-bit capture is exact in medium precision, which costs less on the GPUs of mobile headsets.
+ * @param eyeLayers the eye layers
+ * @returns whether to sample them in high precision
+ */
+export function EyeLayersNeedHighPrecision(eyeLayers: Nullable<ThinTexture>): boolean {
+    return eyeLayers?.getInternalTexture()?.type === Constants.TEXTURETYPE_FLOAT;
 }
 
 /**
