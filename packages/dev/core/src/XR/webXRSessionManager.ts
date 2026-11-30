@@ -22,6 +22,10 @@ import {
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
+// XRSession.updateRenderState returns nothing per the WebXR spec; some runtimes return a promise.
+function IsPromiseLike(value: unknown): value is PromiseLike<void> {
+    return typeof value === "object" && value !== null && typeof Reflect.get(value, "then") === "function";
+}
 /**
  * Manages an XRSession to work with Babylon's engine
  * @see https://doc.babylonjs.com/features/featuresDeepDive/webXR/webXRSessionManagers
@@ -38,6 +42,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _sessionCleanup: Nullable<() => void> = null;
     private _referenceSpaceInitialized = false;
     private _requestedLayers: Nullable<XRLayer[]> = null;
+    /**
+     * Whether the session manager confirmed that the session it cleaned up has ended. It is false while cleaning up after
+     * `session.end()` failed, when the runtime may still be running the session.
+     * @internal
+     */
+    public _sessionEndConfirmed = true;
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -67,6 +77,13 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Fires when the xr session is ended either by the device or manually done
      */
     public onXRSessionEnded: Observable<any> = new Observable<any>();
+    /**
+     * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
+     * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session.
+     * @internal
+     */
+    public readonly _onSessionCleanupObservable = new Observable<void>();
     /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
@@ -202,6 +219,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 await this.session.end();
             } catch {
                 Logger.Warn("Could not end XR session.");
+                this._sessionEndConfirmed = false;
             }
             try {
                 this._sessionCleanup?.();
@@ -400,6 +418,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
 
         this.session = session;
         this._requestedLayers = null;
+        this._sessionEndConfirmed = true;
         this._referenceSpaceInitialized = false;
         this._sessionMode = xrSessionMode;
         this.inXRSession = true;
@@ -419,8 +438,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
-                // Notify frame observers
-                this.onXRSessionEnded.notifyObservers(null);
+                try {
+                    // Notify frame observers
+                    this.onXRSessionEnded.notifyObservers(null);
+                } finally {
+                    this._onSessionCleanupObservable.notifyObservers();
+                }
             } finally {
                 try {
                     if (engine && !engine.isDisposed) {
@@ -571,12 +594,55 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
-     * The layers of the render state most recently requested through {@link updateRenderState}. A render state update
-     * takes effect when the next XR frame starts, so until then `session.renderState` still holds the previous layers.
+     * The layers of the render state most recently accepted through {@link updateRenderState} or
+     * {@link updateRenderStateAsync}. A render state update takes effect when the next XR frame starts, so until then
+     * `session.renderState` still holds the previous layers. Rejected updates are not recorded.
      * @internal
      */
     public get _requestedRenderStateLayers(): readonly XRLayer[] {
         return this._requestedLayers ?? this.session?.renderState?.layers ?? [];
+    }
+
+    /**
+     * Requests a render state update and records its layers once the session accepts it: when the call returns, or, for
+     * runtimes that return a promise, when that promise resolves. A rejected update leaves the record as it was.
+     * @param state the render state to request
+     * @returns what `XRSession.updateRenderState` returned
+     */
+    private _requestRenderState(state: XRRenderStateInit): unknown {
+        const layers = state.baseLayer ? [] : state.layers ? [...state.layers] : null;
+        // A synchronous rejection throws here, before anything is recorded.
+        const result: unknown = this.session.updateRenderState(state);
+        if (layers) {
+            if (IsPromiseLike(result)) {
+                // eslint-disable-next-line @typescript-eslint/no-floating-promises
+                this._recordLayersOnceAcceptedAsync(result, layers);
+            } else {
+                this._requestedLayers = layers;
+            }
+        }
+        return result;
+    }
+
+    private async _recordLayersOnceAcceptedAsync(result: PromiseLike<void>, layers: XRLayer[]): Promise<void> {
+        const session = this.session;
+        try {
+            await result;
+        } catch {
+            // Rejected: the caller learns of it through the promise it was given.
+            return;
+        }
+        if (this.session === session) {
+            this._requestedLayers = layers;
+        }
+    }
+
+    private static async _WarnIfRejectedAsync(result: PromiseLike<void>): Promise<void> {
+        try {
+            await result;
+        } catch {
+            Logger.Warn("The XR session rejected a render state update.");
+        }
     }
 
     /**
@@ -587,14 +653,17 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @deprecated Use updateRenderState() instead.
      */
     public async updateRenderStateAsync(state: XRRenderState): Promise<void> {
-        return await this.session.updateRenderState(state);
+        await this._requestRenderState(state);
     }
 
     /**
+     * @param baseLayerWrapper the new base layer wrapper
+     * @param disposePreviousProvider whether to dispose the previous base layer's render target provider now (native only).
+     * Pass false when its wrapper is disposed later, once the session no longer renders through it.
      * @internal
      */
-    public _setBaseLayerWrapper(baseLayerWrapper: Nullable<WebXRLayerWrapper>): void {
-        if (this.isNative) {
+    public _setBaseLayerWrapper(baseLayerWrapper: Nullable<WebXRLayerWrapper>, disposePreviousProvider = true): void {
+        if (this.isNative && disposePreviousProvider) {
             this._baseLayerRTTProvider?.dispose();
         }
         this._baseLayerWrapper = baseLayerWrapper;
@@ -615,13 +684,13 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     public updateRenderState(state: XRRenderStateInit): void {
         if (state.baseLayer) {
             this._setBaseLayerWrapper(this.isNative ? new NativeXRLayerWrapper(state.baseLayer) : new WebXRWebGLLayerWrapper(state.baseLayer));
-            this._requestedLayers = [];
-        } else if (state.layers) {
-            this._requestedLayers = [...state.layers];
         }
 
-        // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        this.session.updateRenderState(state);
+        const result = this._requestRenderState(state);
+        if (IsPromiseLike(result)) {
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises
+            WebXRSessionManager._WarnIfRejectedAsync(result);
+        }
     }
 
     /**

@@ -75,6 +75,22 @@ export class WebXRLayerWrapper<LayerTypeT extends WebXRSupportedLayerType = WebX
     }
 
     /**
+     * Whether {@link dispose} must leave the native layer alone, because the runtime may still be using it.
+     * @internal
+     */
+    protected _keepNativeLayerOnDispose = false;
+
+    /**
+     * Disposes the Babylon resources of this wrapper without destroying its native layer, for when the runtime may
+     * still be composing the layer (for example, after ending the session failed).
+     * @internal
+     */
+    public _disposeKeepingNativeLayer(): void {
+        this._keepNativeLayerOnDispose = true;
+        this.dispose();
+    }
+
+    /**
      * Disposes the render target provider created for this layer.
      */
     public dispose(): void {

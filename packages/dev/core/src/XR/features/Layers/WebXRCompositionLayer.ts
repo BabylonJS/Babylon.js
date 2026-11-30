@@ -150,7 +150,7 @@ export class WebXRCompositionLayerWrapper<
      */
     public override dispose(): void {
         super.dispose();
-        if (this._destroyLayerOnDispose) {
+        if (this._destroyLayerOnDispose && !this._keepNativeLayerOnDispose) {
             this.layer.destroy();
         }
     }
