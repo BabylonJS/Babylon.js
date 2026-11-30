@@ -13,6 +13,8 @@ export type EffectFallbackResult = {
     /** The red, green, blue and alpha bytes of a pixel the effect drew, or blue, green, red and alpha: WebGPU may read back BGRA. */
     pixel: number[];
     gpuErrors: string[];
+    /** How many times each preparation hook ran, for the vertex and fragment shaders of every variant prepared. */
+    hookCalls: { afterIncludes: number; finalCode: number };
 };
 
 /**
@@ -20,9 +22,10 @@ export type EffectFallbackResult = {
  * does not compile. A fallback removes BROKEN, so the effect must compile on its second try with GREEN still set, and draw green.
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
+ * @param glslES3 whether the shader is written in GLSL ES 3, whose conditionals WebGL leaves to the driver
  * @returns whether the effect compiled, its defines, and the color it drew
  */
-export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2" | "webgpu"): Promise<EffectFallbackResult> => {
+export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2" | "webgpu", glslES3 = false): Promise<EffectFallbackResult> => {
     const baseUrl = getGlobalConfig().baseUrl;
     await page.goto(baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
@@ -32,32 +35,35 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
     await page.evaluate(evaluateInitEngine, { engineName, baseUrl });
 
     try {
-        return await page.evaluate(async () => {
+        return await page.evaluate(async (glslES3) => {
             const B = window.BABYLON;
             const engine: InstanceType<typeof B.AbstractEngine> = window.engine!;
             const gpuErrors: string[] = [];
             const device = (engine as unknown as { _device?: GPUDevice })._device;
             device?.addEventListener("uncapturederror", (event) => gpuErrors.push((event as GPUUncapturedErrorEvent).error.message));
 
-            const vertexSource = `
+            const vertexSource = `${glslES3 ? "#version 300 es" : ""}
                 precision highp float;
-                attribute vec2 position;
+                ${glslES3 ? "in" : "attribute"} vec2 position;
                 void main(void) {
                     gl_Position = vec4(position, 0.0, 1.0);
                 }`;
-            const fragmentSource = `
+            const color = glslES3 ? "fragColor" : "gl_FragColor";
+            const fragmentSource = `${glslES3 ? "#version 300 es" : ""}
                 precision highp float;
+                ${glslES3 ? "out vec4 fragColor;" : ""}
                 void main(void) {
-                    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+                    ${color} = vec4(1.0, 0.0, 0.0, 1.0);
                 #ifdef GREEN
-                    gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0);
+                    ${color} = vec4(0.0, 1.0, 0.0, 1.0);
                 #endif
                 #ifdef BROKEN
-                    gl_FragColor = undeclaredColor;
+                    ${color} = undeclaredColor;
                 #endif
                 }`;
             const fallbacks = new B.EffectFallbacks();
             fallbacks.addFallback(0, "BROKEN");
+            const hookCalls = { afterIncludes: 0, finalCode: 0 };
 
             let error = "";
             const effect = await new Promise<InstanceType<typeof B.Effect>>((resolve) => {
@@ -69,6 +75,14 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
                         samplers: [],
                         defines: "#define GREEN\n#define BROKEN\n",
                         fallbacks,
+                        processCodeAfterIncludes: (_shaderType, code) => {
+                            hookCalls.afterIncludes++;
+                            return code;
+                        },
+                        processFinalCode: (_shaderType, code) => {
+                            hookCalls.finalCode++;
+                            return code;
+                        },
                         onCompiled: (compiled) => resolve(compiled),
                         // Only called once every fallback has been tried.
                         onError: (failed, errors) => {
@@ -115,8 +129,8 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
                 renderer.dispose();
             }
 
-            return { compiled, defines: effect.defines, error, pixel, gpuErrors };
-        });
+            return { compiled, defines: effect.defines, error, pixel, gpuErrors, hookCalls };
+        }, glslES3);
     } finally {
         await page.evaluate(evaluateDisposeEngine);
     }

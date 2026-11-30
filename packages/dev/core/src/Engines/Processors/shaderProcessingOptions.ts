@@ -32,4 +32,8 @@ export interface _IProcessingOptions {
     isNDCHalfZRange: boolean;
     useReverseDepthBuffer: boolean;
     processCodeAfterIncludes?: ShaderCustomProcessingFunction;
+    /** If set, the content of each include the sources expand is recorded here, by include name. */
+    includesUsed?: { [key: string]: string };
+    /** Set once the preprocessor conditionals of a shader were evaluated with the defines, rather than left to the driver. */
+    conditionalsEvaluated?: boolean;
 }

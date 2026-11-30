@@ -434,6 +434,7 @@ function ProcessShaderConversion(sourceCode: string, options: _IProcessingOption
     const preProcessorsFromCode: { [key: string]: string } = {};
 
     preparedSourceCode = EvaluatePreProcessors(preparedSourceCode, preprocessors, options, preProcessorsFromCode);
+    options.conditionalsEvaluated = true;
 
     // Post processing
     if (options.processor.postProcessor) {
@@ -475,6 +476,7 @@ function ApplyPreProcessing(sourceCode: string, options: _IProcessingOptions, en
     const preProcessorsFromCode: { [key: string]: string } = {};
 
     preparedSourceCode = EvaluatePreProcessors(preparedSourceCode, preprocessors, options, preProcessorsFromCode);
+    options.conditionalsEvaluated = true;
 
     // Post processing
     if (options.processor?.postProcessor) {
@@ -525,6 +527,9 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
         if (options.includesShadersStore[includeFile]) {
             // Substitution
             let includeContent = options.includesShadersStore[includeFile];
+            if (options.includesUsed) {
+                options.includesUsed[includeFile] = includeContent;
+            }
             if (match.replacements !== undefined) {
                 const splits = match.replacements.split(",");
 
