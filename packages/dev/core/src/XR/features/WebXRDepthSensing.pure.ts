@@ -731,6 +731,8 @@ export class WebXRDepthSensing extends WebXRAbstractFeature {
                     }
                 }
             });
+            // sets the depth uniforms of the view and does not draw into the camera's target
+            this._xrSessionManager.scene._observersDrawingIntoCameraTarget.set(this._onCameraObserver, () => false);
         }
 
         return true;

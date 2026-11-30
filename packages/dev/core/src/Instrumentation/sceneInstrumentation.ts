@@ -99,11 +99,13 @@ export class SceneInstrumentation implements IDisposable {
                 Tools.StartPerformanceCounter("Active meshes evaluation");
                 this._activeMeshesEvaluationTime.beginMonitoring();
             });
+            this.scene._observersDrawingIntoCameraTarget.set(this._onBeforeActiveMeshesEvaluationObserver, () => false);
 
             this._onAfterActiveMeshesEvaluationObserver = this.scene.onAfterActiveMeshesEvaluationObservable.add(() => {
                 Tools.EndPerformanceCounter("Active meshes evaluation");
                 this._activeMeshesEvaluationTime.endMonitoring(false);
             });
+            this.scene._observersDrawingIntoCameraTarget.set(this._onAfterActiveMeshesEvaluationObserver, () => false);
         } else {
             this.scene.onBeforeActiveMeshesEvaluationObservable.remove(this._onBeforeActiveMeshesEvaluationObserver);
             this._onBeforeActiveMeshesEvaluationObserver = null;

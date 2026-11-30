@@ -939,7 +939,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
             }
         });
 
-        this._shadowMap.onBeforeBindObservable.add(() => {
+        const onBeforeBindObserver = this._shadowMap.onBeforeBindObservable.add(() => {
             this._currentSceneUBO = this._scene.getSceneUniformBuffer();
             if (engine._enableGPUDebugMarkers) {
                 engine._debugPushGroup?.(`Cascaded shadow map generation for pass id ${engine.currentRenderPassId}`);
@@ -952,6 +952,8 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 this._updateCascadesUbo();
             }
         });
+        // does not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
         this._splitFrustum();
     }

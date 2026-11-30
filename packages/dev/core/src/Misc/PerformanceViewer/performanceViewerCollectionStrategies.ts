@@ -307,10 +307,12 @@ export class PerfCollectionStrategy {
             const onBeforeActiveMeshesObserver = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
                 startTime = PrecisionDate.Now;
             });
+            scene._observersDrawingIntoCameraTarget.set(onBeforeActiveMeshesObserver, () => false);
 
             const onAfterActiveMeshesObserver = scene.onAfterActiveMeshesEvaluationObservable.add(() => {
                 timeTaken = PrecisionDate.Now - startTime;
             });
+            scene._observersDrawingIntoCameraTarget.set(onAfterActiveMeshesObserver, () => false);
 
             return {
                 id: "Meshes Selection",

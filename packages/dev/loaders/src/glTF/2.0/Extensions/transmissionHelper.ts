@@ -415,7 +415,7 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.disableImageProcessing = true;
 
         let saveSceneEnvIntensity: number;
-        this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
+        const onBeforeBindObserver = this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
             // Scene depth peeling uses the camera's prepass even with no transparent meshes.
             // Capture only the opaque background when OIT is active, without changing the camera pass.
             objectRenderer.renderTransparentMeshes = !this._scene._useOrderIndependentTransparency;
@@ -440,7 +440,7 @@ export class TransmissionHelper {
                 }
             }
         });
-        this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
             this._scene.environmentIntensity = saveSceneEnvIntensity;
 
             // Restore the full submesh list after the opaque RT render
@@ -450,6 +450,9 @@ export class TransmissionHelper {
             }
             this._savedSubMeshes.clear();
         });
+        // they set up and restore the capture and do not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
+        this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
 
         // Update refraction textures on transparent and mixed meshes
         for (const mesh of this._transparentMeshesCache) {

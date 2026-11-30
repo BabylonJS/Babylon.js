@@ -1153,12 +1153,14 @@ export class ShadowGenerator implements IShadowGenerator {
 
         const engine = this._scene.getEngine();
 
-        this._shadowMap.onBeforeBindObservable.add(() => {
+        const onBeforeBindObserver = this._shadowMap.onBeforeBindObservable.add(() => {
             this._currentSceneUBO = this._scene.getSceneUniformBuffer();
             if (engine._enableGPUDebugMarkers) {
                 engine._debugPushGroup?.(`Shadow map generation for pass id ${engine.currentRenderPassId}`);
             }
         });
+        // does not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
         // Record Face Index before render.
         this._shadowMap.onBeforeRenderObservable.add((faceIndex: number) => {
@@ -1179,7 +1181,7 @@ export class ShadowGenerator implements IShadowGenerator {
         });
 
         // Blur if required after render.
-        this._shadowMap.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._shadowMap.onAfterUnbindObservable.add(() => {
             if (this._sceneUBOs) {
                 this._scene.setSceneUniformBuffer(this._currentSceneUBO);
             }
@@ -1204,6 +1206,8 @@ export class ShadowGenerator implements IShadowGenerator {
                 engine._debugPopGroup?.();
             }
         });
+        // blurs into the shadow map, not into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
 
         // Clear according to the chosen filter.
         const clearZero = new Color4(0, 0, 0, 0);

@@ -61,7 +61,11 @@ describe("Clear of a camera's target with a GUI texture", () => {
                 events.push("clear output");
             }
         });
-        background.onBeforeBindObservable.add(() => events.push("render background"));
+        // records the passes and does not draw into the camera's target
+        scene._observersDrawingIntoCameraTarget.set(
+            background.onBeforeBindObservable.add(() => events.push("render background")),
+            () => false
+        );
         scene.onBeforeDrawPhaseObservable.add(() => events.push(`draw into ${Bound()}`));
     });
 

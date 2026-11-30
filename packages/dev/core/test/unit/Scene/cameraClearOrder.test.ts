@@ -16,12 +16,17 @@ import { Vector3 } from "core/Maths/math.vector";
 import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceViewerCollectionStrategies";
 import { PrecisionDate } from "core/Misc/precisionDate";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { DirectionalLight } from "core/Lights/directionalLight";
+import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import { Scene } from "core/scene";
 import { WebXRWebGPUProjectionLayerWrapper } from "core/XR/features/Layers/WebXRWebGPUProjectionLayer";
 import { type WebXRSessionManager } from "core/XR/webXRSessionManager";
 
 import "core/Shaders/default.fragment";
 import "core/Shaders/default.vertex";
+import "core/Shaders/shadowMap.fragment";
+import "core/Shaders/shadowMap.vertex";
+import "core/Lights/Shadows/shadowGeneratorSceneComponent";
 
 describe("Clear of a camera's target", () => {
     let engine: NullEngine;
@@ -73,11 +78,13 @@ describe("Clear of a camera's target", () => {
         });
         // The render targets' own clears are left out: only the clears of the cameras' targets are in question.
         vi.spyOn(engine, "clear").mockImplementation(() => {
-            if (Bound() !== "background") {
+            if (Bound() !== "background" && Bound() !== "shadows") {
                 events.push(`clear ${Bound()}`);
             }
         });
-        background.onBeforeBindObservable.add(() => events.push(`render background for ${scene.activeCamera!.name}`));
+        // records the passes and does not draw into the camera's target
+        const recorder = background.onBeforeBindObservable.add(() => events.push(`render background for ${scene.activeCamera!.name}`));
+        scene._observersDrawingIntoCameraTarget.set(recorder, () => false);
         scene.onBeforeDrawPhaseObservable.add(() => events.push(`draw ${scene.activeCamera!.name} into ${Bound()}`));
     });
 
@@ -129,6 +136,40 @@ describe("Clear of a camera's target", () => {
                 "draw left into left",
                 "render background for right",
                 "clear right",
+                "draw right into right",
+            ]);
+        });
+
+        it("clears each eye after a shadow map too, whose bind and unbind observers do not draw into it", () => {
+            const light = new DirectionalLight("light", new Vector3(0, -1, 1), scene);
+            const shadows = new ShadowGenerator(16, light);
+            shadows.addShadowCaster(scene.meshes[0]);
+            Name(shadows.getShadowMap()!, "shadows");
+            shadows.getShadowMap()!.onBeforeRenderObservable.add(() => events.push(`render shadows for ${scene.activeCamera!.name}`));
+            scene.activeCamera!.customRenderTargets.length = 0;
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "render shadows for left",
+                "clear left",
+                "draw left into left",
+                "clear right",
+                "draw right into right",
+            ]);
+        });
+
+        it("clears each eye before a render target whose bind observers may draw into it", () => {
+            background.onBeforeBindObservable.add(() => events.push(`paint into ${Bound()}`));
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "clear left",
+                "render background for left",
+                "paint into left",
+                "draw left into left",
+                "clear right",
+                "render background for right",
+                "paint into right",
                 "draw right into right",
             ]);
         });
@@ -192,6 +233,57 @@ describe("Clear of a camera's target", () => {
             scene.render();
 
             expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "paint background into output", "draw texture camera into output"]);
+        });
+
+        it("keeps an active-mesh evaluation observer's drawing into the camera's target", () => {
+            scene.onAfterActiveMeshesEvaluationObservable.add(() => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    events.push(`paint into ${Bound()}`);
+                }
+            });
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "clear output",
+                "paint into output",
+                "render background for texture camera",
+                "draw texture camera into output",
+            ]);
+        });
+
+        it("keeps an unbind observer's drawing into the canvas a second camera renders to", () => {
+            // The first camera's target is cleared with the frame; a second one's in its own render.
+            const second = new FreeCamera("second camera", new Vector3(0, 0, -5), scene);
+            second.customRenderTargets.push(background);
+            scene.activeCameras = [scene.activeCameras![0], second];
+            background.onAfterUnbindObservable.add(() => events.push(`paint into ${Bound()}`));
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "clear canvas",
+                "render background for second camera",
+                "paint into canvas",
+                "draw second camera into canvas",
+            ]);
+        });
+
+        it("clears the target the caller bound, before the render targets, when the scene renders into it", () => {
+            scene._useCurrentFrameBuffer = true;
+            const frame = () => {
+                engine.bindFramebuffer(other.renderTarget!);
+                scene.render();
+                engine.endFrame();
+            };
+            frame();
+            events.length = 0;
+            frame();
+
+            expect(events.slice(events.indexOf("draw canvas camera into other") + 1, events.indexOf("render background for texture camera") + 1)).toEqual([
+                "clear other",
+                "render background for texture camera",
+            ]);
         });
 
         it("clears the camera's target after its render targets past observers known not to draw into it", () => {
