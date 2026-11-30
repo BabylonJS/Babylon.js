@@ -1,5 +1,6 @@
 /**
  * Read a Babylon.js playground snippet from the snippet server and extract the code.
+ * For multi-file snippets, this extracts only the entry file, without running it.
  *
  * The snippet server URL format uses a slash separator: https://snippet.babylonjs.com/{ID}/{VERSION}
  * If no revision is provided, the helper defaults to revision 0.
@@ -55,6 +56,7 @@ function fetchSnippet(id, version) {
                 return;
             }
 
+            res.setEncoding("utf8");
             let data = "";
             res.on("data", (chunk) => (data += chunk));
             res.on("end", () => {
@@ -84,13 +86,33 @@ function extractCode(snippetResponse) {
         codeField = decodeBase64ToString(payload.unicode);
     }
 
+    let manifest;
     try {
-        const manifest = JSON.parse(codeField);
-        if (manifest.v === 2 && manifest.files && manifest.entry) {
-            return manifest.files[manifest.entry];
-        }
+        manifest = JSON.parse(codeField);
     } catch {
-        // Not a v2 manifest - treat as raw code.
+        // Legacy single-file source need not be JSON.
+    }
+
+    if (manifest?.formatVersion === 3) {
+        const { entry, files } = manifest;
+        if (
+            typeof entry !== "string" ||
+            !entry ||
+            !files ||
+            typeof files !== "object" ||
+            Array.isArray(files) ||
+            !Object.hasOwn(files, entry) ||
+            typeof files[entry] !== "string"
+        ) {
+            throw new Error("Playground V3 document entry must identify a source file.");
+        }
+        return files[entry];
+    }
+    if (payload.version === 3) {
+        throw new Error("Expected a Playground V3 document with formatVersion 3.");
+    }
+    if (manifest?.v === 2 && manifest.files && manifest.entry) {
+        return manifest.files[manifest.entry];
     }
 
     return codeField;
@@ -136,7 +158,11 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error(err.message || err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error(err.message || err);
+        process.exit(1);
+    });
+}
+
+module.exports = { extractCode };
