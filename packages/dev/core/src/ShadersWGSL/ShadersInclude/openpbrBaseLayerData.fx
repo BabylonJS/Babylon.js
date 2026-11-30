@@ -86,11 +86,8 @@ base_color = uniforms.vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
     base_color *= fragmentInputs.vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
-    alpha *= fragmentInputs.vColor.a;
-#endif
 base_color *= vec3(uniforms.vBaseWeight);
-alpha = uniforms.vBaseColor.a;
+alpha *= uniforms.vBaseColor.a;
 base_metalness = uniforms.vReflectanceInfo.x;
 base_diffuse_roughness = uniforms.vBaseDiffuseRoughness;
 specular_roughness = uniforms.vReflectanceInfo.y;
@@ -117,11 +114,12 @@ geometry_thickness = uniforms.vGeometryThickness;
 #endif
 
 // _____________________________ Alpha Information _______________________________
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-    alpha *= baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+// Alpha-tested coverage uses the geometry opacity texture, or else the base color texture alpha.
+#ifdef GEOMETRY_OPACITY
     alpha *= opacityFromTexture.r;
     alpha *= uniforms.vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+    alpha *= baseColorFromTexture.a;
 #endif
 
 #ifdef GEOMETRY_THICKNESS
@@ -143,6 +141,18 @@ geometry_thickness = uniforms.vGeometryThickness;
     #ifndef ALPHABLEND
         // Prevent to blend with the canvas.
         alpha = 1.0;
+    #endif
+#endif
+
+// Base color texture alpha next to a geometry opacity texture, and vertex or instance color alpha, only affect
+// blending, after the alpha test, so they don't change which fragments an alpha test discards. They apply only
+// when the transparency mode blends: geometry opacity also makes opaque and alpha-tested materials blend.
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
+    #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+        alpha *= baseColorFromTexture.a;
+    #endif
+    #if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+        alpha *= fragmentInputs.vColor.a;
     #endif
 #endif
 
