@@ -6,15 +6,27 @@ import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTe
  * Shared scenarios for the scene prepass when the rendering camera changes, run once per engine from the thin
  * prePassCameraOutput.webgl2.test.ts / prePassCameraOutput.webgpu.test.ts entry points.
  *
- * Every scenario renders an emissive red box on a blue background with two cameras at the same place: "viewport", which
- * the render loop uses, and "capture", which takes screenshots or alternates with the viewport.
+ * Every scenario renders an emissive red box on a blue background with cameras at the same place: "viewport", which
+ * the render loop uses, "capture", which takes screenshots or alternates with the viewport, and "target", the camera of
+ * a custom render target that has one.
  */
 
 type EngineName = "webgl2" | "webgpu";
 
-type Scenario = "screenshot" | "screenshotTimeout" | "alternatingCameras" | "alternatingCamerasImageProcessing" | "alternatingCamerasCustomRegistration" | "inheritingRenderTarget";
+type Scenario =
+    | "screenshot"
+    | "screenshotTimeout"
+    | "alternatingCameras"
+    | "alternatingCamerasImageProcessing"
+    | "alternatingCamerasCustomRegistration"
+    | "activeCamerasTargets"
+    | "inheritingRenderTarget"
+    | "inheritingAfterCameraTarget"
+    | "inheritingCameraSwitch";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
+
+type RenderTargetState = { name: string; camera: string; prePass: boolean };
 
 type ScenarioResult = {
     center?: number[];
@@ -30,7 +42,8 @@ type ScenarioResult = {
     alternatingPrePass?: PrePassState[];
     alternatingPostProcesses?: string[][];
     alternatingVelocity?: boolean[];
-    inheritedTargetEnabledDuringCapture?: boolean[];
+    targetsDuringFrames?: RenderTargetState[];
+    targetsDuringCapture?: RenderTargetState[];
 };
 
 const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<ScenarioResult> => {
@@ -52,13 +65,29 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             material.emissiveColor = new B.Color3(1, 0, 0);
             box.material = material;
 
+            const targetCamera = new B.FreeCamera("target", viewport.position.clone(), scene);
+            targetCamera.setTarget(B.Vector3.Zero());
+
             const alternating = scenario === "alternatingCameras" || scenario === "alternatingCamerasImageProcessing" || scenario === "alternatingCamerasCustomRegistration";
             if (scenario === "alternatingCamerasImageProcessing") {
                 // Image processing runs before SSAO2 on the viewport.
                 new B.ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
             }
-            const ssaoCameras = alternating ? [viewport, capture] : scenario === "inheritingRenderTarget" ? [capture] : [viewport];
-            new B.SSAO2RenderingPipeline("ssao", scene, 0.5, ssaoCameras);
+            let ssaoCameras = [viewport];
+            if (alternating) {
+                ssaoCameras = [viewport, capture];
+            } else if (scenario === "inheritingRenderTarget" || scenario === "inheritingCameraSwitch") {
+                ssaoCameras = [capture];
+            } else if (scenario === "inheritingAfterCameraTarget") {
+                ssaoCameras = [viewport, targetCamera];
+            }
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            // With several custom render targets, SSAO2 is added after they rendered (below), so that they have prepass targets before the prepass is enabled.
+            const delaySSAO = scenario === "inheritingAfterCameraTarget" || scenario === "activeCamerasTargets";
+            const createSSAO = () => new B.SSAO2RenderingPipeline("ssao", scene, 0.5, ssaoCameras);
+            if (!delaySSAO) {
+                createSSAO();
+            }
             if (scenario === "alternatingCamerasCustomRegistration") {
                 // Both cameras declare the same effect, but the registration hook of the capture camera's post-process also registers velocity.
                 const declareEffect = (postProcess: InstanceType<typeof B.PostProcess>) => {
@@ -77,20 +106,38 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 // Image processing runs after SSAO2 on the capture camera.
                 new B.ImageProcessingPostProcess("captureImageProcessing", 1, capture);
             }
-            const prePassRenderer = scene.prePassRenderer!;
             const readPrePassState = (): PrePassState => ({
                 enabled: prePassRenderer.enabled,
                 sceneTarget: prePassRenderer.defaultRT.enabled,
                 ssao: prePassRenderer.getEffectConfiguration("ssao2")?.enabled ?? false,
             });
 
-            // A camera-inheriting render target: no camera of its own, and the post-processes of the camera rendering it.
-            let inheritingTarget: RenderTargetTexture | undefined;
-            if (scenario === "inheritingRenderTarget") {
-                inheritingTarget = new B.RenderTargetTexture("inheriting", 64, scene);
-                inheritingTarget.renderList = [box];
-                inheritingTarget.useCameraPostProcesses = true;
-                scene.customRenderTargets.push(inheritingTarget);
+            // Custom render targets using camera post-processes: "explicit" with SSAO2 on its own camera, "inheriting" without a camera, and
+            // "viewportOwned" / "captureOwned" without a camera in the custom render targets of a camera.
+            const createTarget = (name: string, camera: typeof targetCamera | null, targets = scene.customRenderTargets) => {
+                const target = new B.RenderTargetTexture(name, 64, scene);
+                target.renderList = [box];
+                target.useCameraPostProcesses = true;
+                target.activeCamera = camera;
+                targets.push(target);
+                return target;
+            };
+            const customTargets: RenderTargetTexture[] = [];
+            if (scenario === "inheritingAfterCameraTarget") {
+                customTargets.push(createTarget("explicit", targetCamera));
+            }
+            if (
+                scenario === "inheritingRenderTarget" ||
+                scenario === "inheritingAfterCameraTarget" ||
+                scenario === "inheritingCameraSwitch" ||
+                scenario === "activeCamerasTargets"
+            ) {
+                customTargets.push(createTarget("inheriting", null));
+            }
+            if (scenario === "activeCamerasTargets") {
+                // The viewport, with SSAO2, determines the scene prepass and the capture camera renders after it.
+                customTargets.push(createTarget("viewportOwned", null, viewport.customRenderTargets), createTarget("captureOwned", null, capture.customRenderTargets));
+                scene.activeCameras = [viewport, capture];
             }
 
             // Records the prepass state at the start of the first scene render once armed, before the scene can refresh it.
@@ -126,6 +173,26 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 frameWaiters = frameWaiters.filter((waiter) => frames.length < waiter.count || (waiter.resolve(), false));
             });
             await waitForFrames(3);
+            if (delaySSAO) {
+                createSSAO();
+                await waitForFrames(3);
+            }
+
+            if (scenario === "activeCamerasTargets") {
+                // Each render target must have the prepass state that the camera drawing it needs, frame after frame.
+                let recording = true;
+                result.targetsDuringFrames = [];
+                for (const target of customTargets) {
+                    target.onAfterRenderObservable.add(() => {
+                        if (recording) {
+                            result.targetsDuringFrames!.push({ name: target.name, camera: scene.activeCamera!.name, prePass: !!target._prePassRenderTarget?.enabled });
+                        }
+                    });
+                }
+                await waitForFrames(2);
+                recording = false;
+                return result;
+            }
 
             if (alternating) {
                 // Both cameras use the same SSAO2 pipeline, so switching between them must keep the prepass attachments.
@@ -147,16 +214,30 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 return result;
             }
 
-            if (inheritingTarget) {
-                if (!inheritingTarget._prePassRenderTarget) {
-                    throw new Error("The inheriting render target was not rendered by the viewport");
-                }
-                result.inheritedTargetEnabledDuringCapture = [];
-                inheritingTarget.onAfterRenderObservable.add(() => {
-                    if (scene.activeCamera === capture) {
-                        result.inheritedTargetEnabledDuringCapture!.push(!!inheritingTarget._prePassRenderTarget?.enabled);
-                    }
+            if (customTargets.length) {
+                // Records the camera and prepass state of each custom render target drawn in a scene render with the capture camera.
+                let capturing = false;
+                scene.onBeforeRenderObservable.add(() => {
+                    capturing = scene.activeCamera === capture;
                 });
+                result.targetsDuringCapture = [];
+                for (const target of customTargets) {
+                    if (!target._prePassRenderTarget) {
+                        throw new Error(`The ${target.name} render target was not rendered by the viewport`);
+                    }
+                    target.onAfterRenderObservable.add(() => {
+                        if (capturing) {
+                            result.targetsDuringCapture!.push({ name: target.name, camera: scene.activeCamera!.name, prePass: !!target._prePassRenderTarget?.enabled });
+                        }
+                    });
+                }
+            }
+
+            if (scenario === "inheritingCameraSwitch") {
+                // The render loop switches to the capture camera, which has SSAO2, without taking a screenshot.
+                scene.activeCamera = capture;
+                await waitForFrames(2);
+                return result;
             }
 
             const size = 128;
@@ -203,10 +284,15 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             );
 
             if (ssaoCameras.includes(viewport)) {
-                // The viewport SSAO2 combine pass must render again after the screenshot.
+                // The viewport SSAO2 combine pass must render again after the screenshot, for the viewport itself rather than a render target.
                 const combine = viewport._postProcesses.find((postProcess) => postProcess?.name === "ssaoCombine");
                 result.viewportSSAORendered = await new Promise<boolean>((resolve) => {
-                    combine?.onAfterRenderObservable.addOnce(() => resolve(true));
+                    const observer = combine?.onAfterRenderObservable.add(() => {
+                        if (scene.activeCamera === viewport && !scene._intermediateRendering) {
+                            observer?.remove();
+                            resolve(true);
+                        }
+                    });
                     void waitForFrames(30).then(() => resolve(false));
                 });
             }
@@ -291,10 +377,45 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         expect(result.alternatingVelocity).toEqual([true, false, true, false, true, false]);
     });
 
+    test(`Render targets of a multi-camera scene use the prepass of the camera drawing them on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "activeCamerasTargets");
+
+        // The scene's target is drawn with the camera left active by the previous frame, and the camera targets with their camera.
+        const frame = [
+            { name: "inheriting", camera: "capture", prePass: false },
+            { name: "viewportOwned", camera: "viewport", prePass: true },
+            { name: "captureOwned", camera: "capture", prePass: false },
+        ];
+        expect(result.targetsDuringFrames).toEqual([...frame, ...frame]);
+    });
+
     test(`A camera-inheriting render target uses the screenshot camera prepass on ${engineName}`, async ({ page }) => {
         const result = await runScenarioAsync(page, "inheritingRenderTarget");
 
-        expect(result.inheritedTargetEnabledDuringCapture).toEqual([true]);
+        expect(result.targetsDuringCapture).toEqual([{ name: "inheriting", camera: "capture", prePass: true }]);
         expect(result.activeCamera).toBe("viewport");
+    });
+
+    test(`A camera-inheriting render target uses the prepass of the camera the scene switched to on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "inheritingCameraSwitch");
+
+        expect(result.targetsDuringCapture).toEqual([
+            { name: "inheriting", camera: "capture", prePass: true },
+            { name: "inheriting", camera: "capture", prePass: true },
+        ]);
+    });
+
+    test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "inheritingAfterCameraTarget");
+
+        expect(result.targetsDuringCapture).toEqual([
+            { name: "explicit", camera: "target", prePass: true },
+            { name: "inheriting", camera: "capture", prePass: false },
+        ]);
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([0, 0, 255, 255]);
+        expect(result.captureHasPostProcesses).toBe(false);
+        expect(result.activeCamera).toBe("viewport");
+        expect(result.viewportSSAORendered).toBe(true);
     });
 };

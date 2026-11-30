@@ -377,9 +377,9 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
-        if (this._enabled) {
-            // The pre-pass renderer is already enabled, so make sure we create the render target with the correct number of textures
-            this._update();
+        if (this._enabled || !this._isDirty) {
+            // Configure the new render target, which may need the prepass, for the cameras of the current configuration rather than the camera drawing at this point.
+            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate);
         }
 
         return rt;
@@ -935,7 +935,9 @@ export class PrePassRenderer {
      * Makes sure that the prepass renderer is up to date if it has been dirtified.
      */
     public update() {
-        this._updateForCameras(this._getCameraForUpdate(), this._scene.activeCamera);
+        // The first camera determines the scene prepass, while the scene's render targets without a camera are drawn with the active camera.
+        const camera = this._getCameraForUpdate();
+        this._updateForCameras(camera, this._scene.activeCamera || camera);
     }
 
     /**
@@ -979,11 +981,29 @@ export class PrePassRenderer {
         }
 
         if (renderTargetTexture.useCameraPostProcesses) {
-            const renderTargetCamera = renderTargetTexture.activeCamera ? renderTargetTexture.activeCamera : inheritedCamera;
+            const renderTargetCamera = renderTargetTexture.activeCamera ?? this._getOwnerCamera(renderTargetTexture) ?? inheritedCamera;
             return renderTargetCamera ? renderTargetCamera._postProcesses : null;
         }
 
         return renderTargetTexture.postProcesses ?? null;
+    }
+
+    /**
+     * Gets the active camera that lists a render target in its custom render targets, and draws it.
+     * @param renderTargetTexture The render target
+     * @returns the camera, or null if the render target is not a camera render target
+     */
+    private _getOwnerCamera(renderTargetTexture: RenderTargetTexture): Nullable<Camera> {
+        const cameras = this._scene.activeCameras;
+        if (cameras) {
+            for (let i = 0; i < cameras.length; i++) {
+                if (cameras[i].customRenderTargets.indexOf(renderTargetTexture) !== -1) {
+                    return cameras[i];
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
