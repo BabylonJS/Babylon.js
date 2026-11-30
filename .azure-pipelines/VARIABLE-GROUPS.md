@@ -117,23 +117,15 @@ Linked by: ci-monorepo, ci-playground-sandbox, ci-graph-tools, cd-cdn-deploy, cd
 
 ## Variable Group: `NPM_Publish`
 
-Release registry credentials used to publish packages and stable MCP Registry
-entries.
+npm registry credentials used to publish packages.
 
-| Variable          | Description                                                                                                         |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `NPM_TOKEN`       | npm registry auth token for publishing                                                                              |
-| `MCP_PRIVATE_KEY` | **Secret** private key used by `mcp-publisher login dns --domain babylonjs.com`; never store this value in the repo |
+| Variable    | Description                            |
+| ----------- | -------------------------------------- |
+| `NPM_TOKEN` | npm registry auth token for publishing |
 
 Linked by: cd-publish (retired; manual fallback only). Stable and preview npm
 releases are published by the internal engine release pipeline, so
 `cd-cdn-deploy` must not link this group.
-
-Mark `MCP_PRIVATE_KEY` as secret in Azure DevOps. The active internal engine
-release pipeline must provide the same named secret to the repo-owned command;
-the retired YAML fallback reads it from this variable group. The matching MCP
-DNS ownership TXT record must be configured at the `babylonjs.com` apex before
-the first registry publication.
 
 ### Secret Variables (per-pipeline)
 
@@ -191,9 +183,17 @@ match.
    `cdn/master`.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
-a manual emergency fallback. It verifies the standalone MCP packages before
-npm publication and runs the MCP Registry step as its final, master-only step,
-from the tagged release commit; it never runs for preview publication.
+a manual emergency fallback. It does not run the MCP package verification or
+MCP Registry steps; those belong to the internal engine release pipeline.
+
+### MCP Registry secret
+
+The internal engine release pipeline must provide `MCP_PRIVATE_KEY` as a secret
+environment variable to `npm run publish:mcp-registry`. It holds the hex
+Ed25519 private key for `mcp-publisher login dns --domain babylonjs.com`; never
+store it in the repository. The matching DNS ownership TXT record
+(`v=MCPv1; k=ed25519; p=<public key>`) must be configured at the
+`babylonjs.com` apex before the first registry publication.
 
 ### Retrying MCP Registry publication
 
