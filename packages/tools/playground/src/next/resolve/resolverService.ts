@@ -1,0 +1,74 @@
+import { type IDisposable } from "core/index";
+import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
+
+import { ResolverServiceIdentity, type DeepReadonly, type IExecutionSnapshot, type IPlaygroundDocument, type IResolverService, type IRunError } from "../contracts";
+import { ResolveDependenciesAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
+import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
+
+const ResolvePackageVersionAsync: PackageVersionResolver = async (packageName, signal) => {
+    const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, { signal });
+    if (!response.ok) {
+        throw new Error(`Unable to resolve '${packageName}' (${response.status} ${response.statusText}).`);
+    }
+    const metadata = (await response.json()) as { version?: unknown };
+    if (typeof metadata.version !== "string") {
+        throw new Error(`Registry metadata for '${packageName}' did not contain a version.`);
+    }
+    return metadata.version;
+};
+
+function RunError(phase: "compile" | "resolve", error: unknown): IRunError {
+    const detail = error as Partial<IRunError>;
+    return {
+        phase,
+        message: detail.message ?? String(error),
+        file: detail.file,
+        line: detail.line,
+        column: detail.column,
+        stack: error instanceof Error ? error.stack : undefined,
+    };
+}
+
+export class ResolverService implements IResolverService, IDisposable {
+    public constructor(
+        private readonly _compiler: IModuleCompiler = CreateWorkerCompiler(),
+        private readonly _resolvePackageVersion: PackageVersionResolver = ResolvePackageVersionAsync,
+        private readonly _options: Readonly<IResolutionOptions> = {}
+    ) {}
+
+    public async createSnapshotAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IExecutionSnapshot> {
+        let compiled;
+        try {
+            compiled = await this._compiler.compileAsync(document.files, signal);
+        } catch (error) {
+            throw RunError("compile", error);
+        }
+
+        try {
+            const resolved = await ResolveDependenciesAsync(document, compiled.modules, this._resolvePackageVersion, this._options, signal);
+            return {
+                runtime: document.runtime,
+                backend: document.backend,
+                framework: { ...document.framework },
+                entry: document.entry,
+                modules: compiled.modules,
+                sourceMaps: compiled.sourceMaps,
+                importMap: resolved.importMap,
+                resolution: resolved.resolution,
+                assetBase: document.assetBase,
+            };
+        } catch (error) {
+            throw RunError("resolve", error);
+        }
+    }
+
+    public dispose(): void {
+        this._compiler.dispose();
+    }
+}
+
+export const ResolverServiceDefinition: ServiceDefinition<[IResolverService], []> = {
+    friendlyName: "Playground Resolver Service",
+    produces: [ResolverServiceIdentity],
+    factory: () => new ResolverService(),
+};

@@ -1,0 +1,211 @@
+import { type IPlaygroundDocument } from "../../src/next/contracts";
+import { ResolveDependenciesAsync } from "../../src/next/resolve/resolutionPolicy";
+import { ResolverService } from "../../src/next/resolve/resolverService";
+import { CreateWorkerCompiler, type IModuleCompiler } from "../../src/next/resolve/workerCompiler";
+
+function document(overrides: Partial<IPlaygroundDocument> = {}): IPlaygroundDocument {
+    return {
+        formatVersion: 3,
+        executionContract: 1,
+        runtime: "babylon-esm",
+        language: "TS",
+        entry: "index.ts",
+        files: { "index.ts": "" },
+        backend: "auto",
+        framework: { channel: "stable", version: "9.38.0" },
+        imports: {},
+        ...overrides,
+    };
+}
+
+describe("Playground resolver", () => {
+    it("pins Babylon packages to one exact framework version", async () => {
+        const source = ['import { Scene } from "@babylonjs/core";', 'import "@babylonjs/loaders/glTF";', 'import { GridMaterial } from "@babylonjs/materials/grid";'].join("\n");
+
+        const result = await ResolveDependenciesAsync(document({ files: { "index.ts": source } }), { "index.ts": source }, async () => {
+            throw new Error("Babylon packages should use the framework pin.");
+        });
+
+        expect(result.importMap["@babylonjs/core"]).toBe("https://cdn.babylonjs.com/v9.38.0/esm/babylon.esm.js");
+        expect(result.importMap["@babylonjs/loaders/glTF"]).toBe("https://cdn.babylonjs.com/v9.38.0/esm/babylonjs.loaders.esm.js");
+        expect(result.resolution.dependencies["@babylonjs/materials/grid"]).toMatchObject({
+            version: "9.38.0",
+            immutable: true,
+        });
+    });
+
+    it.each([
+        ["preview", { channel: "preview" as const }, "https://preview.babylonjs.com/esm/babylon.esm.js"],
+        [
+            "snapshot",
+            { channel: "snapshot" as const, snapshot: "refs/pull/19255/merge" },
+            "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/19255/merge/esm/babylon.esm.js",
+        ],
+        ["local", { channel: "local" as const }, "http://127.0.0.1:1374/esm/babylon.esm.js"],
+    ])("resolves the %s self-hosted framework channel as mutable", async (_name, framework, expectedUrl) => {
+        const source = 'import { Scene } from "@babylonjs/core";';
+        const result = await ResolveDependenciesAsync(document({ framework, files: { "index.ts": source } }), { "index.ts": source }, async () => "1.0.0");
+
+        expect(result.importMap["@babylonjs/core"]).toBe(expectedUrl);
+        expect(result.resolution.dependencies["@babylonjs/core"].immutable).toBe(false);
+    });
+
+    it("pins third-party browser packages, including lite-gl", async () => {
+        const source = 'import { createEngine } from "@babylonjs/lite-gl";';
+        const result = await ResolveDependenciesAsync(document({ runtime: "esm-module", files: { "index.ts": source } }), { "index.ts": source }, async (packageName) => {
+            expect(packageName).toBe("@babylonjs/lite-gl");
+            return "1.26.0";
+        });
+
+        expect(result.importMap["@babylonjs/lite-gl"]).toBe("https://esm.sh/@babylonjs/lite-gl@1.26.0");
+        expect(result.resolution.dependencies["@babylonjs/lite-gl"]).toEqual({
+            specifier: "@babylonjs/lite-gl",
+            version: "1.26.0",
+            url: "https://esm.sh/@babylonjs/lite-gl@1.26.0",
+            immutable: true,
+        });
+    });
+
+    it("reuses immutable dependency pins from a saved document", async () => {
+        const source = 'import "example-package";';
+        const pinnedUrl = "https://esm.sh/example-package@2.4.1";
+        const result = await ResolveDependenciesAsync(
+            document({
+                runtime: "esm-module",
+                files: { "index.ts": source },
+                resolution: {
+                    policyVersion: 1,
+                    dependencies: {
+                        "example-package": {
+                            specifier: "example-package",
+                            version: "2.4.1",
+                            url: pinnedUrl,
+                            immutable: true,
+                        },
+                    },
+                },
+            }),
+            { "index.ts": source },
+            async () => {
+                throw new Error("A saved immutable pin must not be resolved again.");
+            }
+        );
+
+        expect(result.importMap["example-package"]).toBe(pinnedUrl);
+        expect(result.resolution.dependencies["example-package"].version).toBe("2.4.1");
+    });
+
+    it.each([
+        ["Node builtins", 'import "node:fs";', "Node builtin 'node:fs'"],
+        ["unprefixed Node builtin subpaths", 'import "fs/promises";', "Node builtin 'fs/promises'"],
+        ["missing local files", 'import "./missing";', "Unresolved local import './missing'"],
+        ["inherited local filenames", 'import "./constructor";', "Unresolved local import './constructor'"],
+        ["absolute local files", 'import "/private/module.js";', "Nonportable local import '/private/module.js'"],
+        ["dynamic import expressions", "const name = './module.js'; import(name);", "must use a string literal"],
+    ])("rejects %s", async (_name, source, message) => {
+        await expect(ResolveDependenciesAsync(document({ files: { "index.ts": source } }), { "index.ts": source }, async () => "1.0.0")).rejects.toThrow(message);
+    });
+
+    it("rejects relative imports that traverse above the document root", async () => {
+        const source = 'import "../helper";';
+        const doc = document({ files: { "index.ts": source, "helper.ts": "" } });
+        await expect(ResolveDependenciesAsync(doc, doc.files, async () => "1.0.0")).rejects.toThrow("Unresolved local import '../helper'");
+    });
+
+    it.each(["https://esm.sh/@babylonjs/core@8.56.2", "https://cdn.babylonjs.com/v8.56.2/esm/babylon.esm.js"])(
+        "rejects mixed Babylon versions from explicit mappings (%s)",
+        async (url) => {
+            const source = 'import { Scene } from "@babylonjs/core";';
+            await expect(
+                ResolveDependenciesAsync(
+                    document({
+                        files: { "index.ts": source },
+                        imports: { "@babylonjs/core": url },
+                    }),
+                    { "index.ts": source },
+                    async () => "1.0.0"
+                )
+            ).rejects.toThrow("Mixed Babylon.js core versions");
+        }
+    );
+
+    it("rejects non-exact stable versions and registry versions", async () => {
+        const source = 'import "example-package";';
+        const files = { "index.ts": source };
+        await expect(ResolveDependenciesAsync(document({ framework: { channel: "stable", version: "latest" }, files }), files, async () => "1.0.0")).rejects.toThrow(
+            "requires an exact framework version"
+        );
+        await expect(ResolveDependenciesAsync(document({ files }), files, async () => "^1.0.0")).rejects.toThrow("to an exact npm version");
+    });
+
+    it("rejects unsafe snapshot references", async () => {
+        const source = 'import { Scene } from "@babylonjs/core";';
+        await expect(
+            ResolveDependenciesAsync(
+                document({ framework: { channel: "snapshot", snapshot: "../other/path" }, files: { "index.ts": source } }),
+                { "index.ts": source },
+                async () => "1.0.0"
+            )
+        ).rejects.toThrow("Invalid snapshot reference");
+    });
+
+    it("returns compiled modules, source maps, and the resolution snapshot", async () => {
+        const compiler: IModuleCompiler = {
+            compileAsync: async () => ({
+                modules: { "index.ts": 'import { Scene } from "@babylonjs/core";' },
+                sourceMaps: { "index.ts": '{"version":3}' },
+            }),
+            dispose: () => {},
+        };
+        const service = new ResolverService(compiler, async () => "1.0.0");
+
+        const source = document();
+        const snapshot = await service.createSnapshotAsync(source);
+
+        expect(snapshot.sourceMaps?.["index.ts"]).toBe('{"version":3}');
+        expect(snapshot.resolution.policyVersion).toBe(1);
+        expect(snapshot.importMap["@babylonjs/core"]).toContain("/v9.38.0/");
+        snapshot.framework.version = "9.0.0";
+        expect(source.framework.version).toBe("9.38.0");
+    });
+
+    it("maps compiler failures to the compile phase", async () => {
+        const compiler: IModuleCompiler = {
+            compileAsync: async () => {
+                throw { message: "Unexpected token", file: "index.ts", line: 2, column: 4 };
+            },
+            dispose: () => {},
+        };
+        const service = new ResolverService(compiler, async () => "1.0.0");
+
+        await expect(service.createSnapshotAsync(document())).rejects.toEqual(
+            expect.objectContaining({ phase: "compile", message: "Unexpected token", file: "index.ts", line: 2, column: 4 })
+        );
+    });
+
+    it("keeps the message and source position returned by the worker", async () => {
+        class MockWorker {
+            public onmessage?: (event: MessageEvent) => void;
+
+            public postMessage({ id }: { id: number }): void {
+                this.onmessage?.(new MessageEvent("message", { data: { id, error: { message: "Unexpected token", file: "index.ts", line: 2, column: 4 } } }));
+            }
+
+            public terminate(): void {}
+        }
+        vi.stubGlobal("Worker", MockWorker);
+        const service = new ResolverService(CreateWorkerCompiler());
+        try {
+            await expect(service.createSnapshotAsync(document())).rejects.toMatchObject({
+                phase: "compile",
+                message: "Unexpected token",
+                file: "index.ts",
+                line: 2,
+                column: 4,
+            });
+        } finally {
+            service.dispose();
+            vi.unstubAllGlobals();
+        }
+    });
+});
