@@ -182,6 +182,19 @@ export const createMcpRegistryPublishCommands = (repositoryRoot, publisherPath, 
 export const formatPublishCommand = ({ command, args, cwd, needsPrivateKey }) =>
     `(cd ${cwd} && ${needsPrivateKey ? `${PrivateKeyVariable}=<secret> ` : ""}${[command, ...args].join(" ")})`;
 
+/**
+ * Publishes every pending standalone MCP server manifest. Injectable dependencies keep the flow testable.
+ * @param {{
+ *   dryRun?: boolean,
+ *   repositoryRoot?: string,
+ *   env?: Record<string, string | undefined>,
+ *   fetchImpl?: typeof fetch,
+ *   run?: (command: string, args: string[], options?: { cwd?: string, env?: Record<string, string | undefined>, input?: Buffer }) => void,
+ *   publisherPlatform?: { platform: string, architecture: string, checksum: string },
+ *   installationRoot?: string,
+ *   log?: (message: string) => void,
+ * }} [options]
+ */
 export const publishMcpRegistry = async ({
     dryRun = false,
     repositoryRoot = DefaultRepositoryRoot,

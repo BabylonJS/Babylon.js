@@ -200,16 +200,21 @@ store it in the repository. The matching DNS ownership TXT record
 The tag `X` is the retained input for a Registry-only retry: the seven
 `server.json` manifests at that tag describe exactly the npm versions that
 were released. To retry after a Registry outage, login failure, or missing
-secret, without re-running the release:
+secret, without re-running the release, run this as one pipeline script step:
 
 ```sh
-git checkout --detach X
+set -euo pipefail
+git fetch --tags origin
+git checkout --detach "refs/tags/X"
+test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/X^{commit}")"
 npm ci
-MCP_PRIVATE_KEY=<secret> npm run publish:mcp-registry
+npm run publish:mcp-registry
 ```
 
-Run this on an isolated, ephemeral agent with the secret supplied by the
-pipeline. Versions already published with identical metadata are skipped, so
+`set -e` stops the script if any command fails, so publication only runs after
+a successful checkout of the exact tag and a successful `npm ci`. Supply
+`MCP_PRIVATE_KEY` from a pipeline secret through the step's environment, not on
+the command line. Run this on an isolated, ephemeral agent. Versions already published with identical metadata are skipped, so
 the command is safe to repeat; a version that exists with different metadata
 fails instead of being overwritten (Registry versions are immutable). Use
 `npm run publish:mcp-registry:dry-run` first to see which entries are pending.

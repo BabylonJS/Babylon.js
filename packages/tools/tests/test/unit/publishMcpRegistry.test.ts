@@ -19,9 +19,9 @@ import {
 } from "../../../../public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs";
 
 const archive = Buffer.from("fake mcp-publisher archive");
-const matchingPlatform = { platform: "linux", architecture: "amd64", checksum: createHash("sha256").update(archive).digest("hex") };
+const matchingPlatform = { platform: "linux" as NodeJS.Platform, architecture: "amd64", checksum: createHash("sha256").update(archive).digest("hex") };
 
-const binaryResponse = (body: Buffer) => new Response(body, { status: 200 });
+const binaryResponse = (body: Buffer) => new Response(new Uint8Array(body), { status: 200 });
 const jsonResponse = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 const notFound = () => new Response("not found", { status: 404, statusText: "Not Found" });
 const isPublisherDownload = (url: string) => new URL(url).hostname === "github.com";
@@ -34,7 +34,10 @@ const createTemporaryDirectory = () => {
 };
 
 // Simulates tar extraction so the success path can chmod the extracted executable.
-const fakeRun = vi.fn((command: string, args: string[]) => {
+type RunOptions = { cwd?: string; env?: Record<string, string | undefined>; input?: Buffer };
+
+// Matches the injected runner's signature so the options argument is type-checked.
+const fakeRun = vi.fn((command: string, args: string[], _options?: RunOptions) => {
     if (command === "tar") {
         writeFileSync(join(args[args.indexOf("-C") + 1], "mcp-publisher"), "");
     }
@@ -118,13 +121,13 @@ describe("MCP Registry publication", () => {
 
         const [tarCall, ...publisherCalls] = fakeRun.mock.calls;
         expect(tarCall[0]).toBe("tar");
-        expect(tarCall[2].env.MCP_PRIVATE_KEY).toBeUndefined();
+        expect(tarCall[2]!.env!.MCP_PRIVATE_KEY).toBeUndefined();
 
         const [loginCall, ...publishCalls] = publisherCalls;
         expect(loginCall[1]).toEqual(["login", "dns", "--domain", McpRegistryDomain]);
         expect(loginCall[1]).not.toContain("private-key");
-        expect(loginCall[2].env.MCP_PRIVATE_KEY).toBe("private-key");
-        expect(publishCalls.map(([, args, options]) => [args, options.cwd, options.env.MCP_PRIVATE_KEY])).toEqual(
+        expect(loginCall[2]!.env!.MCP_PRIVATE_KEY).toBe("private-key");
+        expect(publishCalls.map(([, args, options]) => [args, options!.cwd, options!.env!.MCP_PRIVATE_KEY])).toEqual(
             remaining.map(({ directoryName }) => [["publish"], expect.stringContaining(directoryName), undefined])
         );
     });
