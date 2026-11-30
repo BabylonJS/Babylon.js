@@ -42,8 +42,8 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                 // of 0 and an alpha weight of 1, or the reverse, so reading the wrong channel shows.
                 const redZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([0, 255, 255, 255]), 1, 1, scene);
                 const alphaZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 0]), 1, 1, scene);
-                // The same texel in another texture, so a stale texture binding shows too.
-                const otherAlphaZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 0]), 1, 1, scene);
+                // A zero weight in both channels, so only the replacement's red channel can restore the highlight below.
+                const bothZero = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([0, 255, 255, 0]), 1, 1, scene);
 
                 // The glTF loader assigns a KHR_materials_specular texture through this adapter, which selects alpha.
                 const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
@@ -85,13 +85,14 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
                     return pixel;
                 };
 
-                // An imported texture, then a texture assigned directly in its place on the same material. Read from alpha,
-                // either texture removes the highlight; read from red, the replacement keeps it.
+                // An imported texture, then a texture assigned directly in its place on the same material. Only the
+                // replacement's red channel has a full weight: still reading alpha, still sampling the imported texture,
+                // or both, removes the highlight.
                 const renderReplaced = async () => {
                     const material = createMaterial(1);
-                    new gltf.OpenPBRMaterialLoadingAdapter(material).specularWeightTexture = alphaZero;
+                    new gltf.OpenPBRMaterialLoadingAdapter(material).specularWeightTexture = bothZero;
                     const imported = await render(material);
-                    material.specularWeightTexture = otherAlphaZero;
+                    material.specularWeightTexture = alphaZero;
                     const replaced = await render(material);
                     material.dispose();
                     return { imported, replaced };
@@ -119,7 +120,7 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
             expectClose(pixels.redFull, pixels.uniformFull, "a full weight in red keeps the specular highlight");
             expectClose(pixels.alphaZero, pixels.uniformZero, "a zero weight in alpha removes the specular highlight");
             expectClose(pixels.alphaFull, pixels.uniformFull, "a full weight in alpha keeps the specular highlight");
-            expectClose(pixels.imported, pixels.uniformZero, "an imported texture is read from alpha");
+            expectClose(pixels.imported, pixels.uniformZero, "an imported texture with a zero weight removes the specular highlight");
             expectClose(pixels.replaced, pixels.uniformFull, "a texture assigned in place of an imported one is read from red");
         } finally {
             await page.evaluate(evaluateDisposeEngine);
