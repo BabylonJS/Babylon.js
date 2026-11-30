@@ -101,8 +101,10 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         target._MSAAFramebuffer = this._MSAAFramebuffer;
         target._colorTextureArray = this._colorTextureArray;
         target._depthStencilTextureArray = this._depthStencilTextureArray;
+        target._attachedMultiviewTextures = this._attachedMultiviewTextures;
 
         this._framebuffer = this._depthStencilBuffer = this._MSAAFramebuffer = this._colorTextureArray = this._depthStencilTextureArray = null;
+        this._attachedMultiviewTextures = null;
     }
 
     /**
@@ -131,6 +133,7 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             const gl = this._context;
 
             engine._bindUnboundFramebuffer(this._framebuffer);
+            this._attachedMultiviewTextures = null;
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, null);
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, null);
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, null);
@@ -161,6 +164,7 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         renderTarget._depthStencilBuffer = depthbuffer;
         const attachment = renderTarget._generateStencilBuffer ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT;
         engine._bindUnboundFramebuffer(framebuffer);
+        renderTarget._attachedMultiviewTextures = null;
         gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, depthbuffer);
         engine._bindUnboundFramebuffer(null);
     }
@@ -182,6 +186,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         const engine = this._engine as ThinEngine;
         const currentFb = engine._currentFramebuffer;
         engine._bindUnboundFramebuffer(framebuffer);
+        // replaces what bindMultiviewFramebuffer attached
+        this._attachedMultiviewTextures = null;
 
         let attachment: any;
         if (engine.webGLVersion > 1) {
@@ -317,6 +323,7 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             gl.deleteFramebuffer(this._framebuffer);
             this._framebuffer = null;
         }
+        this._attachedMultiviewTextures = null;
 
         if (this._depthStencilBuffer) {
             gl.deleteRenderbuffer(this._depthStencilBuffer);
