@@ -725,6 +725,26 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // With a transparency mode, the alpha test compares the product of every alpha source, the material alpha
+        // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
+        // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
+        // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
+        // alone, as before.
+        const testsMaterialTimesDiffuseAlpha =
+            !this.customShaderNameResolve &&
+            this.transparencyMode !== null &&
+            this._shouldUseAlphaFromDiffuseTexture() &&
+            StandardMaterial.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && StandardMaterial.OpacityTextureEnabled) &&
+            !(this._opacityFresnelParameters?.isEnabled && StandardMaterial.FresnelEnabled);
+        return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check

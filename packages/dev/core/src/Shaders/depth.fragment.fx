@@ -2,6 +2,7 @@
 varying vec2 vUV;
 uniform sampler2D diffuseSampler;
 uniform float alphaCutOff;
+uniform float alphaTestFactor;
 #endif
 #include<clipPlaneFragmentDeclaration>
 
@@ -22,7 +23,7 @@ void main(void)
 #include<clipPlaneFragment>
 
 #ifdef ALPHATEST
-	if (texture2D(diffuseSampler, vUV).a < alphaCutOff)
+	if (texture2D(diffuseSampler, vUV).a * alphaTestFactor < alphaCutOff)
 		discard;
 #endif
 

@@ -3,6 +3,7 @@ varying vUV: vec2f;
 var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
 uniform alphaCutOff: f32;
+uniform alphaTestFactor: f32;
 #endif
 #include<clipPlaneFragmentDeclaration>
 
@@ -23,7 +24,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #include<clipPlaneFragment>
 
 #ifdef ALPHATEST
-	if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < uniforms.alphaCutOff) {
+	if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a * uniforms.alphaTestFactor < uniforms.alphaCutOff) {
 		discard;
 	}
 #endif

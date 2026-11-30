@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import { getGlobalConfig, evaluateInitEngine, evaluateDisposeEngine } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 /** What each pass shows at a point of the opaque half of the plane and at a point of its cut-out half. */
 type HalfSamples = {
@@ -7,9 +8,14 @@ type HalfSamples = {
     cutOut: number;
 };
 
+/** The passes that do not take the material alpha into account yet. */
+type UncheckedPass = "shadow" | "geometryBufferDepth";
+
 /** One alpha-tested plane, rendered by the color pass, a shadow generator and the depth passes. */
 type AlphaTestCase = {
     name: string;
+    /** The passes that this case does not check. */
+    unchecked: UncheckedPass[];
     /** The green channel of the color pass: the plane is red, and the white floor shows through where it is cut out. */
     color: HalfSamples;
     /** The brightness of the floor in the plane's shadow, and at a point the plane never shadows. */
@@ -40,6 +46,7 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.StandardMaterial);
+    await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
     await page.evaluate(evaluateInitEngine, { engineName });
 
     try {
@@ -152,6 +159,8 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 name: string;
                 /** The side of the plane that the material keeps: -1 for x < 0, 1 for x > 0. */
                 opaqueSide: number;
+                /** The passes that this case does not check. */
+                unchecked?: UncheckedPass[];
                 configure: (material: StandardMaterial, scene: Scene, plane: Mesh) => void;
             };
             const configurations: Configuration[] = [
@@ -192,9 +201,23 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                         material.alphaCutOff = 0.25;
                     },
                 },
+                {
+                    name: "material alpha",
+                    opaqueSide: -1,
+                    // The shadow generator and the geometry buffer renderer still compare the texture alpha alone.
+                    unchecked: ["shadow", "geometryBufferDepth"],
+                    configure: (material, scene) => {
+                        // With a transparency mode, the color pass compares the material alpha times the texture alpha:
+                        // 0.5 x 0.3 = 0.15 is kept and 0.5 x 0.15 = 0.075 is cut out by a cutoff of 0.1. A pass that
+                        // ignored the material alpha would keep both halves, and one with a cutoff of 0.4 would drop both.
+                        material.diffuseTexture = cutoutTexture(scene, 77, 38);
+                        material.alpha = 0.5;
+                        material.alphaCutOff = 0.1;
+                    },
+                },
             ];
 
-            const renderCaseAsync = async ({ name, configure }: Configuration): Promise<AlphaTestCase> => {
+            const renderCaseAsync = async ({ name, unchecked = [], configure }: Configuration): Promise<AlphaTestCase> => {
                 const scene = new B.Scene(engine);
                 scene.clearColor = new B.Color4(0, 0, 0, 1);
                 const camera = new B.FreeCamera("camera", new B.Vector3(0, 10, 0), scene);
@@ -257,6 +280,7 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 scene.dispose();
                 return {
                     name,
+                    unchecked,
                     color: { opaque: left, cutOut: right },
                     shadow: { opaque: shadowLeft, cutOut: shadowRight, lit },
                     depth: { opaque: depthLeft, cutOut: depthRight, floor: depthFloor },
@@ -296,21 +320,25 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
 export const expectDepthAlphaTest = ({ cases, gpuErrors }: DepthAlphaTestResults) => {
     expect.soft(gpuErrors).toEqual([]);
     // Soft expectations report every case that fails, not just the first.
-    for (const { name, color, shadow, depth, geometryBufferDepth } of cases) {
+    for (const { name, unchecked, color, shadow, depth, geometryBufferDepth } of cases) {
         // The camera is 10 units above the plane and 12 units above the floor.
         const planeDepth = 10;
         const floorDepth = 12;
 
         expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
         expect.soft(color.cutOut, `${name}: color pass, cut-out half of the plane`).toBeGreaterThan(40);
-        expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
-        expect.soft(shadow.opaque / shadow.lit, `${name}: floor in the shadow of the opaque half`).toBeLessThan(0.5);
-        expect.soft(shadow.cutOut / shadow.lit, `${name}: floor under the cut-out half`).toBeGreaterThan(0.9);
+        if (!unchecked.includes("shadow")) {
+            expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
+            expect.soft(shadow.opaque / shadow.lit, `${name}: floor in the shadow of the opaque half`).toBeLessThan(0.5);
+            expect.soft(shadow.cutOut / shadow.lit, `${name}: floor under the cut-out half`).toBeGreaterThan(0.9);
+        }
         expect.soft(depth.floor, `${name}: depth renderer, floor`).toBeCloseTo(floorDepth, 1);
         expect.soft(depth.opaque, `${name}: depth renderer, opaque half`).toBeCloseTo(planeDepth, 1);
         expect.soft(depth.cutOut, `${name}: depth renderer, cut-out half`).toBeCloseTo(floorDepth, 1);
-        expect.soft(geometryBufferDepth.floor, `${name}: geometry buffer, floor`).toBeCloseTo(floorDepth, 1);
-        expect.soft(geometryBufferDepth.opaque, `${name}: geometry buffer, opaque half`).toBeCloseTo(planeDepth, 1);
-        expect.soft(geometryBufferDepth.cutOut, `${name}: geometry buffer, cut-out half`).toBeCloseTo(floorDepth, 1);
+        if (!unchecked.includes("geometryBufferDepth")) {
+            expect.soft(geometryBufferDepth.floor, `${name}: geometry buffer, floor`).toBeCloseTo(floorDepth, 1);
+            expect.soft(geometryBufferDepth.opaque, `${name}: geometry buffer, opaque half`).toBeCloseTo(planeDepth, 1);
+            expect.soft(geometryBufferDepth.cutOut, `${name}: geometry buffer, cut-out half`).toBeCloseTo(floorDepth, 1);
+        }
     }
 };
