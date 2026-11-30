@@ -1,6 +1,7 @@
 import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
 
-import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "./mocks/mockServices";
+import { EditorServiceDefinition } from "./editor/editorService";
+import { MockDocumentServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "./mocks/mockServices";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { WelcomeServiceDefinition } from "./shell/welcomeService";
 
@@ -12,7 +13,7 @@ MakeModularTool({
     containerElement: RootElement,
     serviceDefinitions: [
         MockDocumentServiceDefinition,
-        MockEditorServiceDefinition,
+        EditorServiceDefinition,
         MockResolverServiceDefinition,
         MockRunServiceDefinition,
         WelcomeServiceDefinition,
