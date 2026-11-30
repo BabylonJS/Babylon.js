@@ -470,6 +470,7 @@ export class Effect implements IDisposable {
         const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
         this._integerVertexInputs = integerVertexInputs ? { ...integerVertexInputs } : null;
         const defines = this.defines;
+        const recordUsedInputs = !!this._fallbacks?.hasMoreFallbacks;
 
         const processorOptions: _IProcessingOptions = {
             defines: defines.split("\n"),
@@ -480,9 +481,9 @@ export class Effect implements IDisposable {
             supportsUniformBuffers: this._engine.supportsUniformBuffers,
             shadersRepository: EngineShaderStore.GetShadersRepository(this._shaderLanguage),
             includesShadersStore: fallbackInputs?.includes ?? EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
-            // Only a define fallback prepares the sources again.
-            includesUsed: this._fallbacks ? {} : undefined,
-            indexParametersUsed: this._fallbacks ? {} : undefined,
+            // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
+            includesUsed: recordUsedInputs ? {} : undefined,
+            indexParametersUsed: recordUsedInputs ? {} : undefined,
             // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
             failOnMissingInclude: !!fallbackInputs,
             version: (this._engine.version * 100).toString(),

@@ -239,6 +239,41 @@ describe("Effect shader preparation", () => {
         expect(effect.getCompilationError()).toContain("The shader requires OPTIONAL");
     });
 
+    it("records the includes and index parameters its sources used only while a fallback rank remains", async () => {
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackRecordedWeight"] = "uniform float weight{X};";
+        const recordedInputs = (effect: Effect) => effect as unknown as { _preparedSourcesIncludes: unknown; _preparedSourcesIndexParameters: unknown };
+        const createEffectWithFallbacks = (effectFallbacks: EffectFallbacks) =>
+            new Effect(
+                {
+                    vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                    fragmentSource: "#include<fallbackRecordedWeight>[0..weightCount]\nvoid main() { gl_FragColor = vec4(1.0); }",
+                },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "#define OPTIONAL",
+                    fallbacks: effectFallbacks,
+                    indexParameters: { weightCount: 2 },
+                } as unknown as IEffectCreationOptions,
+                engine
+            );
+
+        try {
+            const withoutRanks = createEffectWithFallbacks(new EffectFallbacks());
+            const withRanks = createEffectWithFallbacks(fallbacks);
+            await vi.waitFor(() => expect(withoutRanks.isReady() && withRanks.isReady()).toBe(true));
+
+            expect(recordedInputs(withoutRanks)._preparedSourcesIncludes).toBeNull();
+            expect(recordedInputs(withoutRanks)._preparedSourcesIndexParameters).toBeNull();
+            expect(recordedInputs(withRanks)._preparedSourcesIncludes).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
+            expect(recordedInputs(withRanks)._preparedSourcesIndexParameters).toEqual({ weightCount: 2 });
+        } finally {
+            delete includes["fallbackRecordedWeight"];
+        }
+    });
+
     it("prepares a fallback with the index parameters it was first prepared with", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();
