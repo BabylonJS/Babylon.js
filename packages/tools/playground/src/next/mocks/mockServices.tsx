@@ -1,5 +1,9 @@
+import { type FunctionComponent } from "react";
+
 import { type IDisposable } from "core/index";
 import { Observable } from "core/Misc/observable";
+import { Textarea } from "shared-ui-components/fluent/primitives/textarea";
+import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
 import { type DocumentOrigin, type IDocumentMetadata, type IPlaygroundDocument, type RuntimeProfile, DocumentFormatVersion, ExecutionContractVersion } from "../contracts/document";
@@ -129,7 +133,15 @@ export const MockEditorServiceDefinition: ServiceDefinition<[IEditorService], [I
         let activeFile: string | undefined = documentService.document.entry;
         const diagnostics: IEditorDiagnostic[] = [];
 
+        // eslint-disable-next-line @typescript-eslint/naming-convention
+        const MockEditor: FunctionComponent = () => {
+            const file = useObservableState(() => activeFile ?? documentService.document.entry, onActiveFileChanged, documentService.onChanged);
+            const content = useObservableState(() => documentService.document.files[file] ?? "", documentService.onChanged);
+            return <Textarea title={`Mock editor: ${file}`} value={content} onChange={(value) => documentService.setFileContent(file, value)} />;
+        };
+
         return {
+            component: MockEditor,
             get activeFile() {
                 return activeFile;
             },

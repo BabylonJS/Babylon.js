@@ -1,3 +1,5 @@
+import { type ComponentType } from "react";
+
 import { type IReadonlyObservable } from "core/index";
 import { type IService } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
@@ -72,6 +74,8 @@ export interface IEditorDiagnostic {
 
 /** Owns Monaco models, type environments, diagnostics, and navigation. */
 export interface IEditorService extends IService<typeof EditorServiceIdentity> {
+    /** The editor UI. The shell renders it inside the editor pane, which owns size and layout. */
+    readonly component: ComponentType;
     /** File currently shown in the editor. */
     readonly activeFile: string | undefined;
     /** Current diagnostics across all files. */
@@ -133,7 +137,7 @@ export interface IRunService extends IService<typeof RunServiceIdentity> {
     /** Fires when state, errors, console, or fps change. */
     readonly onChanged: IReadonlyObservable<void>;
 
-    /** Attaches the runner frame to a host element (the preview pane). Returns a detach function. */
+    /** Attaches the runner frame to a host element (the preview pane, which owns size and layout). Returns a detach function. */
     attach(container: HTMLElement): () => void;
     /** Runs the snapshot, replacing any current run. */
     runAsync(snapshot: IExecutionSnapshot): Promise<void>;
