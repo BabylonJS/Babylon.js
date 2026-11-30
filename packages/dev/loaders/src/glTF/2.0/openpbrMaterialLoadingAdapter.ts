@@ -3,6 +3,7 @@ import { type Material } from "core/Materials/material";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type Nullable } from "core/types";
 import { Color3, Color4 } from "core/Maths/math.color";
+import { Constants } from "core/Engines/constants";
 import { type IMaterialLoadingAdapter } from "./materialLoadingAdapter";
 import { type GLTFLoader } from "./glTFLoader";
 import {
@@ -316,8 +317,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         } else {
             // Assigning the texture resets the material to red, so select alpha afterwards.
             this._material.specularWeightTexture = value;
-            if (value) {
+            if (value && !this._material._useSpecularWeightFromAlpha) {
                 this._material._useSpecularWeightFromAlpha = true;
+                // The texture may already have been assigned, in which case the assignment above changed nothing.
+                this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
             }
         }
     }

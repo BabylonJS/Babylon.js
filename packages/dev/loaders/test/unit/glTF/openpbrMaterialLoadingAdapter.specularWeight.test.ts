@@ -70,30 +70,56 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(material._useSpecularWeightFromSpecularColorTexture).toBe(true);
     });
 
+    // Prepares the material's defines on a new frame, as rendering does.
+    function prepareDefines(...textures: Texture[]) {
+        for (const texture of textures) {
+            vi.spyOn(texture, "isReadyOrNotBlocking").mockReturnValue(true);
+        }
+        const mesh = scene.getMeshByName("plane") ?? CreatePlane("plane", {}, scene);
+        mesh.material = material;
+        scene.incrementRenderId();
+        material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
+        return mesh.subMeshes[0].materialDefines!;
+    }
+
     it("reads a specular weight texture that replaces the imported one from red", () => {
         const imported = new Texture(null, scene);
         const replacement = new Texture(null, scene);
-        for (const texture of [imported, replacement]) {
-            vi.spyOn(texture, "isReadyOrNotBlocking").mockReturnValue(true);
-        }
-        const mesh = CreatePlane("plane", {}, scene);
-        mesh.material = material;
-        const weightInAlpha = () => {
-            // Each check is a new frame, so the material prepares its defines again.
-            scene.incrementRenderId();
-            material.isReadyForSubMesh(mesh, mesh.subMeshes[0]);
-            return mesh.subMeshes[0].materialDefines!["SPECULAR_WEIGHT_IN_ALPHA"];
-        };
 
         adapter.specularWeightTexture = imported;
-        expect(weightInAlpha()).toBe(true);
+        expect(prepareDefines(imported, replacement)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
 
         material.specularWeightTexture = replacement;
         expect(material._useSpecularWeightFromAlpha).toBe(false);
-        expect(weightInAlpha()).toBe(false);
+        expect(prepareDefines()["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
 
         // Assigning the imported texture through the adapter again selects alpha again.
         adapter.specularWeightTexture = imported;
-        expect(weightInAlpha()).toBe(true);
+        expect(prepareDefines()["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+    });
+
+    it("reads a specular weight texture that replaces a shared color and weight texture from its own red channel", () => {
+        const shared = new Texture(null, scene);
+        const replacement = new Texture(null, scene);
+        adapter.specularColorTexture = shared;
+        adapter.specularWeightTexture = shared;
+        expect(prepareDefines(shared, replacement)["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
+
+        material.specularWeightTexture = replacement;
+
+        const defines = prepareDefines();
+        expect(defines["SPECULAR_WEIGHT"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
+    });
+
+    it("reads a texture from alpha when the adapter assigns the texture already in place", () => {
+        const texture = new Texture(null, scene);
+        material.specularWeightTexture = texture;
+        expect(prepareDefines(texture)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
+
+        adapter.specularWeightTexture = texture;
+
+        expect(prepareDefines()["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
     });
 });

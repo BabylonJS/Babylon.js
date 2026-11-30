@@ -1577,18 +1577,20 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public _useSpecularWeightFromAlpha = false;
 
     /**
-     * Called when specularWeightTexture changes. The channel choice belongs to the texture it was made for,
-     * so a newly assigned texture is read from red until its loader selects alpha.
+     * Called when specularWeightTexture changes. The channel choices belong to the textures they were made for,
+     * so a newly assigned texture is read from its own red channel until its loader selects otherwise.
      * @internal
      */
     public _onSpecularWeightTextureChanged(): void {
         this._useSpecularWeightFromAlpha = false;
+        this._useSpecularWeightFromSpecularColorTexture = false;
         this._markAllSubMeshesAsTexturesDirty();
     }
 
     /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * Assigning a specular weight texture resets it.
      * @internal
      */
     public _useSpecularWeightFromSpecularColorTexture = false;

@@ -47,6 +47,8 @@ export function evaluateOpenPBRSpecularWeightTextureTests(engineName: "webgl2" |
 
                 const createMaterial = (specularWeight: number) => {
                     const material = new BABYLON.OpenPBRMaterial("material", scene);
+                    // Render with the shader the current inputs require, not the previous one while it compiles.
+                    material.allowShaderHotSwapping = false;
                     // A black base color leaves only the specular lobe.
                     material.baseColor = BABYLON.Color3.Black();
                     material.specularRoughness = 0.3;
