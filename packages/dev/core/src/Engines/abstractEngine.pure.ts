@@ -1782,13 +1782,13 @@ export abstract class AbstractEngine {
             this._internalTexturesCache.push(texture);
         }
 
-        // set once a failed upload of decoded pixels is reported, as below
-        let uploadFailureReported = false;
+        // set once an image load is reported, through onLoad or as a failed upload of decoded pixels, as below
+        let imageLoadReported = false;
         // the buffer a fallback load is given: decoded pixels, or the source of pixels the upload rejected, would be uploaded again in place of the fallback image
         let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
         const onInternalError = (message?: string, exception?: any) => {
-            // an image loader can pass on the exception of a callback of that report as another failure: let it through instead
-            if (uploadFailureReported) {
+            // an image loader, such as the built-in one, can pass on the exception of a callback of that report as a failed load: let it through instead
+            if (imageLoadReported) {
                 throw exception;
             }
             if (scene) {
@@ -1923,17 +1923,28 @@ export abstract class AbstractEngine {
                     texture._buffer = img;
                 }
 
-                if (!this._isUploadableDecodedPixels(img)) {
-                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
-                    return;
-                }
-
-                // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
+                // the first observer to run when the texture reports itself loaded, which tells an upload error from a load callback's
+                let loadNotified = false;
+                const notificationObserver = texture.onLoadedObservable.add(
+                    (loaded) => {
+                        loadNotified = true;
+                        // the next observer gets this as the event state's last return value, as it would without this observer
+                        return loaded;
+                    },
+                    undefined,
+                    true
+                );
                 try {
                     prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
                 } catch (e) {
-                    // a texture that is ready was uploaded: the error comes from a load callback
-                    if (texture.isReady) {
+                    if (loadNotified) {
+                        // the load didn't fail, but a load callback threw: release the callbacks, as a load that completes does
+                        texture.onLoadedObservable.clear();
+                        imageLoadReported = true;
+                        throw e;
+                    }
+                    // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
+                    if (!this._isUploadableDecodedPixels(img)) {
                         throw e;
                     }
                     // the upload rejects decoded pixels it can't convert: report it as a failed load, and load the fallback from its URL
@@ -1941,8 +1952,10 @@ export abstract class AbstractEngine {
                     try {
                         onInternalError("Unable to upload the decoded pixels", e);
                     } finally {
-                        uploadFailureReported = true;
+                        imageLoadReported = true;
                     }
+                } finally {
+                    texture.onLoadedObservable.remove(notificationObserver);
                 }
             };
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.

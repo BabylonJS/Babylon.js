@@ -62,6 +62,24 @@ function UploadedBytes(queue: GPUQueue): Uint8Array {
     return data;
 }
 
+// A promise that records the promises chained from it, so that a test can follow a callback chain it doesn't hold.
+class ChainedPromise<T> extends Promise<T> {
+    public static Chain: Promise<unknown>[] = [];
+    public constructor(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void) {
+        super(executor);
+        ChainedPromise.Chain.push(this);
+    }
+}
+
+// Waits for the last promise chained so far, and returns its rejection reason, or null if it resolves.
+async function LastChainedRejectionAsync(): Promise<unknown> {
+    const last = ChainedPromise.Chain[ChainedPromise.Chain.length - 1];
+    return await last.then(
+        () => null,
+        (reason: unknown) => reason
+    );
+}
+
 describe("WebGPUTextureManager ImageData uploads", () => {
     afterEach(() => {
         vi.restoreAllMocks();
@@ -725,5 +743,107 @@ describe("WebGPUEngine decoded pixel loads", () => {
         ).toThrow("onLoad failed");
         expect(onError).not.toHaveBeenCalled();
         expect(Array.from(UploadedBytes(queue))).toEqual(pixels);
+    });
+
+    // The built-in loader calls back from a promise, and passes an exception of its success callback to its error callback.
+    function UseBuiltInBitmapLoader(engine: WebGPUEngine, decode: () => unknown) {
+        engine._features.forceBitmapOverHTMLImageElement = true;
+        ChainedPromise.Chain = [];
+        const createImageBitmap = vi.fn(() => ChainedPromise.resolve(decode() as ImageBitmap));
+        engine.createImageBitmap = createImageBitmap;
+        EngineFunctionContext.loadImage = LoadImage;
+        return createImageBitmap;
+    }
+
+    it.each([
+        ["decoded pixels", false, () => CreateDecodedPixels(1, 2, pixels)],
+        ["an ImageBitmap", true, () => ({ width: 1, height: 2, close: () => {} })],
+    ])("keeps an exception of onLoad out of the built-in loader's failure path after an upload of %s", async (_name, withCopyExternalImage, decode) => {
+        const { engine, queue, scene } = CreateEngine(withCopyExternalImage);
+        const createImageBitmap = UseBuiltInBitmapLoader(engine, decode);
+        const callbackError = new Error("onLoad failed");
+        const onError = vi.fn();
+
+        const texture = engine.createTexture(
+            "data:image.png",
+            true,
+            false,
+            scene,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            () => {
+                throw callbackError;
+            },
+            onError,
+            new TextEncoder().encode("ORIGINAL") as unknown as ImageBitmap
+        );
+
+        // The exception isn't reported as a failed load, but still reaches the host, at the end of the loader's promise chain.
+        expect(await LastChainedRejectionAsync()).toBe(callbackError);
+        expect(onError).not.toHaveBeenCalled();
+        expect(texture._loadError).toBeNull();
+        expect(texture.isReady).toBe(true);
+        // The callbacks are released, as when a load completes.
+        expect(texture.onLoadedObservable.hasObservers()).toBe(false);
+        // No fallback was loaded in place of the texture.
+        expect(createImageBitmap).toHaveBeenCalledOnce();
+        expect(withCopyExternalImage ? queue.copyExternalImageToTexture : queue.writeTexture).toHaveBeenCalledOnce();
+    });
+
+    it("gives the onLoad callback of a built-in loader load the texture as the last return value", async () => {
+        const { engine, scene } = CreateEngine(true);
+        UseBuiltInBitmapLoader(engine, () => ({ width: 1, height: 2, close: () => {} }));
+        // The event state is reused once the callback returns.
+        const lastReturnValues: unknown[] = [];
+        const onLoad = (_texture: InternalTexture, state?: { lastReturnValue?: unknown }) => {
+            lastReturnValues.push(state?.lastReturnValue);
+        };
+
+        const texture = engine.createTexture(
+            "data:image.png",
+            true,
+            false,
+            scene,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            onLoad,
+            null,
+            new TextEncoder().encode("ORIGINAL") as unknown as ImageBitmap
+        );
+
+        expect(await LastChainedRejectionAsync()).toBeNull();
+        expect(lastReturnValues).toEqual([texture]);
+    });
+
+    it("reports an upload that throws after marking the texture ready as a failed load", async () => {
+        // As the WebGL engine does, which marks the texture ready before it uploads the image.
+        EngineStore.UseFallbackTexture = false;
+        const { engine, scene } = CreateEngine(true);
+        UseBuiltInBitmapLoader(engine, () => ({ width: 1, height: 2, close: () => {} }));
+        const uploadError = new Error("upload failed");
+        const onLoad = vi.fn();
+        const onError = vi.fn();
+        const prepareTexture = (texture: InternalTexture) => {
+            texture.isReady = true;
+            throw uploadError;
+        };
+
+        const texture: InternalTexture = (engine as any)._createTextureBase(
+            "data:image.png",
+            true,
+            false,
+            scene,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            onLoad,
+            onError,
+            prepareTexture,
+            () => false,
+            new TextEncoder().encode("ORIGINAL")
+        );
+
+        expect(await LastChainedRejectionAsync()).toBeNull();
+        expect(onLoad).not.toHaveBeenCalled();
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError.mock.calls[0][1]).toBe(uploadError);
+        expect(texture._loadError).toMatchObject({ exception: uploadError });
+        expect(scene.removePendingData).toHaveBeenCalledWith(texture);
     });
 });
