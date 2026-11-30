@@ -1784,6 +1784,8 @@ export abstract class AbstractEngine {
 
         // set once a failed upload of decoded pixels is reported, as below
         let uploadFailureReported = false;
+        // the buffer a fallback load is given: decoded pixels, or the source of pixels the upload rejected, would be uploaded again in place of the fallback image
+        let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
         const onInternalError = (message?: string, exception?: any) => {
             // an image loader can pass on the exception of a callback of that report as another failure: let it through instead
             if (uploadFailureReported) {
@@ -1809,8 +1811,7 @@ export abstract class AbstractEngine {
                         onError,
                         prepareTexture,
                         prepareTextureProcess,
-                        // decoded pixels would be uploaded again in place of the fallback image
-                        this._isUploadableDecodedPixels(buffer) ? null : buffer,
+                        fallbackBuffer,
                         texture
                     );
                 }
@@ -1935,7 +1936,8 @@ export abstract class AbstractEngine {
                     if (texture.isReady) {
                         throw e;
                     }
-                    // the upload rejects decoded pixels it can't convert: report it as a failed load
+                    // the upload rejects decoded pixels it can't convert: report it as a failed load, and load the fallback from its URL
+                    fallbackBuffer = null;
                     try {
                         onInternalError("Unable to upload the decoded pixels", e);
                     } finally {

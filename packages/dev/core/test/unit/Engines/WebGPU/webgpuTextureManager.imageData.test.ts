@@ -5,7 +5,7 @@ import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { FromHalfFloat } from "core/Misc/halfFloat";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
-import { type ISceneLike } from "core/Engines/abstractEngine.pure";
+import { AbstractEngine, type ISceneLike } from "core/Engines/abstractEngine.pure";
 import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
 import { Constants } from "core/Engines/constants";
 import { EngineStore } from "core/Engines/engineStore";
@@ -544,28 +544,74 @@ describe("WebGPUEngine decoded pixel loads", () => {
         // display-p3 pixels, which only copyExternalImageToTexture converts.
         const rejected = { ...CreateDecodedPixels(1, 1, [1, 2, 3, 4]), colorSpace: "display-p3" };
         const fallback = CreateDecodedPixels(1, 1, [9, 9, 9, 9]);
-        let decodes = 0;
+        // The decoder picks its result from what it is given: the fallback's pixels only for the fallback image's bytes.
+        const decoded: string[] = [];
+        const decode = (bytes: string) => {
+            decoded.push(bytes);
+            return (bytes === "FALLBACK" ? fallback : rejected) as unknown as ImageBitmap;
+        };
         if (useCreateImageBitmap) {
             engine._features.forceBitmapOverHTMLImageElement = true;
-            engine.createImageBitmap = async () => (decodes++ === 0 ? rejected : fallback) as unknown as ImageBitmap;
+            engine.createImageBitmap = async (blob) => decode(new TextDecoder().decode(await (blob as Blob).arrayBuffer()));
             EngineFunctionContext.loadImage = LoadImage;
         } else {
-            EngineFunctionContext.loadImage = (_input, onLoad) => {
-                onLoad((decodes++ === 0 ? rejected : fallback) as unknown as ImageBitmap);
+            EngineFunctionContext.loadImage = (input, onLoad) => {
+                onLoad(decode(input === fallbackUrl ? "FALLBACK" : new TextDecoder().decode(input as Uint8Array)));
                 return null;
             };
         }
 
-        const { texture, callbacks } = Load(engine, scene, "data:image.png", new Uint8Array([1, 2, 3]));
+        const { texture, callbacks } = Load(engine, scene, "data:image.png", new TextEncoder().encode("ORIGINAL"));
         await vi.waitFor(() => expect(texture.isReady).toBe(true));
 
         expect(callbacks).toHaveLength(1);
         expect(callbacks[0]).toMatch(/^onError: Unable to upload the decoded pixels - Fallback texture was used: Error: .*display-p3/);
-        expect(decodes).toBe(2);
+        expect(decoded).toEqual(["ORIGINAL", "FALLBACK"]);
         expect(Array.from(UploadedBytes(queue))).toEqual([9, 9, 9, 9]);
         // The scene stops waiting for the texture when the upload fails, and the fallback load doesn't add it again.
         expect(scene.removePendingData).toHaveBeenCalledWith(texture);
         expect(vi.mocked(scene.addPendingData).mock.calls.length).toBe(vi.mocked(scene.removePendingData).mock.calls.length);
+    });
+
+    it("loads the fallback URL, not the bytes whose decoded pixels the upload rejected", async () => {
+        const { engine, queue, scene } = CreateEngine(false);
+        // A fallback that a texture loader reads, which would take the original bytes if the retry were given them.
+        EngineStore.FallbackTexture = "fallback.tex";
+        const read: string[] = [];
+        vi.spyOn(AbstractEngine, "GetCompatibleTextureLoader").mockImplementation((extension) =>
+            extension === ".tex"
+                ? Promise.resolve({
+                      supportCascades: false,
+                      loadCubeData: () => {},
+                      loadData: (data, texture, callback) => {
+                          const bytes = new TextDecoder().decode(data);
+                          read.push(bytes);
+                          const pixels = bytes === "FALLBACK" ? [9, 9, 9, 9] : [1, 2, 3, 4];
+                          callback(1, 1, false, false, () => engine._uploadDataToTextureDirectly(texture, new Uint8Array(pixels)));
+                      },
+                  })
+                : null
+        );
+        const requested: string[] = [];
+        engine._loadFile = ((url: string, onSuccess: (data: ArrayBuffer) => void) => {
+            requested.push(url);
+            onSuccess(new TextEncoder().encode("FALLBACK").buffer);
+            return null;
+        }) as unknown as WebGPUEngine["_loadFile"];
+        // display-p3 pixels, which only copyExternalImageToTexture converts.
+        EngineFunctionContext.loadImage = (_input, onLoad) => {
+            onLoad({ ...CreateDecodedPixels(1, 1, [1, 2, 3, 4]), colorSpace: "display-p3" } as unknown as ImageBitmap);
+            return null;
+        };
+
+        const { texture, callbacks } = Load(engine, scene, "data:image.png", new TextEncoder().encode("ORIGINAL"));
+        await vi.waitFor(() => expect(texture.isReady).toBe(true));
+
+        expect(callbacks).toHaveLength(1);
+        expect(callbacks[0]).toMatch(/^onError: Unable to upload the decoded pixels - Fallback texture was used: Error: .*display-p3/);
+        expect(requested).toEqual(["fallback.tex"]);
+        expect(read).toEqual(["FALLBACK"]);
+        expect(Array.from(UploadedBytes(queue))).toEqual([9, 9, 9, 9]);
     });
 
     it("reports a rejected upload once, and lets the exception of its onError callback reach the loader", () => {
