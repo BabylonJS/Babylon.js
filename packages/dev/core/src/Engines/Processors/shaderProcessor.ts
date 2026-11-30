@@ -553,6 +553,9 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
 
                     if (isNaN(maxIndex)) {
                         maxIndex = options.indexParameters[indexSplits[1]];
+                        if (options.indexParametersUsed) {
+                            options.indexParametersUsed[indexSplits[1]] = maxIndex;
+                        }
                     }
 
                     for (let i = minIndex; i < maxIndex; i++) {
@@ -589,6 +592,8 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
             parts = newParts;
 
             keepProcessing = keepProcessing || includeContent.indexOf("#include<") >= 0 || includeContent.indexOf("#include <") >= 0;
+        } else if (options.failOnMissingInclude) {
+            throw new Error(`Shader include "${includeFile}" is not available.`);
         } else {
             const includeShaderUrl = options.shadersRepository + "ShadersInclude/" + includeFile + ".fx";
 

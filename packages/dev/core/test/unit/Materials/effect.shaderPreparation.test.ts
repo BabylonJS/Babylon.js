@@ -239,6 +239,136 @@ describe("Effect shader preparation", () => {
         expect(effect.getCompilationError()).toContain("The shader requires OPTIONAL");
     });
 
+    it("prepares a fallback with the index parameters it was first prepared with", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        // Each copy of the indexed include expands a nested include, which is never registered.
+        includes["fallbackIndexedLight"] = "#include<fallbackIndexedLightBody>";
+        const indexParameters = { lightCount: 0 };
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(async () => {
+            // The caller's index parameters grow before the compiler failure is reported.
+            indexParameters.lightCount = 2;
+            throw new Error("Optional shader feature is unsupported");
+        });
+        // An include missing from the store is loaded from a file, and this one never arrives.
+        const loadFile = vi.spyOn(_FunctionContainer, "loadFile").mockImplementation(() => ({}) as ReturnType<typeof _FunctionContainer.loadFile>);
+
+        try {
+            const effect = new Effect(
+                {
+                    vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                    fragmentSource:
+                        "void main() {\n#include<fallbackIndexedLight>[0..lightCount]\n#ifdef OPTIONAL\n    gl_FragColor = vec4(0.25);\n#else\n    gl_FragColor = vec4(0.75);\n#endif\n}",
+                },
+                { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(loadFile).not.toHaveBeenCalled();
+            expect(effect.fragmentSourceCode).toContain("vec4(0.75)");
+            expect(effect.fragmentSourceCode).not.toContain("fallbackIndexedLightBody");
+            // The caller's object is left as it is.
+            expect(effect.getIndexParameters()).toBe(indexParameters);
+        } finally {
+            delete includes["fallbackIndexedLight"];
+        }
+    });
+
+    it("expands an indexed include with a count an index parameter getter gives", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackGetterLight"] = "uniform float weight{X};";
+        class LightCounts {
+            public get lightCount() {
+                return 2;
+            }
+        }
+
+        try {
+            const effect = new Effect(
+                {
+                    vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                    fragmentSource: "#include<fallbackGetterLight>[0..lightCount]\nvoid main() { gl_FragColor = vec4(weight1); }",
+                },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "#define OPTIONAL",
+                    fallbacks,
+                    indexParameters: new LightCounts(),
+                } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(effect.fragmentSourceCode).toContain("uniform float weight0");
+            expect(effect.fragmentSourceCode).toContain("uniform float weight1");
+        } finally {
+            delete includes["fallbackGetterLight"];
+        }
+    });
+
+    it("expands an include a retry no longer has recorded with the caller's index parameters", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackReplacedWeights"] = "uniform float weight;";
+        const effect = new Effect(
+            { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "#include<fallbackReplacedWeights>\nvoid main() { gl_FragColor = vec4(1.0); }" },
+            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters: { weightCount: 2 } } as unknown as IEffectCreationOptions,
+            engine
+        );
+
+        try {
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+            // Clearing the code cache drops the recorded includes, and the registered one now expands an index parameter the sources did not use.
+            effect.clearCodeCache();
+            includes["fallbackReplacedWeights"] = "#include<fallbackReplacedWeight>[0..weightCount]";
+            includes["fallbackReplacedWeight"] = "uniform float weight{X};";
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+                throw new Error("Optional shader feature is unsupported");
+            });
+
+            effect._prepareEffect();
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(effect.fragmentSourceCode).toContain("uniform float weight1");
+        } finally {
+            delete includes["fallbackReplacedWeights"];
+            delete includes["fallbackReplacedWeight"];
+        }
+    });
+
+    it("settles through the fallbacks when an include a retry needs is neither recorded nor registered", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackClearedColor"] = "gl_FragColor = vec4(0.75);";
+        const effect = new Effect(
+            { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "void main() {\n#include<fallbackClearedColor>\n}" },
+            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks } as unknown as IEffectCreationOptions,
+            engine
+        );
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        // Clearing the code cache drops the recorded includes, and the include is gone from the store too.
+        effect.clearCodeCache();
+        delete includes["fallbackClearedColor"];
+        const loadFile = vi.spyOn(_FunctionContainer, "loadFile").mockImplementation(() => ({}) as ReturnType<typeof _FunctionContainer.loadFile>);
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        // Compiling the ready effect again fails, and the variant its fallback leaves cannot be prepared.
+        effect._prepareEffect();
+        await vi.waitFor(() => expect(effect.allFallbacksProcessed()).toBe(true));
+
+        expect(loadFile).not.toHaveBeenCalled();
+        expect(effect.allFallbacksProcessed()).toBe(true);
+        expect(effect.isReady()).toBe(false);
+        expect(effect._isShaderCodeProcessingPending).toBe(false);
+        expect(effect.getCompilationError()).toContain("fallbackClearedColor");
+    });
+
     it("compiles GLSL ES 3 sources, whose conditionals WebGL leaves to the driver, again with the reduced defines without preparing them again", async () => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {

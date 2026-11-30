@@ -309,6 +309,8 @@ export class Effect implements IDisposable {
     private _preparedSourcesEvaluatedDefines = false;
     /** The includes the current prepared sources expanded, by name, so that preparing them again does not load any. */
     private _preparedSourcesIncludes: Nullable<{ [name: string]: string }> = null;
+    /** The index parameters the current prepared sources expanded their indexed includes with, by name, so that preparing them again expands the same ones. */
+    private _preparedSourcesIndexParameters: Nullable<{ [name: string]: any }> = null;
 
     private _processCodeAfterIncludes: ShaderCustomProcessingFunction | undefined = undefined;
     private _processFinalCode: Nullable<ShaderCustomProcessingFunction> = null;
@@ -455,7 +457,7 @@ export class Effect implements IDisposable {
         shaderProcessingContext: Nullable<_IShaderProcessingContext> = null,
         extraInitializationsAsync?: () => Promise<void>,
         shaderSources: IShaderPath | string = this.name,
-        includesShadersStore?: { [name: string]: string }
+        fallbackInputs?: { includes: { [name: string]: string }; indexParameters: { [name: string]: any } }
     ) {
         if (extraInitializationsAsync) {
             await extraInitializationsAsync();
@@ -471,15 +473,18 @@ export class Effect implements IDisposable {
 
         const processorOptions: _IProcessingOptions = {
             defines: defines.split("\n"),
-            indexParameters: this._indexParameters,
+            indexParameters: fallbackInputs?.indexParameters ?? this._indexParameters,
             isFragment: false,
             shouldUseHighPrecisionShader: this._engine._shouldUseHighPrecisionShader,
             processor: shaderProcessor ?? this._engine._getShaderProcessor(this._shaderLanguage),
             supportsUniformBuffers: this._engine.supportsUniformBuffers,
             shadersRepository: EngineShaderStore.GetShadersRepository(this._shaderLanguage),
-            includesShadersStore: includesShadersStore ?? EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
+            includesShadersStore: fallbackInputs?.includes ?? EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
             // Only a define fallback prepares the sources again.
             includesUsed: this._fallbacks ? {} : undefined,
+            indexParametersUsed: this._fallbacks ? {} : undefined,
+            // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
+            failOnMissingInclude: !!fallbackInputs,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
             processingContext: this._processingContext,
@@ -502,6 +507,7 @@ export class Effect implements IDisposable {
                 this._preparedSourcesDefines = defines;
                 this._preparedSourcesEvaluatedDefines = !!processorOptions.conditionalsEvaluated;
                 this._preparedSourcesIncludes = processorOptions.includesUsed ?? null;
+                this._preparedSourcesIndexParameters = processorOptions.indexParametersUsed ?? null;
                 this._isShaderCodeProcessingPending = false;
                 this._prepareEffect(keepExistingPipelineContext);
             },
@@ -947,8 +953,8 @@ export class Effect implements IDisposable {
     /**
      * The prepared sources have the preprocessor resolved with the defines they were prepared with, so a define
      * fallback only takes effect once the sources are prepared again. This prepares the sources and includes the effect
-     * already loaded, with its current defines and the integer vertex inputs it was prepared for. It loads none of them
-     * again, so the preparation completes, or fails, before this returns.
+     * already loaded, with its current defines and the integer vertex inputs and index parameters it was prepared for. It
+     * loads none of them again, and fails on an include it no longer has, so the preparation completes, or fails, before this returns.
      */
     private _prepareSourcesAgainForFallback() {
         const name = typeof this.name === "string" ? { spectorName: this.name } : this.name;
@@ -959,11 +965,13 @@ export class Effect implements IDisposable {
         }
         // The includes the sources expanded take precedence over the registered ones, which may have changed or gone since.
         const includes = { ...EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage), ...this._preparedSourcesIncludes };
+        // Likewise for the index parameters the sources expanded their indexed includes with, which the caller may have changed since.
+        const indexParameters = { ...this._indexParameters, ...this._preparedSourcesIndexParameters };
         // The previous pipeline is gone: the effect is ready again once the retry compiles.
         this._isReady = false;
         this._isShaderCodeProcessingPending = true;
         // eslint-disable-next-line github/no-then
-        void this._processShaderCodeAsync(null, false, processingContext, undefined, loadedSources, includes).catch((error) => {
+        void this._processShaderCodeAsync(null, false, processingContext, undefined, loadedSources, { includes, indexParameters }).catch((error) => {
             this._isShaderCodeProcessingPending = false;
             if (this._isDisposed) {
                 return;

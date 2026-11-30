@@ -34,6 +34,10 @@ export interface _IProcessingOptions {
     processCodeAfterIncludes?: ShaderCustomProcessingFunction;
     /** If set, the content of each include the sources expand is recorded here, by include name. */
     includesUsed?: { [key: string]: string };
+    /** If set, the value of each index parameter the sources expand an indexed include with is recorded here, by parameter name. */
+    indexParametersUsed?: { [key: string]: any };
+    /** If set, an include missing from the includes store throws instead of being loaded. */
+    failOnMissingInclude?: boolean;
     /** Set once the preprocessor conditionals of a shader were evaluated with the defines, rather than left to the driver. */
     conditionalsEvaluated?: boolean;
 }
