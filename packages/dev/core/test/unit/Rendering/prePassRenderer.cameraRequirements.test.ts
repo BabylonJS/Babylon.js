@@ -110,8 +110,10 @@ describe("PrePassRenderer camera requirements", () => {
         expect(target._prePassRenderTarget.enabled).toBe(false);
     });
 
-    it("keeps one requirement per render target when render targets are created and disposed", () => {
+    it("keeps a clean disabled prepass and one requirement per render target when render targets are created and disposed", () => {
+        const material = new StandardMaterial("material", scene);
         prePassRenderer.update();
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
         for (let i = 0; i < 3; i++) {
             const target = new RenderTargetTexture("target" + i, 16, scene);
             target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
@@ -120,6 +122,8 @@ describe("PrePassRenderer camera requirements", () => {
         const target = new RenderTargetTexture("target", 16, scene);
         target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
 
+        expect(markAsDirty).not.toHaveBeenCalled();
+        expect(prePassRenderer.enabled).toBe(false);
         expect(prePassRenderer.renderTargets.length).toBe(2);
         expect(prePassRenderer["_cameraRequirements"].length).toBe(2);
     });

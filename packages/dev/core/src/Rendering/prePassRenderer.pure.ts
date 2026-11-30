@@ -399,6 +399,24 @@ export class PrePassRenderer {
     }
 
     /**
+     * Removes a render target, and its requirement from those of the last update.
+     * @internal
+     * @param prePassRenderTarget The render target
+     */
+    public _removeRenderTarget(prePassRenderTarget: PrePassRenderTarget): void {
+        const index = this.renderTargets.indexOf(prePassRenderTarget);
+        if (index === -1) {
+            return;
+        }
+
+        // The requirements follow the render targets as long as their counts match; otherwise the next check updates the prepass anyway.
+        if (this._cameraRequirements.length === this.renderTargets.length) {
+            this._cameraRequirements.splice(index, 1);
+        }
+        this.renderTargets.splice(index, 1);
+    }
+
+    /**
      * Indicates if rendering a prepass is supported
      */
     public get isSupported() {
