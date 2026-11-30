@@ -1782,7 +1782,13 @@ export abstract class AbstractEngine {
             this._internalTexturesCache.push(texture);
         }
 
+        // set once a failed upload of decoded pixels is reported, as below
+        let uploadFailureReported = false;
         const onInternalError = (message?: string, exception?: any) => {
+            // an image loader can pass on the exception of a callback of that report as another failure: let it through instead
+            if (uploadFailureReported) {
+                throw exception;
+            }
             if (scene) {
                 scene.removePendingData(texture);
             }
@@ -1916,22 +1922,32 @@ export abstract class AbstractEngine {
                     texture._buffer = img;
                 }
 
-                prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
-            };
-            // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
-            // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
+                if (!this._isUploadableDecodedPixels(img)) {
+                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                    return;
+                }
 
-            if (this._isUploadableDecodedPixels(buffer)) {
+                // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
                 try {
-                    onload(<ImageBitmap>buffer);
+                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
                 } catch (e) {
                     // a texture that is ready was uploaded: the error comes from a load callback
                     if (texture.isReady) {
                         throw e;
                     }
                     // the upload rejects decoded pixels it can't convert: report it as a failed load
-                    onInternalError("Unable to upload the decoded pixels", e);
+                    try {
+                        onInternalError("Unable to upload the decoded pixels", e);
+                    } finally {
+                        uploadFailureReported = true;
+                    }
                 }
+            };
+            // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
+            // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
+
+            if (this._isUploadableDecodedPixels(buffer)) {
+                onload(<ImageBitmap>buffer);
             } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);

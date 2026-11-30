@@ -2813,7 +2813,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     /**
      * Checks whether a texture buffer holds decoded pixels, which createTexture uploads as it does an ImageBitmap.
      * @param buffer the buffer given to create a texture
-     * @returns true if the buffer is a platform ImageData or a decoder record shaped like one
+     * @returns true if the buffer is a platform ImageData or a decoder record shaped like one, which the upload validates
      * @internal
      */
     protected override _isUploadableDecodedPixels(buffer: unknown): boolean {
@@ -2887,8 +2887,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             ) => {
                 const imageBitmap = img as ImageBitmap | IDecodedPixels | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
 
-                if (WebGPUTextureHelper.IsDecodedPixels(imageBitmap) && (imageBitmap.width < 1 || imageBitmap.height < 1)) {
-                    throw new Error(`createTexture: decoded pixels of ${imageBitmap.width}x${imageBitmap.height} can't make a texture.`);
+                const isDecodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap);
+                if (isDecodedPixels) {
+                    // before the GPU texture is allocated with the size of the pixels
+                    WebGPUTextureHelper.ValidateDecodedPixels(imageBitmap);
                 }
 
                 texture.baseWidth = imageBitmap.width;
@@ -2905,7 +2907,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     // the texture could have been created before reaching this point so don't recreate it if already existing
                     const gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, imageBitmap.width, imageBitmap.height, undefined, creationFlags);
 
-                    if (WebGPUTextureHelper.IsImageBitmap(imageBitmap) || WebGPUTextureHelper.IsDecodedPixels(imageBitmap)) {
+                    if (isDecodedPixels || WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
                         try {
                             this._textureHelper.updateTexture(
                                 imageBitmap,

@@ -332,12 +332,60 @@ export class WebGPUTextureHelper {
 
     /**
      * Checks for decoded pixels: a platform ImageData, or a decoder record with the same width, height and data.
+     * Only the pixels are checked, so that a malformed record is not taken for a size placeholder: see ValidateDecodedPixels.
      * @param image the object to check
-     * @returns true if image has integer dimensions and an array buffer view of pixels
+     * @returns true if image has an array buffer view of pixels
      */
-    public static IsDecodedPixels(image: unknown): image is IDecodedPixels {
-        const pixels = image as Partial<IDecodedPixels> | undefined;
-        return ArrayBuffer.isView(pixels?.data) && Number.isInteger(pixels.width) && Number.isInteger(pixels.height);
+    public static IsDecodedPixels(image: unknown): image is Partial<IDecodedPixels> & Pick<IDecodedPixels, "data"> {
+        return ArrayBuffer.isView((image as Partial<IDecodedPixels> | undefined)?.data);
+    }
+
+    /**
+     * Throws if decoded pixels don't have a positive integer width and height, and four values per pixel.
+     * @param pixels the decoded pixels to check
+     */
+    public static ValidateDecodedPixels(pixels: Partial<IDecodedPixels>): asserts pixels is IDecodedPixels {
+        const { width, height } = pixels;
+        if (typeof width !== "number" || typeof height !== "number" || !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
+            throw new Error(`Decoded pixels need a positive integer width and height, not ${width}x${height}.`);
+        }
+        // A DataView has no length, and is rejected here.
+        const length = (pixels.data as Partial<Uint8Array> | undefined)?.length;
+        if (length !== width * height * 4) {
+            throw new Error(`Decoded pixels of ${width}x${height} need ${width * height * 4} values, not ${length}.`);
+        }
+    }
+
+    /**
+     * Checks whether copyExternalImageToTexture can copy to a texture format.
+     * @param format the format of the destination texture
+     * @param enabledFeatures the features enabled on the device, some of which make more formats renderable destinations
+     * @returns true if copyExternalImageToTexture accepts a destination of this format
+     */
+    public static IsExternalImageCopyDestination(format: GPUTextureFormat, enabledFeatures: readonly string[]): boolean {
+        switch (format) {
+            case WebGPUConstants.TextureFormat.R16Unorm:
+            case WebGPUConstants.TextureFormat.RG16Unorm:
+            case WebGPUConstants.TextureFormat.RGBA16Unorm:
+                return enabledFeatures.indexOf(WebGPUConstants.FeatureName.TextureFormatsTier1) !== -1;
+            case WebGPUConstants.TextureFormat.RG11B10UFloat:
+                return enabledFeatures.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1;
+            case WebGPUConstants.TextureFormat.R8Unorm:
+            case WebGPUConstants.TextureFormat.R16Float:
+            case WebGPUConstants.TextureFormat.R32Float:
+            case WebGPUConstants.TextureFormat.RG8Unorm:
+            case WebGPUConstants.TextureFormat.RG16Float:
+            case WebGPUConstants.TextureFormat.RG32Float:
+            case WebGPUConstants.TextureFormat.RGBA8Unorm:
+            case WebGPUConstants.TextureFormat.RGBA8UnormSRGB:
+            case WebGPUConstants.TextureFormat.BGRA8Unorm:
+            case WebGPUConstants.TextureFormat.BGRA8UnormSRGB:
+            case WebGPUConstants.TextureFormat.RGB10A2Unorm:
+            case WebGPUConstants.TextureFormat.RGBA16Float:
+            case WebGPUConstants.TextureFormat.RGBA32Float:
+                return true;
+        }
+        return false;
     }
 
     /**

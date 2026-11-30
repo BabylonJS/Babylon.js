@@ -526,6 +526,7 @@ export class WebGPUTextureManager {
     private _engine: WebGPUEngine;
     private _device: GPUDevice;
     private _bufferManager: WebGPUBufferManager;
+    private _enabledExtensions: GPUFeatureName[];
     private _mipmapSampler: GPUSampler;
     private _mipmap3DSampler: GPUSampler;
     private _videoSampler: GPUSampler;
@@ -545,6 +546,7 @@ export class WebGPUTextureManager {
         this._engine = engine;
         this._device = device;
         this._bufferManager = bufferManager;
+        this._enabledExtensions = enabledExtensions;
 
         if (enabledExtensions.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1) {
             const keys = Object.keys(renderableTextureFormatToIndex);
@@ -1566,7 +1568,7 @@ export class WebGPUTextureManager {
     /**
      * Converts decoded 8-bit RGBA pixels to the bytes of a width x height region of a texture format,
      * flipped and premultiplied as requested: the conversion copyExternalImageToTexture does for an ImageData source.
-     * @param pixels the decoded pixels
+     * @param pixels the decoded pixels, already validated
      * @param width the width of the region to upload
      * @param height the height of the region to upload
      * @param format the format of the destination texture
@@ -1575,7 +1577,6 @@ export class WebGPUTextureManager {
      * @returns the bytes to upload
      */
     private static _GetDecodedPixelBytes(pixels: IDecodedPixels, width: number, height: number, format: GPUTextureFormat, invertY: boolean, premultiplyAlpha: boolean): Uint8Array {
-        // A DataView has no element size, and is rejected with the other non-byte arrays.
         if ((pixels.data as Partial<Uint8Array>).BYTES_PER_ELEMENT !== 1) {
             throw new Error("updateTexture: only 8-bit decoded pixels can be uploaded as raw data.");
         }
@@ -1587,14 +1588,13 @@ export class WebGPUTextureManager {
         if (pixels.width < width || pixels.height < height) {
             throw new Error(`updateTexture: the decoded pixels (${pixels.width}x${pixels.height}) are smaller than the ${width}x${height} region to upload.`);
         }
-        if (source.length < (pixels.width * (height - 1) + width) * 4) {
-            throw new Error(`updateTexture: the decoded pixels have ${source.length} bytes, fewer than the ${width}x${height} region to upload needs.`);
-        }
 
         let destination: Uint8Array | Uint16Array | Float32Array;
         switch (format) {
+            // As in WebGL 2, an integer texture gets the byte values.
             case WebGPUConstants.TextureFormat.RGBA8Unorm:
             case WebGPUConstants.TextureFormat.RGBA8UnormSRGB:
+            case WebGPUConstants.TextureFormat.RGBA8Uint:
                 if (!invertY && !premultiplyAlpha && pixels.width === width) {
                     // The pixels are already the bytes to upload.
                     return new Uint8Array(source.buffer, source.byteOffset, width * height * 4);
@@ -1654,8 +1654,12 @@ export class WebGPUTextureManager {
         offsetY = 0,
         allowGPUOptimization?: boolean
     ): void {
-        if (WebGPUTextureHelper.IsDecodedPixels(imageBitmap) && (layers || 1) > 1) {
-            throw new Error(`updateTexture: decoded pixels hold a single layer and can't be uploaded to ${layers} layers.`);
+        const decodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap) ? imageBitmap : null;
+        if (decodedPixels) {
+            WebGPUTextureHelper.ValidateDecodedPixels(decodedPixels);
+            if ((layers || 1) > 1) {
+                throw new Error(`updateTexture: decoded pixels hold a single layer and can't be uploaded to ${layers} layers.`);
+            }
         }
 
         const gpuTexture = WebGPUTextureHelper.IsInternalTexture(texture) ? (texture._hardwareTexture as WebGPUHardwareTexture).underlyingResource! : texture;
@@ -1679,10 +1683,16 @@ export class WebGPUTextureManager {
             depthOrArrayLayers: layers || 1,
         };
 
-        if (WebGPUTextureHelper.IsDecodedPixels(imageBitmap)) {
-            if (WebGPUTextureHelper.IsPlatformImageData(imageBitmap) && typeof this._device.queue.copyExternalImageToTexture === "function") {
+        if (decodedPixels) {
+            // The external copy reports an unsupported destination format through the device's validation errors, which
+            // can't be caught here: formats it doesn't take get the raw data upload, which either supports them or throws.
+            if (
+                typeof this._device.queue.copyExternalImageToTexture === "function" &&
+                WebGPUTextureHelper.IsExternalImageCopyDestination(format, this._enabledExtensions) &&
+                WebGPUTextureHelper.IsPlatformImageData(decodedPixels)
+            ) {
                 try {
-                    this._device.queue.copyExternalImageToTexture({ source: imageBitmap, flipY: invertY }, textureCopyView, textureExtent);
+                    this._device.queue.copyExternalImageToTexture({ source: decodedPixels, flipY: invertY }, textureCopyView, textureExtent);
                     return;
                 } catch (e) {
                     // The method rejects sources it doesn't take as an ImageData, such as a polyfilled one, with a TypeError.
@@ -1693,7 +1703,7 @@ export class WebGPUTextureManager {
             }
             // Some WebGPU hosts can't copy external images, and decoder records aren't external images:
             // upload the pixels as raw data instead, already flipped and premultiplied.
-            imageBitmap = WebGPUTextureManager._GetDecodedPixelBytes(imageBitmap, width, height, format, invertY, premultiplyAlpha);
+            imageBitmap = WebGPUTextureManager._GetDecodedPixelBytes(decodedPixels, width, height, format, invertY, premultiplyAlpha);
             invertY = false;
             premultiplyAlpha = false;
         }

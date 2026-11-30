@@ -57,7 +57,7 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
                 }
             };
 
-            const loadTexture = async (invertY: boolean, source: () => unknown = createImageData) =>
+            const loadTexture = async (invertY: boolean, source: () => unknown = createImageData, format: number | null = null) =>
                 await withDecoder([source], async () => {
                     const texture = await new Promise<InternalTexture>((resolve, reject) => {
                         engine.createTexture(
@@ -70,7 +70,7 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
                             (message) => reject(new Error(message)),
                             null,
                             null,
-                            null,
+                            format,
                             ".png"
                         );
                     });
@@ -156,6 +156,8 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
                     flipped: await attempt(async () => await loadTexture(true)),
                     record: await attempt(async () => await loadTexture(false, createRecord)),
                     taggedRecord: await attempt(async () => await loadTexture(false, createTaggedRecord)),
+                    // copyExternalImageToTexture can't write integer textures.
+                    integer: await attempt(async () => await loadTexture(false, createImageData, BABYLON.Constants.TEXTUREFORMAT_RGBA_INTEGER)),
                     buffer: await attempt(async () => await loadFromBuffer(true, createImageData)),
                     bufferRecord: await attempt(async () => await loadFromBuffer(false, createRecord)),
                     dynamic: await attempt(updateDynamicTexture),
@@ -201,6 +203,7 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
             flipped: { format: "rgba8unorm", pixels: [0, 255, 0, 128, 255, 0, 0, 255] },
             record: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
             taggedRecord: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
+            integer: { format: "rgba8uint", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
             buffer: { format: "rgba8unorm", pixels: [0, 255, 0, 128, 255, 0, 0, 255] },
             bufferRecord: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
             dynamic: { format: "rgba8unorm", pixels: [0, 128, 0, 128, 255, 0, 0, 255] },
@@ -433,6 +436,8 @@ test("WebGPU reports decoded-pixel buffers it can't upload as failed loads", asy
                 shortNamed: await load("data:face.png", { width: 2, height: 2, data: new Uint8Array(4) }),
                 // No pixels at all, which WebGPU can't make a texture of.
                 empty: await load(null, { width: 0, height: 1, data: new Uint8Array(0) }),
+                // A width that is not an integer.
+                fractional: await load(null, { width: 1.5, height: 2, data: new Uint8Array(12) }),
             };
             const error = await engine._device.popErrorScope();
 
@@ -473,15 +478,19 @@ test("WebGPU reports decoded-pixel buffers it can't upload as failed loads", asy
         });
 
         expect(result.short.callbacks, JSON.stringify(result)).toEqual([
-            "onError: Unable to upload the decoded pixels - Fallback texture was used: Error: updateTexture: the decoded pixels have 4 bytes, fewer than the 2x2 region to upload needs.",
+            "onError: Unable to upload the decoded pixels - Fallback texture was used: Error: Decoded pixels of 2x2 need 16 values, not 4.",
         ]);
         expect(result.shortNamed.callbacks, JSON.stringify(result)).toEqual(result.short.callbacks);
         expect(result.empty.callbacks, JSON.stringify(result)).toEqual([
-            "onError: Unable to upload the decoded pixels - Fallback texture was used: Error: createTexture: decoded pixels of 0x1 can't make a texture.",
+            "onError: Unable to upload the decoded pixels - Fallback texture was used: Error: Decoded pixels need a positive integer width and height, not 0x1.",
+        ]);
+        expect(result.fractional.callbacks, JSON.stringify(result)).toEqual([
+            "onError: Unable to upload the decoded pixels - Fallback texture was used: Error: Decoded pixels need a positive integer width and height, not 1.5x2.",
         ]);
         expect(result.short.fallbackWidth).toBeGreaterThan(0);
         expect(result.shortNamed.fallbackWidth).toBeGreaterThan(0);
         expect(result.empty.fallbackWidth).toBeGreaterThan(0);
+        expect(result.fractional.fallbackWidth).toBeGreaterThan(0);
         expect(result.error).toBeNull();
         // The callback's error reaches the caller, and the uploaded texture stays as it is, without a fallback load or onError.
         expect(result.throwingOnLoad).toEqual({ callbacks: ["onLoad"], thrown: "Error: onLoad failed", width: 1, loadError: null });

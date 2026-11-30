@@ -1,10 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as WebGPUConstants from "core/Engines/WebGPU/webgpuConstants";
 import { type IDecodedPixels, WebGPUTextureHelper } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { FromHalfFloat } from "core/Misc/halfFloat";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { type ISceneLike } from "core/Engines/abstractEngine.pure";
+import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
+import { Constants } from "core/Engines/constants";
+import { EngineStore } from "core/Engines/engineStore";
+import { LoadImage } from "core/Misc/fileTools.pure";
 
 // A decoded image as a decoder record, not an instance of the platform's ImageData class.
 function CreateDecodedPixels(width: number, height: number, data: number[]): IDecodedPixels {
@@ -30,7 +35,7 @@ class FakeImageData {
 
 // A manager on a device that only records uploads. Without copyExternalImageToTexture, the device is like the
 // WebGPU hosts that can't copy external images.
-function CreateManager(withCopyExternalImage: boolean) {
+function CreateManager(withCopyExternalImage: boolean, enabledExtensions: string[] = []) {
     // The internal pipelines need a full engine to preprocess their shaders.
     vi.spyOn(WebGPUTextureManager.prototype as any, "_getPipeline").mockReturnValue([{}, {}]);
     const queue: Partial<GPUQueue> = { writeTexture: vi.fn(), submit: vi.fn() };
@@ -45,7 +50,7 @@ function CreateManager(withCopyExternalImage: boolean) {
         queue,
     } as unknown as GPUDevice;
     const bufferManager = { createBuffer: vi.fn(() => ({ underlyingResource: {} })) } as any;
-    const manager = new WebGPUTextureManager({} as any, device, bufferManager, []);
+    const manager = new WebGPUTextureManager({} as any, device, bufferManager, enabledExtensions as GPUFeatureName[]);
     return { manager, queue: queue as GPUQueue };
 }
 
@@ -69,8 +74,26 @@ describe("WebGPUTextureManager ImageData uploads", () => {
         expect(WebGPUTextureHelper.IsDecodedPixels({ width: 1, height: 1 })).toBe(false);
         expect(WebGPUTextureHelper.IsDecodedPixels(new Uint8Array(4))).toBe(false);
         expect(WebGPUTextureHelper.IsDecodedPixels(undefined)).toBe(false);
-        expect(WebGPUTextureHelper.IsDecodedPixels({ data: new Uint8ClampedArray(4) })).toBe(false);
-        expect(WebGPUTextureHelper.IsDecodedPixels({ width: 1.5, height: 1, data: new Uint8ClampedArray(4) })).toBe(false);
+        // Malformed records are decoded pixels too, so that they are rejected rather than taken for a size placeholder.
+        expect(WebGPUTextureHelper.IsDecodedPixels({ data: new Uint8ClampedArray(4) })).toBe(true);
+        expect(WebGPUTextureHelper.IsDecodedPixels({ width: 1.5, height: 1, data: new Uint8ClampedArray(4) })).toBe(true);
+    });
+
+    it.each([
+        ["no width", { height: 1, data: new Uint8ClampedArray(4) }, /positive integer/],
+        ["a fractional width", { width: 1.5, height: 1, data: new Uint8ClampedArray(6) }, /positive integer/],
+        ["a zero height", { width: 1, height: 0, data: new Uint8ClampedArray(0) }, /positive integer/],
+        ["a negative width", { width: -1, height: -1, data: new Uint8ClampedArray(4) }, /positive integer/],
+        ["too few values", { width: 2, height: 2, data: new Uint8ClampedArray(new ArrayBuffer(64), 0, 12) }, /need 16 values, not 12/],
+        ["too many values", { width: 1, height: 1, data: new Uint8ClampedArray(8) }, /need 4 values, not 8/],
+        ["a DataView", { width: 1, height: 1, data: new DataView(new ArrayBuffer(4)) }, /need 4 values, not undefined/],
+    ])("rejects decoded pixels with %s", (_name, pixels, message) => {
+        expect(() => WebGPUTextureHelper.ValidateDecodedPixels(pixels as IDecodedPixels)).toThrow(message);
+    });
+
+    it("accepts decoded pixels with four values per pixel", () => {
+        expect(() => WebGPUTextureHelper.ValidateDecodedPixels(CreateDecodedPixels(1, 2, [1, 2, 3, 4, 5, 6, 7, 8]))).not.toThrow();
+        expect(() => WebGPUTextureHelper.ValidateDecodedPixels({ width: 1, height: 1, data: new Int8Array(4) })).not.toThrow();
     });
 
     it("tells platform ImageData from decoder records shaped or tagged like it", () => {
@@ -258,6 +281,62 @@ describe("WebGPUTextureManager ImageData uploads", () => {
         expect(Array.from(UploadedBytes(queue))).toEqual([1, 2, 3, 4]);
     });
 
+    it("writes ImageData to an integer texture as raw data even when the device has copyExternalImageToTexture", () => {
+        // copyExternalImageToTexture can't copy to an integer texture, and reports it as a validation error, not an exception.
+        vi.stubGlobal("ImageData", FakeImageData);
+        const { manager, queue } = CreateManager(true);
+        const image = new FakeImageData(new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]), 1, 2) as unknown as ImageData;
+
+        manager.updateTexture(image, {} as GPUTexture, 1, 2, 1, WebGPUConstants.TextureFormat.RGBA8Uint, 0, 0, true);
+
+        expect(queue.copyExternalImageToTexture).not.toHaveBeenCalled();
+        expect(Array.from(UploadedBytes(queue))).toEqual([5, 6, 7, 8, 1, 2, 3, 4]);
+    });
+
+    it.each([
+        [WebGPUConstants.TextureFormat.RGBA16Unorm, WebGPUConstants.FeatureName.TextureFormatsTier1, true],
+        [WebGPUConstants.TextureFormat.RGBA16Unorm, WebGPUConstants.FeatureName.TextureFormatsTier1, false],
+        [WebGPUConstants.TextureFormat.RG11B10UFloat, WebGPUConstants.FeatureName.RG11B10UFloatRenderable, true],
+        [WebGPUConstants.TextureFormat.RG11B10UFloat, WebGPUConstants.FeatureName.RG11B10UFloatRenderable, false],
+    ])("copies ImageData to a %s texture externally only with %s (enabled: %s)", (format, feature, enabled) => {
+        vi.stubGlobal("ImageData", FakeImageData);
+        const { manager, queue } = CreateManager(true, enabled ? [feature] : []);
+        const image = new FakeImageData(new Uint8ClampedArray([1, 2, 3, 4]), 1, 1) as unknown as ImageData;
+
+        const upload = () => manager.updateTexture(image, {} as GPUTexture, 1, 1, 1, format);
+
+        if (enabled) {
+            upload();
+            expect(queue.copyExternalImageToTexture).toHaveBeenCalledOnce();
+        } else {
+            // Without the feature, the texture can't be a destination, and the raw data upload doesn't take the format.
+            expect(upload).toThrow(format);
+            expect(queue.copyExternalImageToTexture).not.toHaveBeenCalled();
+        }
+    });
+
+    it("rejects ImageData for a format that neither copyExternalImageToTexture nor the raw data upload takes", () => {
+        vi.stubGlobal("ImageData", FakeImageData);
+        const { manager, queue } = CreateManager(true);
+        const image = new FakeImageData(new Uint8ClampedArray([1, 2, 3, 4]), 1, 1) as unknown as ImageData;
+
+        expect(() => manager.updateTexture(image, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA16Uint)).toThrow(/rgba16uint/);
+        expect(queue.copyExternalImageToTexture).not.toHaveBeenCalled();
+        expect(queue.writeTexture).not.toHaveBeenCalled();
+    });
+
+    it("classifies the source once, and checks for copyExternalImageToTexture before checking for a platform ImageData", () => {
+        vi.stubGlobal("ImageData", FakeImageData);
+        const isDecodedPixels = vi.spyOn(WebGPUTextureHelper, "IsDecodedPixels");
+        const isPlatformImageData = vi.spyOn(WebGPUTextureHelper, "IsPlatformImageData");
+        const { manager } = CreateManager(false);
+
+        manager.updateTexture(CreateDecodedPixels(1, 1, [1, 2, 3, 4]), {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm);
+
+        expect(isDecodedPixels).toHaveBeenCalledOnce();
+        expect(isPlatformImageData).not.toHaveBeenCalled();
+    });
+
     it("rejects ImageData it can't convert without copyExternalImageToTexture", () => {
         const { manager, queue } = CreateManager(false);
 
@@ -267,14 +346,13 @@ describe("WebGPUTextureManager ImageData uploads", () => {
         expect(() => manager.updateTexture(displayP3Image, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/display-p3/);
         // A decoder view shorter than its dimensions, backed by a larger buffer.
         const shortImage = { width: 1, height: 2, data: new Uint8ClampedArray(new ArrayBuffer(16), 0, 4) };
-        expect(() => manager.updateTexture(shortImage, {} as GPUTexture, 1, 2, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/fewer/);
-        // Pixels without dimensions are not treated as decoded pixels at all.
+        expect(() => manager.updateTexture(shortImage, {} as GPUTexture, 1, 2, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/need 8 values, not 4/);
         const noDimensions = { data: new Uint8ClampedArray(4) } as unknown as IDecodedPixels;
-        expect(() => manager.updateTexture(noDimensions, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow();
+        expect(() => manager.updateTexture(noDimensions, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/positive integer/);
         const float16Image = { width: 1, height: 1, data: new Uint16Array(4) };
         expect(() => manager.updateTexture(float16Image, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA16Float)).toThrow(/8-bit/);
         const dataViewImage = { width: 1, height: 1, data: new DataView(new ArrayBuffer(4)) };
-        expect(() => manager.updateTexture(dataViewImage, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/8-bit/);
+        expect(() => manager.updateTexture(dataViewImage, {} as GPUTexture, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm)).toThrow(/values/);
         expect(queue.writeTexture).not.toHaveBeenCalled();
     });
 });
@@ -339,5 +417,218 @@ describe("WebGPUEngine ImageData texture loading", () => {
         WebGPUEngine.prototype._uploadImageToTexture.call({ _textureHelper: helper } as unknown as WebGPUEngine, texture, image as unknown as ImageBitmap, 0, 0);
 
         expect(helper.updateTexture).toHaveBeenCalledWith(image, texture, 1, 2, 1, WebGPUConstants.TextureFormat.RGBA8Unorm, 0, 0, true, false, 0, 0);
+    });
+});
+
+describe("WebGPUEngine decoded pixel loads", () => {
+    const fallbackUrl = "data:image/png;base64,RkFMTEJBQ0s=";
+    const useFallbackTexture = EngineStore.UseFallbackTexture;
+    const fallbackTexture = EngineStore.FallbackTexture;
+    const loadImage = EngineFunctionContext.loadImage;
+
+    beforeEach(() => {
+        EngineStore.UseFallbackTexture = true;
+        EngineStore.FallbackTexture = fallbackUrl;
+    });
+
+    afterEach(() => {
+        EngineStore.UseFallbackTexture = useFallbackTexture;
+        EngineStore.FallbackTexture = fallbackTexture;
+        EngineFunctionContext.loadImage = loadImage;
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    // A WebGPU engine whose texture manager uploads to a device that only records uploads, so that createTexture
+    // runs the shared loading code, the WebGPU texture preparation and the upload routing for real.
+    function CreateEngine(withCopyExternalImage: boolean) {
+        const { manager, queue } = CreateManager(withCopyExternalImage);
+        const createGPUTexture = vi.spyOn(manager, "createGPUTextureForInternalTexture").mockImplementation((texture: InternalTexture) => {
+            const wrapper = { underlyingResource: {}, format: WebGPUTextureHelper.GetWebGPUTextureFormat(texture.type, texture.format) };
+            texture._hardwareTexture = wrapper as any;
+            return wrapper as any;
+        });
+        vi.spyOn(manager, "releaseHardwareTexture").mockImplementation(() => {});
+        const engine = Object.create(WebGPUEngine.prototype) as WebGPUEngine;
+        Object.assign(engine, {
+            _textureHelper: manager,
+            _internalTexturesCache: [],
+            _features: { needsInvertingBitmap: false, forceBitmapOverHTMLImageElement: false },
+            _caps: { supportSRGBBuffers: false },
+            _createHardwareTexture: () => null,
+        });
+        const scene = { addPendingData: vi.fn(), removePendingData: vi.fn(), offlineProvider: null } as unknown as ISceneLike;
+        return { engine, queue, scene, createGPUTexture };
+    }
+
+    // Loads a texture and records the callbacks it gets.
+    function Load(engine: WebGPUEngine, scene: ISceneLike, url: string | null, buffer: unknown, format: number | null = null) {
+        const callbacks: string[] = [];
+        const texture = engine.createTexture(
+            url,
+            true,
+            false,
+            scene,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            () => callbacks.push("onLoad"),
+            (message, exception) => callbacks.push(`onError: ${message}: ${String(exception)}`),
+            buffer as ImageBitmap,
+            null,
+            format
+        );
+        return { texture, callbacks };
+    }
+
+    const pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    it.each([
+        ["a decoder record", () => CreateDecodedPixels(1, 2, pixels)],
+        ["a platform ImageData", () => new FakeImageData(new Uint8ClampedArray(pixels), 1, 2)],
+    ])("uploads %s passed as the buffer of a texture without a URL", (_name, createSource) => {
+        vi.stubGlobal("ImageData", FakeImageData);
+        const { engine, queue, scene } = CreateEngine(false);
+
+        const { texture, callbacks } = Load(engine, scene, null, createSource());
+
+        expect(callbacks).toEqual(["onLoad"]);
+        expect(texture.isReady).toBe(true);
+        expect(Array.from(UploadedBytes(queue))).toEqual(pixels);
+        expect(scene.removePendingData).toHaveBeenCalledWith(texture);
+    });
+
+    it("writes ImageData loaded into an integer texture before reporting it loaded", () => {
+        vi.stubGlobal("ImageData", FakeImageData);
+        const { engine, queue, scene } = CreateEngine(true);
+
+        const { texture, callbacks } = Load(engine, scene, null, new FakeImageData(new Uint8ClampedArray(pixels), 1, 2), Constants.TEXTUREFORMAT_RGBA_INTEGER);
+
+        expect((texture._hardwareTexture as any).format).toBe(WebGPUConstants.TextureFormat.RGBA8Uint);
+        expect(queue.copyExternalImageToTexture).not.toHaveBeenCalled();
+        expect(Array.from(UploadedBytes(queue))).toEqual(pixels);
+        expect(callbacks).toEqual(["onLoad"]);
+    });
+
+    it.each([
+        ["a fractional width", { width: 1.5, height: 2, data: new Uint8ClampedArray(12) }, /positive integer/],
+        ["a zero width", { width: 0, height: 1, data: new Uint8ClampedArray(0) }, /positive integer/],
+        ["too few values", { width: 2, height: 2, data: new Uint8Array(4) }, /need 16 values, not 4/],
+    ])("reports decoded pixels with %s as a failed load before allocating a texture for them", (_name, buffer, message) => {
+        const { engine, queue, scene, createGPUTexture } = CreateEngine(false);
+        const loaded: unknown[] = [];
+        EngineFunctionContext.loadImage = (input, onLoad) => {
+            loaded.push(input);
+            onLoad(CreateDecodedPixels(1, 1, [9, 9, 9, 9]) as unknown as ImageBitmap);
+            return null;
+        };
+
+        const { texture, callbacks } = Load(engine, scene, null, buffer);
+
+        expect(callbacks).toHaveLength(1);
+        expect(callbacks[0]).toMatch(/^onError: Unable to upload the decoded pixels - Fallback texture was used: Error: /);
+        expect(callbacks[0]).toMatch(message);
+        // The only texture allocated is the fallback's, which is loaded in place of the rejected pixels.
+        expect(loaded).toEqual([fallbackUrl]);
+        expect(createGPUTexture).toHaveBeenCalledOnce();
+        expect(createGPUTexture.mock.calls[0][1]).toBe(1);
+        expect(Array.from(UploadedBytes(queue))).toEqual([9, 9, 9, 9]);
+        expect(texture.isReady).toBe(true);
+        expect(texture._loadError).toMatchObject({ exception: { message: expect.stringMatching(message) } });
+    });
+
+    // A host loader that decodes the image itself and calls back without catching, or the engine's createImageBitmap hook.
+    it.each([
+        ["an injected loadImage", false],
+        ["createImageBitmap", true],
+    ])("reports pixels that %s decodes but the upload rejects as a failed load", async (_name, useCreateImageBitmap) => {
+        const { engine, queue, scene } = CreateEngine(false);
+        // display-p3 pixels, which only copyExternalImageToTexture converts.
+        const rejected = { ...CreateDecodedPixels(1, 1, [1, 2, 3, 4]), colorSpace: "display-p3" };
+        const fallback = CreateDecodedPixels(1, 1, [9, 9, 9, 9]);
+        let decodes = 0;
+        if (useCreateImageBitmap) {
+            engine._features.forceBitmapOverHTMLImageElement = true;
+            engine.createImageBitmap = async () => (decodes++ === 0 ? rejected : fallback) as unknown as ImageBitmap;
+            EngineFunctionContext.loadImage = LoadImage;
+        } else {
+            EngineFunctionContext.loadImage = (_input, onLoad) => {
+                onLoad((decodes++ === 0 ? rejected : fallback) as unknown as ImageBitmap);
+                return null;
+            };
+        }
+
+        const { texture, callbacks } = Load(engine, scene, "data:image.png", new Uint8Array([1, 2, 3]));
+        await vi.waitFor(() => expect(texture.isReady).toBe(true));
+
+        expect(callbacks).toHaveLength(1);
+        expect(callbacks[0]).toMatch(/^onError: Unable to upload the decoded pixels - Fallback texture was used: Error: .*display-p3/);
+        expect(decodes).toBe(2);
+        expect(Array.from(UploadedBytes(queue))).toEqual([9, 9, 9, 9]);
+        // The scene stops waiting for the texture when the upload fails, and the fallback load doesn't add it again.
+        expect(scene.removePendingData).toHaveBeenCalledWith(texture);
+        expect(vi.mocked(scene.addPendingData).mock.calls.length).toBe(vi.mocked(scene.removePendingData).mock.calls.length);
+    });
+
+    it("reports a rejected upload once, and lets the exception of its onError callback reach the loader", () => {
+        EngineStore.UseFallbackTexture = false;
+        const { engine, scene } = CreateEngine(false);
+        const callbackError = new Error("onError failed");
+        const onError = vi.fn(() => {
+            throw callbackError;
+        });
+        // A loader that, like the built-in one, passes an exception of its success callback to its error callback.
+        let loaderSaw: unknown = null;
+        EngineFunctionContext.loadImage = (_input, onLoad, onLoadError) => {
+            try {
+                onLoad({ width: 2, height: 2, data: new Uint8Array(4) } as unknown as ImageBitmap);
+            } catch (e) {
+                try {
+                    onLoadError("Error while trying to load image", e);
+                } catch (passedOn) {
+                    loaderSaw = passedOn;
+                }
+            }
+            return null;
+        };
+
+        const texture = engine.createTexture(
+            "data:image.png",
+            true,
+            false,
+            scene,
+            Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            null,
+            onError,
+            new Uint8Array([1, 2, 3]) as unknown as ImageBitmap
+        );
+
+        expect(onError).toHaveBeenCalledOnce();
+        expect(loaderSaw).toBe(callbackError);
+        expect(texture._loadError).toMatchObject({ message: "Unable to upload the decoded pixels" });
+    });
+
+    it("lets an exception of an onLoad callback reach the loader once the pixels are uploaded", () => {
+        const { engine, queue, scene } = CreateEngine(false);
+        EngineFunctionContext.loadImage = (_input, onLoad) => {
+            onLoad(CreateDecodedPixels(1, 2, pixels) as unknown as ImageBitmap);
+            return null;
+        };
+        const onError = vi.fn();
+
+        expect(() =>
+            engine.createTexture(
+                "data:image.png",
+                true,
+                false,
+                scene,
+                Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                () => {
+                    throw new Error("onLoad failed");
+                },
+                onError,
+                new Uint8Array([1, 2, 3]) as unknown as ImageBitmap
+            )
+        ).toThrow("onLoad failed");
+        expect(onError).not.toHaveBeenCalled();
+        expect(Array.from(UploadedBytes(queue))).toEqual(pixels);
     });
 });
