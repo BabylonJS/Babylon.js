@@ -389,6 +389,17 @@ export class WebGPUTextureHelper {
     }
 
     /**
+     * Checks whether a texture has the usages copyExternalImageToTexture requires of its destination, which writeTexture doesn't all require.
+     * @param texture the destination texture
+     * @returns true if the texture can be rendered to and copied to, or if the implementation doesn't report its usage
+     */
+    public static HasExternalImageCopyUsage(texture: GPUTexture): boolean {
+        const required = WebGPUConstants.TextureUsage.RenderAttachment | WebGPUConstants.TextureUsage.CopyDst;
+        // Implementations without the usage attribute keep the external copy, as before.
+        return texture.usage === undefined || (texture.usage & required) === required;
+    }
+
+    /**
      * Checks for an ImageData of the platform, from any realm, as opposed to a decoder record shaped like one.
      * @param image the object to check
      * @returns true if the platform's ImageData data getter accepts image

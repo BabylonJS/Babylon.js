@@ -1684,11 +1684,12 @@ export class WebGPUTextureManager {
         };
 
         if (decodedPixels) {
-            // The external copy reports an unsupported destination format through the device's validation errors, which
-            // can't be caught here: formats it doesn't take get the raw data upload, which either supports them or throws.
+            // The external copy reports an unsupported destination format or usage through the device's validation errors, which
+            // can't be caught here: destinations it doesn't take get the raw data upload, which either supports them or throws.
             if (
                 typeof this._device.queue.copyExternalImageToTexture === "function" &&
                 WebGPUTextureHelper.IsExternalImageCopyDestination(format, this._enabledExtensions) &&
+                WebGPUTextureHelper.HasExternalImageCopyUsage(gpuTexture) &&
                 WebGPUTextureHelper.IsPlatformImageData(decodedPixels)
             ) {
                 try {

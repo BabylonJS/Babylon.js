@@ -141,6 +141,22 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
                 return { format: (texture._hardwareTexture!.underlyingResource as GPUTexture).format, pixels: await read(texture) };
             };
 
+            // A wrapped texture that writeTexture can fill but copyExternalImageToTexture can't, as it can't be rendered to.
+            const updateWrappedTexture = async (source: () => unknown) => {
+                const gpuTexture = engine._device.createTexture({
+                    size: [1, 2],
+                    format: "rgba8unorm",
+                    usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
+                });
+                try {
+                    const texture = engine.wrapWebGPUTexture(gpuTexture);
+                    engine.updateDynamicTexture(texture, source() as ImageData, false, false);
+                    return { format: gpuTexture.format, pixels: await read(texture) };
+                } finally {
+                    gpuTexture.destroy();
+                }
+            };
+
             const run = async () => {
                 engine._device.pushErrorScope("validation");
                 // Each case reports its own failure, so one failing case doesn't hide the others.
@@ -162,6 +178,8 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
                     bufferRecord: await attempt(async () => await loadFromBuffer(false, createRecord)),
                     dynamic: await attempt(updateDynamicTexture),
                     halfFloat: await attempt(uploadHalfFloat),
+                    wrapped: await attempt(async () => await updateWrappedTexture(createImageData)),
+                    wrappedRecord: await attempt(async () => await updateWrappedTexture(createRecord)),
                 };
                 const error = await engine._device.popErrorScope();
                 return { ...results, error: error?.message ?? null };
@@ -208,6 +226,8 @@ test("WebGPU uploads decoded ImageData, with and without copyExternalImageToText
             bufferRecord: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
             dynamic: { format: "rgba8unorm", pixels: [0, 128, 0, 128, 255, 0, 0, 255] },
             halfFloat: { format: "rgba16float", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
+            wrapped: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
+            wrappedRecord: { format: "rgba8unorm", pixels: [255, 0, 0, 255, 0, 255, 0, 128] },
             error: null,
         };
         expect(result.external, "with copyExternalImageToTexture").toEqual(expected);
