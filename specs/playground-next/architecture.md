@@ -64,6 +64,7 @@ Later streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compa
 
 ## Per-PR checklist
 
+0. Open the PR as a **draft** while any PR it depends on is unmerged, and keep it a draft until those merge. Write `Depends on #N` in the description. Once the dependencies merge, rebase onto master, re-run the checklist, and only then mark it ready for review. Independent PRs may open ready.
 1. Legacy impact stated in the PR description. If any legacy file, shared package, or build script changes, prove no behavior change (tests, artifact diff).
 2. Targeted unit tests for new behavior, plus existing Playground and snippet-loader unit tests: `npx vitest run --project=unit packages/tools/playground packages/tools/snippetLoader`.
 3. `npm run typecheck -w @tools/playground` and `npm run build:deployment -w @tools/playground`.
