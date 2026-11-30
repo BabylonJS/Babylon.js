@@ -300,6 +300,30 @@ describe("Stereo rendering", () => {
             expect(target._eyeLayersTexture).toBeNull();
         });
 
+        it("renders the view of each eye in turn when the camera renders one eye at a time (WebGPU, WebXR without multiview)", () => {
+            const rig = CreateRig(scene, false);
+            const target = CreateTarget();
+            const glass = new PBRMaterial("glass", scene);
+            glass.subSurface.isRefractionEnabled = true;
+            glass.subSurface.refractionTexture = target;
+            const mesh = CreateMesh(scene, glass);
+            mesh.position.set(0, 1.6, 2);
+            const passes: Array<Camera | null> = [];
+            target.onBeforeRenderObservable.add(() => passes.push(scene.activeCamera));
+            // the first frame computes the world matrices the eyes cull with
+            scene.render();
+            passes.length = 0;
+
+            scene.render();
+
+            expect(passes).toEqual([rig.left, rig.right]);
+            expect(target._eyeLayersTexture).toBeNull();
+            scene.activeCamera = rig.left;
+            const defines = CompiledDefines(mesh);
+            expect(defines).not.toContain("#define MULTIVIEW");
+            expect(defines).not.toContain("#define SS_REFRACTIONMAP_EYE_LAYERS");
+        });
+
         it("keeps the scene UBO of single views across its passes in multiview", () => {
             CreateRig(scene, true);
             const target = CreateTarget();

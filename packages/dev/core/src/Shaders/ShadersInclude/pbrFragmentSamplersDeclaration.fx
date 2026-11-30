@@ -61,7 +61,8 @@
             #endif
         #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
             // the view of each eye in a layer, rendered with the eye's view-projection
-            #define refractionSampler2D highp sampler2DArray
+            // the precision of a sampler2D (lowp by default): a half float background is exact in mediump
+            #define refractionSampler2D mediump sampler2DArray
             #define sampleRefraction(s, c) texture(s, vec3(c, vEyeLayer))
             #define sampleRefractionLod(s, c, l) textureLod(s, vec3(c, vEyeLayer), l)
             #define refractionProjectionCoords(p, view, refractionMatrix) eyeLayerProjectionCoords(p)

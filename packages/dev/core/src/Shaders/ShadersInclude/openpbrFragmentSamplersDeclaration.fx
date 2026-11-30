@@ -45,7 +45,8 @@
 
 #ifdef REFRACTED_BACKGROUND
     #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
-        uniform highp sampler2DArray backgroundRefractionSampler;
+        // the precision of a sampler2D (lowp by default): a half float background is exact in mediump
+        uniform mediump sampler2DArray backgroundRefractionSampler;
         #define sampleBackgroundRefraction(c, l) textureLod(backgroundRefractionSampler, vec3(c, vEyeLayer), l)
         #define backgroundRefractionUVW(p) eyeLayerProjectionCoords(p)
     #else
