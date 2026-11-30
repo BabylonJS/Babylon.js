@@ -1,0 +1,308 @@
+import { test, expect, Page } from "@playwright/test";
+import { evaluateDisposeEngine, evaluateCreateScene, evaluateInitEngine, getGlobalConfig, logPageErrors } from "@tools/test-tools";
+import { type OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
+
+// The page (empty.html) exposes the full Babylon bundle, so both the glTF serializer (GLTF2Export)
+// and the glTF loader (SceneLoader + gltf plugin) are available for an export -> re-import round-trip.
+declare const BABYLON: typeof import("core/index") & typeof import("serializers/index") & typeof import("loaders/index");
+
+interface Window {
+    BABYLON: typeof BABYLON;
+    scene: InstanceType<typeof BABYLON.Scene> | null;
+}
+declare const window: Window & typeof globalThis;
+
+const debug = process.env.DEBUG === "true";
+let page: Page;
+
+// How the specular weight map is assigned to the exported OpenPBR material:
+// - red: a weight map assigned directly, read from red;
+// - alpha: a weight map imported from glTF, read from alpha, loaded from a PNG file;
+// - packed: a weight packed in the alpha of the specular color texture, loaded from the same PNG file as glTF does;
+// - redWithColor and alphaWithColor: the red or alpha weight map, next to a separate specular color texture;
+// - color: a specular color texture without a weight map.
+type Variant = "red" | "alpha" | "packed" | "redWithColor" | "alphaWithColor" | "color";
+
+// RGBA texels of a 2x2 weight map. Red and alpha differ in every texel, so reading the wrong channel shows.
+const WeightTexels = [
+    [32, 90, 150, 224],
+    [224, 60, 20, 128],
+    [96, 200, 10, 255],
+    [160, 40, 240, 176],
+];
+// RGBA texels of a 2x2 specular color texture.
+const ColorTexels = [
+    [200, 100, 50, 255],
+    [50, 200, 100, 255],
+    [100, 50, 200, 255],
+    [250, 250, 20, 255],
+];
+
+const channel = (texels: number[][], index: number) => texels.map((texel) => texel[index]);
+const rgb = (texels: number[][]) => texels.map((texel) => texel.slice(0, 3));
+
+test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () => {
+    test.beforeAll(async ({ browser }) => {
+        page = await browser.newPage();
+        await page.goto(getGlobalConfig().baseUrl + `/empty.html`, { waitUntil: "load", timeout: 0 });
+        await page.waitForSelector("#babylon-canvas", { timeout: 20000 });
+        await page.waitForFunction(() => window.BABYLON);
+        page.setDefaultTimeout(0);
+        await logPageErrors(page, debug);
+    });
+    test.setTimeout(debug ? 1000000 : 30000);
+
+    test.beforeEach(async () => {
+        await page.goto(getGlobalConfig().baseUrl + `/empty.html`, { waitUntil: "load", timeout: 0 });
+        await page.evaluate(evaluateInitEngine, {});
+        await page.evaluate(evaluateCreateScene);
+    });
+
+    test.afterEach(async () => {
+        await page.evaluate(evaluateDisposeEngine);
+    });
+
+    test.afterAll(async () => {
+        await page.close();
+    });
+
+    const roundTripAsync = async (variant: Variant) =>
+        await page.evaluate(
+            async ({ variant, weightTexels, colorTexels }) => {
+                type OpenPBRMaterial = InstanceType<typeof BABYLON.OpenPBRMaterial>;
+                type BaseTexture = InstanceType<typeof BABYLON.BaseTexture>;
+                type Scene = InstanceType<typeof BABYLON.Scene>;
+                const scene = window.scene!;
+                const RGBA = BABYLON.Constants.TEXTUREFORMAT_RGBA;
+                // Not the nearest filtering of a merged texture, so a repacked texture must carry the filtering over.
+                const BILINEAR = BABYLON.Texture.BILINEAR_SAMPLINGMODE;
+                const createTexture = (name: string, texels: number[][]) => {
+                    const texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, RGBA, scene, false, false, BILINEAR);
+                    texture.name = name;
+                    return texture;
+                };
+
+                // A PNG file with the given texels and a text chunk that no encoder writes, so an exported copy that
+                // matches it byte for byte was not re-encoded.
+                const crcTable = Array.from({ length: 256 }, (_, n) => {
+                    let c = n;
+                    for (let k = 0; k < 8; k++) {
+                        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+                    }
+                    return c >>> 0;
+                });
+                const crc32 = (bytes: Uint8Array) => {
+                    let c = 0xffffffff;
+                    for (const byte of bytes) {
+                        c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+                    }
+                    return (c ^ 0xffffffff) >>> 0;
+                };
+                const chunk = (type: string, data: Uint8Array) => {
+                    const bytes = new Uint8Array(12 + data.length);
+                    const view = new DataView(bytes.buffer);
+                    view.setUint32(0, data.length);
+                    bytes.set(new TextEncoder().encode(type), 4);
+                    bytes.set(data, 8);
+                    view.setUint32(8 + data.length, crc32(bytes.subarray(4, 8 + data.length)));
+                    return bytes;
+                };
+                const createPngAsync = async (texels: number[][]) => {
+                    const header = new Uint8Array(13);
+                    new DataView(header.buffer).setUint32(0, 2);
+                    new DataView(header.buffer).setUint32(4, 2);
+                    header.set([8, 6, 0, 0, 0], 8); // 8 bits per channel, RGBA
+                    // Each row starts with filter type 0 (none).
+                    const rows = new Uint8Array([0, ...texels[0], ...texels[1], 0, ...texels[2], ...texels[3]]);
+                    const compressed = new Uint8Array(await new Response(new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+                    const parts = [
+                        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+                        chunk("IHDR", header),
+                        chunk("tEXt", new TextEncoder().encode("Comment\0specular weight fixture")),
+                        chunk("IDAT", compressed),
+                        chunk("IEND", new Uint8Array(0)),
+                    ];
+                    return new Uint8Array(await new Blob(parts).arrayBuffer());
+                };
+                // A weight map as the glTF loader creates it, from the bytes of its image.
+                const weightPng = await createPngAsync(weightTexels);
+                const loadTextureAsync = async (name: string, bytes: Uint8Array) => {
+                    const texture = new BABYLON.Texture(`data:${name}`, scene, {
+                        noMipmap: true,
+                        invertY: false,
+                        samplingMode: BILINEAR,
+                        buffer: bytes,
+                        mimeType: "image/png",
+                    });
+                    texture.name = name;
+                    await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([texture], resolve));
+                    return texture;
+                };
+
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                mat.specularWeight = 0.5;
+                box.material = mat;
+
+                // The glTF loader assigns KHR_materials_specular textures through this adapter, which reads them from alpha.
+                const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
+                const adapter = new gltf.OpenPBRMaterialLoadingAdapter(mat);
+                const fromGltf = variant === "alpha" || variant === "alphaWithColor" || variant === "packed";
+                const weight = fromGltf ? await loadTextureAsync("weight", weightPng) : createTexture("weight", weightTexels);
+                switch (variant) {
+                    case "red":
+                        mat.specularWeightTexture = weight;
+                        break;
+                    case "alpha":
+                        adapter.specularWeightTexture = weight;
+                        break;
+                    case "packed":
+                        adapter.specularColorTexture = weight;
+                        adapter.specularWeightTexture = weight;
+                        break;
+                    case "redWithColor":
+                        mat.specularColorTexture = createTexture("color", colorTexels);
+                        mat.specularWeightTexture = weight;
+                        break;
+                    case "alphaWithColor":
+                        adapter.specularColorTexture = createTexture("color", colorTexels);
+                        adapter.specularWeightTexture = weight;
+                        break;
+                    case "color":
+                        mat.specularColorTexture = createTexture("color", colorTexels);
+                        break;
+                }
+
+                const readTexelsAsync = async (texture: BaseTexture) => {
+                    const pixels = (await texture.readPixels()) as Uint8Array;
+                    return [0, 1, 2, 3].map((i) => Array.from(pixels.slice(i * 4, i * 4 + 4)));
+                };
+                // The texels of the specular weight as the renderer reads them, from the texture and channel it uses.
+                const readWeightAsync = async (material: OpenPBRMaterial) => {
+                    if (material.specularColorTexture && material._useSpecularWeightFromSpecularColorTexture) {
+                        return (await readTexelsAsync(material.specularColorTexture)).map((texel) => texel[3]);
+                    }
+                    if (material.specularWeightTexture) {
+                        const channel = material._useSpecularWeightFromAlpha ? 3 : 0;
+                        return (await readTexelsAsync(material.specularWeightTexture)).map((texel) => texel[channel]);
+                    }
+                    return null;
+                };
+                const readColorAsync = async (material: OpenPBRMaterial) =>
+                    material.specularColorTexture ? (await readTexelsAsync(material.specularColorTexture)).map((texel) => texel.slice(0, 3)) : null;
+
+                const exportGLTFAsync = async (source: Scene) => {
+                    const exported = await BABYLON.GLTF2Export.GLTFAsync(source, "rt");
+                    const json = JSON.parse(exported.files["rt.gltf"] as string);
+                    const specular = json.materials[0].extensions?.KHR_materials_specular ?? null;
+                    // The bytes of the image a texture info references, to tell a re-encoded image from the imported one.
+                    const imageBytesAsync = async (info: { index: number } | undefined) => {
+                        if (!info) {
+                            return null;
+                        }
+                        const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                        return Array.from(new Uint8Array(await blob.arrayBuffer()));
+                    };
+                    const sampler = specular?.specularTexture ? (json.samplers?.[json.textures[specular.specularTexture.index].sampler] ?? {}) : null;
+                    return {
+                        specularFactor: (specular?.specularFactor ?? null) as number | null,
+                        specularTexture: (specular?.specularTexture?.index ?? null) as number | null,
+                        specularMagFilter: (sampler?.magFilter ?? null) as number | null,
+                        specularColorTexture: (specular?.specularColorTexture?.index ?? null) as number | null,
+                        specularTextureBytes: await imageBytesAsync(specular?.specularTexture),
+                        imageCount: (json.images?.length ?? 0) as number,
+                        textureCount: (json.textures?.length ?? 0) as number,
+                    };
+                };
+
+                const importGLBAsync = async (source: Scene) => {
+                    const glb = await BABYLON.GLTF2Export.GLBAsync(source, "rt");
+                    const url = URL.createObjectURL(glb.files["rt.glb"] as Blob);
+                    const imported = new BABYLON.Scene(source.getEngine());
+                    let gltfLoader: { useOpenPBR: boolean; whenCompleteAsync: () => Promise<void> } | null = null;
+                    BABYLON.SceneLoader.OnPluginActivatedObservable.addOnce((loader) => {
+                        if (loader.name === "gltf") {
+                            gltfLoader = loader as unknown as { useOpenPBR: boolean; whenCompleteAsync: () => Promise<void> };
+                            gltfLoader.useOpenPBR = true;
+                        }
+                    });
+                    await BABYLON.SceneLoader.AppendAsync("", url, imported, undefined, ".glb");
+                    await gltfLoader!.whenCompleteAsync();
+                    URL.revokeObjectURL(url);
+                    const material = imported.materials.find((m) => m.getClassName() === "OpenPBRMaterial") as OpenPBRMaterial;
+                    return { scene: imported, material };
+                };
+
+                const exported = await exportGLTFAsync(scene);
+                const imported = await importGLBAsync(scene);
+                // Exporting the imported material again starts from glTF textures, whose weight is already in alpha.
+                const reexported = await exportGLTFAsync(imported.scene);
+                const reimported = await importGLBAsync(imported.scene);
+
+                return {
+                    weightPng: fromGltf ? Array.from(weightPng) : null,
+                    exported,
+                    reexported,
+                    importedSpecularWeight: imported.material.specularWeight,
+                    importedWeight: await readWeightAsync(imported.material),
+                    importedColor: await readColorAsync(imported.material),
+                    reimportedWeight: await readWeightAsync(reimported.material),
+                };
+            },
+            { variant, weightTexels: WeightTexels, colorTexels: ColorTexels }
+        );
+
+    const expectTexelsClose = (actual: number[] | number[][] | null, expected: number[] | number[][], tolerance: number, message: string) => {
+        expect(actual, message).not.toBeNull();
+        const actualValues = actual!.flat();
+        const expectedValues = expected.flat();
+        expect(actualValues.length, message).toBe(expectedValues.length);
+        actualValues.forEach((value, i) => expect(Math.abs(value - expectedValues[i]), `${message}: ${JSON.stringify(actual)}`).toBeLessThanOrEqual(tolerance));
+    };
+
+    const cases: { variant: Variant; weight: number[] | null; color: number[][] | null }[] = [
+        { variant: "red", weight: channel(WeightTexels, 0), color: null },
+        { variant: "alpha", weight: channel(WeightTexels, 3), color: null },
+        { variant: "packed", weight: channel(WeightTexels, 3), color: rgb(WeightTexels) },
+        { variant: "redWithColor", weight: channel(WeightTexels, 0), color: rgb(ColorTexels) },
+        { variant: "alphaWithColor", weight: channel(WeightTexels, 3), color: rgb(ColorTexels) },
+        { variant: "color", weight: null, color: rgb(ColorTexels) },
+    ];
+
+    for (const { variant, weight, color } of cases) {
+        test(`exports the specular weight and color of an OpenPBR material (${variant})`, async () => {
+            const result = await roundTripAsync(variant);
+
+            expect(result.exported.specularFactor).toBeCloseTo(0.5, 5);
+            expect(result.importedSpecularWeight).toBeCloseTo(0.5, 5);
+            if (weight) {
+                expect(result.exported.specularTexture, "the weight map is exported").not.toBeNull();
+                expect(result.exported.specularMagFilter, "the weight map keeps its linear filtering").toBe(9729);
+                if (result.weightPng) {
+                    // A weight map from glTF is already in alpha, so its image is exported as it was loaded.
+                    expect(result.exported.specularTextureBytes, "the weight map from glTF is not re-encoded").toEqual(result.weightPng);
+                }
+                expectTexelsClose(result.importedWeight, weight, 1, "the imported specular weight matches the source");
+                expectTexelsClose(result.reimportedWeight, weight, 1, "the specular weight survives a second round trip");
+                // The weight is in alpha after the first export, so a second export writes the imported image unchanged.
+                expect(result.reexported.specularTextureBytes, "the imported weight map is not re-encoded").toEqual(result.exported.specularTextureBytes);
+            } else {
+                expect(result.exported.specularTexture).toBeNull();
+                expect(result.importedWeight).toBeNull();
+            }
+            if (color) {
+                expect(result.exported.specularColorTexture, "the color map is exported").not.toBeNull();
+                expectTexelsClose(result.importedColor, color, 3, "the imported specular color matches the source");
+            } else {
+                expect(result.exported.specularColorTexture).toBeNull();
+                expect(result.importedColor).toBeNull();
+            }
+            if (variant === "packed") {
+                // The weight stays in the alpha of the color texture rather than in a copy of the same image.
+                expect(result.exported.specularTexture).toBe(result.exported.specularColorTexture);
+                expect(result.exported.imageCount).toBe(1);
+                expect(result.exported.textureCount).toBe(1);
+            }
+        });
+    }
+});
