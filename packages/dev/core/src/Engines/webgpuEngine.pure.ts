@@ -2811,6 +2811,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
+     * Checks whether a texture buffer holds decoded pixels, which createTexture uploads as it does an ImageBitmap.
+     * @param buffer the buffer given to create a texture
+     * @returns true if the buffer is a platform ImageData or a decoder record shaped like one
+     * @internal
+     */
+    protected override _isUploadableDecodedPixels(buffer: unknown): boolean {
+        return WebGPUTextureHelper.IsDecodedPixels(buffer);
+    }
+
+    /**
      * Usually called from Texture.ts.
      * Passed information to create a hardware texture
      * @param url defines a value which contains one of the following:
@@ -2876,6 +2886,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 ) => boolean
             ) => {
                 const imageBitmap = img as ImageBitmap | IDecodedPixels | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
+
+                if (WebGPUTextureHelper.IsDecodedPixels(imageBitmap) && (imageBitmap.width < 1 || imageBitmap.height < 1)) {
+                    throw new Error(`createTexture: decoded pixels of ${imageBitmap.width}x${imageBitmap.height} can't make a texture.`);
+                }
 
                 texture.baseWidth = imageBitmap.width;
                 texture.baseHeight = imageBitmap.height;

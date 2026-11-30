@@ -1698,6 +1698,16 @@ export abstract class AbstractEngine {
         return description;
     }
 
+    /**
+     * Checks whether a texture buffer holds decoded pixels that this engine uploads as it does an already decoded image.
+     * @param _buffer the buffer given to create a texture
+     * @returns false: only engines that upload decoded pixels, such as WebGPU, take them in place of an image
+     * @internal
+     */
+    protected _isUploadableDecodedPixels(_buffer: unknown): boolean {
+        return false;
+    }
+
     protected _createTextureBase(
         url: Nullable<string>,
         noMipmap: boolean,
@@ -1793,7 +1803,8 @@ export abstract class AbstractEngine {
                         onError,
                         prepareTexture,
                         prepareTextureProcess,
-                        buffer,
+                        // decoded pixels would be uploaded again in place of the fallback image
+                        this._isUploadableDecodedPixels(buffer) ? null : buffer,
                         texture
                     );
                 }
@@ -1910,7 +1921,18 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
-            if (!fromData || isBase64) {
+            if (this._isUploadableDecodedPixels(buffer)) {
+                try {
+                    onload(<ImageBitmap>buffer);
+                } catch (e) {
+                    // a texture that is ready was uploaded: the error comes from a load callback
+                    if (texture.isReady) {
+                        throw e;
+                    }
+                    // the upload rejects decoded pixels it can't convert: report it as a failed load
+                    onInternalError("Unable to upload the decoded pixels", e);
+                }
+            } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
