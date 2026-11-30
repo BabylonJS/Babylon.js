@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 // OpenPBR materials wait for a blue noise texture from the asset host; these tests don't sample it, so serve a local pixel.
 const BlueNoisePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
@@ -15,6 +16,7 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
         await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
         await page.waitForSelector("#babylon-canvas");
         await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
         await page.evaluate(evaluateInitEngine, { engineName });
 
         try {
