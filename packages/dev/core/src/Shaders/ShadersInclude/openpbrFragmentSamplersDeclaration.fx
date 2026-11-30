@@ -44,7 +44,15 @@
 #endif
 
 #ifdef REFRACTED_BACKGROUND
-    uniform sampler2D backgroundRefractionSampler;
+    #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+        uniform highp sampler2DArray backgroundRefractionSampler;
+        #define sampleBackgroundRefraction(c, l) textureLod(backgroundRefractionSampler, vec3(c, vEyeLayer), l)
+        #define backgroundRefractionUVW(p) eyeLayerProjectionCoords(p)
+    #else
+        uniform sampler2D backgroundRefractionSampler;
+        #define sampleBackgroundRefraction(c, l) texture2DLodEXT(backgroundRefractionSampler, c, l)
+        #define backgroundRefractionUVW(p) vec3(backgroundRefractionMatrix * (view * vec4(p, 1.0)))
+    #endif
 #endif
 
 #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING

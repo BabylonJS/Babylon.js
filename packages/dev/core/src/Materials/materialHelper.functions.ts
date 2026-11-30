@@ -23,6 +23,8 @@ import { type CubeTexture } from "./Textures/cubeTexture";
 import { type Color3 } from "core/Maths/math.color";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type Camera } from "../Cameras/camera";
+import { type RenderTargetTexture } from "./Textures/renderTargetTexture";
+import { type ThinTexture } from "./Textures/thinTexture";
 
 /**
  * Binds the logarithmic depth information from the scene to the effect for the given defines.
@@ -1387,6 +1389,26 @@ export function PrepareDefinesForMultiview(scene: Scene, defines: any) {
             defines.markAsUnprocessed();
         }
     }
+}
+
+/**
+ * Gets the view of each eye that a render target texture rendered for a camera rendering both eyes at once (multiview), one
+ * per layer, and asks the texture to render them. A texture sampled in screen space (a refraction background) must be sampled
+ * per eye from these layers in multiview: the texture holds the view of a single eye otherwise.
+ * @param texture the texture sampled in screen space
+ * @param multiview whether the material renders both eyes at once (the MULTIVIEW define)
+ * @returns the layers, or null if the texture is not a render target rendering the scene's camera, or has not rendered them yet
+ */
+export function GetMultiviewEyeLayers(texture: Nullable<BaseTexture>, multiview: boolean): Nullable<ThinTexture> {
+    if (!multiview || !texture || !texture.isRenderTarget || texture.isCube) {
+        return null;
+    }
+    const renderTarget = texture as RenderTargetTexture;
+    if (renderTarget.activeCamera || renderTarget._renderEyeLayersInMultiview === undefined) {
+        return null;
+    }
+    renderTarget._renderEyeLayersInMultiview = true;
+    return renderTarget._eyeLayersTexture;
 }
 
 /**

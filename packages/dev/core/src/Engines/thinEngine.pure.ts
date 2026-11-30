@@ -581,8 +581,9 @@ export class ThinEngine extends AbstractEngine {
             textureLOD: this._webGLVersion > 1 || this._gl.getExtension("EXT_shader_texture_lod") ? true : false,
             texelFetch: this._webGLVersion !== 1,
             blendMinMax: false,
-            multiview: this._gl.getExtension("OVR_multiview2"),
-            oculusMultiview: this._gl.getExtension("OCULUS_multiview"),
+            // the right eye's view-projection is only carried by the multiview scene UBO
+            multiview: this.supportsUniformBuffers ? this._gl.getExtension("OVR_multiview2") : null,
+            oculusMultiview: this.supportsUniformBuffers ? this._gl.getExtension("OCULUS_multiview") : null,
             depthTextureExtension: false,
             canUseGLInstanceID: this._webGLVersion > 1,
             canUseGLVertexID: this._webGLVersion > 1,

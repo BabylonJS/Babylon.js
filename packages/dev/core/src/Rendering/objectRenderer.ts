@@ -521,7 +521,7 @@ export class ObjectRenderer {
         return ubo;
     }
 
-    private _getSceneUBO(): UniformBuffer {
+    private _getSceneUBO(camera: Nullable<Camera>): UniformBuffer {
         if (this._currentFrameId !== this._engine.frameId) {
             this._currentSceneUBOIndex = 0;
             this._currentFrameId = this._engine.frameId;
@@ -532,8 +532,9 @@ export class ObjectRenderer {
             this._sceneUBOIsMultiview = [];
         }
 
-        const activeRenderTarget = this._engine._currentRenderTarget;
-        const isMultiview = !!(activeRenderTarget && activeRenderTarget.texture?.isMultiview) || !!(this._scene as any)._multiviewSceneUboIsActive;
+        // the layout the materials are compiled for: multiview when the camera of the pass renders both eyes at once (see PrepareDefinesForMultiview)
+        const output = camera?.outputRenderTarget;
+        const isMultiview = !!output && output.getViewCount() > 1;
 
         // Check if we have enough UBOs or if the current one is compatible
         if (this._currentSceneUBOIndex >= this._sceneUBOs.length) {
@@ -701,9 +702,10 @@ export class ObjectRenderer {
         this._currentSceneCamera = this._scene.activeCamera;
 
         if (this._useUBO) {
-            this._currentSceneUBO = this._scene.getSceneUniformBuffer();
-            this._currentSceneUBO.unbindEffect();
-            this._scene.setSceneUniformBuffer(this._getSceneUBO());
+            // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
+            this._currentSceneUBO = this._scene._singleViewSceneUbo;
+            this._scene.getSceneUniformBuffer().unbindEffect();
+            this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
         }
 
         this.onInitRenderingObservable.notifyObservers(this);

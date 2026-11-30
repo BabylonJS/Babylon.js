@@ -41,6 +41,7 @@ import {
     PrepareDefinesForMergedUV,
     PrepareDefinesForMisc,
     PrepareDefinesForMultiview,
+    GetMultiviewEyeLayers,
     PrepareDefinesForOIT,
     PrepareDefinesForPrePass,
     PrepareUniformsAndSamplersList,
@@ -395,6 +396,11 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public REFRACTED_BACKGROUND = false;
 
     /**
+     * The background texture holds the view of each eye in a layer (multiview).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS = false;
+
+    /**
      * Refraction of direct lights.
      */
     public REFRACTED_LIGHTS = false;
@@ -450,6 +456,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public POINTSIZE = false;
     public FOG = false;
     public LOGARITHMICDEPTH = false;
+    public MULTIVIEW = false;
     public CAMERA_ORTHOGRAPHIC = false;
     public CAMERA_PERSPECTIVE = false;
     public AREALIGHTSUPPORTED = true;
@@ -2666,7 +2673,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 if (defines.REFRACTED_BACKGROUND) {
-                    ubo.setTexture("backgroundRefractionSampler", this._backgroundRefractionTexture);
+                    ubo.setTexture(
+                        "backgroundRefractionSampler",
+                        defines.REFRACTED_BACKGROUND_EYE_LAYERS ? (this._backgroundRefractionTexture as RenderTargetTexture)._eyeLayersTexture : this._backgroundRefractionTexture
+                    );
                     ubo.updateMatrix("backgroundRefractionMatrix", this._backgroundRefractionTexture!.getReflectionTextureMatrix());
                     TmpVectors.Vector3[1].set(Math.log2(this._backgroundRefractionTexture!.getSize().width), 0, 0);
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
@@ -3388,6 +3398,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
+
+        // In multiview, a background rendered for the scene's camera holds the view of each eye in a layer
+        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND && GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW);
+        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers) {
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS = !!backgroundEyeLayers;
+            defines.markAsUnprocessed();
+        }
 
         // External config
         this._eventInfo.defines = defines;
