@@ -214,6 +214,11 @@ export class PrePassRenderer {
 
     private _isDirty: boolean = true;
     private _cameraForUpdate: Nullable<Camera> = null;
+    private _inheritedCameraForUpdate: Nullable<Camera> = null;
+    private _cameraRequirements: (string | number)[] = [];
+    private _cameraRequirementsForCheck: (string | number)[] = [];
+    private _hasUnknownCameraRequirements = false;
+    private readonly _materialIdsForUpdate: number[] = [];
 
     /**
      * The render target where the scene is directly rendered
@@ -929,18 +934,36 @@ export class PrePassRenderer {
      * Makes sure that the prepass renderer is up to date if it has been dirtified.
      */
     public update() {
-        this._updateForCamera(this._getCameraForUpdate());
+        this._updateForCameras(this._getCameraForUpdate(), this._scene.activeCamera);
     }
 
     /**
-     * Checks prepass requirements for a camera that is about to render.
+     * Checks prepass requirements for a render where a single camera is active, such as a screenshot.
      * @internal
-     * @param camera The camera whose post-processes are used for the scene prepass
+     * @param camera The camera used for the scene prepass and by render targets without a camera of their own
      */
     public _updateForCamera(camera: Nullable<Camera>): void {
-        if (this._isDirty || this._cameraForUpdate !== camera) {
-            this._update(camera);
+        this._updateForCameras(camera, camera);
+    }
+
+    private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+        if (!this._isDirty) {
+            if (this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
+                return;
+            }
+
+            // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
+            if (!this._hasUnknownCameraRequirements && this._areMaterialsUnchanged() && !this._registerPostProcesses(camera, inheritedCamera)) {
+                this._collectCameraRequirements(camera, inheritedCamera, this._cameraRequirementsForCheck);
+                if (this._areCameraRequirementsUnchanged()) {
+                    this._cameraForUpdate = camera;
+                    this._inheritedCameraForUpdate = inheritedCamera;
+                    return;
+                }
+            }
         }
+
+        this._update(camera, inheritedCamera);
     }
 
     private _getCameraForUpdate(): Nullable<Camera> {
@@ -948,8 +971,116 @@ export class PrePassRenderer {
         return this._scene.activeCameras?.[0] ?? this._scene.activeCamera;
     }
 
-    private _update(camera = this._getCameraForUpdate()) {
+    private _getPostProcessesForUpdate(prePassRenderTarget: PrePassRenderTarget, camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): Nullable<Nullable<PostProcess>[]> {
+        const renderTargetTexture = prePassRenderTarget.renderTargetTexture;
+        if (!renderTargetTexture) {
+            return camera ? camera._postProcesses : null;
+        }
+
+        if (renderTargetTexture.useCameraPostProcesses) {
+            const renderTargetCamera = renderTargetTexture.activeCamera ? renderTargetTexture.activeCamera : inheritedCamera;
+            return renderTargetCamera ? renderTargetCamera._postProcesses : null;
+        }
+
+        return renderTargetTexture.postProcesses ?? null;
+    }
+
+    /**
+     * Lists, for each render target, the prepass effects (with their textures) and image processing that its post-processes need.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param requirements The list to fill
+     */
+    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, requirements: (string | number)[]): void {
+        requirements.length = 0;
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            requirements.push("|");
+            const postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera);
+            if (!postProcesses) {
+                continue;
+            }
+
+            for (let j = 0; j < postProcesses.length; j++) {
+                const postProcess = postProcesses[j];
+                const configuration = postProcess?._prePassEffectConfiguration;
+                if (configuration) {
+                    requirements.push(configuration.name);
+                    for (let k = 0; k < configuration.texturesRequired.length; k++) {
+                        requirements.push(configuration.texturesRequired[k]);
+                    }
+                } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
+                    requirements.push("ImageProcessingPostProcess");
+                }
+            }
+        }
+    }
+
+    /**
+     * Registers the post-processes of each render target with the prepass renderer, as a full update does.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @returns true if a post-process registers differently from its effect configuration, so that its requirements are unknown
+     */
+    private _registerPostProcesses(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): boolean {
+        let hasUnknownRequirements = false;
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            const postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera);
+            if (!postProcesses) {
+                continue;
+            }
+
+            for (let j = 0; j < postProcesses.length; j++) {
+                const postProcess = postProcesses[j];
+                if (!postProcess) {
+                    continue;
+                }
+
+                // The default registration needs the prepass exactly when the post-process has an effect configuration.
+                const hasConfiguration = !!postProcess._prePassEffectConfiguration;
+                if (postProcess.setPrePassRenderer(this) !== hasConfiguration) {
+                    hasUnknownRequirements = true;
+                }
+            }
+        }
+
+        return hasUnknownRequirements;
+    }
+
+    private _areMaterialsUnchanged(): boolean {
+        const materials = this._scene.materials;
+        if (materials.length !== this._materialIdsForUpdate.length) {
+            return false;
+        }
+
+        for (let i = 0; i < materials.length; i++) {
+            if (materials[i].uniqueId !== this._materialIdsForUpdate[i]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private _areCameraRequirementsUnchanged(): boolean {
+        const current = this._cameraRequirements;
+        const requirements = this._cameraRequirementsForCheck;
+        if (current.length !== requirements.length) {
+            return false;
+        }
+
+        for (let i = 0; i < current.length; i++) {
+            if (current[i] !== requirements[i]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private _update(camera = this._getCameraForUpdate(), inheritedCamera = this._scene.activeCamera) {
         this._cameraForUpdate = camera;
+        this._inheritedCameraForUpdate = inheritedCamera;
+        this._hasUnknownCameraRequirements = false;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
@@ -959,7 +1090,9 @@ export class PrePassRenderer {
             enablePrePass = true;
         }
 
+        this._materialIdsForUpdate.length = 0;
         for (let i = 0; i < this._scene.materials.length; i++) {
+            this._materialIdsForUpdate.push(this._scene.materials[i].uniqueId);
             if (this._scene.materials[i].setPrePassRenderer(this)) {
                 enablePrePass = true;
             }
@@ -972,11 +1105,7 @@ export class PrePassRenderer {
         let postProcesses;
 
         for (let i = 0; i < this.renderTargets.length; i++) {
-            if (this.renderTargets[i].renderTargetTexture) {
-                postProcesses = this._getPostProcessesSource(this.renderTargets[i]);
-            } else {
-                postProcesses = this._cameraForUpdate?._postProcesses;
-            }
+            postProcesses = this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera);
 
             if (!postProcesses) {
                 continue;
@@ -994,9 +1123,14 @@ export class PrePassRenderer {
 
             if (postProcesses) {
                 for (let j = 0; j < postProcesses.length; j++) {
-                    if (postProcesses[j].setPrePassRenderer(this)) {
+                    const hasConfiguration = !!postProcesses[j]._prePassEffectConfiguration;
+                    const needsPrePass = postProcesses[j].setPrePassRenderer(this);
+                    if (needsPrePass) {
                         this._setRenderTargetEnabled(this.renderTargets[i], true);
                         enablePrePass = true;
+                    }
+                    if (needsPrePass !== hasConfiguration) {
+                        this._hasUnknownCameraRequirements = true;
                     }
                 }
 
@@ -1006,6 +1140,8 @@ export class PrePassRenderer {
             }
         }
 
+        // Collected after registration, so the requirements are those of the installed effect configurations.
+        this._collectCameraRequirements(camera, inheritedCamera, this._cameraRequirements);
         this._markAllMaterialsAsPrePassDirty();
         this._isDirty = false;
 

@@ -375,7 +375,7 @@ export function CreateScreenshotUsingRenderTarget(
     const renderWhenReady = () => {
         _RetryWithInterval(
             () => {
-                // Prepare materials with the prepass configuration used by the screenshot camera.
+                // Prepare materials with the prepass configuration of the screenshot camera, which render targets without a camera inherit too.
                 scene.prePassRenderer?._updateForCamera(camera);
                 return texture.isReadyForRendering() && camera.isReady(true);
             },
