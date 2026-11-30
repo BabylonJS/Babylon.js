@@ -19,6 +19,6 @@ MakeModularTool({
         WorkspaceServiceDefinition,
         MakeReadyServiceDefinition(RootElement),
     ],
-    toolbarMode: "compact",
+    toolbarMode: "full",
     showThemeSelector: true,
 });

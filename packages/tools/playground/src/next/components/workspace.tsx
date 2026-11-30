@@ -1,17 +1,31 @@
 import { type FunctionComponent, type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { Caption1, makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
+import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 
-import { Button } from "shared-ui-components/fluent/primitives/button";
+import { type IReadonlyObservable } from "core/index";
+import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
 import { type IEditorService, type IRunService } from "../contracts/services";
 
-type WorkspaceView = "split" | "code" | "preview";
-type NarrowView = Exclude<WorkspaceView, "split">;
+export type WorkspaceView = "split" | "code" | "preview";
+export type NarrowWorkspaceView = Exclude<WorkspaceView, "split">;
+
+export interface IWorkspaceController {
+    readonly view: WorkspaceView;
+    readonly narrowView: NarrowWorkspaceView;
+    readonly isFullscreen: boolean;
+    readonly canFullscreen: boolean;
+    readonly onChanged: IReadonlyObservable<void>;
+    setView(view: WorkspaceView): void;
+    setNarrowView(view: NarrowWorkspaceView): void;
+    setFullscreenHost(host: HTMLElement | null): void;
+    toggleFullscreenAsync(): Promise<void>;
+}
 
 type WorkspaceProps = {
     editorService: IEditorService;
     runService: IRunService;
+    controller: IWorkspaceController;
 };
 
 const MinimumPanePercent = 20;
@@ -29,31 +43,6 @@ const useStyles = makeStyles({
         flexDirection: "column",
         overflow: "hidden",
         backgroundColor: tokens.colorNeutralBackground1,
-    },
-    viewBar: {
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: tokens.spacingHorizontalS,
-        padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalS}`,
-        borderBottom: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
-        backgroundColor: tokens.colorNeutralBackground2,
-    },
-    viewControls: {
-        display: "flex",
-        alignItems: "center",
-        gap: tokens.spacingHorizontalXS,
-    },
-    desktopControls: {
-        [NarrowStylesMediaQuery]: {
-            display: "none",
-        },
-    },
-    narrowControls: {
-        display: "none",
-        [NarrowStylesMediaQuery]: {
-            display: "flex",
-        },
     },
     workspace: {
         flexGrow: 1,
@@ -76,19 +65,40 @@ const useStyles = makeStyles({
             flexGrow: 1,
         },
     },
-    preview: {
-        position: "relative",
+    editorHost: {
+        flexGrow: 1,
+        minWidth: 0,
+        minHeight: 0,
+        display: "flex",
+        overflow: "hidden",
+        "> *": {
+            flexGrow: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: "100%",
+            height: "100%",
+        },
     },
     hidden: {
         display: "none",
     },
     resizer: {
+        position: "relative",
         width: tokens.spacingHorizontalS,
         cursor: "col-resize",
-        backgroundColor: tokens.colorNeutralStroke2,
         touchAction: "none",
         outlineOffset: `-${tokens.strokeWidthThick}`,
-        "&:hover": {
+        "&::before": {
+            content: '""',
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: "50%",
+            width: tokens.strokeWidthThin,
+            transform: "translateX(-50%)",
+            backgroundColor: tokens.colorNeutralStroke2,
+        },
+        "&:hover::before": {
             backgroundColor: tokens.colorNeutralStroke1,
         },
         "&:focus-visible": {
@@ -97,17 +107,6 @@ const useStyles = makeStyles({
         [NarrowStylesMediaQuery]: {
             display: "none",
         },
-    },
-    paneLabel: {
-        position: "absolute",
-        zIndex: 1,
-        top: tokens.spacingVerticalS,
-        left: tokens.spacingHorizontalS,
-        padding: `${tokens.spacingVerticalXXS} ${tokens.spacingHorizontalXS}`,
-        borderRadius: tokens.borderRadiusMedium,
-        color: tokens.colorNeutralForeground2,
-        backgroundColor: tokens.colorNeutralBackground1Hover,
-        pointerEvents: "none",
     },
     previewHost: {
         flexGrow: 1,
@@ -119,15 +118,14 @@ const useStyles = makeStyles({
 const ClampPanePercent = (value: number) => Math.min(MaximumPanePercent, Math.max(MinimumPanePercent, value));
 
 export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
-    const { editorService, runService } = props;
+    const { editorService, runService, controller } = props;
     const classes = useStyles();
     const rootRef = useRef<HTMLDivElement>(null);
     const previewHostRef = useRef<HTMLDivElement>(null);
-    const [view, setView] = useState<WorkspaceView>("split");
-    const [narrowView, setNarrowView] = useState<NarrowView>("code");
     const [codePercent, setCodePercent] = useState(50);
-    const [isFullscreen, setIsFullscreen] = useState(false);
     const [isNarrow, setIsNarrow] = useState(false);
+    const view = useObservableState(() => controller.view, controller.onChanged);
+    const narrowView = useObservableState(() => controller.narrowView, controller.onChanged);
 
     useLayoutEffect(() => {
         const previewHost = previewHostRef.current;
@@ -137,15 +135,10 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         return runService.attach(previewHost);
     }, [runService]);
 
-    useEffect(() => {
-        const ownerDocument = rootRef.current?.ownerDocument;
-        if (!ownerDocument) {
-            return;
-        }
-        const onFullscreenChanged = () => setIsFullscreen(ownerDocument.fullscreenElement === rootRef.current);
-        ownerDocument.addEventListener("fullscreenchange", onFullscreenChanged);
-        return () => ownerDocument.removeEventListener("fullscreenchange", onFullscreenChanged);
-    }, []);
+    useLayoutEffect(() => {
+        controller.setFullscreenHost(rootRef.current);
+        return () => controller.setFullscreenHost(null);
+    }, [controller]);
 
     useEffect(() => {
         const mediaQuery = rootRef.current?.ownerDocument.defaultView?.matchMedia(NarrowMediaQuery);
@@ -203,18 +196,6 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         [codePercent, updateCodePercent]
     );
 
-    const toggleFullscreen = useCallback(async () => {
-        const root = rootRef.current;
-        if (!root) {
-            return;
-        }
-        if (root.ownerDocument.fullscreenElement === root) {
-            await root.ownerDocument.exitFullscreen();
-        } else {
-            await root.requestFullscreen();
-        }
-    }, []);
-
     // eslint-disable-next-line @typescript-eslint/naming-convention
     const Editor = editorService.component;
     const showCode = isNarrow ? narrowView === "code" : view !== "preview";
@@ -223,26 +204,11 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
 
     return (
         <div ref={rootRef} className={classes.root} data-testid="playground-next-workspace">
-            <div className={classes.viewBar}>
-                <div className={mergeClasses(classes.viewControls, classes.desktopControls)} aria-label="Workspace view">
-                    <Button label="Split" appearance={view === "split" ? "primary" : "subtle"} onClick={() => setView("split")} />
-                    <Button label="Code" appearance={view === "code" ? "primary" : "subtle"} onClick={() => setView("code")} />
-                    <Button label="Preview" appearance={view === "preview" ? "primary" : "subtle"} onClick={() => setView("preview")} />
-                </div>
-                <div className={mergeClasses(classes.viewControls, classes.narrowControls)} aria-label="Narrow workspace view">
-                    <Button label="Code" appearance={narrowView === "code" ? "primary" : "subtle"} onClick={() => setNarrowView("code")} />
-                    <Button label="Preview" appearance={narrowView === "preview" ? "primary" : "subtle"} onClick={() => setNarrowView("preview")} />
-                </div>
-                <Button
-                    label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                    appearance="subtle"
-                    disabled={rootRef.current?.ownerDocument.fullscreenEnabled === false}
-                    onClick={toggleFullscreen}
-                />
-            </div>
             <div className={classes.workspace} data-testid="playground-next-workspace-panes" style={{ gridTemplateColumns }}>
                 <div className={mergeClasses(classes.pane, !showCode && classes.hidden)} data-testid="playground-next-code-pane" aria-hidden={!showCode}>
-                    <Editor />
+                    <div className={classes.editorHost} data-testid="playground-next-editor-host">
+                        <Editor />
+                    </div>
                 </div>
                 <div
                     className={mergeClasses(classes.resizer, view !== "split" && classes.hidden)}
@@ -257,8 +223,7 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
                     onKeyDown={onResizeKeyDown}
                     onPointerDown={onResizePointerDown}
                 />
-                <div className={mergeClasses(classes.pane, classes.preview, !showPreview && classes.hidden)} data-testid="playground-next-preview-pane" aria-hidden={!showPreview}>
-                    <Caption1 className={classes.paneLabel}>Preview</Caption1>
+                <div className={mergeClasses(classes.pane, !showPreview && classes.hidden)} data-testid="playground-next-preview-pane" aria-hidden={!showPreview}>
                     <div ref={previewHostRef} className={classes.previewHost} data-testid="playground-next-preview-host" />
                 </div>
             </div>
