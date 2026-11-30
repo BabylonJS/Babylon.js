@@ -50,13 +50,18 @@ describe("Playground V3 document codec", () => {
         ).toBeNull();
     });
 
-    it("rejects malformed V3 documents without guessing defaults", () => {
+    it.each([
+        [{ entry: "missing.ts" }, "entry must identify a source file"],
+        [{ entry: "constructor" }, "entry must identify a source file"],
+        [{ runtime: ["babylon-esm"] }, "runtime is invalid"],
+        [{ framework: { channel: ["stable"] } }, "framework pin is invalid"],
+    ])("rejects malformed V3 fields without coercion (%j)", (fields, message) => {
         expect(() =>
             ParsePlaygroundDocumentPayload({
-                code: JSON.stringify({ ...document, entry: "missing.ts" }),
+                code: JSON.stringify({ ...document, ...fields }),
                 version: 3,
             })
-        ).toThrow("entry must identify a source file");
+        ).toThrow(message);
     });
 
     it("does not reinterpret an invalid legacy envelope as V3", () => {
