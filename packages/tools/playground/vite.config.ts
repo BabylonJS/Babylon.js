@@ -154,9 +154,19 @@ function inlineSvgComponentsPlugin(): Plugin {
             if (!match) {
                 this.error(`Could not parse ${id} as an SVG document.`);
             }
-            const attributes: Record<string, string> = {};
+            const attributes: Record<string, string | Record<string, string>> = {};
             for (const [, name, value] of match[1].matchAll(/([\w:-]+)="([^"]*)"/g)) {
-                attributes[toReactAttributeName(name)] = value;
+                // React expects `style` as an object of camelCased properties.
+                attributes[toReactAttributeName(name)] =
+                    name === "style"
+                        ? Object.fromEntries(
+                              value
+                                  .split(";")
+                                  .map((declaration) => declaration.split(":").map((part) => part.trim()))
+                                  .filter(([property, propertyValue]) => property && propertyValue)
+                                  .map(([property, propertyValue]) => [property.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()), propertyValue])
+                          )
+                        : value;
             }
             return `import { createElement } from "react";
 const attributes = ${JSON.stringify(attributes)};

@@ -37,12 +37,12 @@ const contentTypes = {
 const compressible = /^(text\/|application\/(json|wasm)|image\/svg|model\/gltf\+json)/;
 
 function resolveFile(url) {
-    const pathname = decodeURIComponent(new URL(url, "http://localhost").pathname);
-    let file = normalize(join(root, pathname));
-    if (file !== root && !file.startsWith(root + sep)) {
-        return undefined;
-    }
     try {
+        const pathname = decodeURIComponent(new URL(url, "http://localhost").pathname);
+        let file = normalize(join(root, pathname));
+        if (file !== root && !file.startsWith(root + sep)) {
+            return undefined;
+        }
         if (statSync(file).isDirectory()) {
             file = join(file, "index.html");
         }
