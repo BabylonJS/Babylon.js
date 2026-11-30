@@ -100,6 +100,24 @@ describe("RawTexture.clone", () => {
         expect(created!.getSize()).toEqual({ width: 1, height: 1 });
     });
 
+    it("gives a raw texture created while the clone's arguments are read its own storage", () => {
+        const source = createSource();
+        let created: RawTexture | undefined;
+        Object.defineProperty(source, "format", {
+            get: () => {
+                created ??= new RawTexture(new Uint8Array(4), 1, 1, Constants.TEXTUREFORMAT_RGBA, scene);
+                return Constants.TEXTUREFORMAT_RGBA;
+            },
+        });
+        const createRawTexture = vi.spyOn(engine, "createRawTexture");
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        expect(createRawTexture).toHaveBeenCalledOnce();
+        expect(created!.getInternalTexture()).toBe(createRawTexture.mock.results[0].value);
+    });
+
     it("gives a raw texture created after a clone its own storage", () => {
         const source = createSource();
         source.clone();
@@ -210,6 +228,27 @@ describe("RawTexture.clone", () => {
         } finally {
             SerializationHelper.AllowLoadingUniqueId = allowLoadingUniqueId;
         }
+    });
+
+    it("keeps the clone's own unique ID when unique IDs are copied and copying the settings fails", () => {
+        const source = createSource();
+        const removedIds: number[] = [];
+        scene.onTextureRemovedObservable.add((texture) => removedIds.push(texture.uniqueId));
+        source.metadata = {
+            slice: () => {
+                throw new Error("copy failed");
+            },
+        };
+        const allowLoadingUniqueId = SerializationHelper.AllowLoadingUniqueId;
+        SerializationHelper.AllowLoadingUniqueId = true;
+        try {
+            expect(() => source.clone()).toThrow("copy failed");
+        } finally {
+            SerializationHelper.AllowLoadingUniqueId = allowLoadingUniqueId;
+        }
+
+        expect(removedIds).toHaveLength(1);
+        expect(removedIds[0]).not.toBe(source.uniqueId);
     });
 
     it("releases the clone's reference when copying the settings fails", () => {

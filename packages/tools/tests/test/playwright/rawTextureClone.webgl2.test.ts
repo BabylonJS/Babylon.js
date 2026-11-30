@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
 
 test.describe("RawTexture.clone", () => {
-    test.skip(!!process.env.CDN_BASE_URL, "Tests a fix that is not yet in the published build");
+    test.skip(!!process.env.CDN_BASE_URL?.startsWith("https://cdn.babylonjs.com"), "Tests a fix that is not in the published build yet");
 
     test.beforeEach(async ({ page }) => {
         await page.goto(getGlobalConfig().baseUrl + "/empty.html");
