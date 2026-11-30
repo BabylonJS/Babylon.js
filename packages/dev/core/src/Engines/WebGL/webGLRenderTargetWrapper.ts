@@ -38,6 +38,11 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
     public _depthStencilTextureArray: Nullable<WebGLTexture> = null;
     /**
      * @internal
+     * The texture arrays attached to the multiview framebuffer, and the sample count they were attached with
+     */
+    public _attachedMultiviewTextures: Nullable<{ framebuffer: Nullable<WebGLFramebuffer>; color: WebGLTexture; depthStencil: WebGLTexture; samples: number }> = null;
+    /**
+     * @internal
      */
     public _disposeOnlyFramebuffers = false;
     /**
