@@ -14,6 +14,8 @@ test("Playground preview shell loads", async ({ page }) => {
 
     await page.goto(nextUrl, { waitUntil: "load" });
 
-    await expect(page.getByTestId("playground-next-welcome")).toBeVisible({ timeout: 30000 });
+    // Stream-independent: the modular shell mounted and nothing threw. Feature tests live in per-stream files.
+    await expect(page.locator("#root > *").first()).toBeVisible({ timeout: 30000 });
+    await page.waitForLoadState("networkidle");
     expect(errors).toEqual([]);
 });
