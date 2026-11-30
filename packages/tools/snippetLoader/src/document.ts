@@ -109,7 +109,7 @@ function IsStringRecord(value: unknown): value is Record<string, string> {
 }
 
 function IsFrameworkPin(value: unknown): value is IFrameworkPin {
-    if (!IsRecord(value) || !["stable", "preview", "snapshot", "local"].includes(String(value.channel))) {
+    if (!IsRecord(value) || (value.channel !== "stable" && value.channel !== "preview" && value.channel !== "snapshot" && value.channel !== "local")) {
         return false;
     }
 
@@ -135,19 +135,19 @@ function AssertPlaygroundDocument(value: unknown): asserts value is IPlaygroundD
     if (!IsRecord(value) || value.formatVersion !== DocumentFormatVersion) {
         throw new Error(`Expected a Playground document with formatVersion ${DocumentFormatVersion}.`);
     }
-    if (!Number.isInteger(value.executionContract) || Number(value.executionContract) < 1) {
+    if (typeof value.executionContract !== "number" || !Number.isInteger(value.executionContract) || value.executionContract < 1) {
         throw new Error("Playground document executionContract must be a positive integer.");
     }
-    if (!["classic", "babylon-esm", "esm-module"].includes(String(value.runtime))) {
+    if (value.runtime !== "classic" && value.runtime !== "babylon-esm" && value.runtime !== "esm-module") {
         throw new Error("Playground document runtime is invalid.");
     }
-    if (!["JS", "TS"].includes(String(value.language))) {
+    if (value.language !== "JS" && value.language !== "TS") {
         throw new Error("Playground document language is invalid.");
     }
-    if (typeof value.entry !== "string" || !value.entry || !IsStringRecord(value.files) || !(value.entry in value.files)) {
+    if (typeof value.entry !== "string" || !value.entry || !IsStringRecord(value.files) || !Object.prototype.hasOwnProperty.call(value.files, value.entry)) {
         throw new Error("Playground document entry must identify a source file.");
     }
-    if (!["auto", "webgl2", "webgpu", "webgl1"].includes(String(value.backend))) {
+    if (value.backend !== "auto" && value.backend !== "webgl2" && value.backend !== "webgpu" && value.backend !== "webgl1") {
         throw new Error("Playground document backend is invalid.");
     }
     if (!IsFrameworkPin(value.framework)) {
