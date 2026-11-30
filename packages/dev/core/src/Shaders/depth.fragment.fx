@@ -1,6 +1,7 @@
 ﻿#ifdef ALPHATEST
 varying vec2 vUV;
 uniform sampler2D diffuseSampler;
+uniform float alphaCutOff;
 #endif
 #include<clipPlaneFragmentDeclaration>
 
@@ -21,7 +22,7 @@ void main(void)
 #include<clipPlaneFragment>
 
 #ifdef ALPHATEST
-	if (texture2D(diffuseSampler, vUV).a < 0.4)
+	if (texture2D(diffuseSampler, vUV).a < alphaCutOff)
 		discard;
 #endif
 
