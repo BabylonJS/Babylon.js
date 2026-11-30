@@ -430,6 +430,35 @@ describe("WebXRControllerPointerSelection", () => {
             expect(removals.get(selectionMeshMaterial)).toBe(1);
         });
 
+        it("releases the meshes and materials when the feature detaches during the session and the session ends without another frame", () => {
+            const { feature, xrInput } = createAttachedFeature();
+            sessionManager.inXRSession = true;
+            const inputSource = createInputSource("ctrl-right", "right");
+            xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+            const { laserPointer, selectionMesh } = (feature as any)._controllers["ctrl-right"];
+            const laserPointerMaterial = laserPointer.material;
+            const selectionMeshMaterial = selectionMesh.material;
+            const removals = countMaterialRemovals();
+
+            // Detached during the session: the teardown waits for the next frame, and the feature hears of no more input sources.
+            feature.detach();
+            expect(scene.materials).toContain(laserPointerMaterial);
+
+            // The session ends first, and the application stops rendering.
+            sessionManager.inXRSession = false;
+            sessionManager.onXRSessionEnded.notifyObservers(null);
+
+            expect(scene.meshes).not.toContain(laserPointer);
+            expect(scene.meshes).not.toContain(selectionMesh);
+            expect(removals.get(laserPointerMaterial)).toBe(1);
+            expect(removals.get(selectionMeshMaterial)).toBe(1);
+
+            // A frame that does come later finds nothing left to do.
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(removals.get(laserPointerMaterial)).toBe(1);
+            expect(removals.get(selectionMeshMaterial)).toBe(1);
+        });
+
         it("disposes only the old gaze pair when the feature is detached and attached again before the next frame", () => {
             const gazeCamera = new TransformNode("gazeCamera", scene) as any;
             sessionManager.inXRSession = true;

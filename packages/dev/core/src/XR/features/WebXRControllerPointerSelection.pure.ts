@@ -208,6 +208,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // teardown support: set when the controller is detached, so a second detach does not tear it down again
             detached?: boolean;
             teardownObserver?: Nullable<Observer<Scene>>;
+            // the same teardown, run when the session ends first: the feature may be detached by then and hear of nothing else
+            teardownOnSessionEndObserver?: Nullable<Observer<unknown>>;
         };
     } = {};
     private _scene: Scene;
@@ -906,9 +908,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         }
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.
-            controllerData.teardownObserver = this._xrSessionManager.scene.onBeforeRenderObservable.addOnce(() => {
-                this._disposeDetachedController(xrControllerUniqueId, controllerData);
-            });
+            // If the session ends first, no further frame is guaranteed (see below), so the session end runs the teardown.
+            const teardown = () => this._disposeDetachedController(xrControllerUniqueId, controllerData);
+            controllerData.teardownObserver = this._xrSessionManager.scene.onBeforeRenderObservable.addOnce(teardown);
+            controllerData.teardownOnSessionEndObserver = this._xrSessionManager.onXRSessionEnded.addOnce(teardown);
         } else {
             // Once the session is over, no further frame is guaranteed: an application may stop its render loop on exit
             // while keeping the scene for the next session. Dispose now so the meshes and their materials are not held.
@@ -927,6 +930,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         if (controllerData.teardownObserver) {
             this._xrSessionManager.scene.onBeforeRenderObservable.remove(controllerData.teardownObserver);
             controllerData.teardownObserver = null;
+        }
+        if (controllerData.teardownOnSessionEndObserver) {
+            this._xrSessionManager.onXRSessionEnded.remove(controllerData.teardownOnSessionEndObserver);
+            controllerData.teardownOnSessionEndObserver = null;
         }
         if (this._controllers[xrControllerUniqueId] === controllerData) {
             delete this._controllers[xrControllerUniqueId];
