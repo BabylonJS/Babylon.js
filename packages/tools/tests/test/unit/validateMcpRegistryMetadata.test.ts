@@ -66,6 +66,27 @@ describe("MCP registry metadata validation", () => {
         await expect(validateMcpRegistryEntries(entries)).rejects.toThrow(expectedMessage);
     });
 
+    it("requires the standalone bin to be distinct from the aggregate bin", async () => {
+        const entries = cloneEntries(await discoverStandaloneMcpPackages());
+        entries[0].packageJson.bin = { "babylonjs-flow-graph-mcp-server": "dist/flow-graph-mcp-server.js" };
+
+        await expect(validateMcpRegistryEntries(entries)).rejects.toThrow("package.json bin");
+    });
+
+    it.each([
+        ["a null server manifest", (entry: RegistryEntry) => (entry.serverJson = null as never), "flow-graph-mcp-server/server.json must contain a JSON object"],
+        ["a null package entry", (entry: RegistryEntry) => (entry.serverJson.packages = [null as never]), "flow-graph-mcp-server/server.json package entry must be a JSON object"],
+    ])("reports %s with its file name instead of a TypeError", async (_label, mutate, expectedMessage) => {
+        const entries = cloneEntries(await discoverStandaloneMcpPackages());
+        mutate(entries[0]);
+
+        const error = await validateMcpRegistryEntries(entries).catch((caught: Error) => caught);
+        expect(error).toBeInstanceOf(Error);
+        expect(error).not.toBeInstanceOf(TypeError);
+        expect((error as Error).message).toContain(expectedMessage);
+        expect((error as Error).message).toContain("does not match");
+    });
+
     it("requires exactly one npm package entry", async () => {
         const entries = cloneEntries(await discoverStandaloneMcpPackages());
         entries[0].serverJson.packages = [];

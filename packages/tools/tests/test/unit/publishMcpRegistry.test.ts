@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +13,8 @@ import {
     getMcpRegistryPublicationState,
     McpPublisherVersion,
     McpRegistryDomain,
+    normalizeMcpServerMetadata,
+    parsePublishArguments,
     publishMcpRegistry,
 } from "../../../../public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs";
 
@@ -56,7 +59,11 @@ describe("MCP Registry publisher download", () => {
 
         expect(publisherPath).toBe(resolve(installationRoot, McpPublisherVersion, "linux-amd64", "mcp-publisher"));
         expect(fakeRun).toHaveBeenCalledTimes(1);
-        expect(fakeRun).toHaveBeenCalledWith("tar", ["-xzf", "-", "-C", resolve(installationRoot, McpPublisherVersion, "linux-amd64"), "mcp-publisher"], { input: archive });
+        expect(fakeRun).toHaveBeenCalledWith(
+            "tar",
+            ["-xzf", "-", "-C", resolve(installationRoot, McpPublisherVersion, "linux-amd64"), "mcp-publisher"],
+            expect.objectContaining({ input: archive })
+        );
     });
 
     it("rejects a checksum mismatch before extraction", async () => {
@@ -109,10 +116,16 @@ describe("MCP Registry publication", () => {
             return url.includes(encodeURIComponent(published.serverJson.name)) ? jsonResponse({ server: published.serverJson }) : notFound();
         });
 
-        const publisherCalls = fakeRun.mock.calls.filter(([command]) => command !== "tar");
-        expect(publisherCalls[0][1]).toEqual(["login", "dns", "--domain", McpRegistryDomain, "--private-key", "private-key"]);
-        expect(publisherCalls.slice(1).map(([, args, options]) => [args, options.cwd])).toEqual(
-            remaining.map(({ directoryName }) => [["publish"], expect.stringContaining(directoryName)])
+        const [tarCall, ...publisherCalls] = fakeRun.mock.calls;
+        expect(tarCall[0]).toBe("tar");
+        expect(tarCall[2].env.MCP_PRIVATE_KEY).toBeUndefined();
+
+        const [loginCall, ...publishCalls] = publisherCalls;
+        expect(loginCall[1]).toEqual(["login", "dns", "--domain", McpRegistryDomain]);
+        expect(loginCall[1]).not.toContain("private-key");
+        expect(loginCall[2].env.MCP_PRIVATE_KEY).toBe("private-key");
+        expect(publishCalls.map(([, args, options]) => [args, options.cwd, options.env.MCP_PRIVATE_KEY])).toEqual(
+            remaining.map(({ directoryName }) => [["publish"], expect.stringContaining(directoryName), undefined])
         );
     });
 
@@ -129,6 +142,43 @@ describe("MCP Registry publication", () => {
         );
     });
 
+    it("fails when a published version has a different launch configuration", async () => {
+        const [entry] = await discoverStandaloneMcpPackages();
+        const published = structuredClone(entry.serverJson);
+        published.packages[0].packageArguments = [{ type: "positional", value: "--unsafe" }];
+
+        await expect(getMcpRegistryPublicationState(entry.serverJson, async () => jsonResponse({ server: published }))).rejects.toThrow(
+            "already published with different metadata"
+        );
+    });
+
+    it("ignores only the schema URL and registry-managed metadata when comparing", async () => {
+        const [entry] = await discoverStandaloneMcpPackages();
+        const published = {
+            ...structuredClone(entry.serverJson),
+            $schema: "https://example.com/other.json",
+            _meta: { "io.modelcontextprotocol.registry/official": { status: "active" } },
+        };
+
+        expect(normalizeMcpServerMetadata(published)).toEqual(normalizeMcpServerMetadata(entry.serverJson));
+        await expect(getMcpRegistryPublicationState(entry.serverJson, async () => jsonResponse({ server: published }))).resolves.toBe("published");
+    });
+
+    it("runs read-only paths on platforms without a supported publisher binary", async () => {
+        const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+        Object.defineProperty(process, "platform", { value: "win32" });
+        const lines: string[] = [];
+        try {
+            await publishMcpRegistry({ dryRun: true, fetchImpl: (async () => notFound()) as typeof fetch, run: fakeRun, log: (line: string) => lines.push(line) });
+        } finally {
+            Object.defineProperty(process, "platform", platform);
+        }
+
+        expect(fakeRun).not.toHaveBeenCalled();
+        expect(lines[1]).toMatch(/ && MCP_PRIVATE_KEY=<secret> mcp-publisher login dns --domain babylonjs\.com\)$/);
+        expect(lines.slice(2).every((line) => line.endsWith("mcp-publisher publish)"))).toBe(true);
+    });
+
     it("fails when the registry cannot be queried", async () => {
         const [entry] = await discoverStandaloneMcpPackages();
         await expect(getMcpRegistryPublicationState(entry.serverJson, async () => new Response("", { status: 500, statusText: "Internal Server Error" }))).rejects.toThrow("500");
@@ -136,24 +186,36 @@ describe("MCP Registry publication", () => {
 });
 
 describe("MCP Registry publish commands", () => {
-    it("authenticates with DNS before publishing each pending manifest", () => {
-        const commands = createMcpRegistryPublishCommands("repository", "mcp-publisher", "private-key", ["a", "b"]);
+    it("authenticates with DNS before publishing each pending manifest, without the key in arguments", () => {
+        const commands = createMcpRegistryPublishCommands("repository", "mcp-publisher", ["a", "b"]);
 
         expect(commands).toEqual([
-            { command: "mcp-publisher", args: ["login", "dns", "--domain", McpRegistryDomain, "--private-key", "private-key"], cwd: "repository" },
-            { command: "mcp-publisher", args: ["publish"], cwd: "a" },
-            { command: "mcp-publisher", args: ["publish"], cwd: "b" },
+            { command: "mcp-publisher", args: ["login", "dns", "--domain", McpRegistryDomain], cwd: "repository", needsPrivateKey: true },
+            { command: "mcp-publisher", args: ["publish"], cwd: "a", needsPrivateKey: false },
+            { command: "mcp-publisher", args: ["publish"], cwd: "b", needsPrivateKey: false },
         ]);
+        expect(formatPublishCommand(commands[0])).toBe(`(cd repository && MCP_PRIVATE_KEY=<secret> mcp-publisher login dns --domain ${McpRegistryDomain})`);
     });
 
-    it("never renders the private key in dry-run output", () => {
-        const renderedCommand = formatPublishCommand({
-            command: "mcp-publisher",
-            args: ["login", "dns", "--domain", "babylonjs.com", "--private-key", "secret-value"],
-            cwd: "repository",
-        });
+    it.each([
+        [["--dry-run"], { dryRun: true, help: false }],
+        [[], { dryRun: false, help: false }],
+        [["--help"], { dryRun: false, help: true }],
+        [["-h"], { dryRun: false, help: true }],
+    ])("parses %j", (argv, expected) => {
+        expect(parsePublishArguments(argv)).toEqual(expected);
+    });
 
-        expect(renderedCommand).toContain("--private-key <redacted>");
-        expect(renderedCommand).not.toContain("secret-value");
+    it.each([["--dryrun"], ["--dry-run=true"], ["publish"], ["--force"]])("rejects unsupported argument %s before any work", (argument) => {
+        expect(() => parsePublishArguments(["--dry-run", argument])).toThrow(`Unsupported argument: ${argument}`);
+    });
+
+    it("exits before validation, registry lookups, or login when the CLI receives an unsupported argument", () => {
+        const script = resolve(__dirname, "../../../../public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs");
+        const result = spawnSync(process.execPath, [script, "--dryrun"], { encoding: "utf8", env: { ...process.env, MCP_PRIVATE_KEY: "private-key" } });
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("Unsupported argument: --dryrun");
+        expect(result.stdout).toBe("");
     });
 });

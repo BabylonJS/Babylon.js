@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Flow Graph operations in Babylon.js",
     "type": "module",
     "bin": {
-        "babylonjs-flow-graph-mcp-server": "dist/flow-graph-mcp-server.js"
+        "babylonjs-flow-graph-mcp": "dist/flow-graph-mcp-server.js"
     },
     "mcpName": "com.babylonjs/flow-graph",
     "files": [
@@ -12,6 +12,19 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/flow-graph-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/flow-graph-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

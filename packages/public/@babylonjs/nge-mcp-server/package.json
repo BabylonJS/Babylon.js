@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Node Geometry Editor operations in Babylon.js",
     "type": "module",
     "bin": {
-        "babylonjs-nge-mcp-server": "dist/nge-mcp-server.js"
+        "babylonjs-nge-mcp": "dist/nge-mcp-server.js"
     },
     "mcpName": "com.babylonjs/nge",
     "files": [
@@ -12,6 +12,21 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/nge-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*",
+                    "{workspaceRoot}/packages/tools/ngeMcpCommon/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/nge-mcp-common && npm run build -w @tools/nge-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

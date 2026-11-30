@@ -37,29 +37,30 @@ const synchronizeMcpRegistryManifest = (packageJson, serverJson, packageJsonPath
         throw new Error(`Malformed manifest ${serverJsonPath}: expected a packages array`);
     }
 
-    for (const packageEntry of serverJson.packages) {
-        if (!packageEntry || typeof packageEntry !== "object" || Array.isArray(packageEntry)) {
-            throw new Error(`Malformed manifest ${serverJsonPath}: expected package entries to be JSON objects`);
-        }
-        if (typeof packageEntry.version !== "string") {
-            throw new Error(`Malformed manifest ${serverJsonPath}: expected a version for every package entry`);
-        }
+    if (serverJson.packages.length !== 1) {
+        throw new Error(`Malformed manifest ${serverJsonPath}: expected exactly one package entry`);
     }
 
-    if (!serverJson.packages.some((packageEntry) => packageEntry.identifier === packageJson.name)) {
+    const [packageEntry] = serverJson.packages;
+    if (!packageEntry || typeof packageEntry !== "object" || Array.isArray(packageEntry)) {
+        throw new Error(`Malformed manifest ${serverJsonPath}: expected the package entry to be a JSON object`);
+    }
+    if (typeof packageEntry.version !== "string") {
+        throw new Error(`Malformed manifest ${serverJsonPath}: expected a package entry version`);
+    }
+    if (packageEntry.identifier !== packageJson.name) {
         throw new Error(`Malformed manifest ${serverJsonPath}: missing package entry for ${packageJson.name}`);
     }
 
     serverJson.version = packageJson.version;
-    for (const packageEntry of serverJson.packages) {
-        packageEntry.version = packageJson.version;
-    }
+    packageEntry.version = packageJson.version;
 
     return serverJson;
 };
 
 const synchronizeMcpRegistryVersions = (baseDirectory) => {
-    const serverJsonFiles = glob.globSync(path.join(baseDirectory, "packages", "public", "**", "server.json").replace(/\\/g, "/"));
+    // Only the standalone MCP Registry workspaces are synchronized; validation uses the same scope.
+    const serverJsonFiles = glob.globSync(path.join(baseDirectory, "packages", "public", "@babylonjs", "*-mcp-server", "server.json").replace(/\\/g, "/"));
 
     for (const serverJsonPath of serverJsonFiles) {
         const packageJsonPath = path.join(path.dirname(serverJsonPath), "package.json");

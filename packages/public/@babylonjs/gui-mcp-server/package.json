@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Babylon.js GUI layout and design",
     "type": "module",
     "bin": {
-        "babylonjs-gui-mcp-server": "dist/gui-mcp-server.js"
+        "babylonjs-gui-mcp": "dist/gui-mcp-server.js"
     },
     "mcpName": "com.babylonjs/gui",
     "files": [
@@ -12,6 +12,20 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/gui-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/gui-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

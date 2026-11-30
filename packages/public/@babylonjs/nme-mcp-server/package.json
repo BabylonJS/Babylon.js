@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Node Material Editor operations in Babylon.js",
     "type": "module",
     "bin": {
-        "babylonjs-nme-mcp-server": "dist/nme-mcp-server.js"
+        "babylonjs-nme-mcp": "dist/nme-mcp-server.js"
     },
     "mcpName": "com.babylonjs/nme",
     "files": [
@@ -12,6 +12,20 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/nme-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/nme-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

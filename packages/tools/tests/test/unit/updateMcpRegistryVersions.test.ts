@@ -10,52 +10,33 @@ const { synchronizeMcpRegistryManifest } = require("../../../../../scripts/updat
 };
 
 describe("MCP registry version synchronization", () => {
-    it("updates the top-level version and every package entry version", () => {
-        const packageJson = {
-            name: "@babylonjs/nme-mcp-server",
-            version: "9.39.0",
-        };
+    it("updates the top-level version and the package entry version", () => {
         const serverJson = {
             version: "9.38.0",
-            packages: [
-                {
-                    identifier: "@babylonjs/nme-mcp-server",
-                    version: "9.38.0",
-                    transport: { type: "stdio" },
-                },
-                {
-                    identifier: "@babylonjs/nme-mcp-server",
-                    version: "9.37.0",
-                    transport: { type: "sse" },
-                },
-                {
-                    identifier: "some-other-package",
-                    version: "9.38.0",
-                },
-            ],
+            packages: [{ identifier: "@babylonjs/nme-mcp-server", version: "9.38.0", transport: { type: "stdio" } }],
         };
 
-        synchronizeMcpRegistryManifest(packageJson, serverJson);
+        synchronizeMcpRegistryManifest({ name: "@babylonjs/nme-mcp-server", version: "9.39.0" }, serverJson);
 
         expect(serverJson).toEqual({
             version: "9.39.0",
-            packages: [
-                {
-                    identifier: "@babylonjs/nme-mcp-server",
-                    version: "9.39.0",
-                    transport: { type: "stdio" },
-                },
-                {
-                    identifier: "@babylonjs/nme-mcp-server",
-                    version: "9.39.0",
-                    transport: { type: "sse" },
-                },
-                {
-                    identifier: "some-other-package",
-                    version: "9.39.0",
-                },
-            ],
+            packages: [{ identifier: "@babylonjs/nme-mcp-server", version: "9.39.0", transport: { type: "stdio" } }],
         });
+    });
+
+    it("rejects manifests with additional package entries instead of rewriting unrelated identifiers", () => {
+        const serverJson = {
+            version: "9.38.0",
+            packages: [
+                { identifier: "@babylonjs/nme-mcp-server", version: "9.38.0" },
+                { identifier: "some-other-package", version: "1.0.0" },
+            ],
+        };
+
+        expect(() => synchronizeMcpRegistryManifest({ name: "@babylonjs/nme-mcp-server", version: "9.39.0" }, serverJson, "registry/package.json", "registry/server.json")).toThrow(
+            "Malformed manifest registry/server.json: expected exactly one package entry"
+        );
+        expect(serverJson.packages[1].version).toBe("1.0.0");
     });
 
     it.each([
@@ -72,7 +53,7 @@ describe("MCP registry version synchronization", () => {
         {
             label: "package entry version",
             serverJson: { version: "9.38.0", packages: [{ identifier: "@babylonjs/nme-mcp-server" }] },
-            message: "Malformed manifest registry/server.json: expected a version for every package entry",
+            message: "Malformed manifest registry/server.json: expected a package entry version",
         },
     ])("fails explicitly for a malformed $label", ({ serverJson, message }) => {
         expect(() => synchronizeMcpRegistryManifest({ name: "@babylonjs/nme-mcp-server", version: "9.39.0" }, serverJson, "registry/package.json", "registry/server.json")).toThrow(

@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Smart Filters graph authoring in Babylon.js",
     "type": "module",
     "bin": {
-        "babylonjs-smart-filters-mcp-server": "dist/smart-filters-mcp-server.js"
+        "babylonjs-smart-filters-mcp": "dist/smart-filters-mcp-server.js"
     },
     "mcpName": "com.babylonjs/smart-filters",
     "files": [
@@ -12,6 +12,19 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/smart-filters-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/smart-filters-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

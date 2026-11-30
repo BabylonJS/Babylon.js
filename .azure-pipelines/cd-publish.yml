@@ -198,21 +198,17 @@ jobs:
                 fileSizeZip: $(Build.ArtifactStagingDirectory)/fileSize.zip
                 condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
 
+          # Pack every standalone MCP server and run an MCP initialize handshake before any
+          # workspace reaches npm, so a broken package fails the release before publication.
+          - script: npm run verify:mcp-packages
+            displayName: "verify standalone MCP server packages"
+
           - script: echo "//registry.npmjs.org/:_authToken=$(NPM_TOKEN)" > ./.npmrc
             displayName: "write npmrc"
 
           - script: npm publish -ws --access=public
             displayName: "publish latest stable (master branch)"
             condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
-
-          - script: |
-                set -euo pipefail
-                set +x
-                npm run publish:mcp-registry
-            displayName: "publish stable MCP Registry entries (master branch)"
-            condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
-            env:
-                MCP_PRIVATE_KEY: $(MCP_PRIVATE_KEY)
 
           - script: npm publish -ws --tag preview
             displayName: "publish preview (preview branch)"
@@ -248,6 +244,20 @@ jobs:
                 isPreRelease: false
                 addChangeLog: false
                 releaseNotesFilePath: "$(Build.ArtifactStagingDirectory)/release-notes.md"
+
+          # Runs last, after npm, the version commit, the tag, and the GitHub release are durable, so a
+          # Registry failure cannot leave npm ahead of GitHub. The step publishes from the tagged release
+          # commit and skips versions that are already published, so it can be retried on its own.
+          # See VARIABLE-GROUPS.md ("Retrying MCP Registry publication").
+          - script: |
+                set -euo pipefail
+                set +x
+                git checkout --detach "$(ReleaseCommit)"
+                npm run publish:mcp-registry
+            displayName: "publish stable MCP Registry entries (master branch)"
+            condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'master'))
+            env:
+                MCP_PRIVATE_KEY: $(MCP_PRIVATE_KEY)
 
           # DISABLED in classic pipeline:
           # - script: |

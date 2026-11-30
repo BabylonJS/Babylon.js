@@ -26,7 +26,7 @@ npx -y @babylonjs/flow-graph-mcp-server
 }
 ```
 
-The server communicates over standard input and output.
+The server communicates over standard input and output. The package installs the `babylonjs-flow-graph-mcp` executable.
 
 The aggregate [`@babylonjs/mcp-servers`](https://www.npmjs.com/package/@babylonjs/mcp-servers) package remains available and includes this server.
 

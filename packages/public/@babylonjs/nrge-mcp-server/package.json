@@ -4,7 +4,7 @@
     "description": "MCP server for AI-driven Node Render Graph Editor operations in Babylon.js",
     "type": "module",
     "bin": {
-        "babylonjs-nrge-mcp-server": "dist/nrge-mcp-server.js"
+        "babylonjs-nrge-mcp": "dist/nrge-mcp-server.js"
     },
     "mcpName": "com.babylonjs/nrge",
     "files": [
@@ -12,6 +12,20 @@
         "README.md",
         "server.json"
     ],
+    "nx": {
+        "targets": {
+            "build": {
+                "inputs": [
+                    "default",
+                    "^default",
+                    "{workspaceRoot}/packages/tools/nrge-mcp-server/**/*",
+                    "{workspaceRoot}/packages/tools/mcp-server-core/**/*",
+                    "{workspaceRoot}/packages/tools/snippetLoader/**/*",
+                    "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
+                ]
+            }
+        }
+    },
     "scripts": {
         "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/nrge-mcp-server && npm run copy:server",
         "clean": "rimraf dist",

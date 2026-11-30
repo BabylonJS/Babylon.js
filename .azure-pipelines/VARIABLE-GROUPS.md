@@ -162,21 +162,28 @@ match.
 
 ## Stable Release Flow
 
-1. The active internal engine release pipeline publishes the npm packages. For
-   stable master releases only, it must then run the repo-owned
-   `npm run publish:mcp-registry` step from the versioned release checkout with
-   `MCP_PRIVATE_KEY` supplied as a secret pipeline environment variable. The
-   step validates all seven `server.json` manifests, authenticates for
-   `babylonjs.com`, and publishes each manifest only after npm publication.
-   Preview releases must never run this step.
-2. The internal pipeline pushes the `Version update X` commit and annotated tag
-   `X` to master, and creates the GitHub release `X` with the `cdnSnapshot.zip`
-   asset. Preview releases create no tag or GitHub release.
-3. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
+1. Before any npm publication, the active internal engine release pipeline
+   must run `npm run verify:mcp-packages`. It packs each of the seven
+   standalone MCP server packages, checks the tarball contents, `mcpName`, and
+   bin, and completes an MCP `initialize` handshake with each packed binary.
+2. The internal pipeline publishes the npm packages, pushes the
+   `Version update X` commit and annotated tag `X` to master, and creates the
+   GitHub release `X` with the `cdnSnapshot.zip` asset. Preview releases create
+   no tag or GitHub release.
+3. For stable master releases only, and only after step 2 has completed, the
+   internal pipeline must run `npm run publish:mcp-registry` from a checkout of
+   tag `X` (with dependencies installed) and `MCP_PRIVATE_KEY` supplied as a
+   secret environment variable. The step validates all seven `server.json`
+   manifests, skips versions already published with identical metadata,
+   authenticates for `babylonjs.com`, and publishes the rest. The key is passed
+   only to the publisher's login process, never on a command line. Preview
+   releases must never run this step. A failure here does not affect the npm
+   release, the tag, or the GitHub release.
+4. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
    the release asset, validates it, uploads it to `cdn/master/v<version>`, and
    verifies `https://cdn.babylonjs.com/v<version>/`. It can be rerun manually
    with the `version` parameter.
-4. A successful deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
+5. A successful deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
    ("Monorepo CI"). Both check out the latest version tag on master. Tools CD
    deploys the tools (including the Playground), and Monorepo CI builds and
    deploys the general CDN (`cdn/master`). Runs triggered from a release tag
@@ -184,9 +191,28 @@ match.
    `cdn/master`.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
-a manual emergency fallback. Its master-only stable path runs the same
-repo-owned MCP Registry publication command immediately after stable npm
-publication; it never runs for preview publication.
+a manual emergency fallback. It verifies the standalone MCP packages before
+npm publication and runs the MCP Registry step as its final, master-only step,
+from the tagged release commit; it never runs for preview publication.
+
+### Retrying MCP Registry publication
+
+The tag `X` is the retained input for a Registry-only retry: the seven
+`server.json` manifests at that tag describe exactly the npm versions that
+were released. To retry after a Registry outage, login failure, or missing
+secret, without re-running the release:
+
+```sh
+git checkout --detach X
+npm ci
+MCP_PRIVATE_KEY=<secret> npm run publish:mcp-registry
+```
+
+Run this on an isolated, ephemeral agent with the secret supplied by the
+pipeline. Versions already published with identical metadata are skipped, so
+the command is safe to repeat; a version that exists with different metadata
+fails instead of being overwritten (Registry versions are immutable). Use
+`npm run publish:mcp-registry:dry-run` first to see which entries are pending.
 
 ## Linking the Variable Group
 

@@ -26,7 +26,7 @@ npx -y @babylonjs/gui-mcp-server
 }
 ```
 
-The server communicates over standard input and output.
+The server communicates over standard input and output. The package installs the `babylonjs-gui-mcp` executable.
 
 The aggregate [`@babylonjs/mcp-servers`](https://www.npmjs.com/package/@babylonjs/mcp-servers) package remains available and includes this server.
 

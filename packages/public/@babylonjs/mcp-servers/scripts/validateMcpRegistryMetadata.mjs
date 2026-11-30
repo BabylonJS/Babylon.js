@@ -11,9 +11,7 @@ export const NpmRegistryUrl = "https://registry.npmjs.org";
 const ScriptDirectory = dirname(fileURLToPath(import.meta.url));
 const DefaultRepositoryRoot = resolve(ScriptDirectory, "../../../../..");
 const SchemaPath = resolve(ScriptDirectory, "../schemas/2025-12-11/server.schema.json");
-const ExpectedServersByDirectory = new Map(
-    mcpServerCatalog.map((server) => [server.publicPackageName.replace("@babylonjs/", ""), server])
-);
+const ExpectedServersByDirectory = new Map(mcpServerCatalog.map((server) => [server.publicPackageName.replace("@babylonjs/", ""), server]));
 
 const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
 
@@ -39,10 +37,15 @@ const addEqualityError = (errors, label, actual, expected) => {
     }
 };
 
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
 const addUniqueValueErrors = (entries, errors, label, getValue) => {
     const owners = new Map();
     for (const entry of entries) {
         const value = getValue(entry);
+        if (value === undefined) {
+            continue;
+        }
         const previousOwner = owners.get(value);
         if (previousOwner) {
             errors.push(`${label} ${JSON.stringify(value)} is shared by ${previousOwner} and ${entry.directoryName}`);
@@ -90,6 +93,14 @@ export const validateMcpRegistryEntries = async (entries) => {
         if (!validateSchema(serverJson)) {
             errors.push(`${directoryName}/server.json does not match ${McpServerSchemaUrl}: ${formatSchemaErrors(validateSchema.errors ?? [])}`);
         }
+        if (!isRecord(packageJson)) {
+            errors.push(`${directoryName}/package.json must contain a JSON object`);
+            continue;
+        }
+        if (!isRecord(serverJson)) {
+            errors.push(`${directoryName}/server.json must contain a JSON object`);
+            continue;
+        }
 
         const packageEntries = serverJson.packages;
         if (!Array.isArray(packageEntries) || packageEntries.length !== 1) {
@@ -98,6 +109,16 @@ export const validateMcpRegistryEntries = async (entries) => {
         }
 
         const packageEntry = packageEntries[0];
+        if (!isRecord(packageEntry)) {
+            errors.push(`${directoryName}/server.json package entry must be a JSON object`);
+            continue;
+        }
+        addEqualityError(
+            errors,
+            `${directoryName} package.json bin`,
+            JSON.stringify(packageJson.bin),
+            JSON.stringify({ [expectedServer.standaloneBinName]: `dist/${expectedServer.outputName}` })
+        );
         addEqualityError(errors, `${directoryName} server.json $schema`, serverJson.$schema, McpServerSchemaUrl);
         addEqualityError(errors, `${directoryName} package.json name`, packageJson.name, expectedServer.publicPackageName);
         addEqualityError(errors, `${directoryName} server.json name`, serverJson.name, expectedServer.registryName);
@@ -110,9 +131,9 @@ export const validateMcpRegistryEntries = async (entries) => {
         addEqualityError(errors, `${directoryName} server package transport`, packageEntry.transport?.type, "stdio");
     }
 
-    addUniqueValueErrors(entries, errors, "package name", ({ packageJson }) => packageJson.name);
-    addUniqueValueErrors(entries, errors, "MCP server name", ({ serverJson }) => serverJson.name);
-    addUniqueValueErrors(entries, errors, "npm package identifier", ({ serverJson }) => serverJson.packages?.[0]?.identifier);
+    addUniqueValueErrors(entries, errors, "package name", ({ packageJson }) => packageJson?.name);
+    addUniqueValueErrors(entries, errors, "MCP server name", ({ serverJson }) => serverJson?.name);
+    addUniqueValueErrors(entries, errors, "npm package identifier", ({ serverJson }) => serverJson?.packages?.[0]?.identifier);
 
     for (const expectedDirectory of ExpectedServersByDirectory.keys()) {
         if (!entries.some(({ directoryName }) => directoryName === expectedDirectory)) {
