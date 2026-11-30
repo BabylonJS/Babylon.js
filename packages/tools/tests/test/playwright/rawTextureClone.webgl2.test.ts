@@ -1,12 +1,12 @@
 import { expect, test } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 test.describe("RawTexture.clone", () => {
-    test.skip(!!process.env.CDN_BASE_URL?.startsWith("https://cdn.babylonjs.com"), "Tests a fix that is not in the published build yet");
-
     test.beforeEach(async ({ page }) => {
         await page.goto(getGlobalConfig().baseUrl + "/empty.html");
         await page.waitForFunction(() => !!window.BABYLON?.RawTexture);
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
     });
 
     test("RawTexture clones share one GPU texture until both are disposed", async ({ page }) => {
