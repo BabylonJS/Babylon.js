@@ -315,12 +315,14 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
             this._material._useSpecularWeightFromSpecularColorTexture = true;
             this._material._useSpecularWeightFromAlpha = true;
         } else {
-            // Assigning the texture resets the material to red, so select alpha afterwards.
+            // Assigning a new texture resets the material to red and marks it dirty, so select alpha afterwards.
+            const alreadyAssigned = this._material.specularWeightTexture === value;
             this._material.specularWeightTexture = value;
             if (value && !this._material._useSpecularWeightFromAlpha) {
                 this._material._useSpecularWeightFromAlpha = true;
-                // The texture may already have been assigned, in which case the assignment above changed nothing.
-                this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                if (alreadyAssigned) {
+                    this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                }
             }
         }
     }
