@@ -1,17 +1,20 @@
-// Minimal local-testing static server for this folder (the published package layout).
-// Responses are compressed on the fly (Brotli preferred, then gzip). Pass `--brotli-max` to use
-// Brotli quality 11, which more closely matches the size of pre-compressed CDN .br assets.
+// Minimal local-testing static server for this folder (the published package layout). It listens on
+// loopback only. Compressible responses are encoded on the fly according to the request's
+// Accept-Encoding (Brotli or gzip); pass `--brotli-max` to use Brotli quality 11, which more closely
+// matches the size of pre-compressed CDN .br assets. Single byte-range requests are supported (served
+// uncompressed) so loaders that use range requests (e.g. glTF `useRangeRequests`) work.
 //
 // Usage: npm run start:prod         (serves this folder on port 1343)
 //        npm run start:prod:brotli  (same, with max-quality Brotli)
 
-import { createReadStream, statSync } from "node:fs";
+import { createReadStream, realpathSync, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { extname, join, sep } from "node:path";
 import { pipeline } from "node:stream";
 import { constants, createBrotliCompress, createGzip } from "node:zlib";
 
-const root = resolve(".");
+const root = realpathSync(".");
+const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.env.PORT) || 1343;
 const brotliQuality = process.argv.includes("--brotli-max") ? constants.BROTLI_MAX_QUALITY : 4;
 
@@ -36,20 +39,71 @@ const contentTypes = {
 };
 const compressible = /^(text\/|application\/(json|wasm)|image\/svg|model\/gltf\+json)/;
 
+/**
+ * Resolves a request URL to a file inside the served root, following symlinks so that a link cannot
+ * expose files outside it.
+ * @param {string} url The request URL.
+ * @returns {{ path: string, size: number } | undefined} The file, or undefined when it is missing or outside the root.
+ */
 function resolveFile(url) {
     try {
         const pathname = decodeURIComponent(new URL(url, "http://localhost").pathname);
-        let file = normalize(join(root, pathname));
+        let file = realpathSync(join(root, pathname));
+        if (statSync(file).isDirectory()) {
+            file = realpathSync(join(file, "index.html"));
+        }
         if (file !== root && !file.startsWith(root + sep)) {
             return undefined;
         }
-        if (statSync(file).isDirectory()) {
-            file = join(file, "index.html");
-        }
-        return statSync(file).isFile() ? file : undefined;
+        const stats = statSync(file);
+        return stats.isFile() ? { path: file, size: stats.size } : undefined;
     } catch {
         return undefined;
     }
+}
+
+/**
+ * Picks the response encoding from an Accept-Encoding header, honoring quality values
+ * (RFC 9110 §12.5.3). The highest-weighted acceptable compression is used, preferring Brotli on ties.
+ * @param {string} header The Accept-Encoding header value.
+ * @returns {"br" | "gzip" | undefined} The encoding, or undefined for identity.
+ */
+function negotiateEncoding(header) {
+    const qualities = new Map();
+    for (const part of header.split(",")) {
+        const [name, ...parameters] = part.trim().toLowerCase().split(";");
+        if (!name) {
+            continue;
+        }
+        const q = parameters.map((p) => p.trim()).find((p) => p.startsWith("q="));
+        const quality = q ? Number(q.slice(2)) : 1;
+        qualities.set(name, Number.isNaN(quality) ? 0 : quality);
+    }
+    const qualityOf = (encoding) => qualities.get(encoding) ?? qualities.get("*") ?? 0;
+    return ["br", "gzip"].filter((encoding) => qualityOf(encoding) > 0).sort((a, b) => qualityOf(b) - qualityOf(a))[0];
+}
+
+/**
+ * Parses a single `bytes=` range (RFC 9110 §14.1.2). Multiple ranges are not supported.
+ * @param {string} header The Range header value.
+ * @param {number} size The file size.
+ * @returns {{ start: number, end: number } | null | undefined} The inclusive range, null when unsatisfiable, or undefined to ignore the header.
+ */
+function parseRange(header, size) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+    if (!match || (!match[1] && !match[2])) {
+        return undefined;
+    }
+    let start;
+    let end;
+    if (!match[1]) {
+        start = Math.max(size - Number(match[2]), 0);
+        end = size - 1;
+    } else {
+        start = Number(match[1]);
+        end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    }
+    return start <= end && start < size ? { start, end } : null;
 }
 
 const server = createServer((request, response) => {
@@ -59,29 +113,47 @@ const server = createServer((request, response) => {
         return;
     }
 
-    const contentType = contentTypes[extname(file).toLowerCase()] ?? "application/octet-stream";
-    const accepted = request.headers["accept-encoding"] ?? "";
+    const contentType = contentTypes[extname(file.path).toLowerCase()] ?? "application/octet-stream";
+    const isCompressible = compressible.test(contentType);
+    const headers = { "Content-Type": contentType, "Cache-Control": "no-cache", "Accept-Ranges": "bytes", ...(isCompressible ? { Vary: "Accept-Encoding" } : {}) };
+
+    const range = request.headers.range ? parseRange(request.headers.range, file.size) : undefined;
+    if (range === null) {
+        response.writeHead(416, { ...headers, "Content-Range": `bytes */${file.size}` }).end();
+        return;
+    }
+
+    let status = 200;
+    let source;
     let encoder;
-    let encoding;
-    if (compressible.test(contentType)) {
-        if (/\bbr\b/.test(accepted)) {
-            encoding = "br";
+    if (range) {
+        status = 206;
+        headers["Content-Range"] = `bytes ${range.start}-${range.end}/${file.size}`;
+        headers["Content-Length"] = range.end - range.start + 1;
+        source = () => createReadStream(file.path, range);
+    } else {
+        source = () => createReadStream(file.path);
+        const encoding = isCompressible ? negotiateEncoding(request.headers["accept-encoding"] ?? "") : undefined;
+        if (encoding === "br") {
             encoder = createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: brotliQuality } });
-        } else if (/\bgzip\b/.test(accepted)) {
-            encoding = "gzip";
+        } else if (encoding === "gzip") {
             encoder = createGzip();
+        }
+        if (encoding) {
+            headers["Content-Encoding"] = encoding;
+        } else {
+            headers["Content-Length"] = file.size;
         }
     }
 
-    response.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache", ...(encoding ? { "Content-Encoding": encoding, Vary: "Accept-Encoding" } : {}) });
+    response.writeHead(status, headers);
     if (request.method === "HEAD") {
         response.end();
         return;
     }
-    const streams = [createReadStream(file), ...(encoder ? [encoder] : []), response];
-    pipeline(streams, () => {});
+    pipeline([source(), ...(encoder ? [encoder] : []), response], () => {});
 });
 
-server.listen(port, () => {
-    console.log(`Serving "${root}" at http://localhost:${port} (Brotli quality ${brotliQuality})`);
+server.listen(port, host, () => {
+    console.log(`Serving "${root}" at http://${host}:${port} (Brotli quality ${brotliQuality})`);
 });

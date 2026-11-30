@@ -123,6 +123,19 @@ function toReactAttributeName(name: string): string {
     return name.startsWith("data-") || name.startsWith("aria-") ? name : name.replace(/[-:]([a-z])/g, (_, letter: string) => letter.toUpperCase());
 }
 
+function DecodeXmlEntities(value: string): string {
+    const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+    return value.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (entity, body: string) => {
+        if (body.startsWith("#x")) {
+            return String.fromCodePoint(parseInt(body.slice(2), 16));
+        }
+        if (body.startsWith("#")) {
+            return String.fromCodePoint(parseInt(body.slice(1), 10));
+        }
+        return named[body] ?? entity;
+    });
+}
+
 function inlineSvgComponentsPlugin(): Plugin {
     return {
         name: "inline-svg-components",
@@ -134,19 +147,24 @@ function inlineSvgComponentsPlugin(): Plugin {
             const prefix = path.basename(id).replace(/[^\w-]/g, "_") + "__";
             // Only the root element's content is rendered, so anything outside it (XML declaration,
             // leading comments) is ignored; comments inside it are inert in the inlined markup.
+            const prefixed = (name: string, value: string): string => {
+                if (name === "id") {
+                    return prefix + value;
+                }
+                if (name === "class") {
+                    return value
+                        .trim()
+                        .split(/\s+/)
+                        .map((className) => prefix + className)
+                        .join(" ");
+                }
+                return value.startsWith("#") ? `#${prefix}${value.slice(1)}` : value;
+            };
             const svg = (await readFile(id, "utf8"))
-                .replace(/\bid="([^"]+)"/g, `id="${prefix}$1"`)
-                .replace(/url\(#([^)]+)\)/g, `url(#${prefix}$1)`)
-                .replace(/(\b(?:xlink:)?href)="#([^"]+)"/g, `$1="#${prefix}$2"`)
-                .replace(
-                    /\bclass="([^"]+)"/g,
-                    (_, names: string) =>
-                        `class="${names
-                            .trim()
-                            .split(/\s+/)
-                            .map((name) => prefix + name)
-                            .join(" ")}"`
-                )
+                .replace(/(\s)(id|class|href|xlink:href)\s*=\s*(["'])(.*?)\3/g, (_, space: string, name: string, quote: string, value: string) => {
+                    return `${space}${name}=${quote}${prefixed(name, value)}${quote}`;
+                })
+                .replace(/url\(\s*(["']?)#([^)"'\s]+)\1\s*\)/g, `url(#${prefix}$2)`)
                 .replace(
                     /(<style[^>]*>)([\s\S]*?)(<\/style>)/g,
                     (_, open: string, css: string, close: string) => open + css.replace(/\.(-?[_a-zA-Z][\w-]*)/g, `.${prefix}$1`) + close
@@ -156,7 +174,14 @@ function inlineSvgComponentsPlugin(): Plugin {
                 this.error(`Could not parse ${id} as an SVG document.`);
             }
             const attributes: Record<string, string | Record<string, string>> = {};
-            for (const [, name, value] of match[1].matchAll(/([\w:-]+)="([^"]*)"/g)) {
+            const attributePattern = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+            // Every root attribute must be understood, so unsupported syntax fails the build instead of being dropped.
+            const unparsed = match[1].replace(attributePattern, "").replace(/\/$/, "").trim();
+            if (unparsed) {
+                this.error(`Unsupported attribute syntax on the root <svg> element of ${id}: ${unparsed}`);
+            }
+            for (const [, name, doubleQuoted, singleQuoted] of match[1].matchAll(attributePattern)) {
+                const value = DecodeXmlEntities(doubleQuoted ?? singleQuoted);
                 // React expects `style` as an object of camelCased properties.
                 attributes[toReactAttributeName(name)] =
                     name === "style"

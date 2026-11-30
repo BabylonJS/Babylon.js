@@ -91,14 +91,15 @@ try {
             const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))]));
             let [sx, sy, sw, sh] = [0, 0, bitmap.width, bitmap.height];
             if (zoom !== null && zoom < 1) {
-                sw = Math.round(bitmap.width * zoom);
-                sh = Math.round(bitmap.height * zoom);
+                // Keep at least one source pixel so a small zoom cannot produce an empty crop.
+                sw = Math.max(1, Math.round(bitmap.width * zoom));
+                sh = Math.max(1, Math.round(bitmap.height * zoom));
                 sx = Math.round((bitmap.width - sw) / 2);
                 sy = Math.round((bitmap.height - sh) / 2);
             }
             // Fit ("contain") into a transparent 32x32 canvas.
             const scale = Math.min(32 / sw, 32 / sh);
-            const [dw, dh] = [Math.round(sw * scale), Math.round(sh * scale)];
+            const [dw, dh] = [Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale))];
             const canvas = new OffscreenCanvas(32, 32);
             const context = canvas.getContext("2d");
             context.imageSmoothingQuality = "high";

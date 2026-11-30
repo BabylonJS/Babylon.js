@@ -17,30 +17,41 @@ function Paeth(left: number, up: number, upLeft: number): number {
     return pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
 }
 
+const Signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
 /**
- * Decodes a non-interlaced, 8-bit PNG (as produced by browsers and Playwright screenshots).
+ * Decodes a non-interlaced, 8-bit PNG (as produced by browsers and Playwright screenshots). Malformed
+ * input (bad signature or chunk CRC, missing IHDR/IDAT/IEND, unknown filters, or image data of the
+ * wrong size) throws instead of producing fabricated pixels.
  * @param png The PNG file contents.
  * @returns The image dimensions and RGBA pixels.
  */
 export function DecodePng(png: Buffer): IDecodedPng {
-    let offset = 8;
-    let width = 0;
-    let height = 0;
-    let colorType = 0;
+    if (png.length < Signature.length || !png.subarray(0, Signature.length).equals(Signature)) {
+        throw new Error("Not a PNG file.");
+    }
+    let offset = Signature.length;
+    let header: Buffer | undefined;
     let palette: Buffer | undefined;
     let transparency: Buffer | undefined;
+    let ended = false;
     const imageData: Buffer[] = [];
     while (offset < png.length) {
+        if (offset + 12 > png.length) {
+            throw new Error("Truncated PNG chunk.");
+        }
         const length = png.readUInt32BE(offset);
+        const end = offset + 8 + length;
+        if (end + 4 > png.length) {
+            throw new Error("Truncated PNG chunk.");
+        }
         const type = png.toString("latin1", offset + 4, offset + 8);
-        const chunk = png.subarray(offset + 8, offset + 8 + length);
+        const chunk = png.subarray(offset + 8, end);
+        if (png.readUInt32BE(end) !== crc32(png.subarray(offset + 4, end))) {
+            throw new Error(`Corrupt PNG chunk ${type}.`);
+        }
         if (type === "IHDR") {
-            width = chunk.readUInt32BE(0);
-            height = chunk.readUInt32BE(4);
-            colorType = chunk[9];
-            if (chunk[8] !== 8 || chunk[12] !== 0) {
-                throw new Error("Only non-interlaced 8-bit PNGs are supported.");
-            }
+            header = chunk;
         } else if (type === "PLTE") {
             palette = chunk;
         } else if (type === "tRNS") {
@@ -48,17 +59,33 @@ export function DecodePng(png: Buffer): IDecodedPng {
         } else if (type === "IDAT") {
             imageData.push(chunk);
         } else if (type === "IEND") {
+            ended = true;
             break;
         }
-        offset += length + 12;
+        offset = end + 4;
+    }
+    if (!header || header.length !== 13 || imageData.length === 0 || !ended) {
+        throw new Error("Incomplete PNG: missing IHDR, IDAT or IEND.");
     }
 
+    const width = header.readUInt32BE(0);
+    const height = header.readUInt32BE(4);
+    const colorType = header[9];
     const channels = ChannelCounts[colorType];
+    if (header[8] !== 8 || header[12] !== 0 || channels === undefined || (colorType === 3 && !palette)) {
+        throw new Error("Only non-interlaced 8-bit PNGs are supported.");
+    }
     const stride = width * channels;
     const raw = inflateSync(Buffer.concat(imageData));
+    if (raw.length !== (stride + 1) * height) {
+        throw new Error(`PNG image data has ${raw.length} bytes; expected ${(stride + 1) * height}.`);
+    }
     const pixels = Buffer.alloc(stride * height);
     for (let y = 0; y < height; y++) {
         const filter = raw[y * (stride + 1)];
+        if (filter > 4) {
+            throw new Error(`Invalid PNG filter type ${filter}.`);
+        }
         for (let x = 0; x < stride; x++) {
             const value = raw[y * (stride + 1) + 1 + x];
             const left = x >= channels ? pixels[y * stride + x - channels] : 0;
@@ -75,6 +102,9 @@ export function DecodePng(png: Buffer): IDecodedPng {
         let rgba: number[];
         if (colorType === 3) {
             const index = source[0];
+            if (index * 3 + 2 >= palette!.length) {
+                throw new Error(`PNG palette index ${index} is out of range.`);
+            }
             rgba = [palette![index * 3], palette![index * 3 + 1], palette![index * 3 + 2], transparency?.[index] ?? 255];
         } else if (colorType === 0 || colorType === 4) {
             rgba = [source[0], source[0], source[0], colorType === 4 ? source[1] : 255];
@@ -124,5 +154,5 @@ export function CreateSolidPng(width: number, height: number, color: [number, nu
     header.set([8, 6, 0, 0, 0], 8);
     const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 4).map((_, i) => color[i % 4])]);
     const raw = Buffer.concat(Array.from({ length: height }, () => row));
-    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Chunk("IHDR", header), Chunk("IDAT", deflateSync(raw)), Chunk("IEND", Buffer.alloc(0))]);
+    return Buffer.concat([Signature, Chunk("IHDR", header), Chunk("IDAT", deflateSync(raw)), Chunk("IEND", Buffer.alloc(0))]);
 }

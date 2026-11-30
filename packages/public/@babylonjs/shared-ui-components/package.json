@@ -47,6 +47,9 @@
         "precompile": "build-tools -c process-assets --path-prefix ../../../dev/sharedUiComponents/ --output-dir ./",
         "postcompile": "build-tools -c add-js-to-es6"
     },
+    "dependencies": {
+        "fflate": "^0.8.3"
+    },
     "devDependencies": {
         "@babylonjs/lite": "1.39.3",
         "@dev/build-tools": "^1.0.0",
@@ -56,7 +59,6 @@
         "@babylonjs/lite": "^1.32.0",
         "@types/dagre": "^0.7.47",
         "dagre": "^0.8.5",
-        "fflate": "^0.8.3",
         "react": "^18.2.0",
         "react-dnd": "15.0.1 || 16.0.1",
         "react-dnd-touch-backend": "15.0.1 || 16.0.1",
@@ -64,9 +66,6 @@
     },
     "peerDependenciesMeta": {
         "@babylonjs/lite": {
-            "optional": true
-        },
-        "fflate": {
             "optional": true
         }
     },

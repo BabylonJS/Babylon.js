@@ -21,7 +21,10 @@ const packageSourceFile = (packageName: "core" | "gui" | "loaders" | "serializer
 
 ruleTester.run("consistent-type-specifier-style", plugin.rules["consistent-type-specifier-style"], {
     valid: [`import { type A, B } from "x";`, `import type A from "x";`, `import type * as NS from "x";`, `import "x";`],
-    invalid: [{ code: `import type { A, B as C } from "x";`, output: `import { type A, type B as C } from "x";`, errors: [{ messageId: "preferInline" }] }],
+    invalid: [
+        { code: `import type { A, B as C } from "x";`, output: `import { type A, type B as C } from "x";`, errors: [{ messageId: "preferInline" }] },
+        { code: `import type /* keep */ { A } from "x";`, output: `import /* keep */ { type A } from "x";`, errors: [{ messageId: "preferInline" }] },
+    ],
 });
 
 ruleTester.run("no-then", plugin.rules["no-then"], {

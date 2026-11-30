@@ -16,6 +16,7 @@
         "prompts": "^2.4.2"
     },
     "devDependencies": {
+        "@types/node": "^26.6.5",
         "@types/prompts": "^2.4.9"
     },
     "keywords": [

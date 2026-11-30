@@ -1428,7 +1428,9 @@ const plugin: IPlugin = {
                             fix: (fixer) => {
                                 const sourceCode = context.sourceCode;
                                 const typeToken = sourceCode.getFirstToken(node, { skip: 1 })!;
-                                const fixes = [fixer.removeRange([typeToken.range![0], sourceCode.getTokenAfter(typeToken)!.range![0]])];
+                                // Remove only `type` and the whitespace after it, keeping any comment that follows.
+                                const next = sourceCode.getTokenAfter(typeToken, { includeComments: true })!;
+                                const fixes = [fixer.removeRange([typeToken.range![0], next.range![0]])];
                                 for (const specifier of specifiers) {
                                     fixes.push(fixer.insertTextBefore(specifier, "type "));
                                 }
