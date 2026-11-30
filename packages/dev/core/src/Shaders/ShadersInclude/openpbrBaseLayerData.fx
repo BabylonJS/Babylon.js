@@ -85,10 +85,6 @@ base_color = vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
     base_color *= vColor.rgb;
 #endif
-// Opaque materials must not write the alpha of vertex or instance colors.
-#if (defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)) && (defined(ALPHABLEND) || defined(ALPHATEST))
-    alpha *= vColor.a;
-#endif
 base_color *= vec3(vBaseWeight);
 alpha *= vBaseColor.a;
 base_metalness = vReflectanceInfo.x;
@@ -117,13 +113,12 @@ geometry_thickness = vGeometryThickness;
 #endif
 
 // _____________________________ Alpha Information _______________________________
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-    alpha *= baseColorFromTexture.a;
-#endif
-
+// Alpha-tested coverage uses the geometry opacity texture, or else the base color texture alpha.
 #ifdef GEOMETRY_OPACITY
     alpha *= opacityFromTexture.r;
     alpha *= vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+    alpha *= baseColorFromTexture.a;
 #endif
 
 #ifdef GEOMETRY_THICKNESS
@@ -144,6 +139,17 @@ geometry_thickness = vGeometryThickness;
     #ifndef ALPHABLEND
         // Prevent to blend with the canvas.
         alpha = 1.0;
+    #endif
+#endif
+
+// Base color texture alpha next to a geometry opacity texture, and vertex or instance color alpha, only affect
+// blending, after the alpha test, so they don't change which fragments an alpha test discards.
+#ifdef ALPHABLEND
+    #if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+        alpha *= baseColorFromTexture.a;
+    #endif
+    #if (defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)) && defined(ALPHA_FROM_VERTEX_COLOR)
+        alpha *= vColor.a;
     #endif
 #endif
 

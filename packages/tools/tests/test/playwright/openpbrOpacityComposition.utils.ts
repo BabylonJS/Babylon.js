@@ -43,26 +43,38 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                 const halfAlpha = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 128]), 1, 1, scene);
                 halfAlpha.hasAlpha = true;
                 const halfRed = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([128, 255, 255, 255]), 1, 1, scene);
+                // A geometry opacity texture that changes nothing but makes the material blend.
+                const white = BABYLON.RawTexture.CreateRGBATexture(new Uint8Array([255, 255, 255, 255]), 1, 1, scene);
 
                 const renderAlpha = async (options: {
                     opaque?: boolean;
+                    // Alpha tested with a cutoff of 0.75, above the planes' vertex and instance alpha.
+                    alphaTest?: boolean;
                     vertexAlpha?: boolean;
                     instanceAlpha?: boolean;
                     baseColorAlpha?: boolean;
                     geometryOpacity?: number;
                     geometryOpacityTexture?: boolean;
+                    whiteOpacityTexture?: boolean;
                     // Render once in the other transparency mode first, then switch the same material.
                     switchMode?: boolean;
                 }) => {
                     const material = new BABYLON.OpenPBRMaterial("material", scene);
-                    const transparencyMode = options.opaque ? BABYLON.Material.MATERIAL_OPAQUE : BABYLON.Material.MATERIAL_ALPHABLEND;
+                    // Render with the shader the current inputs require, not the previous one while it compiles.
+                    material.allowShaderHotSwapping = false;
+                    const transparencyMode = options.opaque
+                        ? BABYLON.Material.MATERIAL_OPAQUE
+                        : options.alphaTest
+                          ? BABYLON.Material.MATERIAL_ALPHATEST
+                          : BABYLON.Material.MATERIAL_ALPHABLEND;
                     material.transparencyMode = transparencyMode;
+                    material.alphaCutOff = 0.75;
                     if (options.baseColorAlpha) {
                         material.baseColorTexture = halfAlpha;
                         material._useAlphaFromBaseColorTexture = true;
                     }
                     material.geometryOpacity = options.geometryOpacity ?? 1;
-                    material.geometryOpacityTexture = options.geometryOpacityTexture ? halfRed : null;
+                    material.geometryOpacityTexture = options.geometryOpacityTexture ? halfRed : options.whiteOpacityTexture ? white : null;
                     const mesh = options.vertexAlpha ? tintedPlane : options.instanceAlpha ? instancedPlane : plane;
                     mesh.material = material;
                     target.renderList = [mesh];
@@ -70,7 +82,11 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                     const render = async () => {
                         // Each render is a new frame, so materials check their defines again.
                         scene.incrementRenderId();
+                        const deadline = performance.now() + 10000;
                         while (!target.isReadyForRendering()) {
+                            if (performance.now() > deadline) {
+                                throw new Error(`Not ready after 10 s: ${JSON.stringify(options)}, transparencyMode ${material.transparencyMode}`);
+                            }
                             await new Promise((resolve) => setTimeout(resolve, 16));
                         }
                         target.render();
@@ -95,6 +111,8 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
                     opaqueInstanceAlpha: await renderAlpha({ instanceAlpha: true, opaque: true }),
                     vertexAlphaAfterOpaque: await renderAlpha({ vertexAlpha: true, switchMode: true }),
                     opaqueVertexAlphaAfterBlending: await renderAlpha({ vertexAlpha: true, opaque: true, switchMode: true }),
+                    opaqueVertexAlphaWithOpacityTexture: await renderAlpha({ vertexAlpha: true, opaque: true, whiteOpacityTexture: true }),
+                    alphaTestedVertexAlpha: await renderAlpha({ vertexAlpha: true, alphaTest: true }),
                     baseColorAlpha: await renderAlpha({ baseColorAlpha: true }),
                     geometryOpacityTexture: await renderAlpha({ geometryOpacityTexture: true }),
                     baseColorAlphaAndGeometryOpacityTexture: await renderAlpha({ baseColorAlpha: true, geometryOpacityTexture: true }),
@@ -112,6 +130,10 @@ export function evaluateOpenPBROpacityCompositionTests(engineName: "webgl2" | "w
             // The same holds when an already rendered material changes its transparency mode.
             expectAlpha(alphas.vertexAlphaAfterOpaque, 128);
             expectAlpha(alphas.opaqueVertexAlphaAfterBlending, 255);
+            // A geometry opacity texture makes an opaque material blend, but its vertex alpha still doesn't apply.
+            expectAlpha(alphas.opaqueVertexAlphaWithOpacityTexture, 255);
+            // Vertex alpha doesn't change alpha-tested coverage: the plane is drawn, and opaque.
+            expectAlpha(alphas.alphaTestedVertexAlpha, 255);
             expectAlpha(alphas.baseColorAlpha, 128);
             expectAlpha(alphas.geometryOpacityTexture, 128);
             expectAlpha(alphas.baseColorAlphaAndGeometryOpacityTexture, 64);
