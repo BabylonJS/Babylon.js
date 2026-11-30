@@ -68,6 +68,10 @@ Reads authored files, import mappings, and metadata from a Babylon Lite Playgrou
 
 Decoded nonempty `unicode` takes precedence over `code`; omitted or empty `unicode` uses `code`, matching V2. If `unicode` is invalid, `code` is used only to identify Lite and report the error; a non-Lite payload still returns `null`. File keys must be normalized project-relative paths, with no absolute paths, backslashes, colons, empty segments, `.` or `..` segments. The entry must name one of those files.
 
+### `ParsePlaygroundSourceResponse(response, snippetId)`
+
+Reads authored V1/V2 source files and metadata without running or transpiling the snippet. Use this for inspecting or editing the original source rather than executing it. Check the V3 and Lite codecs first when accepting those formats as well.
+
 ### `CreateTypeScriptTranspiler(tsInstance, moduleFormat?)`
 
 Creates a `TranspileFn` from any TypeScript compiler instance. Useful when you already have TS loaded and don't want to use the built-in Monaco transpiler.
