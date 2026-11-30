@@ -3111,7 +3111,7 @@
         },
         {
             "title": "Fluid rendering GPU particle system without diffuse texture",
-            "playgroundId": "#NAW8JS#0",
+            "playgroundId": "#NAW8JS#2",
             "referenceImage": "fluidGpuParticleSystemWithoutDiffuseTexture.png",
             "renderCount": 60,
             "excludedEngines": ["webgl1"],
@@ -3119,7 +3119,7 @@
         },
         {
             "title": "Fluid rendering GPU particle system with diffuse texture",
-            "playgroundId": "#NAW8JS#0",
+            "playgroundId": "#NAW8JS#2",
             "replace": "var generateDiffuseTexture = false;, var generateDiffuseTexture = true;",
             "referenceImage": "fluidGpuParticleSystemWithDiffuseTexture.png",
             "renderCount": 60,
