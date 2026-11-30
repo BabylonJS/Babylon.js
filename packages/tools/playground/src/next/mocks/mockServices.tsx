@@ -176,6 +176,7 @@ export const MockResolverServiceDefinition: ServiceDefinition<[IResolverService]
                     entry: document.entry,
                     modules: { ...document.files },
                     importMap: { ...document.imports },
+                    resolution: { policyVersion: 0, dependencies: {} },
                     assetBase: document.assetBase,
                 };
             },

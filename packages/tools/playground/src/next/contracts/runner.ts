@@ -1,4 +1,4 @@
-import { type BackendPreference, type IFrameworkPin, type RuntimeProfile } from "./document";
+import { type BackendPreference, type IFrameworkPin, type IResolutionSnapshot, type RuntimeProfile } from "./document";
 
 /**
  * Host <-> runner bridge protocol. Owned by stream B.
@@ -53,6 +53,8 @@ export interface IExecutionSnapshot {
     sourceMaps?: Record<string, string>;
     /** Import map applied in the runner (specifier to URL). */
     importMap: Record<string, string>;
+    /** Exact dependency versions this snapshot resolved to. Saved with the document to pin shares. */
+    resolution: IResolutionSnapshot;
     /** Base URL for relative assets. */
     assetBase?: string;
 }

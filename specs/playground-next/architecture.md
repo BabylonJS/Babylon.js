@@ -58,7 +58,7 @@ Each stream works in its own branch and lands one small PR at a time (about 600 
 | D. Editor service       | `src/next/editor/**`; coordinated edits to `src/tools/monaco/**`                                                                | Monaco host, workers in dev and production, type profiles, diagnostics, source maps.         |
 | E. ESM delivery         | `src/next/resolve/**`, spike scripts                                                                                            | Measure self-hosted versioned bundles vs. exact-pinned ESM CDN, decide, build the resolver.  |
 
-The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `vite.next.config.ts`, `package.json`, and `package-lock.json`. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
+The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `vite.next.config.ts`, `test/next.playground.test.ts`, `package.json`, and `package-lock.json`. Each stream owns its own browser test file, `test/next.<stream>.playground.test.ts` (for example `next.shell.playground.test.ts`), which the `playground` Playwright project picks up. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
 
 Later streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compatibility), J (generic ESM module and `@babylonjs/lite-gl`).
 
