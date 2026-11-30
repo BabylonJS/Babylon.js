@@ -1,5 +1,9 @@
 import { expect, type Page } from "@playwright/test";
 import { getGlobalConfig, evaluateInitEngine, evaluateDisposeEngine } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
+
+/** A pixel's red, green and blue values, or blue, green and red: WebGPU may read back BGRA. */
+type Pixel = [number, number, number];
 
 /** How a floor point in a box's shadow compares with a lit floor point, for one receiving material. */
 type ShadowSample = {
@@ -18,8 +22,8 @@ type ShadowCase = {
 export type OpenPBRShadowResults = {
     /** Each kind of shadow, on an OpenPBR floor and on a PBR floor. */
     cases: ShadowCase[];
-    /** A lit OpenPBR floor point past the last cascade, without and with cascade debugging. */
-    cascadeDebug: { plain: number; debug: number };
+    /** A lit OpenPBR floor point inside a cascade and past the last cascade, without and with cascade debugging. */
+    cascadeDebug: { inCascade: { plain: Pixel; debug: Pixel }; pastLastCascade: { plain: Pixel; debug: Pixel } };
     /** A shadowed point on an OpenPBR subsurface floor, with a white and with a black irradiance texture. */
     subsurface: { whiteIrradiance: number; blackIrradiance: number };
     gpuErrors: string[];
@@ -28,7 +32,8 @@ export type OpenPBRShadowResults = {
 /**
  * Render a box above a white floor for each kind of shadow, once with an OpenPBRMaterial floor and once with a
  * PBRMaterial floor, and read the floor's brightness at a point in the box's shadow and at a lit point. Also render
- * the cascade debug view past the last cascade, and a subsurface floor scattering light in from an irradiance texture.
+ * the cascade debug view inside a cascade and past the last cascade, and a subsurface floor scattering light in from
+ * an irradiance texture.
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
  * @returns the brightness read back for each scenario
@@ -37,6 +42,7 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+    await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
     await page.evaluate(evaluateInitEngine, { engineName });
 
     try {
@@ -140,12 +146,13 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
                     });
                 });
                 const pixels = await Promise.all(reads!);
-                // The floor and the lights are white, so channel order (RGBA or BGRA) does not matter.
-                return pixels.map((data) => {
+                return pixels.map((data): Pixel => {
                     const pixel = new Uint8Array(data.buffer, data.byteOffset, 4);
-                    return (pixel[0] + pixel[1] + pixel[2]) / 3;
+                    return [pixel[0], pixel[1], pixel[2]];
                 });
             };
+            // The floor and the lights are white, so channel order (RGBA or BGRA) does not matter.
+            const brightness = ([r, g, b]: Pixel) => (r + g + b) / 3;
 
             // A white floor, lit and seen from above, under a box that casts the shadow.
             const createScene = (floorMaterial: (scene: Scene) => InstanceType<typeof B.Material>, configure: Configure) => {
@@ -180,7 +187,7 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
             const renderSamplesAsync = async (floorMaterial: (scene: Scene) => InstanceType<typeof B.Material>, configure: Configure) => {
                 const scene = createScene(floorMaterial, configure);
                 await scene.whenReadyAsync();
-                const [shadowed, lit] = await renderAndReadAsync(scene, [shadowedPoint, litPoint]);
+                const [shadowed, lit] = (await renderAndReadAsync(scene, [shadowedPoint, litPoint])).map(brightness);
                 scene.dispose();
                 return { shadowed, lit };
             };
@@ -190,12 +197,12 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
                 cases.push({ name, openpbr: await renderSamplesAsync(openpbrFloor, configure), pbr: await renderSamplesAsync(pbrFloor, configure) });
             }
 
-            // Past the last cascade, no cascade is selected and the cascade debug view must keep the light.
-            const renderCascadeLitAsync = async (debug: boolean) => {
+            // The cascade debug view tints the floor inside a cascade. Past the last cascade no cascade is selected,
+            // and the debug view must keep the light.
+            const renderCascadeLitAsync = async (debug: boolean, shadowMaxZ: number) => {
                 const scene = createScene(openpbrFloor, (scene) => {
                     const generator = cascaded(scene);
-                    // The floor is 12 units from the camera, past these cascades.
-                    generator.shadowMaxZ = 6;
+                    generator.shadowMaxZ = shadowMaxZ;
                     generator.debug = debug;
                     return generator;
                 });
@@ -204,7 +211,11 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
                 scene.dispose();
                 return lit;
             };
-            const cascadeDebug = { plain: await renderCascadeLitAsync(false), debug: await renderCascadeLitAsync(true) };
+            // The floor is 12 units from the camera: inside cascades that reach 20 units, past cascades that stop at 6.
+            const cascadeDebug = {
+                inCascade: { plain: await renderCascadeLitAsync(false, 20), debug: await renderCascadeLitAsync(true, 20) },
+                pastLastCascade: { plain: await renderCascadeLitAsync(false, 6), debug: await renderCascadeLitAsync(true, 6) },
+            };
 
             // A subsurface floor that scatters light in from an irradiance texture. The texture carries its own
             // shadowing, so a white one must still light the floor where the box shadows the light.
@@ -224,7 +235,7 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
                 await scene.whenReadyAsync();
                 const [shadowed] = await renderAndReadAsync(scene, [shadowedPoint]);
                 scene.dispose();
-                return shadowed;
+                return brightness(shadowed);
             };
             const subsurface = { whiteIrradiance: await renderSubsurfaceShadowedAsync(255), blackIrradiance: await renderSubsurfaceShadowedAsync(0) };
 
@@ -236,8 +247,8 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
 };
 
 /**
- * Expect OpenPBR to receive every kind of shadow as PBR does, to keep the light past the last debug cascade, and to
- * keep light scattered in from an irradiance texture where the floor is shadowed.
+ * Expect OpenPBR to receive every kind of shadow as PBR does, to take the cascade tint inside a debug cascade and keep
+ * the light past the last one, and to keep light scattered in from an irradiance texture where the floor is shadowed.
  * @param results the rendered scenarios
  */
 export const expectOpenPBRShadows = ({ cases, cascadeDebug, subsurface, gpuErrors }: OpenPBRShadowResults) => {
@@ -252,7 +263,15 @@ export const expectOpenPBRShadows = ({ cases, cascadeDebug, subsurface, gpuError
         expect.soft(openpbrRatio, `${name}: OpenPBR floor in shadow`).toBeLessThan(0.5);
         expect.soft(Math.abs(openpbrRatio - pbrRatio), `${name}: OpenPBR and PBR shadow darkening`).toBeLessThan(0.15);
     }
-    expect.soft(cascadeDebug.plain, "lit OpenPBR floor past the last cascade").toBeGreaterThan(40);
-    expect.soft(cascadeDebug.debug, "lit OpenPBR floor past the last cascade, with cascade debugging").toBeGreaterThan(cascadeDebug.plain * 0.9);
+    const brightness = ([r, g, b]: Pixel) => (r + g + b) / 3;
+    // How far a pixel is from gray, whatever its channel order.
+    const tint = (pixel: Pixel) => Math.max(...pixel) - Math.min(...pixel);
+    const { inCascade, pastLastCascade } = cascadeDebug;
+    expect.soft(brightness(inCascade.plain), "lit OpenPBR floor inside a cascade").toBeGreaterThan(40);
+    expect.soft(tint(inCascade.plain), "lit OpenPBR floor inside a cascade").toBeLessThan(10);
+    expect.soft(tint(inCascade.debug), "lit OpenPBR floor inside a cascade, with cascade debugging").toBeGreaterThan(60);
+    expect.soft(brightness(pastLastCascade.plain), "lit OpenPBR floor past the last cascade").toBeGreaterThan(40);
+    expect.soft(brightness(pastLastCascade.debug), "lit OpenPBR floor past the last cascade, with cascade debugging").toBeGreaterThan(brightness(pastLastCascade.plain) * 0.9);
+    expect.soft(tint(pastLastCascade.debug), "lit OpenPBR floor past the last cascade, with cascade debugging").toBeLessThan(10);
     expect.soft(subsurface.whiteIrradiance, "shadowed subsurface floor with a white irradiance texture").toBeGreaterThan(subsurface.blackIrradiance + 20);
 };
