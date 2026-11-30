@@ -24,9 +24,10 @@ export type EffectFallbackResult = {
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
  * @param glslES3 whether the shader is written in GLSL ES 3, whose conditionals WebGL leaves to the driver
+ * @param brokenDefine the directive that defines BROKEN, which may carry comments
  * @returns whether the effect compiled, its defines, and the color it drew
  */
-export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2" | "webgpu", glslES3 = false): Promise<EffectFallbackResult> => {
+export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2" | "webgpu", glslES3 = false, brokenDefine = "#define BROKEN 1"): Promise<EffectFallbackResult> => {
     const baseUrl = getGlobalConfig().baseUrl;
     await page.goto(baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
@@ -35,8 +36,9 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
     // Load the GLSL translators that WebGPU needs from the build under test.
     await page.evaluate(evaluateInitEngine, { engineName, baseUrl });
 
+    const shaderOptions = { glslES3, brokenDefine };
     try {
-        return await page.evaluate(async (glslES3) => {
+        return await page.evaluate(async ({ glslES3, brokenDefine }) => {
             const B = window.BABYLON;
             const engine: InstanceType<typeof B.AbstractEngine> = window.engine!;
             const gpuErrors: string[] = [];
@@ -74,7 +76,7 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
                         attributes: ["position"],
                         uniformsNames: [],
                         samplers: [],
-                        defines: "#define BROKEN_EXTRA\n#define GREEN\n#define BROKEN 1\n",
+                        defines: `#define BROKEN_EXTRA\n#define GREEN\n${brokenDefine}\n`,
                         fallbacks,
                         processCodeAfterIncludes: (_shaderType, code) => {
                             hookCalls.afterIncludes++;
@@ -131,7 +133,7 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
             }
 
             return { compiled, defines: effect.defines, error, pixel, gpuErrors, hookCalls };
-        }, glslES3);
+        }, shaderOptions);
     } finally {
         await page.evaluate(evaluateDisposeEngine);
     }
@@ -140,11 +142,12 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
 /**
  * Check that the effect compiled without the define its fallback removed, kept its other define, and drew with it.
  * @param result what renderEffectFallbackAsync read back
+ * @param defines the lines the defines should end with
  */
-export const expectEffectFallback = (result: EffectFallbackResult) => {
+export const expectEffectFallback = (result: EffectFallbackResult, defines = ["#define BROKEN_EXTRA", "#define GREEN"]) => {
     expect(result.compiled, `the effect did not compile once its fallback applied: ${result.error}`).toBe(true);
     // The fallback removes the whole BROKEN directive, value included, and leaves BROKEN_EXTRA alone.
-    expect(result.defines.split("\n").filter((line) => line !== "")).toEqual(["#define BROKEN_EXTRA", "#define GREEN"]);
+    expect(result.defines.split("\n").filter((line) => line !== "")).toEqual(defines);
     const [first, green, third, alpha] = result.pixel;
     expect(first, "red or blue").toBeLessThanOrEqual(2);
     expect(green, "green").toBeGreaterThanOrEqual(253);

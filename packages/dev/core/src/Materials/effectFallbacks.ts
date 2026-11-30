@@ -8,6 +8,79 @@ import { type AbstractMesh } from "../Meshes/abstractMesh";
 const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
 
 /**
+ * Finds the comments of a line from a position.
+ * @param line defines the line to scan
+ * @param start defines the position to scan from
+ * @param inBlockComment defines whether the position is inside a block comment
+ * @returns the text of the comments found, and whether the line ends inside a block comment
+ */
+function ScanComments(line: string, start: number, inBlockComment: boolean): { comments: string[]; inBlockComment: boolean } {
+    const comments: string[] = [];
+    let index = start;
+    // Where the block comment the scan is in starts, or -1 outside of one.
+    let blockCommentStart = inBlockComment ? start : -1;
+    for (;;) {
+        if (blockCommentStart === -1) {
+            const lineComment = line.indexOf("//", index);
+            const blockComment = line.indexOf("/*", index);
+            if (blockComment === -1 || (lineComment !== -1 && lineComment < blockComment)) {
+                if (lineComment !== -1) {
+                    comments.push(line.substring(lineComment));
+                }
+                return { comments, inBlockComment: false };
+            }
+            blockCommentStart = blockComment;
+            index = blockComment + 2;
+        }
+        const end = line.indexOf("*/", index);
+        if (end === -1) {
+            comments.push(line.substring(blockCommentStart));
+            return { comments, inBlockComment: true };
+        }
+        index = end + 2;
+        comments.push(line.substring(blockCommentStart, index));
+        blockCommentStart = -1;
+    }
+}
+
+/**
+ * Removes the #define directives of some macros, values included.
+ * A block comment that a removed directive's line closes keeps its end delimiter, and one still open where the line ends keeps its
+ * text, so that they stay balanced; the line's other text goes, as the shader processors read every line of the defines, and would
+ * read the rest of a comment that the line closes as a define.
+ * A #define inside a block comment goes too, as Babylon's own preprocessor reads it as a define.
+ * @param defines defines the define statements
+ * @param names defines the names of the macros to remove
+ * @returns the define statements without the directives of these macros
+ */
+function RemoveDefineDirectives(defines: string, names: string[]): string {
+    const result: string[] = [];
+    let inBlockComment = false;
+    for (const line of defines.split("\n")) {
+        const directive = DefineDirectiveRegex.exec(line);
+        if (directive && names.indexOf(directive[1]) !== -1) {
+            const { comments, inBlockComment: endsInBlockComment } = ScanComments(line, directive[0].length, inBlockComment);
+            const kept: string[] = [];
+            if (inBlockComment && (comments.length > 1 || !endsInBlockComment)) {
+                kept.push("*/");
+            }
+            if (endsInBlockComment && (comments.length > 1 || !inBlockComment)) {
+                kept.push(comments[comments.length - 1]);
+            }
+            inBlockComment = endsInBlockComment;
+            const keptText = kept.join(" ");
+            if (keptText.trim()) {
+                result.push(keptText);
+            }
+        } else {
+            inBlockComment = ScanComments(line, 0, inBlockComment).inBlockComment;
+            result.push(line);
+        }
+    }
+    return result.join("\n");
+}
+
+/**
  * EffectFallbacks can be used to add fallbacks (properties to disable) to certain properties when desired to improve performance.
  * (Eg. Start at high quality with reflection and fog, if fps is low, remove reflection, if still low remove fog)
  */
@@ -115,13 +188,7 @@ export class EffectFallbacks implements IEffectFallbacks {
             const currentFallbacks = this._defines[this._currentRank];
             if (currentFallbacks) {
                 // Remove each directive that defines one of these macros, with its value: a substring would also match a macro whose name starts with it.
-                currentDefines = currentDefines
-                    .split("\n")
-                    .filter((line) => {
-                        const name = DefineDirectiveRegex.exec(line)?.[1];
-                        return name === undefined || currentFallbacks.indexOf(name) === -1;
-                    })
-                    .join("\n");
+                currentDefines = RemoveDefineDirectives(currentDefines, currentFallbacks);
             }
 
             this._currentRank++;
