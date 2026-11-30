@@ -113,6 +113,92 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
     });
 
+    it("keeps reading a weight texture assigned to the material from red when the adapter assigns it as the color texture", () => {
+        const texture = new Texture(null, scene);
+        material.specularWeightTexture = texture;
+
+        adapter.specularColorTexture = texture;
+
+        expect(material.specularWeightTexture).toBe(texture);
+        expect(material._useSpecularWeightFromAlpha).toBe(false);
+        expect(material._useSpecularWeightFromSpecularColorTexture).toBe(false);
+    });
+
+    it("returns the shared texture as the weight texture, so assigning it back keeps the weight", () => {
+        const shared = new Texture(null, scene);
+        adapter.specularColorTexture = shared;
+        adapter.specularWeightTexture = shared;
+
+        const weightTexture = adapter.specularWeightTexture;
+        expect(weightTexture).toBe(shared);
+        adapter.specularWeightTexture = weightTexture;
+
+        expect(material._useSpecularWeightFromSpecularColorTexture).toBe(true);
+        expect(prepareDefines(shared)["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
+    });
+
+    it("does not mark the material dirty when the shared texture is assigned again", () => {
+        const shared = new Texture(null, scene);
+        adapter.specularColorTexture = shared;
+        adapter.specularWeightTexture = shared;
+        const markDirty = vi.spyOn(material, "markAsDirty");
+        const markTexturesDirty = vi.spyOn(material as unknown as { _markAllSubMeshesAsTexturesDirty(): void }, "_markAllSubMeshesAsTexturesDirty");
+
+        adapter.specularWeightTexture = shared;
+
+        expect(markDirty).not.toHaveBeenCalled();
+        expect(markTexturesDirty).not.toHaveBeenCalled();
+        expect(material._useSpecularWeightFromSpecularColorTexture).toBe(true);
+    });
+
+    it("keeps reading the weight from a shared texture's alpha when the specular color texture is replaced", () => {
+        const shared = new Texture(null, scene);
+        const replacement = new Texture(null, scene);
+        adapter.specularColorTexture = shared;
+        adapter.specularWeightTexture = shared;
+        expect(prepareDefines(shared, replacement)["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
+
+        adapter.specularColorTexture = replacement;
+
+        expect(material.specularColorTexture).toBe(replacement);
+        expect(material.specularWeightTexture).toBe(shared);
+        const defines = prepareDefines();
+        expect(defines["SPECULAR_WEIGHT"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+    });
+
+    it("reads the weight from the shared texture's alpha again when it is packed after a render without it", () => {
+        const shared = new Texture(null, scene);
+        adapter.specularColorTexture = shared;
+        adapter.specularWeightTexture = shared;
+        material.specularWeightTexture = null;
+        expect(prepareDefines(shared)["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+
+        adapter.specularWeightTexture = shared;
+
+        expect(prepareDefines()["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
+    });
+
+    it.each([
+        ["specular texture", true],
+        ["specular color texture", false],
+    ])("does not read the weight from a specular color texture assigned after clearing the %s", (_name, clearWeight) => {
+        const color = new Texture(null, scene);
+        if (clearWeight) {
+            adapter.specularWeightTexture = null;
+        } else {
+            adapter.specularColorTexture = null;
+        }
+        expect(material._useSpecularWeightFromSpecularColorTexture).toBe(false);
+
+        adapter.specularColorTexture = color;
+
+        const defines = prepareDefines(color);
+        expect(defines["SPECULAR_COLOR"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+    });
+
     it("reads a texture from alpha when the adapter assigns the texture already in place", () => {
         const texture = new Texture(null, scene);
         material.specularWeightTexture = texture;

@@ -597,9 +597,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * Weight texture of the specular lobe, read from its red channel.
      * See OpenPBR's specs for specular_weight
      */
-    @addAccessorsForMaterialProperty("_onSpecularWeightTextureChanged")
-    accessor specularWeightTexture: Nullable<BaseTexture>;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public get specularWeightTexture(): Nullable<BaseTexture> {
+        // Material plugins can read this while the base class constructor runs, before the sampler exists.
+        return this._specularWeightTexture?.value ?? null;
+    }
+    public set specularWeightTexture(value: Nullable<BaseTexture>) {
+        // Assigning null also clears a weight read from the alpha channel of the specular color texture.
+        if (this._specularWeightTexture.value === value && !this._useSpecularWeightFromSpecularColorTexture) {
+            return;
+        }
+        this._specularWeightTexture.value = value;
+        this._onSpecularWeightTextureChanged();
+    }
     private _specularWeightTexture: Sampler = new Sampler("specular_weight", "specularWeight", "SPECULAR_WEIGHT");
 
     /**
@@ -615,9 +624,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * Specular Color Texture property.
      * See OpenPBR's specs for specular_color
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
-    accessor specularColorTexture: Nullable<BaseTexture>;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public get specularColorTexture(): Nullable<BaseTexture> {
+        // Material plugins can read this while the base class constructor runs, before the sampler exists.
+        return this._specularColorTexture?.value ?? null;
+    }
+    public set specularColorTexture(value: Nullable<BaseTexture>) {
+        const previous = this._specularColorTexture.value;
+        if (previous === value) {
+            return;
+        }
+        this._specularColorTexture.value = value;
+        this._onSpecularColorTextureChanged(previous);
+    }
     private _specularColorTexture: Sampler = new Sampler("specular_color", "specularColor", "SPECULAR_COLOR");
 
     /**
@@ -1578,23 +1596,55 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public _useSpecularWeightFromAlpha = false;
 
     /**
-     * Called when specularWeightTexture changes. The channel choices belong to the textures they were made for,
-     * so a newly assigned texture is read from its own red channel until its loader selects otherwise.
+     * Called when specularWeightTexture is assigned. The channel choices belong to the textures they were made for,
+     * so a newly assigned texture is read from its own red channel until its loader selects otherwise. A weight moved
+     * from the specular color texture stays in alpha.
      * @internal
      */
     public _onSpecularWeightTextureChanged(): void {
-        this._useSpecularWeightFromAlpha = false;
+        const texture = this._specularWeightTexture.value;
+        this._useSpecularWeightFromAlpha = !!texture && texture === this._movingSpecularWeightTexture;
+        this._movingSpecularWeightTexture = null;
         this._useSpecularWeightFromSpecularColorTexture = false;
         this._markAllSubMeshesAsTexturesDirty();
     }
 
     /**
+     * The texture whose packed specular weight moves from specularColorTexture to specularWeightTexture, so it is
+     * read from alpha by the time the observers of the property run. Any other texture is read from red.
+     */
+    private _movingSpecularWeightTexture: Nullable<BaseTexture> = null;
+
+    /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
-     * Assigning a specular weight texture resets it.
+     * Assigning a specular weight texture, even null, resets it, and assigning another specular color texture
+     * moves the weight to the specular weight texture (see _onSpecularColorTextureChanged).
      * @internal
      */
     public _useSpecularWeightFromSpecularColorTexture = false;
+
+    /**
+     * Called when specularColorTexture changes. A specular weight read from the alpha channel of the previous
+     * texture stays with that texture, which becomes the specular weight texture, so the alpha channel of the
+     * new texture is not read as the weight.
+     * @param previous the previous specular color texture
+     */
+    private _onSpecularColorTextureChanged(previous: Nullable<BaseTexture>): void {
+        if (this._useSpecularWeightFromSpecularColorTexture && previous) {
+            // Through the public property, so whatever observes it sees the new weight texture. The assignment
+            // clears the color-alpha flag and marks the submeshes dirty.
+            this._movingSpecularWeightTexture = previous;
+            try {
+                this.specularWeightTexture = previous;
+            } finally {
+                this._movingSpecularWeightTexture = null;
+            }
+            return;
+        }
+        this._useSpecularWeightFromSpecularColorTexture = false;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
 
     /**
      * Specifies if the material uses anisotropy weight read from the geometry tangent texture's blue channel.
