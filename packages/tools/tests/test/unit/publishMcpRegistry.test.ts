@@ -21,6 +21,7 @@ const matchingPlatform = { platform: "linux", architecture: "amd64", checksum: c
 const binaryResponse = (body: Buffer) => new Response(body, { status: 200 });
 const jsonResponse = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 const notFound = () => new Response("not found", { status: 404, statusText: "Not Found" });
+const isPublisherDownload = (url: string) => new URL(url).hostname === "github.com";
 
 const temporaryDirectories: string[] = [];
 const createTemporaryDirectory = () => {
@@ -95,14 +96,14 @@ describe("MCP Registry publication", () => {
         });
 
     it("does not log in or publish when the publisher download fails", async () => {
-        await expect(publish(async (url) => (url.includes("github.com") ? binaryResponse(Buffer.from("tampered")) : notFound()))).rejects.toThrow("Checksum mismatch");
+        await expect(publish(async (url) => (isPublisherDownload(url) ? binaryResponse(Buffer.from("tampered")) : notFound()))).rejects.toThrow("Checksum mismatch");
         expect(fakeRun).not.toHaveBeenCalled();
     });
 
     it("resumes a partially published release by skipping identical versions", async () => {
         const [published, ...remaining] = await discoverStandaloneMcpPackages();
         await publish(async (url) => {
-            if (url.includes("github.com")) {
+            if (isPublisherDownload(url)) {
                 return binaryResponse(archive);
             }
             return url.includes(encodeURIComponent(published.serverJson.name)) ? jsonResponse({ server: published.serverJson }) : notFound();
