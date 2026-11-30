@@ -118,11 +118,7 @@ export class PrePassRenderTarget extends MultiRenderTarget {
         super.dispose();
 
         if (scene && scene.prePassRenderer) {
-            const index = scene.prePassRenderer.renderTargets.indexOf(this);
-
-            if (index !== -1) {
-                scene.prePassRenderer.renderTargets.splice(index, 1);
-            }
+            scene.prePassRenderer._removeRenderTarget(this);
         }
 
         if (this.imageProcessingPostProcess) {
