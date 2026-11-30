@@ -62,6 +62,10 @@ const parsedDocument = ParsePlaygroundDocumentResponse(envelope);
 
 Stored V3 documents use project-relative file paths. A `stable` framework pin must name an exact version, and a `snapshot` pin must provide a reference. If a resolution snapshot is present, each dependency key must match its specifier and each resolved URL must be absolute.
 
+### `ParseBabylonLiteSnippetResponse(response)`
+
+Reads authored files, import mappings, and metadata from a Babylon Lite Playground snippet without transpiling or executing it. It returns `null` unless the nested manifest explicitly declares `kind: "babylon-lite"` and rejects malformed Lite manifests. It does not change how `LoadSnippet` or `ParseSnippetResponse` handles the same payload.
+
 ### `CreateTypeScriptTranspiler(tsInstance, moduleFormat?)`
 
 Creates a `TranspileFn` from any TypeScript compiler instance. Useful when you already have TS loaded and don't want to use the built-in Monaco transpiler.
