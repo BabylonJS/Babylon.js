@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { Constants } from "core/Engines/constants";
 import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
@@ -170,6 +171,12 @@ describe("Alpha test in the depth passes", () => {
             return texture;
         };
 
+        // Act as a WebGL2 engine, which supports parallax (standard derivatives) and texture repetition.
+        beforeEach(() => {
+            engine.getCaps().standardDerivatives = true;
+            (engine as unknown as { _webGLVersion: number })._webGLVersion = 2;
+        });
+
         it("is the material alpha for a StandardMaterial with a transparency mode, which alpha tests every alpha source", () => {
             const material = new StandardMaterial("mat", scene);
             material.alpha = 0.5;
@@ -214,6 +221,23 @@ describe("Alpha test in the depth passes", () => {
             ["an opacity texture", (material: StandardMaterial) => (material.opacityTexture = alphaTexture())],
             ["opacity Fresnel", (material: StandardMaterial) => (material.opacityFresnelParameters = new FresnelParameters())],
             ["a custom shader", (material: StandardMaterial) => (material.customShaderNameResolve = (shaderName) => shaderName)],
+            // Parallax and texture repetition move the color pass's diffuse sample away from the depth passes' sample.
+            [
+                "parallax",
+                (material: StandardMaterial) => {
+                    material.bumpTexture = alphaTexture();
+                    material.useParallax = true;
+                },
+            ],
+            [
+                "parallax occlusion",
+                (material: StandardMaterial) => {
+                    material.bumpTexture = alphaTexture();
+                    material.useParallax = true;
+                    material.useParallaxOcclusion = true;
+                },
+            ],
+            ["texture repetition", (material: StandardMaterial) => (material.textureRepetitionMode = Constants.TEXTURE_REPETITION_HEX_TILING)],
         ])("is 1 for a StandardMaterial with %s", (_name, configure) => {
             const material = new StandardMaterial("mat", scene);
             material.alpha = 0.5;
@@ -222,6 +246,50 @@ describe("Alpha test in the depth passes", () => {
             material.transparencyMode = Material.MATERIAL_ALPHATEST;
             configure(material);
             expect(material._getAlphaTestFactor()).toBe(1);
+        });
+
+        it("is the material alpha for a StandardMaterial with a bump texture but no parallax, or parallax without a bump texture", () => {
+            const material = new StandardMaterial("mat", scene);
+            material.alpha = 0.5;
+            material.diffuseTexture = alphaTexture();
+            material.useAlphaFromDiffuseTexture = true;
+            material.transparencyMode = Material.MATERIAL_ALPHATEST;
+            material.bumpTexture = alphaTexture();
+            expect(material._getAlphaTestFactor()).toBe(0.5);
+            material.bumpTexture = null;
+            material.useParallax = true;
+            expect(material._getAlphaTestFactor()).toBe(0.5);
+        });
+
+        it("is the material alpha for a PBRMaterial with a bump texture but no parallax, or parallax with the bump map disabled", () => {
+            const material = new PBRMaterial("mat", scene);
+            material.alpha = 0.5;
+            material.bumpTexture = alphaTexture();
+            expect(material._getAlphaTestFactor()).toBe(0.5);
+            material.useParallax = true;
+            material.disableBumpMap = true;
+            expect(material._getAlphaTestFactor()).toBe(0.5);
+        });
+
+        it("is the material alpha with parallax or texture repetition on an engine that does not support them", () => {
+            engine.getCaps().standardDerivatives = false;
+            (engine as unknown as { _webGLVersion: number })._webGLVersion = 1;
+            const standard = new StandardMaterial("standard", scene);
+            standard.alpha = 0.5;
+            standard.diffuseTexture = alphaTexture();
+            standard.useAlphaFromDiffuseTexture = true;
+            standard.transparencyMode = Material.MATERIAL_ALPHATEST;
+            standard.bumpTexture = alphaTexture();
+            standard.useParallax = true;
+            standard.textureRepetitionMode = Constants.TEXTURE_REPETITION_HEX_TILING;
+            expect(standard._getAlphaTestFactor()).toBe(0.5);
+            const pbr = new PBRMaterial("pbr", scene);
+            pbr.alpha = 0.5;
+            pbr.albedoTexture = alphaTexture();
+            pbr.bumpTexture = alphaTexture();
+            pbr.useParallax = true;
+            pbr.textureRepetitionMode = Constants.TEXTURE_REPETITION_HEX_TILING;
+            expect(pbr._getAlphaTestFactor()).toBe(0.5);
         });
 
         it("is the material alpha for a StandardMaterial whose opacity texture is disabled", () => {
@@ -252,6 +320,24 @@ describe("Alpha test in the depth passes", () => {
             ["the albedo alpha debug view, which does not alpha test", (material: PBRMaterial) => (material.debugMode = 88)],
             ["linear alpha Fresnel", (material: PBRMaterial) => (material.useLinearAlphaFresnel = true)],
             ["a custom shader", (material: PBRMaterial) => (material.customShaderNameResolve = (shaderName) => shaderName)],
+            [
+                "parallax",
+                (material: PBRMaterial) => {
+                    material.albedoTexture = alphaTexture();
+                    material.bumpTexture = alphaTexture();
+                    material.useParallax = true;
+                },
+            ],
+            [
+                "parallax occlusion",
+                (material: PBRMaterial) => {
+                    material.albedoTexture = alphaTexture();
+                    material.bumpTexture = alphaTexture();
+                    material.useParallax = true;
+                    material.useParallaxOcclusion = true;
+                },
+            ],
+            ["texture repetition", (material: PBRMaterial) => (material.textureRepetitionMode = Constants.TEXTURE_REPETITION_NOISE_BLEND)],
         ])("is 1 for a PBRMaterial with %s", (_name, configure) => {
             const material = new PBRMaterial("mat", scene);
             material.alpha = 0.5;

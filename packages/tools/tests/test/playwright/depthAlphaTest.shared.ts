@@ -8,22 +8,20 @@ type HalfSamples = {
     cutOut: number;
 };
 
-/** The passes that do not take the material alpha into account yet. */
-type UncheckedPass = "shadow" | "geometryBufferDepth";
+/** The passes that do not take the material alpha into account yet, which a case can leave out. */
+type OptionalPass = "shadow" | "geometryBufferDepth";
 
-/** One alpha-tested plane, rendered by the color pass, a shadow generator and the depth passes. */
+/** One alpha-tested plane, rendered by the color pass, the depth renderer, and optionally a shadow generator and a geometry buffer renderer. */
 type AlphaTestCase = {
     name: string;
-    /** The passes that this case does not check. */
-    unchecked: UncheckedPass[];
     /** The green channel of the color pass: the plane is red, and the white floor shows through where it is cut out. */
     color: HalfSamples;
-    /** The brightness of the floor in the plane's shadow, and at a point the plane never shadows. */
-    shadow: HalfSamples & { lit: number };
+    /** The brightness of the floor in the plane's shadow, and at a point the plane never shadows, unless the case leaves the shadow out. */
+    shadow?: HalfSamples & { lit: number };
     /** The camera space depth stored by a depth renderer: the plane is nearer than the floor. */
     depth: HalfSamples & { floor: number };
-    /** The camera space depth stored by a geometry buffer renderer. */
-    geometryBufferDepth: HalfSamples & { floor: number };
+    /** The camera space depth stored by a geometry buffer renderer, unless the case leaves it out. */
+    geometryBufferDepth?: HalfSamples & { floor: number };
 };
 
 /** Everything the depth alpha test tests read back. */
@@ -38,6 +36,7 @@ export type DepthAlphaTestResults = {
  * Render a red StandardMaterial plane, alpha tested so that only one half of it is drawn, between a directional light
  * and a white floor, for several alpha texture setups. Read back the color pass at both halves of the plane, the floor
  * in the shadow of both halves, and the depth that a depth renderer and a geometry buffer renderer store at both halves.
+ * A case can leave out the shadow and the geometry buffer, which are then neither rendered nor read.
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
  * @returns the values read back for each case
@@ -159,8 +158,8 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 name: string;
                 /** The side of the plane that the material keeps: -1 for x < 0, 1 for x > 0. */
                 opaqueSide: number;
-                /** The passes that this case does not check. */
-                unchecked?: UncheckedPass[];
+                /** The passes that this case neither renders nor reads. */
+                skipped?: OptionalPass[];
                 configure: (material: StandardMaterial, scene: Scene, plane: Mesh) => void;
             };
             const configurations: Configuration[] = [
@@ -205,7 +204,7 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                     name: "material alpha",
                     opaqueSide: -1,
                     // The shadow generator and the geometry buffer renderer still compare the texture alpha alone.
-                    unchecked: ["shadow", "geometryBufferDepth"],
+                    skipped: ["shadow", "geometryBufferDepth"],
                     configure: (material, scene) => {
                         // With a transparency mode, the color pass compares the material alpha times the texture alpha:
                         // 0.5 x 0.3 = 0.15 is kept and 0.5 x 0.15 = 0.075 is cut out by a cutoff of 0.1. A pass that
@@ -217,7 +216,7 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 },
             ];
 
-            const renderCaseAsync = async ({ name, unchecked = [], configure }: Configuration): Promise<AlphaTestCase> => {
+            const renderCaseAsync = async ({ name, skipped = [], configure }: Configuration): Promise<AlphaTestCase> => {
                 const scene = new B.Scene(engine);
                 scene.clearColor = new B.Color4(0, 0, 0, 1);
                 const camera = new B.FreeCamera("camera", new B.Vector3(0, 10, 0), scene);
@@ -248,19 +247,27 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 configure(material, scene, plane);
                 plane.material = material;
 
-                const generator = new B.ShadowGenerator(512, light);
-                generator.addShadowCaster(plane);
+                const withShadow = !skipped.includes("shadow");
+                if (withShadow) {
+                    const generator = new B.ShadowGenerator(512, light);
+                    generator.addShadowCaster(plane);
+                }
 
                 const depthRenderer = scene.enableDepthRenderer(camera, false, true, B.Constants.TEXTURE_NEAREST_SAMPLINGMODE, true);
-                const geometryBufferRenderer = scene.enableGeometryBufferRenderer(1, undefined, {
-                    [B.GeometryBufferRenderer.DEPTH_TEXTURE_TYPE]: { textureType: B.Constants.TEXTURETYPE_FLOAT, textureFormat: B.Constants.TEXTUREFORMAT_RGBA },
-                })!;
+                const geometryBufferRenderer = skipped.includes("geometryBufferDepth")
+                    ? null
+                    : scene.enableGeometryBufferRenderer(1, undefined, {
+                          [B.GeometryBufferRenderer.DEPTH_TEXTURE_TYPE]: { textureType: B.Constants.TEXTURETYPE_FLOAT, textureFormat: B.Constants.TEXTUREFORMAT_RGBA },
+                      });
+                if (!geometryBufferRenderer && !skipped.includes("geometryBufferDepth")) {
+                    throw new Error(`${name}: the geometry buffer renderer is not supported`);
+                }
 
                 await scene.whenReadyAsync();
                 // The scene's readiness does not cover the geometry buffer, which skips the meshes whose effects are not
-                // ready yet: render until both depth targets are ready, so the frames read back draw every mesh.
+                // ready yet: render until the depth targets are ready, so the frames read back draw every mesh.
                 for (let attempt = 0; attempt < 50; attempt++) {
-                    if (geometryBufferRenderer.getGBuffer().isReadyForRendering() && depthRenderer.getDepthMap().isReadyForRendering()) {
+                    if ((!geometryBufferRenderer || geometryBufferRenderer.getGBuffer().isReadyForRendering()) && depthRenderer.getDepthMap().isReadyForRendering()) {
                         break;
                     }
                     await renderAndReadAsync(scene, []);
@@ -271,21 +278,25 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                 lookAt(scene, planeCenter);
                 const [left, right] = (await renderAndReadAsync(scene, planePoints.slice(0, 2))).map(green);
                 const [depthLeft, depthRight, depthFloor] = await readDepthAsync(scene, depthRenderer.getDepthMap(), planePoints);
-                const geometryBufferDepth = geometryBufferRenderer.getGBuffer().textures[geometryBufferRenderer.getTextureIndex(B.GeometryBufferRenderer.DEPTH_TEXTURE_TYPE)];
-                const [gBufferLeft, gBufferRight, gBufferFloor] = await readDepthAsync(scene, geometryBufferDepth, planePoints);
+                const result: AlphaTestCase = {
+                    name,
+                    color: { opaque: left, cutOut: right },
+                    depth: { opaque: depthLeft, cutOut: depthRight, floor: depthFloor },
+                };
+                if (geometryBufferRenderer) {
+                    const geometryBufferDepth = geometryBufferRenderer.getGBuffer().textures[geometryBufferRenderer.getTextureIndex(B.GeometryBufferRenderer.DEPTH_TEXTURE_TYPE)];
+                    const [gBufferLeft, gBufferRight, gBufferFloor] = await readDepthAsync(scene, geometryBufferDepth, planePoints);
+                    result.geometryBufferDepth = { opaque: gBufferLeft, cutOut: gBufferRight, floor: gBufferFloor };
+                }
 
-                lookAt(scene, shadowCenter);
-                const [shadowLeft, shadowRight, lit] = (await renderAndReadAsync(scene, [halfPoint(shadowCenter, -1), halfPoint(shadowCenter, 1), litPoint])).map(brightness);
+                if (withShadow) {
+                    lookAt(scene, shadowCenter);
+                    const [shadowLeft, shadowRight, lit] = (await renderAndReadAsync(scene, [halfPoint(shadowCenter, -1), halfPoint(shadowCenter, 1), litPoint])).map(brightness);
+                    result.shadow = { opaque: shadowLeft, cutOut: shadowRight, lit };
+                }
 
                 scene.dispose();
-                return {
-                    name,
-                    unchecked,
-                    color: { opaque: left, cutOut: right },
-                    shadow: { opaque: shadowLeft, cutOut: shadowRight, lit },
-                    depth: { opaque: depthLeft, cutOut: depthRight, floor: depthFloor },
-                    geometryBufferDepth: { opaque: gBufferLeft, cutOut: gBufferRight, floor: gBufferFloor },
-                };
+                return result;
             };
 
             // Orient each case's samples so that "opaque" is the half of the plane that the material keeps.
@@ -299,9 +310,9 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
                         : {
                               ...result,
                               color: swap(result.color),
-                              shadow: swap(result.shadow),
+                              shadow: result.shadow && swap(result.shadow),
                               depth: swap(result.depth),
-                              geometryBufferDepth: swap(result.geometryBufferDepth),
+                              geometryBufferDepth: result.geometryBufferDepth && swap(result.geometryBufferDepth),
                           }
                 );
             }
@@ -320,14 +331,14 @@ export const renderDepthAlphaTestAsync = async (page: Page, engineName: string):
 export const expectDepthAlphaTest = ({ cases, gpuErrors }: DepthAlphaTestResults) => {
     expect.soft(gpuErrors).toEqual([]);
     // Soft expectations report every case that fails, not just the first.
-    for (const { name, unchecked, color, shadow, depth, geometryBufferDepth } of cases) {
+    for (const { name, color, shadow, depth, geometryBufferDepth } of cases) {
         // The camera is 10 units above the plane and 12 units above the floor.
         const planeDepth = 10;
         const floorDepth = 12;
 
         expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
         expect.soft(color.cutOut, `${name}: color pass, cut-out half of the plane`).toBeGreaterThan(40);
-        if (!unchecked.includes("shadow")) {
+        if (shadow) {
             expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
             expect.soft(shadow.opaque / shadow.lit, `${name}: floor in the shadow of the opaque half`).toBeLessThan(0.5);
             expect.soft(shadow.cutOut / shadow.lit, `${name}: floor under the cut-out half`).toBeGreaterThan(0.9);
@@ -335,7 +346,7 @@ export const expectDepthAlphaTest = ({ cases, gpuErrors }: DepthAlphaTestResults
         expect.soft(depth.floor, `${name}: depth renderer, floor`).toBeCloseTo(floorDepth, 1);
         expect.soft(depth.opaque, `${name}: depth renderer, opaque half`).toBeCloseTo(planeDepth, 1);
         expect.soft(depth.cutOut, `${name}: depth renderer, cut-out half`).toBeCloseTo(floorDepth, 1);
-        if (!unchecked.includes("geometryBufferDepth")) {
+        if (geometryBufferDepth) {
             expect.soft(geometryBufferDepth.floor, `${name}: geometry buffer, floor`).toBeCloseTo(floorDepth, 1);
             expect.soft(geometryBufferDepth.opaque, `${name}: geometry buffer, opaque half`).toBeCloseTo(planeDepth, 1);
             expect.soft(geometryBufferDepth.cutOut, `${name}: geometry buffer, cut-out half`).toBeCloseTo(floorDepth, 1);

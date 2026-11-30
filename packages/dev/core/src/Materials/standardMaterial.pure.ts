@@ -732,9 +732,15 @@ export class StandardMaterial extends StandardMaterialBase {
         // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
         // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
         // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
-        // alone, as before.
+        // alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's diffuse sample
+        // away from the plain UV that the depth passes sample. Both follow the define preparation's engine checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && StandardMaterial.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
         const testsMaterialTimesDiffuseAlpha =
             !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
             this.transparencyMode !== null &&
             this._shouldUseAlphaFromDiffuseTexture() &&
             StandardMaterial.DiffuseTextureEnabled &&
