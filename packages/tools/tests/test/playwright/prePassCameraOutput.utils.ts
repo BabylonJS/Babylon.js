@@ -24,7 +24,8 @@ type Scenario =
     | "inheritingAfterCameraTarget"
     | "inheritingCameraSwitch"
     | "sharedRenderTarget"
-    | "outputAfterDetach";
+    | "outputAfterDetach"
+    | "updateDuringTarget";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -47,6 +48,7 @@ type ScenarioResult = {
     targetsDuringFrames?: RenderTargetState[];
     targetsDuringCapture?: RenderTargetState[];
     outputFrame?: { boundToOutput: boolean; prePass: boolean };
+    prePassAtViewportDraw?: PrePassState;
 };
 
 const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<ScenarioResult> => {
@@ -129,6 +131,10 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             if (scenario === "inheritingAfterCameraTarget") {
                 customTargets.push(createTarget("explicit", targetCamera));
             }
+            if (scenario === "updateDuringTarget") {
+                // A render target with its own camera, without post-processes.
+                createTarget("explicit", targetCamera);
+            }
             if (
                 scenario === "inheritingRenderTarget" ||
                 scenario === "inheritingAfterCameraTarget" ||
@@ -209,6 +215,24 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 }
                 await waitForFrames(2);
                 recording = false;
+                return result;
+            }
+
+            if (scenario === "updateDuringTarget") {
+                // The prepass is updated while the render target draws, with its camera active, so the viewport needs it checked again in that frame.
+                let dirtied = false;
+                scene.customRenderTargets[0].onBeforeRenderObservable.addOnce(() => {
+                    prePassRenderer.markAsDirty();
+                    dirtied = true;
+                });
+                await new Promise<void>((resolve) =>
+                    scene.onBeforeDrawPhaseObservable.add(() => {
+                        if (dirtied && scene.activeCamera === viewport && !result.prePassAtViewportDraw) {
+                            result.prePassAtViewportDraw = readPrePassState();
+                            resolve();
+                        }
+                    })
+                );
                 return result;
             }
 
@@ -470,6 +494,12 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         expect(result.outputFrame).toEqual({ boundToOutput: true, prePass: false });
         expect(result.center).toEqual([255, 0, 0, 255]);
         expect(result.corner).toEqual([0, 255, 0, 255]);
+    });
+
+    test(`The viewport keeps its prepass when it is updated while a render target with its own camera draws on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "updateDuringTarget");
+
+        expect(result.prePassAtViewportDraw).toEqual(viewportPrePass);
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {

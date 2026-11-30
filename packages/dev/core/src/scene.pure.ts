@@ -6125,11 +6125,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
             const currentActiveCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            // Render targets without a camera use the camera active before the render targets, as the prepass expects, not one left by a previous target.
+            const defaultCamera = this.activeCamera || currentActiveCamera;
             // A camera switch can change which post-processes need the prepass, here and in render targets without a camera.
             this.prePassRenderer?.update();
             if (this.renderTargetsEnabled) {
-                // Render targets without a camera use the camera active before this loop, as the prepass expects, not one left by a previous target.
-                const defaultCamera = this.activeCamera || currentActiveCamera;
                 Tools.StartPerformanceCounter("Custom render targets", this.customRenderTargets.length > 0);
                 for (let customIndex = 0; customIndex < this.customRenderTargets.length; customIndex++) {
                     const renderTarget = this.customRenderTargets[customIndex];
@@ -6145,8 +6145,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Restore back buffer
             this.activeCamera = currentActiveCamera;
-            // The render targets can change the prepass requirements, which decide the framebuffer to bind: update them for the cameras of this frame.
-            this.prePassRenderer?._updateIfDirty();
+            // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras of this frame.
+            this.prePassRenderer?._updateForFrame(currentActiveCamera, defaultCamera);
             if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(this._activeCamera, false);
             }

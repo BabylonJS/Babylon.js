@@ -387,10 +387,16 @@ export class PrePassRenderer {
             // Configure the new render target for the cameras of the current configuration rather than the camera drawing at this point.
             this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
         } else if (!this._isDirty) {
-            // A clean disabled prepass stays as it is for a render target that needs nothing from it, without updating the materials.
+            // A clean disabled prepass stays as it is for a render target that needs nothing from it, without updating the materials, as long as
+            // the requirements of the other render targets and the materials are those of the last update.
             const postProcesses = this._getPostProcessesForUpdate(rt, this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
             const requirement = this._getRequirement(postProcesses);
-            if (requirement === PrePassRenderer._NoRequirement && !this._hasCustomRegistrations(postProcesses)) {
+            if (
+                requirement === PrePassRenderer._NoRequirement &&
+                !this._hasCustomRegistrations(postProcesses) &&
+                this._cameraRequirements.length === this.renderTargets.length - 1 &&
+                this._areMaterialsUnchanged()
+            ) {
                 this._cameraRequirements.push(requirement);
             } else {
                 this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
@@ -966,14 +972,14 @@ export class PrePassRenderer {
     }
 
     /**
-     * Updates the prepass if it is dirty, for the cameras of the last update.
-     * The scene calls this once its render targets are drawn, since they can change the prepass requirements (for example by detaching a post-process).
+     * Checks the prepass requirements again for the cameras of a frame, once the scene's render targets are drawn: a render target can change them
+     * (for example by detaching a post-process), or update the prepass for its own camera.
      * @internal
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets without a camera of their own
      */
-    public _updateIfDirty(): void {
-        if (this._isDirty) {
-            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
-        }
+    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
     }
 
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {

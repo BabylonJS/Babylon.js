@@ -77,6 +77,34 @@ describe("PrePassRenderer camera requirements", () => {
         expect(target._prePassRenderTarget.enabled).toBe(false);
     });
 
+    it("updates a clean disabled prepass for a material added since the last update when a new render target adds no requirement", () => {
+        prePassRenderer.update();
+        expect(prePassRenderer.enabled).toBe(false);
+        // A material that needs the prepass, added without marking the prepass as dirty.
+        const material = new StandardMaterial("material", scene);
+        material.setPrePassRenderer = () => true;
+
+        const target = new RenderTargetTexture("target", 16, scene);
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(prePassRenderer.defaultRT.enabled).toBe(true);
+    });
+
+    it("keeps one requirement per render target when render targets are created and disposed", () => {
+        prePassRenderer.update();
+        for (let i = 0; i < 3; i++) {
+            const target = new RenderTargetTexture("target" + i, 16, scene);
+            target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+            target.dispose();
+        }
+        const target = new RenderTargetTexture("target", 16, scene);
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        expect(prePassRenderer.renderTargets.length).toBe(2);
+        expect(prePassRenderer["_cameraRequirements"].length).toBe(2);
+    });
+
     it("updates a clean disabled prepass when a new render target needs an effect", () => {
         const material = new StandardMaterial("material", scene);
         const targetCamera = new FreeCamera("target", Vector3.Zero(), scene);
