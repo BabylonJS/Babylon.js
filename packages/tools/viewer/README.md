@@ -32,4 +32,4 @@ npm run import-chains -- standardmaterial
 Tests the analyze bundled code in a browser. This is just here to verify that the bundled code has everything needed to actually run successfully, so we know we are not missing any code in our size analysis.
 
 ### `npm run start:coverage`
-Creates a non-minified bundle, instruments it with nyc/istanbul, and launches the result in the browser. At this point, the web app can be interacted with manually to generate coverage data. Pressing the "Collect Coverage" button will generate and visualize a coverage report as well as an unused bytes flame chart.
+Creates the analyze bundle and launches it in Chromium with V8 code coverage enabled (requires the Playwright Chromium browser: `npx playwright install chromium`). At this point, the web app can be interacted with manually to generate coverage data. Pressing the "Collect Coverage" button will generate and open an unused bytes flame chart. For line-level detail, use the Coverage panel in Chrome DevTools.

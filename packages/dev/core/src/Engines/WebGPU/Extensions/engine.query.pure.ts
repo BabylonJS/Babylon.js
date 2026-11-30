@@ -5,9 +5,9 @@ import { WebGPURenderItemBeginOcclusionQuery, WebGPURenderItemEndOcclusionQuery 
 import { type PerfCounter } from "../../../Misc/perfCounter";
 import { type OcclusionQuery } from "../../../Engines/AbstractEngine/abstractEngine.query.pure";
 
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
-// eslint-disable-next-line import/no-duplicates
+// eslint-disable-next-line no-duplicate-imports
 
 export {};
 

@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
@@ -27,6 +27,8 @@ describe("WebDeviceInputSystem", () => {
     beforeEach(() => {
         // So that GetPointerPrefix knows we are going to simulate pointer events
         window.PointerEvent = vi.fn() as any;
+        // Simulate a device without a fine pointer, so no mouse is connected up front.
+        vi.stubGlobal("matchMedia", undefined);
 
         renderElement = document.createElement("canvas");
         addEventListenerSpy = vi.spyOn(renderElement, "addEventListener");
@@ -58,6 +60,7 @@ describe("WebDeviceInputSystem", () => {
         wdis.dispose();
         engine.dispose();
         window.PointerEvent = undefined as any;
+        vi.unstubAllGlobals();
     });
 
     describe("when pointerdown comes before pointermove", () => {

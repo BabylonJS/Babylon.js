@@ -4,8 +4,6 @@
 
 import { defineConfig, loadEnv, transformWithEsbuild } from "vite";
 import { styleText } from "util";
-import { mkdirSync, createWriteStream } from "fs";
-import { execSync } from "child_process";
 import path from "path";
 
 // TC39 decorators migration: the viewer's Lit elements use TC39 Stage 3 decorators plus the
@@ -41,12 +39,10 @@ const esbuildDecoratorPlugin = {
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, process.cwd());
     const source = env.source ?? "dev";
-    const rawCoverageDirectory = process.env.COVERAGE_DIR ?? "dist/coverage/raw";
 
     const port = env.VIEWER_PORT ?? 1342;
     console.log(`${styleText("bold", `Web Test App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/index.html`)}`);
     console.log(`${styleText("bold", `Analyze Verification App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/analyze.html`)}`);
-    console.log(`${styleText("bold", `Coverage App`)}: ${styleText("cyan", `http://localhost:${port}/packages/tools/viewer/test/apps/web/coverage.html`)}`);
 
     return {
         root: "../../../",
@@ -56,34 +52,7 @@ export default defineConfig(({ mode }) => {
             hmr: process.env.ENABLE_HOT_RELOAD !== undefined ? process.env.ENABLE_HOT_RELOAD === "true" : true,
             https: process.env.ENABLE_HTTPS === "true",
         },
-        plugins: [
-            esbuildDecoratorPlugin,
-            {
-                name: "configure-server",
-                configureServer(server) {
-                    server.middlewares.use("/api", (req, res, next) => {
-                        if (req.url === "/saveCoverage") {
-                            mkdirSync(rawCoverageDirectory, { recursive: true });
-                            const writeStream = createWriteStream(path.join(rawCoverageDirectory, "coverage.json"));
-                            req.pipe(writeStream);
-                            req.on("end", () => {
-                                try {
-                                    execSync(`npm run report-coverage`);
-                                    res.statusCode = 200;
-                                } catch (e) {
-                                    res.statusCode = 500;
-                                    console.error(e);
-                                } finally {
-                                    res.end();
-                                }
-                            });
-                        } else {
-                            next();
-                        }
-                    });
-                },
-            },
-        ],
+        plugins: [esbuildDecoratorPlugin],
         resolve: {
             alias: {
                 addons: `@${source}/addons/dist`,

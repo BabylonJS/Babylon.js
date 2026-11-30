@@ -16,8 +16,6 @@
     "devDependencies": {
         "@dev/build-tools": "1.0.0",
         "@dev/core": "1.0.0",
-        "@svgr/plugin-jsx": "^8.1.0",
-        "@svgr/plugin-svgo": "^8.1.0",
         "@tools/snippet-loader": "1.0.0",
         "@types/react": "^18.3.31",
         "@types/react-dom": "^18.3.7",
@@ -26,8 +24,7 @@
         "monaco-editor": "^0.57.0",
         "react": "^18.3.1",
         "react-dom": "^18.3.1",
-        "uuid": "^14.0.3",
-        "vite-plugin-svgr": "^5.2.0"
+        "uuid": "^14.0.3"
     },
     "sideEffects": true
 }

@@ -1,6 +1,6 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { readFile } from "fs/promises";
 import path from "path";
-import svgr from "vite-plugin-svgr";
 // @ts-ignore -- untyped JS helper
 import { commonDevViteConfiguration, babylonDevExternalsPlugin } from "../../public/viteToolsHelper.mjs";
 
@@ -107,6 +107,67 @@ function getMonacoMainBundle(): Promise<string> {
 }
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Inline SVG components
+// ---------------------------------------------------------------------------
+// `import Icon from "./icon.svg"` yields a React component rendering the SVG inline, so it can be
+// styled with CSS (e.g. `currentColor`). Ids and class names are prefixed per file so the <style>
+// blocks and references of several inlined SVGs cannot collide.
+
+const SvgAttributeNames: Record<string, string> = { class: "className", "xmlns:xlink": "xmlnsXlink", "xml:space": "xmlSpace" };
+
+function toReactAttributeName(name: string): string {
+    if (SvgAttributeNames[name]) {
+        return SvgAttributeNames[name];
+    }
+    return name.startsWith("data-") || name.startsWith("aria-") ? name : name.replace(/[-:]([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
+function inlineSvgComponentsPlugin(): Plugin {
+    return {
+        name: "inline-svg-components",
+        enforce: "pre",
+        async load(id) {
+            if (!id.endsWith(".svg")) {
+                return null;
+            }
+            const prefix = path.basename(id).replace(/[^\w-]/g, "_") + "__";
+            const svg = (await readFile(id, "utf8"))
+                .replace(/<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->/g, "")
+                .replace(/\bid="([^"]+)"/g, `id="${prefix}$1"`)
+                .replace(/url\(#([^)]+)\)/g, `url(#${prefix}$1)`)
+                .replace(/(\b(?:xlink:)?href)="#([^"]+)"/g, `$1="#${prefix}$2"`)
+                .replace(
+                    /\bclass="([^"]+)"/g,
+                    (_, names: string) =>
+                        `class="${names
+                            .trim()
+                            .split(/\s+/)
+                            .map((name) => prefix + name)
+                            .join(" ")}"`
+                )
+                .replace(
+                    /(<style[^>]*>)([\s\S]*?)(<\/style>)/g,
+                    (_, open: string, css: string, close: string) => open + css.replace(/\.(-?[_a-zA-Z][\w-]*)/g, `.${prefix}$1`) + close
+                );
+            const match = /<svg\b([^>]*)>([\s\S]*)<\/svg>/.exec(svg);
+            if (!match) {
+                this.error(`Could not parse ${id} as an SVG document.`);
+            }
+            const attributes: Record<string, string> = {};
+            for (const [, name, value] of match[1].matchAll(/([\w:-]+)="([^"]*)"/g)) {
+                attributes[toReactAttributeName(name)] = value;
+            }
+            return `import { createElement } from "react";
+const attributes = ${JSON.stringify(attributes)};
+const markup = ${JSON.stringify(match[2])};
+export default function SvgComponent(props) {
+    return createElement("svg", { ...attributes, ...props, dangerouslySetInnerHTML: { __html: markup } });
+}`;
+        },
+    };
+}
+// ---------------------------------------------------------------------------
 const base = commonDevViteConfiguration({
     port: parseInt(process.env.PLAYGROUND_PORT ?? "1338"),
     aliases: {
@@ -133,15 +194,7 @@ export default defineConfig({
         // `const { X } = globalThis.BABYLON ?? {}` so no ESM requests are made for those
         // packages. sharedUiComponents/src also imports from "core/..." so both must be mapped.
         babylonDevExternalsPlugin({ "@dev/core": "BABYLON", core: "BABYLON" }),
-        svgr({
-            include: "**/*.svg",
-            svgrOptions: {
-                plugins: ["@svgr/plugin-svgo", "@svgr/plugin-jsx"],
-                svgoConfig: {
-                    plugins: [{ name: "prefixIds" }],
-                },
-            },
-        }),
+        inlineSvgComponentsPlugin(),
         {
             // Bundles the Monaco main-thread library into a single ESM virtual module.
             // Without this, Vite serves each of the ~1100 monaco-editor/esm/* files
