@@ -722,7 +722,8 @@ async function loadDataAsync(
             // Only await when the factory is actually asynchronous, so that for synchronous factories the plugin is
             // instantiated (and onPluginActivatedObservable is notified) synchronously within the calling load operation.
             const createdPlugin = pluginFactory.createPlugin((pluginOptions ?? {}) as SceneLoaderPluginOptions);
-            plugin = createdPlugin instanceof Promise ? await createdPlugin : createdPlugin;
+            // eslint-disable-next-line github/no-then -- Detect promises without relying on the global constructor.
+            plugin = typeof (createdPlugin as PromiseLike<SceneLoaderPlugin>)?.then === "function" ? await createdPlugin : (createdPlugin as SceneLoaderPlugin);
         } catch (error) {
             throw createLoadError(fileInfo, "Error instantiating plugin.", error);
         }
