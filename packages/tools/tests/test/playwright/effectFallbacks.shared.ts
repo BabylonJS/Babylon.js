@@ -18,8 +18,9 @@ export type EffectFallbackResult = {
 };
 
 /**
- * Create an effect from a small GLSL shader with two defines: GREEN colors its output green and BROKEN adds a statement that
- * does not compile. A fallback removes BROKEN, so the effect must compile on its second try with GREEN still set, and draw green.
+ * Create an effect from a small GLSL shader with three defines: GREEN colors its output green, BROKEN (defined with a value)
+ * adds a statement that does not compile, and BROKEN_EXTRA, defined first, does nothing. A fallback removes BROKEN, so the
+ * effect must compile on its second try with GREEN and BROKEN_EXTRA still set, and draw green.
  * @param page the page whose engine renders
  * @param engineName "webgl2" or "webgpu"
  * @param glslES3 whether the shader is written in GLSL ES 3, whose conditionals WebGL leaves to the driver
@@ -73,7 +74,7 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
                         attributes: ["position"],
                         uniformsNames: [],
                         samplers: [],
-                        defines: "#define GREEN\n#define BROKEN\n",
+                        defines: "#define BROKEN_EXTRA\n#define GREEN\n#define BROKEN 1\n",
                         fallbacks,
                         processCodeAfterIncludes: (_shaderType, code) => {
                             hookCalls.afterIncludes++;
@@ -142,8 +143,8 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
  */
 export const expectEffectFallback = (result: EffectFallbackResult) => {
     expect(result.compiled, `the effect did not compile once its fallback applied: ${result.error}`).toBe(true);
-    expect(result.defines).not.toContain("#define BROKEN");
-    expect(result.defines).toContain("#define GREEN");
+    // The fallback removes the whole BROKEN directive, value included, and leaves BROKEN_EXTRA alone.
+    expect(result.defines.split("\n").filter((line) => line !== "")).toEqual(["#define BROKEN_EXTRA", "#define GREEN"]);
     const [first, green, third, alpha] = result.pixel;
     expect(first, "red or blue").toBeLessThanOrEqual(2);
     expect(green, "green").toBeGreaterThanOrEqual(253);

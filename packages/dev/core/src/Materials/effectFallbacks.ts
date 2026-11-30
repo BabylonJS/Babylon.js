@@ -4,6 +4,9 @@ import { type IEffectFallbacks } from "./iEffectFallbacks";
 import { type Effect } from "./effect";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 
+/** Matches a #define directive and captures the name of the macro it defines. */
+const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
+
 /**
  * EffectFallbacks can be used to add fallbacks (properties to disable) to certain properties when desired to improve performance.
  * (Eg. Start at high quality with reflection and fog, if fps is low, remove reflection, if still low remove fog)
@@ -111,9 +114,14 @@ export class EffectFallbacks implements IEffectFallbacks {
         } else {
             const currentFallbacks = this._defines[this._currentRank];
             if (currentFallbacks) {
-                for (let index = 0; index < currentFallbacks.length; index++) {
-                    currentDefines = currentDefines.replace("#define " + currentFallbacks[index], "");
-                }
+                // Remove each directive that defines one of these macros, with its value: a substring would also match a macro whose name starts with it.
+                currentDefines = currentDefines
+                    .split("\n")
+                    .filter((line) => {
+                        const name = DefineDirectiveRegex.exec(line)?.[1];
+                        return name === undefined || currentFallbacks.indexOf(name) === -1;
+                    })
+                    .join("\n");
             }
 
             this._currentRank++;
