@@ -215,7 +215,19 @@ function CreateBabylonCurveEditorPlayback(options: BabylonCurveEditorSourceOptio
     const { scene, target, rootAnimationGroup } = options;
     let isPlaying = GetNativeAnimations(options).some((animation) => animation.hasRunningRuntimeAnimations);
     let currentFrame = 0;
+    const getCurrentFrame = () => {
+        for (const entry of options.animations ?? []) {
+            const animation = options.useTargetAnimations ? (entry as TargetedAnimation).animation : (entry as Animation);
+            if (animation.hasRunningRuntimeAnimations) {
+                return animation.runtimeAnimations[0]?.currentFrame ?? currentFrame;
+            }
+        }
+        return currentFrame;
+    };
     const stop = () => {
+        if (isPlaying) {
+            currentFrame = getCurrentFrame();
+        }
         if (rootAnimationGroup) {
             rootAnimationGroup.stop();
         } else {
@@ -264,15 +276,7 @@ function CreateBabylonCurveEditorPlayback(options: BabylonCurveEditorSourceOptio
                 stop();
             }
         },
-        getCurrentFrame: () => {
-            for (const entry of options.animations ?? []) {
-                const animation = options.useTargetAnimations ? (entry as TargetedAnimation).animation : (entry as Animation);
-                if (animation.hasRunningRuntimeAnimations) {
-                    return animation.runtimeAnimations[0]?.currentFrame ?? currentFrame;
-                }
-            }
-            return currentFrame;
-        },
+        getCurrentFrame,
     };
 }
 

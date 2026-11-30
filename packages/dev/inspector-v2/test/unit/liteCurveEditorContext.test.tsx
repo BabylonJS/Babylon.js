@@ -21,9 +21,13 @@ import { PlayHead } from "../../src/components/curveEditor/canvas/playHead";
 import { Graph } from "../../src/components/curveEditor/canvas/graph";
 import { CurveData } from "../../src/components/curveEditor/canvas/curveData";
 import { RangeFrameBar } from "../../src/components/curveEditor/canvas/rangeFrameBar";
-import { CreateBabylonCurveEditorAnimation } from "../../src/components/curveEditor/curveEditorSource";
+import { CreateBabylonCurveEditorAnimation, CreateBabylonCurveEditorSource } from "../../src/components/curveEditor/curveEditorSource";
 import { Animation } from "core/Animations/animation";
+import { AnimationGroup } from "core/Animations/animationGroup";
+import { NullEngine } from "core/Engines/nullEngine";
 import { Quaternion } from "core/Maths/math.vector";
+import { TransformNode } from "core/Meshes/transformNode";
+import { Scene } from "core/scene";
 import { LiteCurveEditorSideBar } from "../../src/lite/components/curveEditor/sideBar";
 import { CreateLiteCurveEditorSource } from "../../src/lite/components/curveEditor/curveEditorSource";
 
@@ -312,6 +316,56 @@ describe("Lite curve-editor track selection", () => {
         expect(context.state.activeFrame).toBeCloseTo(15);
         expect(target.value).toBeCloseTo(10);
         await act(async () => root.unmount());
+    });
+
+    it.each(["group", "target"] as const)("preserves the stopped frame when editing a native %s animation", async (mode) => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const target = new TransformNode("target", scene);
+        const native = new Animation("track", "position.x", 30, Animation.ANIMATIONTYPE_FLOAT);
+        native.setKeys([
+            { frame: 0, value: 0 },
+            { frame: 60, value: 60 },
+        ]);
+        target.animations = [native];
+        const group = new AnimationGroup("group", scene);
+        group.addTargetedAnimation(native, target);
+        const source = CreateBabylonCurveEditorSource(
+            mode === "group"
+                ? { scene, target, animations: group.targetedAnimations, rootAnimationGroup: group, useTargetAnimations: true }
+                : { scene, target, animations: [native] }
+        );
+        let context!: ReturnType<typeof useCurveEditor>;
+        const Probe = () => {
+            context = useCurveEditor();
+            return null;
+        };
+        const root = createRoot(container);
+        try {
+            await act(async () =>
+                root.render(
+                    <CurveEditorProvider source={source}>
+                        <Probe />
+                        <Graph width={300} height={200} />
+                    </CurveEditorProvider>
+                )
+            );
+            await act(async () => context.actions.prepare());
+            await act(async () => context.actions.play(true));
+            native.runtimeAnimations[0].goToFrame(30);
+            expect(target.position.x).toBeCloseTo(30);
+            await act(async () => context.actions.stop());
+            expect(context.state.activeFrame).toBeCloseTo(30);
+            expect(native.runtimeAnimations).toHaveLength(0);
+            await act(async () => context.actions.setActiveKeyPoints([{ curve: new CurveData("#fff", source.animations[0]), keyId: 1 }]));
+            await act(async () => context.observables.onValueManuallyEntered.notifyObservers(120));
+            expect(context.state.activeFrame).toBeCloseTo(30);
+            expect(target.position.x).toBeCloseTo(60);
+        } finally {
+            await act(async () => root.unmount());
+            scene.dispose();
+            engine.dispose();
+        }
     });
 
     it("deletes selected keys from the same native track after it is toggled", async () => {
