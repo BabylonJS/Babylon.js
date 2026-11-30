@@ -214,6 +214,8 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
                 return lit;
             };
             // The floor is 12 units from the camera: inside cascades that reach 20 units, past cascades that stop at 6.
+            // With two cascades from the camera's near plane at 1 to 20, the first ends near 7.5, so the floor is in the
+            // second cascade, which the debug view tints green.
             const cascadeDebug = {
                 inCascade: { plain: await renderCascadeLitAsync(false, 20), debug: await renderCascadeLitAsync(true, 20) },
                 pastLastCascade: { plain: await renderCascadeLitAsync(false, 6), debug: await renderCascadeLitAsync(true, 6) },
@@ -249,7 +251,7 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
 };
 
 /**
- * Expect OpenPBR to receive every kind of shadow as PBR does, to take the cascade tint inside a debug cascade and keep
+ * Expect OpenPBR to receive every kind of shadow as PBR does, to take the second cascade's tint with cascade debugging and keep
  * the light past the last one, and to keep light scattered in from an irradiance texture where the floor is shadowed.
  * @param results the rendered scenarios
  */
@@ -271,7 +273,9 @@ export const expectOpenPBRShadows = ({ cases, cascadeDebug, subsurface, gpuError
     const { inCascade, pastLastCascade } = cascadeDebug;
     expect.soft(brightness(inCascade.plain), "lit OpenPBR floor inside a cascade").toBeGreaterThan(40);
     expect.soft(tint(inCascade.plain), "lit OpenPBR floor inside a cascade").toBeLessThan(10);
-    expect.soft(tint(inCascade.debug), "lit OpenPBR floor inside a cascade, with cascade debugging").toBeGreaterThan(60);
+    // The second cascade's tint is green, and green is the middle channel in both RGBA and BGRA readbacks.
+    const [first, green, third] = inCascade.debug;
+    expect.soft(green - Math.max(first, third), "lit OpenPBR floor inside the second cascade takes its green tint").toBeGreaterThan(60);
     expect.soft(brightness(pastLastCascade.plain), "lit OpenPBR floor past the last cascade").toBeGreaterThan(40);
     expect.soft(brightness(pastLastCascade.debug), "lit OpenPBR floor past the last cascade, with cascade debugging").toBeGreaterThan(brightness(pastLastCascade.plain) * 0.9);
     expect.soft(tint(pastLastCascade.debug), "lit OpenPBR floor past the last cascade, with cascade debugging").toBeLessThan(10);
