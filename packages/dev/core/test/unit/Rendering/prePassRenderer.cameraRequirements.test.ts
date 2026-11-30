@@ -128,6 +128,23 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer["_cameraRequirements"].length).toBe(2);
     });
 
+    it("updates the prepass at the next camera switch when a render target that needed an effect is disposed", () => {
+        const effectCamera = new FreeCamera("effect", Vector3.Zero(), scene);
+        addEffect(effectCamera, "effect", [Constants.PREPASS_VELOCITY_TEXTURE_TYPE]);
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target.activeCamera = effectCamera;
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+        prePassRenderer.update();
+        expect(prePassRenderer.enabled).toBe(true);
+
+        target.dispose();
+        prePassRenderer._updateForCamera(new FreeCamera("other", Vector3.Zero(), scene));
+
+        expect(prePassRenderer.enabled).toBe(false);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).toBe(-1);
+    });
+
     it("updates a clean disabled prepass when a new render target needs an effect", () => {
         const material = new StandardMaterial("material", scene);
         const targetCamera = new FreeCamera("target", Vector3.Zero(), scene);
