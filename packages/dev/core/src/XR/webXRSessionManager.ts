@@ -434,19 +434,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                         engine._renderLoop();
                     }
                 } finally {
-                    try {
-                        if (this.isNative) {
-                            this._baseLayerRTTProvider?.dispose();
-                        }
-                        for (const provider of this._plainLayerProviders.values()) {
-                            provider.dispose();
-                        }
-                    } finally {
-                        this._plainLayerProviders.clear();
-                        this._baseLayerRTTProvider = null;
-                        this._baseLayerWrapper = null;
-                        this._graphicsBinding = null;
-                    }
+                    this._releaseSessionRenderTargets();
                 }
             }
         };
@@ -579,6 +567,41 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public async updateRenderStateAsync(state: XRRenderState): Promise<void> {
         return await this.session.updateRenderState(state);
+    }
+
+    /**
+     * Disposes the render target providers the session manager owns at the end of a session, and forgets the layer and
+     * graphics binding of the session. Every provider is disposed even if an earlier one throws, so that an observer of
+     * an old layer's render target cannot strand the render targets of the others; the first error is thrown afterwards.
+     */
+    private _releaseSessionRenderTargets(): void {
+        // On native, the base layer's provider owns its render targets. In the browser, only the providers created for
+        // plain XRWebGLLayers are owned here: composition layer providers belong to the feature that created them.
+        const providers = this.isNative ? [this._baseLayerRTTProvider] : Array.from(this._plainLayerProviders.values());
+        let firstError: unknown;
+        let hasError = false;
+        try {
+            for (const provider of providers) {
+                try {
+                    provider?.dispose();
+                } catch (error) {
+                    if (hasError) {
+                        Logger.Error(["Error while disposing an XR render target provider", error]);
+                    } else {
+                        firstError = error;
+                        hasError = true;
+                    }
+                }
+            }
+        } finally {
+            this._plainLayerProviders.clear();
+            this._baseLayerRTTProvider = null;
+            this._baseLayerWrapper = null;
+            this._graphicsBinding = null;
+        }
+        if (hasError) {
+            throw firstError;
+        }
     }
 
     /**

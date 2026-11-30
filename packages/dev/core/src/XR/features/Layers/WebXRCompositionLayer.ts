@@ -393,7 +393,7 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
     LayerTypeT extends WebXRSupportedLayerType = WebXRLayerType,
 > extends WebXRWebGLRenderTargetTextureProvider<LayerTypeT> {
     protected _lastSubImages = new Map<XREye, XRWebGLSubImage>();
-    private readonly _targetsByEye = new Map<XREye, RenderTargetTexture>();
+    private readonly _targetsByEye = new Map<XREye, { target: RenderTargetTexture; hasDepthStencil: boolean }>();
     private _compositionLayer: XRCompositionLayer;
     /**
      * Fires every time a new render target texture is created (either for eye, for view, or for the entire frame)
@@ -410,31 +410,41 @@ export class WebXRCompositionLayerRenderTargetTextureProvider<
     }
 
     protected _getRenderTargetForSubImage(subImage: XRWebGLSubImage, eye: XREye = "none") {
-        let target = this._targetsByEye.get(eye);
+        const current = this._targetsByEye.get(eye);
 
         const colorTextureWidth = subImage.colorTextureWidth ?? subImage.textureWidth;
         const colorTextureHeight = subImage.colorTextureHeight ?? subImage.textureHeight;
 
-        if (!target || target.getRenderWidth() !== colorTextureWidth || target.getRenderHeight() !== colorTextureHeight) {
-            let depthStencilTexture;
-            const depthStencilTextureWidth = subImage.depthStencilTextureWidth ?? colorTextureWidth;
-            const depthStencilTextureHeight = subImage.depthStencilTextureHeight ?? colorTextureHeight;
-            if (colorTextureWidth === depthStencilTextureWidth || colorTextureHeight === depthStencilTextureHeight) {
-                depthStencilTexture = subImage.depthStencilTexture;
-            }
+        let depthStencilTexture;
+        const depthStencilTextureWidth = subImage.depthStencilTextureWidth ?? colorTextureWidth;
+        const depthStencilTextureHeight = subImage.depthStencilTextureHeight ?? colorTextureHeight;
+        if (colorTextureWidth === depthStencilTextureWidth || colorTextureHeight === depthStencilTextureHeight) {
+            depthStencilTexture = subImage.depthStencilTexture ?? undefined;
+        }
+        const hasDepthStencil = !!depthStencilTexture;
 
-            const previous = target;
+        let target = current?.target;
+        if (
+            !current ||
+            !target ||
+            target.getRenderWidth() !== colorTextureWidth ||
+            target.getRenderHeight() !== colorTextureHeight ||
+            current.hasDepthStencil !== hasDepthStencil
+        ) {
             target = this._createRenderTargetTexture(colorTextureWidth, colorTextureHeight, null, subImage.colorTexture, depthStencilTexture, this.layerWrapper.isMultiview);
 
-            this._targetsByEye.set(eye, target);
-            if (previous) {
-                this._destroyRenderTargetTexture(previous);
+            this._targetsByEye.set(eye, { target, hasDepthStencil });
+            if (current) {
+                this._destroyRenderTargetTexture(current.target);
             }
             this._framebufferDimensions = {
                 framebufferWidth: colorTextureWidth,
                 framebufferHeight: colorTextureHeight,
             };
             this.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: target, eye });
+        } else {
+            // Same size: the runtime may hand out another image of its swapchain, so the target follows this frame's textures.
+            this._updateRenderTargetTexture(target, subImage.colorTexture, depthStencilTexture, this.layerWrapper.isMultiview);
         }
 
         this._lastSubImages.set(eye, subImage);

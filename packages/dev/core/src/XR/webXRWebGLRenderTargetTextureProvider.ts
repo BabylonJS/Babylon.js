@@ -87,4 +87,44 @@ export abstract class WebXRWebGLRenderTargetTextureProvider<LayerTypeT extends W
 
         return renderTargetTexture;
     }
+
+    /**
+     * Repoints the borrowed color and depth/stencil textures of a render target created by {@link _createRenderTargetTexture}
+     * at the textures the XR layer provides this frame, keeping the render target. A runtime can hand out another image of
+     * its swapchain on every frame, at the same size. The new textures must have the size of the previous ones, and must
+     * replace textures the render target already borrows: a change of size, or a depth/stencil texture that appears or goes
+     * away, needs a new render target.
+     * @param renderTargetTexture the render target to update
+     * @param colorTexture the color texture (or texture array, for multiview) of this frame
+     * @param depthStencilTexture the depth/stencil texture (or texture array, for multiview) of this frame, if any
+     * @param multiview whether the render target is a multiview render target
+     */
+    protected _updateRenderTargetTexture(renderTargetTexture: RenderTargetTexture, colorTexture?: WebGLTexture, depthStencilTexture?: WebGLTexture, multiview?: boolean): void {
+        const renderTargetWrapper = renderTargetTexture.renderTarget as WebGLRenderTargetWrapper;
+        if (multiview) {
+            // The texture arrays are attached to the framebuffer at every bind, and the wrapper must not delete them.
+            const externalAttachments = renderTargetWrapper._externalAttachments;
+            if (colorTexture && externalAttachments?.color) {
+                renderTargetWrapper._colorTextureArray = externalAttachments.color = colorTexture;
+            }
+            if (depthStencilTexture && externalAttachments?.depth) {
+                renderTargetWrapper._depthStencilTextureArray = externalAttachments.depth = depthStencilTexture;
+            }
+            return;
+        }
+
+        const color = renderTargetTexture._texture;
+        const colorHardwareTexture = color?._hardwareTexture as Nullable<WebGLHardwareTexture> | undefined;
+        if (color && colorTexture && colorHardwareTexture && colorHardwareTexture.underlyingResource !== colorTexture) {
+            colorHardwareTexture.set(colorTexture);
+            // The color texture is attached to the framebuffer when it is set, not at every bind.
+            renderTargetWrapper.setTexture(color, 0, false);
+        }
+
+        // The depth/stencil texture is attached to the framebuffer at every bind.
+        const depthStencilHardwareTexture = renderTargetWrapper._depthStencilTexture?._hardwareTexture as Nullable<WebGLHardwareTexture> | undefined;
+        if (depthStencilTexture && depthStencilHardwareTexture) {
+            depthStencilHardwareTexture.set(depthStencilTexture);
+        }
+    }
 }

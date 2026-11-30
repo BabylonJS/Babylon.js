@@ -3,8 +3,10 @@
  */
 
 import { NullEngine } from "core/Engines";
+import { WebGLHardwareTexture } from "core/Engines/WebGL/webGLHardwareTexture";
 import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
-import { type RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { WebXRLayerRenderTargetTextureProvider as BaseProvider } from "core/XR/webXRRenderTargetTextureProvider";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
@@ -75,6 +77,7 @@ describe("WebXRLayerRenderTargetTextureProvider", () => {
  */
 class TestWebGLRenderTargetTextureProvider extends WebXRWebGLRenderTargetTextureProvider {
     public readonly shellFramebuffer = { name: "shell framebuffer" } as WebGLFramebuffer;
+    public readonly shellColorTexture = { name: "shell color texture" } as WebGLTexture;
     public readonly shellColorTextureArray = { name: "shell color array" } as WebGLTexture;
     public readonly shellDepthStencilTextureArray = { name: "shell depth/stencil array" } as WebGLTexture;
 
@@ -92,6 +95,7 @@ class TestWebGLRenderTargetTextureProvider extends WebXRWebGLRenderTargetTexture
         const shell = super._createRenderTargetTextureShell(width, height, false);
         const wrapper = shell.renderTarget as any;
         wrapper._framebuffer = this.shellFramebuffer;
+        (shell.getInternalTexture()!._hardwareTexture as WebGLHardwareTexture).set(this.shellColorTexture);
         if (multiview) {
             wrapper._colorTextureArray = this.shellColorTextureArray;
             wrapper._depthStencilTextureArray = this.shellDepthStencilTextureArray;
@@ -106,7 +110,9 @@ class TestWebGLRenderTargetTextureProvider extends WebXRWebGLRenderTargetTexture
 describe("WebXRWebGLRenderTargetTextureProvider", () => {
     let engine: NullEngine;
     let scene: Scene;
-    let gl: { deleteFramebuffer: ReturnType<typeof vi.fn>; deleteTexture: ReturnType<typeof vi.fn> };
+    let gl: { deleteFramebuffer: ReturnType<typeof vi.fn>; deleteTexture: ReturnType<typeof vi.fn>; framebufferTexture2D: ReturnType<typeof vi.fn> };
+    // Compared by identity: toHaveBeenCalledWith compares deeply, and every texture NullEngine creates is an empty object.
+    const deletedTextures = () => gl.deleteTexture.mock.calls.map((call) => call[0]);
 
     beforeEach(() => {
         engine = new NullEngine({
@@ -116,9 +122,12 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             deterministicLockstep: false,
             lockstepMaxSteps: 1,
         });
-        gl = { deleteFramebuffer: vi.fn(), deleteTexture: vi.fn() };
-        Object.assign(gl, { framebufferTexture2D: vi.fn(), bindFramebuffer: vi.fn() });
+        gl = { deleteFramebuffer: vi.fn(), deleteTexture: vi.fn(), framebufferTexture2D: vi.fn() };
+        Object.assign(gl, { bindFramebuffer: vi.fn() });
         (engine as any)._gl = gl;
+        // NullEngine releases nothing: release the hardware textures as a WebGL engine does, so disposal reaches the
+        // ownership checks of WebGLHardwareTexture.
+        vi.spyOn(engine, "_releaseTexture").mockImplementation((texture) => (texture._hardwareTexture as Nullable<WebGLHardwareTexture>)?.release());
         vi.spyOn(engine, "_createHardwareRenderTargetWrapper").mockImplementation(
             (multi, cube, size) => new WebGLRenderTargetWrapper(multi, cube, size, engine, gl as unknown as WebGLRenderingContext)
         );
@@ -126,6 +135,7 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
     });
 
     afterEach(() => {
+        vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
     });
@@ -164,7 +174,8 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
             provider.dispose();
             expect(gl.deleteFramebuffer.mock.calls).toEqual([[provider.shellFramebuffer]]);
-            expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
+            // Disposal releases the shell's own color texture as well, and nothing the XR layer provided.
+            expect(deletedTextures()).toEqual([provider.shellColorTextureArray, provider.shellDepthStencilTextureArray, provider.shellColorTexture]);
         });
 
         it("keeps the shell's depth/stencil array when the XR layer provides none", () => {
@@ -173,7 +184,7 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(wrapper._depthStencilTextureArray).toBe(provider.shellDepthStencilTextureArray);
             expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray]]);
             provider.dispose();
-            expect(gl.deleteTexture.mock.calls).toEqual([[provider.shellColorTextureArray], [provider.shellDepthStencilTextureArray]]);
+            expect(deletedTextures()).toEqual([provider.shellColorTextureArray, provider.shellDepthStencilTextureArray, provider.shellColorTexture]);
         });
 
         it("preserves borrowed texture arrays across framebuffer-only disposal and releases their references on full disposal", () => {
@@ -183,14 +194,123 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             expect(wrapper._depthStencilTextureArray).toBe(xrDepthStencilTexture);
             wrapper.dispose(false);
             expect(wrapper._externalAttachments).toBeUndefined();
-            expect(gl.deleteTexture).not.toHaveBeenCalledWith(xrColorTexture);
-            expect(gl.deleteTexture).not.toHaveBeenCalledWith(xrDepthStencilTexture);
+            expect(deletedTextures()).not.toContain(xrColorTexture);
+            expect(deletedTextures()).not.toContain(xrDepthStencilTexture);
+        });
+
+        it("releases the textures it owns and leaves the borrowed color and depth/stencil textures to the XR layer", () => {
+            const ownedTexture = { name: "owned texture" } as WebGLTexture;
+            const xrColor = { name: "XR color" } as WebGLTexture;
+            const xrDepthStencil = { name: "XR depth/stencil" } as WebGLTexture;
+            const owned = new WebGLHardwareTexture(ownedTexture, gl as unknown as WebGLRenderingContext);
+            owned.release();
+            expect(deletedTextures()).toContain(ownedTexture);
+
+            const renderTargetTexture = provider.create(null, xrColor, xrDepthStencil);
+            const color = renderTargetTexture.getInternalTexture()!._hardwareTexture!;
+            const depthStencil = renderTargetTexture.renderTarget!._depthStencilTexture!._hardwareTexture!;
+            expect(color.underlyingResource).toBe(xrColor);
+            expect(depthStencil.underlyingResource).toBe(xrDepthStencil);
+            provider.dispose();
+
+            // Both hardware textures were released, without deleting the textures of the XR layer.
+            expect(color.underlyingResource).toBeNull();
+            expect(depthStencil.underlyingResource).toBeNull();
+            expect(deletedTextures()).not.toContain(xrColor);
+            expect(deletedTextures()).not.toContain(xrDepthStencil);
+        });
+    });
+
+    describe("composition layer targets reused across frames", () => {
+        const left = { eye: "left" } as XRView;
+        const createProvider = (subImage: object, multiview = false) => {
+            const wrapper = new WebXRProjectionLayerWrapper({} as XRProjectionLayer, multiview, { getViewSubImage: () => subImage } as unknown as XRWebGLBinding);
+            return wrapper.createRenderTargetTextureProvider({ scene, currentFrame: {} } as unknown as WebXRSessionManager);
+        };
+
+        it("repoints a reused target at the color and depth/stencil textures of the current frame", () => {
+            const handles = [1, 2].map((frame) => ({ color: { name: `color ${frame}` } as WebGLTexture, depthStencil: { name: `depth/stencil ${frame}` } as WebGLTexture }));
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: handles[0].color, depthStencilTexture: handles[0].depthStencil };
+            const provider = createProvider(subImage);
+            const target = provider.getRenderTargetTextureForView(left)!;
+            const color = target.getInternalTexture()!;
+            const depthStencil = target.renderTarget!._depthStencilTexture!;
+
+            // Same size, other textures: the runtime hands out the next image of its swapchain.
+            subImage.colorTexture = handles[1].color;
+            subImage.depthStencilTexture = handles[1].depthStencil;
+            gl.framebufferTexture2D.mockClear();
+            expect(provider.getRenderTargetTextureForView(left)).toBe(target);
+
+            expect(target.getInternalTexture()).toBe(color);
+            expect(color._hardwareTexture!.underlyingResource).toBe(handles[1].color);
+            expect(target.renderTarget!._depthStencilTexture).toBe(depthStencil);
+            expect(depthStencil._hardwareTexture!.underlyingResource).toBe(handles[1].depthStencil);
+            // The color texture is attached to the framebuffer when it is set; the depth/stencil texture at every bind.
+            expect(gl.framebufferTexture2D.mock.calls.map((call) => call[3])).toEqual([handles[1].color]);
+
+            provider.dispose();
+            for (const { color, depthStencil } of handles) {
+                expect(deletedTextures()).not.toContain(color);
+                expect(deletedTextures()).not.toContain(depthStencil);
+            }
+        });
+
+        it("repoints a reused multiview target at the texture arrays of the current frame", () => {
+            const shellDepthStencilArray = { name: "shell depth/stencil array" } as WebGLTexture;
+            // NullEngine cannot create a multiview render target, so a plain shell stands in for it.
+            vi.spyOn(BaseProvider.prototype as any, "_createRenderTargetTextureShell").mockImplementation(function (this: any, width: number, height: number) {
+                const shell = new RenderTargetTexture("XR renderTargetTexture", { width, height }, scene);
+                (shell.renderTarget as any)._depthStencilTextureArray = shellDepthStencilArray;
+                return shell;
+            });
+            const handles = [1, 2].map((frame) => ({
+                color: { name: `color array ${frame}` } as WebGLTexture,
+                depthStencil: { name: `depth/stencil array ${frame}` } as WebGLTexture,
+            }));
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: handles[0].color, depthStencilTexture: handles[0].depthStencil };
+            const provider = createProvider(subImage, true);
+            const target = provider.getRenderTargetTextureForView(left)!;
+            const wrapper = target.renderTarget as WebGLRenderTargetWrapper;
+
+            subImage.colorTexture = handles[1].color;
+            subImage.depthStencilTexture = handles[1].depthStencil;
+            expect(provider.getRenderTargetTextureForView(left)).toBe(target);
+
+            expect(wrapper._colorTextureArray).toBe(handles[1].color);
+            expect(wrapper._depthStencilTextureArray).toBe(handles[1].depthStencil);
+            provider.dispose();
+            expect(deletedTextures()).toContain(shellDepthStencilArray);
+            for (const { color, depthStencil } of handles) {
+                expect(deletedTextures()).not.toContain(color);
+                expect(deletedTextures()).not.toContain(depthStencil);
+            }
+        });
+
+        it("rebuilds the target when the depth/stencil texture appears or goes away", () => {
+            const subImage: { colorTextureWidth: number; colorTextureHeight: number; colorTexture: object; depthStencilTexture?: object } = {
+                colorTextureWidth: 4,
+                colorTextureHeight: 4,
+                colorTexture: { name: "color" },
+            };
+            const provider = createProvider(subImage);
+            const withoutDepth = provider.getRenderTargetTextureForView(left)!;
+            subImage.depthStencilTexture = { name: "depth/stencil" };
+            const withDepth = provider.getRenderTargetTextureForView(left)!;
+            expect(withDepth).not.toBe(withoutDepth);
+            expect(withDepth.renderTarget!._depthStencilTexture!._hardwareTexture!.underlyingResource).toBe(subImage.depthStencilTexture);
+            expect(scene.textures).not.toContain(withoutDepth);
+            delete subImage.depthStencilTexture;
+            const again = provider.getRenderTargetTextureForView(left)!;
+            expect(again).not.toBe(withDepth);
+            expect(again.renderTarget!._depthStencilTexture).toBeNull();
+            provider.dispose();
         });
     });
 
     describe("WebXRWebGLLayerRenderTargetTextureProvider.dispose", () => {
         it("replaces only the resized eye and reuses targets with colorTextureWidth/Height", () => {
-            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: {} };
+            const subImage = { colorTextureWidth: 4, colorTextureHeight: 4, colorTexture: { name: "XR color" } };
             const wrapper = new WebXRProjectionLayerWrapper({} as XRProjectionLayer, false, { getViewSubImage: () => subImage } as unknown as XRWebGLBinding);
             const provider = wrapper.createRenderTargetTextureProvider({ scene, currentFrame: {} } as unknown as WebXRSessionManager);
             const left = { eye: "left" } as XRView;
@@ -206,7 +326,7 @@ describe("WebXRWebGLRenderTargetTextureProvider", () => {
             provider.dispose();
             expect(scene.textures).not.toContain(replacement);
             expect(scene.textures).not.toContain(other);
-            expect(gl.deleteTexture).not.toHaveBeenCalledWith(subImage.colorTexture);
+            expect(deletedTextures()).not.toContain(subImage.colorTexture);
         });
 
         it("removes its render target from the scene without deleting the XRWebGLLayer's framebuffer", () => {

@@ -911,24 +911,33 @@ export class WebXRLayers extends WebXRAbstractFeature {
         if (!babylonLayer) {
             throw new Error("Could not find the babylon layer for the texture");
         }
-        const renderTargetTextures = new Set<RenderTargetTexture>();
-        const beforeRenderObservers: Observer<Scene>[] = [];
         const previousRenderOnlyInRenderTargetTextures = babylonLayer.renderOnlyInRenderTargetTextures;
+        // The provider replaces its render target when the sub-image is resized: the layer renders into the live one only.
+        let liveRenderTargetTexture: Nullable<RenderTargetTexture> = null;
+        const forgetLiveRenderTargetTexture = () => {
+            if (liveRenderTargetTexture) {
+                const index = babylonLayer.renderTargetTextures.indexOf(liveRenderTargetTexture);
+                if (index !== -1) {
+                    babylonLayer.renderTargetTextures.splice(index, 1);
+                }
+                liveRenderTargetTexture = null;
+            }
+        };
+        let beforeRenderObserver: Nullable<Observer<Scene>> = null;
         let cleanedUp = false;
         const renderTargetCreatedObserver = rttProvider.onRenderTargetTextureCreatedObservable.add((data) => {
             if (data.eye && data.eye === "right") {
                 return;
             }
+            forgetLiveRenderTargetTexture();
+            liveRenderTargetTexture = data.texture;
             data.texture.clearColor = new Color4(0, 0, 0, 0);
             babylonLayer.renderTargetTextures.push(data.texture);
-            renderTargetTextures.add(data.texture);
             babylonLayer.renderOnlyInRenderTargetTextures = true;
             // for stereo (not for gui) it should be onBeforeCameraRenderObservable
-            beforeRenderObservers.push(
-                this._xrSessionManager.scene.onBeforeRenderObservable.add(() => {
-                    data.texture.render();
-                })
-            );
+            beforeRenderObserver ??= this._xrSessionManager.scene.onBeforeRenderObservable.add(() => {
+                liveRenderTargetTexture?.render();
+            });
         });
         const cleanup = () => {
             if (cleanedUp) {
@@ -936,15 +945,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             }
             cleanedUp = true;
             rttProvider.onRenderTargetTextureCreatedObservable.remove(renderTargetCreatedObserver);
-            for (const observer of beforeRenderObservers) {
-                this._xrSessionManager.scene.onBeforeRenderObservable.remove(observer);
-            }
-            for (const renderTargetTexture of renderTargetTextures) {
-                const index = babylonLayer.renderTargetTextures.indexOf(renderTargetTexture);
-                if (index !== -1) {
-                    babylonLayer.renderTargetTextures.splice(index, 1);
-                }
-            }
+            this._xrSessionManager.scene.onBeforeRenderObservable.remove(beforeRenderObserver);
+            beforeRenderObserver = null;
+            forgetLiveRenderTargetTexture();
             babylonLayer.renderOnlyInRenderTargetTextures = previousRenderOnlyInRenderTargetTextures;
             this._layerCleanupFunctions.delete(wrapper);
         };

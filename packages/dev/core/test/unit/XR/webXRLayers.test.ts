@@ -765,6 +765,49 @@ describe("WebXRLayers", () => {
             renderTargetTexture.dispose();
         });
 
+        it("renders a fullscreen ADT only into the render target that replaced the previous one", () => {
+            const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
+            const quadLayer = { layout: "mono", width: 0, height: 0, needsRedraw: true, destroy: vi.fn() };
+            const binding = {
+                createProjectionLayer: vi.fn(() => projectionLayer),
+                createQuadLayer: vi.fn(() => quadLayer),
+                getSubImage: vi.fn(),
+            };
+            testGlobals.XRWebGLBinding = vi.fn().mockImplementation(function () {
+                return binding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._gl = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+            const texture = {};
+            addBabylonLayer(texture);
+            const wrapper = feature.addFullscreenAdvancedDynamicTexture(texture as any)!;
+            const provider = wrapper.renderTargetTextureProvider as WebXRCompositionLayerRenderTargetTextureProvider;
+            const [first, replacement] = ["first", "replacement"].map((name) => new RenderTargetTexture(`fullscreen ADT ${name}`, 1, scene));
+            const renderFirst = vi.spyOn(first, "render").mockImplementation(() => {});
+            const renderReplacement = vi.spyOn(replacement, "render").mockImplementation(() => {});
+            const babylonLayer = scene.layers[0];
+
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: first, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            // The sub-image was resized: the provider retires the first target and creates its replacement.
+            first.dispose();
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: replacement, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+
+            expect(renderFirst).toHaveBeenCalledOnce();
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([replacement]);
+
+            expect(feature.removeXRSessionLayer(wrapper)).toBe(true);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([]);
+            expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
+            replacement.dispose();
+        });
+
         it("uses a Babylon VideoTexture for media fallbacks without taking control of playback", () => {
             const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
             const graphicsBinding = { createProjectionLayer: vi.fn(() => projectionLayer) };
