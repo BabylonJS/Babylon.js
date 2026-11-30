@@ -1,0 +1,98 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "core/Engines/Extensions/engine.multiRender";
+import { NullEngine } from "core/Engines/nullEngine";
+import { Constants } from "core/Engines/constants";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { Vector3 } from "core/Maths/math.vector";
+import { PostProcess } from "core/PostProcesses/postProcess";
+import { type PrePassRenderer } from "core/Rendering/prePassRenderer";
+import "core/Rendering/prePassRendererSceneComponent";
+import { Scene } from "core/scene";
+import "core/Shaders/pass.fragment";
+
+describe("PrePassRenderer camera requirements", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let prePassRenderer: PrePassRenderer;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        // The prepass renderer needs multiple draw buffers, which the null engine does not report.
+        engine.getCaps().drawBuffersExtension = true;
+        // The null engine cannot create the prepass textures and attachments, which follow the layout these tests check.
+        vi.spyOn(PrePassRenderTarget.prototype, "updateCount").mockImplementation(() => {});
+        vi.spyOn(engine, "buildTextureLayout").mockReturnValue([]);
+        scene = new Scene(engine);
+        scene.activeCamera = new FreeCamera("viewport", Vector3.Zero(), scene);
+        prePassRenderer = scene.enablePrePassRenderer()!;
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+        vi.restoreAllMocks();
+    });
+
+    const addEffect = (camera: FreeCamera, name: string, texturesRequired: number[]) => {
+        const postProcess = new PostProcess(name, "pass", null, null, 1, camera);
+        postProcess._prePassEffectConfiguration = { name, enabled: false, texturesRequired };
+        return postProcess;
+    };
+
+    it("allocates every texture of effects whose names contain the separators of other effects", () => {
+        const depth = Constants.PREPASS_DEPTH_TEXTURE_TYPE;
+        const velocity = Constants.PREPASS_VELOCITY_TEXTURE_TYPE;
+        // A single effect requiring velocity, whose name reads like an effect requiring depth followed by another effect.
+        const single = new FreeCamera("single", Vector3.Zero(), scene);
+        addEffect(single, `a:${depth}|b`, [velocity]);
+        // Two effects requiring depth and velocity respectively.
+        const separate = new FreeCamera("separate", Vector3.Zero(), scene);
+        addEffect(separate, "a", [depth]);
+        addEffect(separate, "b", [velocity]);
+
+        prePassRenderer._updateForCamera(single);
+        expect(prePassRenderer.getIndex(depth)).toBe(-1);
+        expect(prePassRenderer.getIndex(velocity)).not.toBe(-1);
+
+        prePassRenderer._updateForCamera(separate);
+        expect(prePassRenderer.getIndex(depth)).not.toBe(-1);
+        expect(prePassRenderer.getIndex(velocity)).not.toBe(-1);
+    });
+
+    it("keeps a clean disabled prepass when a new render target adds no requirement", () => {
+        const material = new StandardMaterial("material", scene);
+        prePassRenderer.update();
+        expect(prePassRenderer.enabled).toBe(false);
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
+
+        const target = new RenderTargetTexture("target", 16, scene);
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+        prePassRenderer.update();
+
+        expect(markAsDirty).not.toHaveBeenCalled();
+        expect(prePassRenderer.enabled).toBe(false);
+        expect(target._prePassRenderTarget.enabled).toBe(false);
+    });
+
+    it("updates a clean disabled prepass when a new render target needs an effect", () => {
+        const material = new StandardMaterial("material", scene);
+        const targetCamera = new FreeCamera("target", Vector3.Zero(), scene);
+        addEffect(targetCamera, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target.activeCamera = targetCamera;
+        prePassRenderer.update();
+        expect(prePassRenderer.enabled).toBe(false);
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
+
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        expect(markAsDirty).toHaveBeenCalledWith(StandardMaterial.PrePassDirtyFlag);
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(target._prePassRenderTarget.enabled).toBe(true);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+    });
+});

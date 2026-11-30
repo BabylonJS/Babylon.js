@@ -22,7 +22,9 @@ type Scenario =
     | "activeCamerasTargets"
     | "inheritingRenderTarget"
     | "inheritingAfterCameraTarget"
-    | "inheritingCameraSwitch";
+    | "inheritingCameraSwitch"
+    | "sharedRenderTarget"
+    | "outputAfterDetach";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -44,6 +46,7 @@ type ScenarioResult = {
     alternatingVelocity?: boolean[];
     targetsDuringFrames?: RenderTargetState[];
     targetsDuringCapture?: RenderTargetState[];
+    outputFrame?: { boundToOutput: boolean; prePass: boolean };
 };
 
 const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<ScenarioResult> => {
@@ -76,7 +79,7 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
             let ssaoCameras = [viewport];
             if (alternating) {
                 ssaoCameras = [viewport, capture];
-            } else if (scenario === "inheritingRenderTarget" || scenario === "inheritingCameraSwitch") {
+            } else if (scenario === "inheritingRenderTarget" || scenario === "inheritingCameraSwitch" || scenario === "sharedRenderTarget") {
                 ssaoCameras = [capture];
             } else if (scenario === "inheritingAfterCameraTarget") {
                 ssaoCameras = [viewport, targetCamera];
@@ -139,6 +142,21 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 customTargets.push(createTarget("viewportOwned", null, viewport.customRenderTargets), createTarget("captureOwned", null, capture.customRenderTargets));
                 scene.activeCameras = [viewport, capture];
             }
+            if (scenario === "sharedRenderTarget") {
+                // A target without a camera listed by the scene and by the viewport, the only active camera: the screenshot draws it with the capture camera.
+                const shared = createTarget("shared", null);
+                viewport.customRenderTargets.push(shared);
+                customTargets.push(shared);
+                scene.activeCameras = [viewport];
+            }
+            let viewportOutput: RenderTargetTexture | null = null;
+            if (scenario === "outputAfterDetach") {
+                // The viewport, with SSAO2, renders first to its output render target, and a scene render target without post-processes renders before it.
+                viewportOutput = new B.RenderTargetTexture("viewportOutput", 64, scene);
+                viewport.outputRenderTarget = viewportOutput;
+                createTarget("detaching", null).useCameraPostProcesses = false;
+                scene.activeCameras = [viewport, capture];
+            }
 
             // Records the prepass state at the start of the first scene render once armed, before the scene can refresh it.
             let armed = false;
@@ -191,6 +209,39 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 }
                 await waitForFrames(2);
                 recording = false;
+                return result;
+            }
+
+            if (scenario === "outputAfterDetach") {
+                // The scene render target detaches SSAO2 from the viewport after the prepass was updated for the frame, so the viewport no longer
+                // needs the prepass and must draw to its output render target in that frame.
+                const output = viewportOutput!;
+                let detached = false;
+                scene.customRenderTargets[0].onAfterRenderObservable.addOnce(() => {
+                    scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline("ssao", viewport);
+                    // A new clear color shows whether the viewport cleared its output render target in that frame.
+                    output.clearColor = new B.Color4(0, 1, 0, 1);
+                    detached = true;
+                });
+                scene.onBeforeDrawPhaseObservable.add(() => {
+                    if (detached && scene.activeCamera === viewport && !result.outputFrame) {
+                        result.outputFrame = { boundToOutput: engine._currentRenderTarget === output.renderTarget, prePass: scene.prePass };
+                    }
+                });
+                // Reads the output render target as left by that frame, before another frame can render it.
+                await new Promise<void>((resolve) =>
+                    scene.onAfterRenderObservable.add(() => {
+                        if (detached) {
+                            engine.stopRenderLoop();
+                            resolve();
+                        }
+                    })
+                );
+                const size = output.getSize();
+                const rgba = (await output.readPixels()) as Uint8Array;
+                const center = (Math.floor(size.height / 2) * size.width + Math.floor(size.width / 2)) * 4;
+                result.center = Array.from(rgba.slice(center, center + 4));
+                result.corner = Array.from(rgba.slice(0, 4));
                 return result;
             }
 
@@ -403,6 +454,22 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
             { name: "inheriting", camera: "capture", prePass: true },
             { name: "inheriting", camera: "capture", prePass: true },
         ]);
+    });
+
+    test(`A render target listed by the scene and by the viewport uses the screenshot camera prepass on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "sharedRenderTarget");
+
+        // The screenshot draws the target once, from the scene's list, with the capture camera and its SSAO2.
+        expect(result.targetsDuringCapture).toEqual([{ name: "shared", camera: "capture", prePass: true }]);
+        expect(result.activeCamera).toBe("viewport");
+    });
+
+    test(`The first camera draws to its output render target when a render target removes its prepass effect on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "outputAfterDetach");
+
+        expect(result.outputFrame).toEqual({ boundToOutput: true, prePass: false });
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([0, 255, 0, 255]);
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {
