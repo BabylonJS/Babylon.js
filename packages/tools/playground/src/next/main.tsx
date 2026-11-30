@@ -8,6 +8,6 @@ MakeModularTool({
     namespace: "Playground",
     containerElement: document.getElementById("root")!,
     serviceDefinitions: [MockDocumentServiceDefinition, MockEditorServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition, WorkspaceServiceDefinition],
-    toolbarMode: "compact",
+    toolbarMode: "full",
     showThemeSelector: true,
 });

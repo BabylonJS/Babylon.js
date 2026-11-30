@@ -17,11 +17,15 @@ test.describe("Playground next workspace", () => {
         await page.keyboard.press("ArrowRight");
         await expect(separator).toHaveAttribute("aria-valuenow", "55");
 
-        await page.getByRole("button", { name: "Code", exact: true }).first().click();
+        const paneBox = await page.getByTestId("playground-next-code-pane").boundingBox();
+        const editorHostBox = await page.getByTestId("playground-next-editor-host").boundingBox();
+        expect(editorHostBox).toEqual(paneBox);
+
+        await page.getByRole("button", { name: "Code view" }).click();
         await expect(page.getByTestId("playground-next-code-pane")).toBeVisible();
         await expect(page.getByTestId("playground-next-preview-pane")).toBeHidden();
 
-        await page.getByRole("button", { name: "Preview", exact: true }).first().click();
+        await page.getByRole("button", { name: "Preview view" }).click();
         await expect(page.getByTestId("playground-next-code-pane")).toBeHidden();
         await expect(page.getByTestId("playground-next-preview-pane")).toBeVisible();
         await expect(page.getByTestId("playground-next-mock-runner")).toBeAttached();
@@ -36,7 +40,7 @@ test.describe("Playground next workspace", () => {
         await expect(codePane).toBeVisible();
         await expect(previewPane).toBeHidden();
 
-        await page.getByLabel("Narrow workspace view").getByRole("button", { name: "Preview" }).click();
+        await page.getByRole("button", { name: "Preview view" }).click();
         await expect(codePane).toBeHidden();
         await expect(previewPane).toBeVisible();
         await expect(page.getByTestId("playground-next-mock-runner")).toBeAttached();

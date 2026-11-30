@@ -1,0 +1,138 @@
+import { type FunctionComponent, useEffect, useState } from "react";
+
+import { Caption1, Subtitle2Stronger, makeStyles, tokens } from "@fluentui/react-components";
+import { CodeRegular, FullScreenMaximizeRegular, FullScreenMinimizeRegular, LayoutColumnTwoRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
+
+import { Button } from "shared-ui-components/fluent/primitives/button";
+import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
+import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
+
+import { type IDocumentService } from "../contracts/services";
+import { BabylonLogo } from "./icons";
+import { type IWorkspaceController, type WorkspaceView } from "./workspace";
+
+type WorkspaceIdentityProps = {
+    documentService: IDocumentService;
+};
+
+type WorkspaceViewControlsProps = {
+    controller: IWorkspaceController;
+};
+
+const NarrowMediaQuery = "(max-width: 700px)";
+const NarrowStylesMediaQuery = `@media ${NarrowMediaQuery}`;
+
+const useStyles = makeStyles({
+    identity: {
+        display: "flex",
+        alignItems: "center",
+        gap: tokens.spacingHorizontalS,
+        minWidth: 0,
+    },
+    logo: {
+        flexShrink: 0,
+        fontSize: tokens.fontSizeBase500,
+    },
+    title: {
+        display: "flex",
+        alignItems: "baseline",
+        gap: tokens.spacingHorizontalS,
+        minWidth: 0,
+    },
+    snippetTitle: {
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        color: tokens.colorNeutralForeground2,
+    },
+    controls: {
+        display: "flex",
+        alignItems: "center",
+        gap: tokens.spacingHorizontalXXS,
+    },
+    splitToggle: {
+        [NarrowStylesMediaQuery]: {
+            display: "none",
+        },
+    },
+});
+
+export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (props) => {
+    const { documentService } = props;
+    const classes = useStyles();
+    const snippetTitle = useObservableState(() => documentService.metadata.name.trim() || "Untitled", documentService.onChanged);
+
+    return (
+        <div className={classes.identity} data-testid="playground-next-identity">
+            <BabylonLogo className={classes.logo} aria-hidden />
+            <div className={classes.title}>
+                <Subtitle2Stronger>Playground</Subtitle2Stronger>
+                <Caption1 className={classes.snippetTitle}>{snippetTitle}</Caption1>
+            </div>
+        </div>
+    );
+};
+
+export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps> = (props) => {
+    const { controller } = props;
+    const classes = useStyles();
+    const view = useObservableState(() => controller.view, controller.onChanged);
+    const narrowView = useObservableState(() => controller.narrowView, controller.onChanged);
+    const isFullscreen = useObservableState(() => controller.isFullscreen, controller.onChanged);
+    const canFullscreen = useObservableState(() => controller.canFullscreen, controller.onChanged);
+    const [isNarrow, setIsNarrow] = useState(false);
+
+    const setView = (nextView: WorkspaceView, checked: boolean) => {
+        if (!checked) {
+            return;
+        }
+        if (isNarrow && nextView !== "split") {
+            controller.setNarrowView(nextView);
+        } else {
+            controller.setView(nextView);
+        }
+    };
+
+    useEffect(() => {
+        const mediaQuery = window.matchMedia(NarrowMediaQuery);
+        const onMediaQueryChanged = () => setIsNarrow(mediaQuery.matches);
+        onMediaQueryChanged();
+        mediaQuery.addEventListener("change", onMediaQueryChanged);
+        return () => mediaQuery.removeEventListener("change", onMediaQueryChanged);
+    }, []);
+
+    return (
+        <div className={classes.controls} role="group" aria-label="Workspace view">
+            <div className={classes.splitToggle}>
+                <ToggleButton
+                    title="Split code and preview"
+                    appearance="transparent"
+                    checkedIcon={LayoutColumnTwoRegular}
+                    value={view === "split"}
+                    onChange={(checked) => setView("split", checked)}
+                />
+            </div>
+            <ToggleButton
+                title="Code view"
+                appearance="transparent"
+                checkedIcon={CodeRegular}
+                value={isNarrow ? narrowView === "code" : view === "code"}
+                onChange={(checked) => setView("code", checked)}
+            />
+            <ToggleButton
+                title="Preview view"
+                appearance="transparent"
+                checkedIcon={WindowDevToolsRegular}
+                value={isNarrow ? narrowView === "preview" : view === "preview"}
+                onChange={(checked) => setView("preview", checked)}
+            />
+            <Button
+                title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+                appearance="transparent"
+                icon={isFullscreen ? FullScreenMinimizeRegular : FullScreenMaximizeRegular}
+                disabled={!canFullscreen}
+                onClick={async () => await controller.toggleFullscreenAsync()}
+            />
+        </div>
+    );
+};
