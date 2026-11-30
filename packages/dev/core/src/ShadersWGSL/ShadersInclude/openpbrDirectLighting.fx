@@ -2,7 +2,8 @@
 {
     // The light's shadow scales its color before any lobe is evaluated, so every locally lit term is shadowed while
     // light scattered in from the irradiance texture, which carries its own shadowing, is not.
-    #ifdef SHADOWCSMDEBUG{X}
+    // A shadow fallback can remove SHADOW{X} and with it the cascade index and debug color this reads.
+    #if defined(SHADOW{X}) && defined(SHADOWCSMDEBUG{X})
         // Past the last cascade no debug color is written and the shadow keeps its neutral value.
         let lightShadow: vec3f = select(vec3f(shadow{X}), shadowDebug{X}, index{X} >= 0);
     #else
