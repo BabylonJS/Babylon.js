@@ -945,6 +945,15 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Copies a layer of texture arrays for headless render-state tests: nothing to copy.
+     * @param _layers defines the render target wrappers of the texture arrays
+     * @param _layer defines the layer to copy
+     * @param _targets defines the 2D textures receiving the layer of each texture array
+     * @internal
+     */
+    public override _copyMultiviewLayer(_layers: RenderTargetWrapper[], _layer: number, _targets: InternalTexture[]): void {}
+
+    /**
      * Binds a multiview framebuffer for headless render-state tests.
      * @param multiviewTexture render target wrapper to bind
      */

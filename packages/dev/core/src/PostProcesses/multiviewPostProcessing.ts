@@ -4,6 +4,7 @@ import { type Engine } from "../Engines/engine.pure";
 import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { type WebGLRenderTargetWrapper } from "../Engines/WebGL/webGLRenderTargetWrapper";
 import { type Effect } from "../Materials/effect.pure";
+import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type Observer } from "../Misc/observable";
 import { Constants } from "../Engines/constants";
 import { EffectWrapper } from "../Materials/effectRenderer.pure";
@@ -39,20 +40,24 @@ class ThinMultiviewLayerPostProcess extends EffectWrapper {
 /**
  * @internal
  * Runs the post-processes of a camera rendering both eyes at once (multiview, the camera of a WebXR session with multiview layers) for each eye.
- * The post-processes of a camera render single views: the scene renders both eyes at once into the two layers of a texture array of the
+ * The post-processes of a camera render single views: the scene renders both eyes at once into the two layers of texture arrays of the
  * camera, then each eye runs its post-processes as the eye (the rig camera of the eye, with its matrices and the histories of the eye), from
  * the layer of the eye, and their last pass writes the layer of the eye in the output of the camera. The scene is still drawn once for both
  * eyes: only the post-processes run for each eye.
+ *
+ * With the prepass, the scene renders every texture of the prepass for both eyes at once (a texture array for each), and the layer of the
+ * eye is copied into each texture of the prepass before the post-processes of the eye run: they read the prepass as they do for a single view.
  */
 export class MultiviewPostProcessing {
-    // the views of the eyes, rendered by the scene: a texture array the post-processes sample, and its multiview framebuffer
-    private _sceneColor: Nullable<RenderTargetWrapper> = null;
-    // the type and format the scene color was created for (the engine can fall back to others)
-    private _sceneColorType = -1;
-    private _sceneColorFormat = -1;
+    // the views of the eyes, rendered by the scene: a texture array for each attachment, and their multiview framebuffer
+    private _sceneColors: RenderTargetWrapper[] = [];
     private _sceneTarget: Nullable<RenderTargetWrapper> = null;
+    // what the targets were created for: the size, the type and format of each attachment, and whether they own a depth/stencil array
+    private _sceneTargetKey = "";
     // the scene target holds its own depth/stencil array, or the one of the output of the camera
     private _sceneTargetOwnsDepthStencil = false;
+    // the textures of the prepass the layers of the eyes are copied to, when the scene renders the prepass
+    private readonly _prePassTextures: InternalTexture[] = [];
     // the layers of the output of the camera, the target of the last pass of the post-processes of each eye
     private _outputLayers: Nullable<RenderTargetWrapper> = null;
     // draws the view of an eye from the scene target into the input of its first post-process
@@ -66,6 +71,11 @@ export class MultiviewPostProcessing {
      * True while the scene renders the views of the camera into the scene target (from prepare, until the post-processes run)
      */
     public isRenderingScene = false;
+
+    /**
+     * True if the scene renders the prepass for the views of the camera
+     */
+    public renderingPrePass = false;
 
     /**
      * @param _camera the camera rendering both eyes at once
@@ -92,6 +102,7 @@ export class MultiviewPostProcessing {
      */
     public prepare(): boolean {
         this.isRenderingScene = false;
+        this.renderingPrePass = false;
         const camera = this._camera;
         const scene = camera.getScene();
         const output = camera.outputRenderTarget?.renderTarget as Nullable<WebGLRenderTargetWrapper>;
@@ -109,40 +120,60 @@ export class MultiviewPostProcessing {
             return false;
         }
 
-        const firstPostProcess = postProcesses[0];
-        const width = output.width;
-        const height = output.height;
-        // the scene renders into the first post-process when it renders a single view: same type and format
-        const type = firstPostProcess._textureType;
-        const format = firstPostProcess._textureFormat;
+        // The attachments of the views: the textures of the prepass, or the input of the first post-process, into which the scene renders
+        // when it renders a single view (same type and format)
+        const prePassTextures = this._prePassTextures;
+        prePassTextures.length = 0;
+        const prePassTarget = scene.prePass ? scene.prePassRenderer!.defaultRT : null;
+        let width = output.width;
+        let height = output.height;
+        let key: string;
+        if (prePassTarget) {
+            // the size the prepass renders at
+            prePassTarget._checkSize();
+            width = prePassTarget.getRenderWidth();
+            height = prePassTarget.getRenderHeight();
+            key = "";
+            for (let index = 0; index < prePassTarget.count; index++) {
+                const texture = prePassTarget.textures[index].getInternalTexture()!;
+                prePassTextures.push(texture);
+                key += `${texture.type},${texture.format},${texture._useSRGBBuffer};`;
+            }
+        } else {
+            key = `${postProcesses[0]._textureType},${postProcesses[0]._textureFormat},false;`;
+        }
         // the depth of the views goes to the output of the camera, as without post-processes (the compositor of a WebXR session can use it)
-        const outputDepthStencil = output._depthStencilTextureArray ?? null;
-        const sceneColor = this._sceneColor;
-        if (
-            !sceneColor ||
-            sceneColor.width !== width ||
-            sceneColor.height !== height ||
-            this._sceneColorType !== type ||
-            this._sceneColorFormat !== format ||
-            this._sceneTargetOwnsDepthStencil !== !outputDepthStencil
-        ) {
+        const outputDepthStencil = output.width === width && output.height === height ? (output._depthStencilTextureArray ?? null) : null;
+        key = `${width}x${height};${!outputDepthStencil};${key}`;
+
+        if (key !== this._sceneTargetKey) {
             this._releaseTargets();
-            this._sceneColorType = type;
-            this._sceneColorFormat = format;
-            this._sceneColor = engine.createRenderTargetTexture(
-                { width, height, layers: 2 },
-                {
-                    type,
-                    format,
-                    generateMipMaps: false,
-                    generateDepthBuffer: false,
-                    generateStencilBuffer: false,
-                    samplingMode: Constants.TEXTURE_BILINEAR_SAMPLINGMODE,
-                    label: `${camera.name} (multiview views)`,
-                }
-            );
-            const colorArray = this._sceneColor.texture?._hardwareTexture?.underlyingResource ?? undefined;
-            this._sceneTarget = engine.createMultiviewRenderTargetTexture(width, height, colorArray, outputDepthStencil ?? undefined);
+            this._sceneTargetKey = key;
+            const attachments = prePassTarget ? prePassTextures.length : 1;
+            for (let index = 0; index < attachments; index++) {
+                const prePassTexture = prePassTarget ? prePassTextures[index] : null;
+                this._sceneColors.push(
+                    engine.createRenderTargetTexture(
+                        { width, height, layers: 2 },
+                        {
+                            type: prePassTexture ? prePassTexture.type : postProcesses[0]._textureType,
+                            format: prePassTexture ? prePassTexture.format : postProcesses[0]._textureFormat,
+                            useSRGBBuffer: prePassTexture ? prePassTexture._useSRGBBuffer : false,
+                            generateMipMaps: false,
+                            generateDepthBuffer: false,
+                            generateStencilBuffer: false,
+                            samplingMode: prePassTexture ? Constants.TEXTURE_NEAREST_SAMPLINGMODE : Constants.TEXTURE_BILINEAR_SAMPLINGMODE,
+                            label: `${camera.name} (multiview views ${index})`,
+                        }
+                    )
+                );
+            }
+            const colorArrays = this._sceneColors.map((sceneColor) => sceneColor.texture?._hardwareTexture?.underlyingResource as WebGLTexture);
+            const sceneTarget = engine.createMultiviewRenderTargetTexture(width, height, colorArrays[0], outputDepthStencil ?? undefined) as WebGLRenderTargetWrapper;
+            if (colorArrays.length > 1) {
+                sceneTarget._colorTextureArrays = colorArrays;
+            }
+            this._sceneTarget = sceneTarget;
             this._sceneTargetOwnsDepthStencil = !outputDepthStencil;
         } else if (outputDepthStencil) {
             // the output of a WebXR session can change in every frame (a swap chain)
@@ -151,6 +182,7 @@ export class MultiviewPostProcessing {
         // the multisampling of the output, which the views would have without post-processes
         this._sceneTarget!._samples = output.samples;
 
+        this.renderingPrePass = !!prePassTarget;
         this.isRenderingScene = true;
         return true;
     }
@@ -183,7 +215,7 @@ export class MultiviewPostProcessing {
             postProcess.externalTextureSamplerBinding = true;
             postProcess.onApplyObservable.add((effect: Effect) => {
                 effect.setInt("imageIndex", this._layer);
-                effect._bindTexture("multiviewSampler", this._sceneColor!.texture);
+                effect._bindTexture("multiviewSampler", this._sceneColors[0].texture);
             });
             this._layerPostProcess = postProcess;
             this._layerPostProcesses[0] = postProcess;
@@ -196,16 +228,17 @@ export class MultiviewPostProcessing {
      * camera of the scene while its post-processes run.
      */
     public renderEyes(): void {
+        this.isRenderingScene = false;
         const camera = this._camera;
         const scene = camera.getScene();
         const engine = scene.getEngine() as Engine;
         const manager = scene.postProcessManager;
         const output = camera.outputRenderTarget!.renderTarget!;
         this._outputLayers = engine._wrapMultiviewColorLayers(output, this._outputLayers);
-        this._getLayerPostProcess(engine);
         const eyes = camera._rigCameras;
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
+        const prePassRenderer = this.renderingPrePass ? scene.prePassRenderer : null;
 
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
@@ -219,12 +252,18 @@ export class MultiviewPostProcessing {
                 }
                 // the eye renders in the viewport of the camera, in its layer
                 engine.setViewport(camera.viewport);
-                if (!manager._prepareFrame(output.texture, postProcesses)) {
-                    continue;
+                if (prePassRenderer) {
+                    // the prepass of the eye, then the post-processes of the prepass, which prepare the first post-process of the eye
+                    engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
+                    prePassRenderer._afterDraw();
+                } else {
+                    if (!manager._prepareFrame(output.texture, postProcesses)) {
+                        continue;
+                    }
+                    // the input of the first post-process is bound: it receives the view of the eye
+                    this._layer = eye;
+                    manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                 }
-                // the input of the first post-process is bound: it receives the view of the eye
-                this._layer = eye;
-                manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                 manager._finalizeFrame(eyeCamera.isIntermediate, this._outputLayers, 0, postProcesses, false, eye);
             }
         } finally {
@@ -239,16 +278,20 @@ export class MultiviewPostProcessing {
     private _releaseTargets(): void {
         if (this._sceneTarget) {
             const sceneTarget = this._sceneTarget as WebGLRenderTargetWrapper;
-            // the color array is the scene color's, the depth/stencil array can be the output's
+            // the color arrays are the scene colors', the depth/stencil array can be the output's
             sceneTarget._colorTextureArray = null;
+            sceneTarget._colorTextureArrays = null;
             if (!this._sceneTargetOwnsDepthStencil) {
                 sceneTarget._depthStencilTextureArray = null;
             }
             sceneTarget.dispose();
             this._sceneTarget = null;
         }
-        this._sceneColor?.dispose();
-        this._sceneColor = null;
+        for (const sceneColor of this._sceneColors) {
+            sceneColor.dispose();
+        }
+        this._sceneColors.length = 0;
+        this._sceneTargetKey = "";
         this._outputLayers?.dispose();
         this._outputLayers = null;
     }
@@ -258,6 +301,8 @@ export class MultiviewPostProcessing {
      */
     public dispose(): void {
         this._releaseTargets();
+        this.isRenderingScene = false;
+        this._prePassTextures.length = 0;
         this._layerPostProcess?.dispose();
         this._layerPostProcess = null;
         this._layerPostProcesses.length = 0;

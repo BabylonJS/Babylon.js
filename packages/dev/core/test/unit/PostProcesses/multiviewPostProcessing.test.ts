@@ -30,6 +30,8 @@ import "core/Shaders/depth.fragment";
 import "core/Shaders/depth.vertex";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/depthRendererSceneComponent";
+import "core/Rendering/prePassRendererSceneComponent";
+import { Constants } from "core/Engines/constants";
 
 // A rig rendered the way WebXR renders it with multiview layers: the parent camera renders both eyes at once into the two layers of its
 // output, and the post-processes attached to the parent are given to the eyes (its rig cameras), which run them each for its own view.
@@ -147,7 +149,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         const output = renderMultiview(head);
         await render();
         const postProcessing = head._multiviewPostProcessing as any;
-        expect(postProcessing._sceneColor).not.toBeNull();
+        expect(postProcessing._sceneColors.length).toBe(1);
 
         pass.dispose(head);
         const finalized = spyOnPostProcessing();
@@ -159,7 +161,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         });
         await render();
 
-        expect(postProcessing._sceneColor).toBeNull();
+        expect(postProcessing._sceneColors.length).toBe(0);
         expect(postProcessing._sceneTarget).toBeNull();
         // the head renders into its output, with no post-process
         expect(bound).toEqual([output.renderTarget]);
@@ -173,7 +175,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         renderMultiview(head, 64);
         await render();
         const postProcessing = head._multiviewPostProcessing as any;
-        expect(postProcessing._sceneColor.width).toBe(64);
+        expect(postProcessing._sceneColors[0].width).toBe(64);
         const outputLayers = postProcessing._outputLayers;
         expect(outputLayers.width).toBe(64);
 
@@ -181,8 +183,8 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         const output = renderMultiview(head, 96);
         await render();
 
-        expect(postProcessing._sceneColor.width).toBe(96);
-        expect(postProcessing._sceneColor.height).toBe(96);
+        expect(postProcessing._sceneColors[0].width).toBe(96);
+        expect(postProcessing._sceneColors[0].height).toBe(96);
         expect(postProcessing._sceneTarget.width).toBe(96);
         expect(postProcessing._outputLayers.width).toBe(output.getRenderWidth());
         expect(postProcessing._outputLayers).not.toBe(outputLayers);
@@ -211,11 +213,11 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         await render();
         const again = head._multiviewPostProcessing as any;
         expect(again).not.toBe(postProcessing);
-        expect(again._sceneColor).not.toBeNull();
+        expect(again._sceneColors.length).toBe(1);
         const releaseAgain = vi.spyOn(again, "dispose");
         head.dispose();
         expect(releaseAgain).toHaveBeenCalledTimes(1);
-        expect(again._sceneColor).toBeNull();
+        expect(again._sceneColors.length).toBe(0);
         expect(again._layerPostProcess).toBeNull();
     });
 
@@ -441,6 +443,52 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // the left eye's views again once the post-processes ran
             expect(gBuffer.textures[0].getInternalTexture()).toBe(sampled[0].geometry);
             expect(depthMap.getInternalTexture()).toBe(sampled[0].depth);
+        });
+        it("renders the prepass of both eyes at once, and gives the post-processes of each eye the prepass of the eye", async () => {
+            const head = createHead();
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            // a post-process reading the depth of the prepass
+            const pass = new PassPostProcess("pass", 1, head);
+            pass._prePassEffectConfiguration = { name: "depth", texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+            const eyes = addEyes(head);
+            renderMultiview(head);
+            const finalized = spyOnPostProcessing();
+            const copies: { layer: number; targets: unknown[]; camera: string }[] = [];
+            vi.spyOn(engine, "_copyMultiviewLayer").mockImplementation((_layers, layer, targets) =>
+                copies.push({ layer, targets: targets.slice(), camera: scene.activeCamera!.name })
+            );
+            const afterDraw = prePassRenderer._afterDraw.bind(prePassRenderer);
+            const prePassPostProcessing: string[] = [];
+            vi.spyOn(prePassRenderer, "_afterDraw").mockImplementation((faceIndex, layer) => {
+                prePassPostProcessing.push(scene.activeCamera!.name);
+                afterDraw(faceIndex, layer);
+            });
+            const draws: { camera: string; target: unknown }[] = [];
+            scene.onBeforeDrawPhaseObservable.add(() => draws.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget }));
+
+            await render();
+            draws.length = copies.length = prePassPostProcessing.length = finalized.length = 0;
+            scene.render();
+
+            const postProcessing = head._multiviewPostProcessing as any;
+            expect(postProcessing.renderingPrePass).toBe(true);
+            // one draw of both eyes, into a texture array for each texture of the prepass
+            const prePassTextures = prePassRenderer.defaultRT.textures.slice(0, prePassRenderer.defaultRT.count).map((texture) => texture.getInternalTexture());
+            expect(prePassTextures.length).toBe(2);
+            expect(draws).toEqual([{ camera: "head", target: postProcessing._sceneTarget }]);
+            expect(postProcessing._sceneTarget._colorTextureArrays?.length ?? postProcessing._sceneColors.length).toBe(2);
+            // then the prepass of each eye, its post-processes, and the post-processes of the eye
+            expect(copies).toEqual([
+                { layer: 0, targets: prePassTextures, camera: "eye0" },
+                { layer: 1, targets: prePassTextures, camera: "eye1" },
+            ]);
+            expect(prePassPostProcessing).toEqual(["head", "eye0", "eye1"]);
+            expect(finalized.map(({ camera, layer }) => ({ camera, layer }))).toEqual([
+                { camera: "eye0", layer: 0 },
+                { camera: "eye1", layer: 1 },
+            ]);
+            // the first post-process of each eye reads the prepass
+            expect((eyes[1]._postProcesses[0] as any)._forcedOutputTexture).toBe(prePassRenderer.defaultRT.renderTarget);
         });
     });
 });

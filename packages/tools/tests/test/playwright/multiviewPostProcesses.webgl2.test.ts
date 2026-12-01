@@ -5,7 +5,7 @@ import { getGlobalConfig } from "@tools/test-tools";
 // the two layers of its output, and the post-processes of the parent run for each eye (its rig camera). Each eye must look as it does when
 // it renders on its own with the same post-processes: the post-processes of an eye read the view of the eye, with the matrices and the
 // histories of the eye, and write the layer of the eye.
-const Cases = ["image processing", "TAA", "SSAO2 (geometry buffer)", "SSR (geometry buffer)"] as const;
+const Cases = ["image processing", "TAA", "SSAO2 (prepass)", "SSAO2 (geometry buffer)", "SSR (prepass)", "SSR (geometry buffer)"] as const;
 
 for (const pipelineName of Cases) {
     test(`runs the post-processes of each eye with multiview: ${pipelineName}`, async ({ page }) => {
@@ -65,7 +65,8 @@ for (const pipelineName of Cases) {
                         box.material = material;
                     });
 
-                    // eyes 0.4 m apart looking along +z, with off-axis frustums (wider to the outside) like the eyes of a headset
+                    // eyes 0.4 m apart looking along +z, turned inwards, with off-axis frustums (wider to the outside) like the eyes of a headset:
+                    // their views differ in position, direction and projection
                     const offAxis = (left: number, right: number, bottom: number, top: number) => {
                         const near = 0.1;
                         const far = 100;
@@ -90,11 +91,13 @@ for (const pipelineName of Cases) {
                     };
                     const projections = [offAxis(-1.1, 0.8, -0.9, 0.9), offAxis(-0.8, 1.1, -0.9, 0.9)];
                     const eyePositions = [new BABYLON.Vector3(-0.2, 0, 0), new BABYLON.Vector3(0.2, 0, 0)];
+                    const eyeYaws = [0.1, -0.1];
                     const head = new BABYLON.FreeCamera("head", BABYLON.Vector3.Zero(), scene);
                     head.freezeProjectionMatrix(projections[0].clone());
                     head.cameraRigMode = BABYLON.Camera.RIG_MODE_CUSTOM;
                     const eyes = eyePositions.map((position, index) => {
                         const eye = new BABYLON.TargetCamera(`eye${index}`, position.clone(), scene);
+                        eye.rotation.y = eyeYaws[index];
                         eye.isRigCamera = true;
                         eye.rigParent = head;
                         eye.freezeProjectionMatrix(projections[index].clone());
@@ -176,6 +179,7 @@ for (const pipelineName of Cases) {
                     scene.activeCamera = single;
                     const renderAlone = async (eye: number, position = eyePositions[eye]) => {
                         single.position.copyFrom(position);
+                        single.rotation.y = eyeYaws[eye];
                         single.freezeProjectionMatrix(projections[eye].clone());
                         single.getViewMatrix(true);
                         const pipeline = createPipeline([single]);
@@ -189,6 +193,7 @@ for (const pipelineName of Cases) {
                     const fromHead = [await renderAlone(0, BABYLON.Vector3.Zero()), await renderAlone(1, BABYLON.Vector3.Zero())];
                     // without post-processes: the pipeline changes the image
                     single.position.copyFrom(eyePositions[0]);
+                    single.rotation.y = eyeYaws[0];
                     single.freezeProjectionMatrix(projections[0].clone());
                     single.getViewMatrix(true);
                     await render();
@@ -225,7 +230,7 @@ for (const pipelineName of Cases) {
                     eyes.forEach((eye, index) => eye.freezeProjectionMatrix(projections[index].clone()));
                     await render();
                     const afterDispose = readLayer(0);
-                    const released = !multiviewHead._multiviewPostProcessing || !multiviewHead._multiviewPostProcessing._sceneColor;
+                    const released = !multiviewHead._multiviewPostProcessing || multiviewHead._multiviewPostProcessing._sceneColors.length === 0;
 
                     // the share of pixels whose color differs by more than a quantization step
                     const differing = (a: Uint8Array, b: Uint8Array) => {

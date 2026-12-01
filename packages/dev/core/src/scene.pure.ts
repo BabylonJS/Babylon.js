@@ -5227,7 +5227,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
         // run for each eye
-        const multiviewPostProcessing = camera._renderingMultiview && !this.prePass ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+        const multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+        if (multiviewPostProcessing && this.prePass) {
+            // the prepass of both eyes, cleared as the prepass of a single view is before the cameras render
+            this.prePassRenderer!._setRenderTarget(null);
+            this.prePassRenderer!._clear();
+            this._clear();
+        }
 
         if (!this.prePass && (bindFrameBuffer || multiviewPostProcessing)) {
             let skipInitialClear = true;
@@ -5380,7 +5386,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Finalize frame
         if (multiviewPostProcessing) {
-            multiviewPostProcessing.isRenderingScene = false;
             multiviewPostProcessing.renderEyes();
             // what renders after the post-processes renders both eyes again, in the output of the camera
             if (this._afterCameraPostProcessStage.length) {

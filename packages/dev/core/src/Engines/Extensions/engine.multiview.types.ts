@@ -5,6 +5,7 @@ import { type Matrix } from "../../Maths/math.vector";
 import { type RenderTargetWrapper } from "../renderTargetWrapper";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { type MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
+import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 declare module "../../Engines/engine.pure" {
     // eslint-disable-next-line @typescript-eslint/naming-convention
     export interface Engine {
@@ -37,6 +38,18 @@ declare module "../../Engines/engine.pure" {
          * @returns the render target wrapper of the color texture array
          */
         _wrapMultiviewColorLayers(multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper;
+
+        /**
+         * @internal
+         * Copies a layer of texture arrays into 2D textures of the same size and format
+         * @param layers defines the render target wrappers of the texture arrays
+         * @param layer defines the layer to copy
+         * @param targets defines the 2D textures receiving the layer of each texture array, in the same order
+         */
+        _copyMultiviewLayer(layers: RenderTargetWrapper[], layer: number, targets: InternalTexture[]): void;
+
+        /** @internal The framebuffers of _copyMultiviewLayer */
+        _multiviewLayerCopyFramebuffers?: WebGLFramebuffer[];
     }
 }
 declare module "../../Cameras/camera.pure" {

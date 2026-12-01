@@ -88,6 +88,25 @@ export function RegisterEngineMultiview(): void {
         this.bindFramebuffer(multiviewTexture, undefined, undefined, undefined, true);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, multiviewTexture._framebuffer);
         if (multiviewTexture._colorTextureArray && multiviewTexture._depthStencilTextureArray) {
+            // the attachments after the first one, of a multiview render target with several attachments
+            const colorTextureArrays = multiviewTexture._colorTextureArrays;
+            if (colorTextureArrays) {
+                for (let index = 1; index < colorTextureArrays.length; index++) {
+                    if (this.getCaps().oculusMultiview) {
+                        ext.framebufferTextureMultisampleMultiviewOVR(
+                            gl.DRAW_FRAMEBUFFER,
+                            gl.COLOR_ATTACHMENT0 + index,
+                            colorTextureArrays[index],
+                            0,
+                            multiviewTexture.samples,
+                            0,
+                            2
+                        );
+                    } else {
+                        ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + index, colorTextureArrays[index], 0, 0, 2);
+                    }
+                }
+            }
             if (this.getCaps().oculusMultiview) {
                 ext.framebufferTextureMultisampleMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, multiviewTexture._colorTextureArray, 0, multiviewTexture.samples, 0, 2);
                 ext.framebufferTextureMultisampleMultiviewOVR(
@@ -141,6 +160,28 @@ export function RegisterEngineMultiview(): void {
         rtWrapper.setTextures(texture);
 
         return rtWrapper;
+    };
+
+    Engine.prototype._copyMultiviewLayer = function (layers: RenderTargetWrapper[], layer: number, targets: InternalTexture[]): void {
+        const gl = this._gl;
+        // framebuffers of the copies, bound only here
+        let framebuffers = this._multiviewLayerCopyFramebuffers;
+        if (!framebuffers) {
+            framebuffers = this._multiviewLayerCopyFramebuffers = [gl.createFramebuffer()!, gl.createFramebuffer()!];
+            // created again in the new context
+            this.onContextLostObservable.addOnce(() => (this._multiviewLayerCopyFramebuffers = undefined));
+        }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffers[0]);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffers[1]);
+        for (let index = 0; index < layers.length; index++) {
+            const source = layers[index].texture!;
+            const target = targets[index];
+            gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, source._hardwareTexture!.underlyingResource, 0, layer);
+            gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target._hardwareTexture!.underlyingResource, 0);
+            gl.blitFramebuffer(0, 0, source.width, source.height, 0, 0, target.width, target.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
+        // the framebuffer bound for the engine
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._currentFramebuffer);
     };
 
     Engine.prototype.bindSpaceWarpFramebuffer = function (_spaceWarpTexture: RenderTargetWrapper) {

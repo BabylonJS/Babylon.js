@@ -590,9 +590,23 @@ export class PrePassRenderer {
     }
 
     /**
+     * Gets the post-processing of the eyes of the scene's camera when it renders the prepass of both eyes at once (multiview), into texture
+     * arrays from which each eye gets its prepass before its post-processes run (see MultiviewPostProcessing)
+     * @returns the post-processing of the eyes, or null
+     */
+    private _getMultiviewPostProcessing() {
+        const postProcessing = this.currentRTisSceneRT ? this._scene.activeCamera?._multiviewPostProcessing : null;
+        return postProcessing?.isRenderingScene && postProcessing.renderingPrePass ? postProcessing : null;
+    }
+
+    /**
      * @internal
      */
     public _afterDraw(faceIndex?: number, layer?: number) {
+        if (this._getMultiviewPostProcessing()) {
+            // the eyes run the post-processes of the prepass in turn, once both are drawn
+            return;
+        }
         if (this._enabled && this._currentTarget.enabled) {
             this._prepareFrame(this._currentTarget, faceIndex, layer);
             this._renderPostProcesses(this._currentTarget, faceIndex);
@@ -606,6 +620,12 @@ export class PrePassRenderer {
     public _clear() {
         if (this._isDirty) {
             this._update();
+        }
+
+        // the prepass of the eyes of a camera rendering both eyes at once is cleared when it renders (see MultiviewPostProcessing)
+        const camera = this.currentRTisSceneRT ? this._scene.activeCamera : null;
+        if (camera?._renderingMultiview && camera._multiviewPostProcessing && !camera._multiviewPostProcessing.isRenderingScene) {
+            return;
         }
 
         if (this._enabled && this._currentTarget.enabled) {
@@ -625,6 +645,12 @@ export class PrePassRenderer {
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _bindFrameBuffer() {
+        const multiviewPostProcessing = this._getMultiviewPostProcessing();
+        if (multiviewPostProcessing) {
+            // the prepass of both eyes
+            multiviewPostProcessing.bindSceneTarget();
+            return;
+        }
         if (this._enabled && this._currentTarget.enabled) {
             this._currentTarget._checkSize();
             const internalTexture = this._currentTarget.renderTarget;
