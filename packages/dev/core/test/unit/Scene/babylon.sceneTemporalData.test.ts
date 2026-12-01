@@ -494,6 +494,9 @@ describe("Scene uniform buffer: temporal data of the view", () => {
         it("gives the TAA jitter to each eye of a stereo rig, and keeps a history per eye", async () => {
             const rig = new FreeCamera("rig", new Vector3(0, 2, -10), scene);
             rig.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+            // (the TAA of each eye is resolved in its viewport: NullEngine has no scissor)
+            vi.spyOn(engine, "enableScissor").mockImplementation(() => {});
+            vi.spyOn(engine, "disableScissor").mockImplementation(() => {});
             const { frameGraph, manager } = await taaGraph(rig);
             const eyes = capture("rig_L", "rig_R");
 
