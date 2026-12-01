@@ -741,6 +741,32 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     */
+    public override _getAlphaTestFactor(): number {
+        // With a transparency mode, the alpha test compares the product of every alpha source, the material alpha
+        // included (ALPHATEST_AFTERALLALPHACOMPUTATIONS), and the diffuse alpha only with ALPHAFROMDIFFUSE. Report the
+        // material alpha only when that product is the material alpha times the diffuse alpha. With other sources that
+        // a pass sampling the diffuse texture alone cannot reproduce, or a custom shader, keep 1: the diffuse alpha
+        // alone, as before. Keep 1 as well when parallax or texture repetition moves the color pass's diffuse sample
+        // away from the plain UV that the depth passes sample. Both follow the define preparation's engine checks.
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && StandardMaterial.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesDiffuseAlpha =
+            !this.customShaderNameResolve &&
+            !usesParallax &&
+            !usesTextureRepetition &&
+            this.transparencyMode !== null &&
+            this._shouldUseAlphaFromDiffuseTexture() &&
+            StandardMaterial.DiffuseTextureEnabled &&
+            this.getScene().texturesEnabled &&
+            !(this._opacityTexture && StandardMaterial.OpacityTextureEnabled) &&
+            !(this._opacityFresnelParameters?.isEnabled && StandardMaterial.FresnelEnabled);
+        return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
+    }
+
+    /**
      * Get if the submesh is ready to be used and all its information available.
      * Child classes can use it to update shaders
      * @param mesh defines the mesh to check

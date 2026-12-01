@@ -377,6 +377,8 @@ export class DepthRenderer {
                         if (alphaTexture) {
                             effect.setTexture("diffuseSampler", alphaTexture);
                             effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
+                            effect.setFloat("alphaCutOff", (material as any).alphaCutOff ?? 0.4);
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                         }
                     }
 
@@ -520,14 +522,16 @@ export class DepthRenderer {
         const color = false;
 
         // Alpha test
-        if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+        const alphaTexture = material.needAlphaTestingForMesh(mesh) ? material.getAlphaTestTexture() : null;
+        if (alphaTexture) {
             defines.push("#define ALPHATEST");
             if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
                 attribs.push(VertexBuffer.UVKind);
                 defines.push("#define UV1");
                 uv1 = true;
             }
-            if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)) {
+            // The vertex shader reads the second UV set when it is defined, so leave it out when the texture uses the mesh's first UV set.
+            if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind) && (alphaTexture.coordinatesIndex !== 0 || !uv1)) {
                 attribs.push(VertexBuffer.UV2Kind);
                 defines.push("#define UV2");
                 uv2 = true;
@@ -641,6 +645,8 @@ export class DepthRenderer {
                 "viewProjection",
                 "view",
                 "diffuseMatrix",
+                "alphaCutOff",
+                "alphaTestFactor",
                 "depthValues",
                 "morphTargetInfluences",
                 "morphTargetCount",

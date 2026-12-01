@@ -63,11 +63,11 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
     }
 
     private _wrapColorTexture(texture: GPUTexture): InternalTexture {
-        return this._webgpuEngine.wrapWebGPUTexture(texture);
+        return this._webgpuEngine.wrapWebGPUTexture(texture, false);
     }
 
     private _wrapDepthTexture(texture: GPUTexture, depthStencilFormat: GPUTextureFormat): InternalTexture {
-        const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture);
+        const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture, false);
         // The engine derives the color attachment format automatically from the wrapped hardware texture,
         // but the depth attachment format is read from the Babylon InternalTexture.format, which
         // wrapWebGPUTexture does not set. Assign it here from the format the layer was created with.
