@@ -116,6 +116,27 @@ function HasNoSource(texture: BaseTexture): texture is Texture {
 }
 
 /**
+ * Gets the video a texture makes its image from, as a video texture does.
+ * @param texture The texture
+ * @returns The video element, or null when the texture has none
+ */
+function GetVideoElement(texture: BaseTexture): Nullable<HTMLVideoElement> {
+    const video = (texture as { video?: unknown }).video;
+    return typeof HTMLVideoElement !== "undefined" && video instanceof HTMLVideoElement ? video : null;
+}
+
+/**
+ * Creates the error an export fails with for a specular texture whose video failed to load.
+ * @param description The description of the texture
+ * @param video The video of the texture
+ * @returns The error
+ */
+function VideoFailedError(description: string, video: HTMLVideoElement): Error {
+    const reason = video.error?.message ? `: ${video.error.message}` : "";
+    return new Error(`${NAME}: the video of ${description} failed to load${reason}, so it cannot be exported.`);
+}
+
+/**
  * Creates the error an export fails with for a specular texture that was disposed, which can no longer load.
  * @param description The description of the texture
  * @returns The error
@@ -373,7 +394,42 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 }
             }
         }
-        await WhenTextureReadyAsync(texture, this._disposal.signal);
+        const video = GetVideoElement(texture);
+        if (video && !texture.isReady()) {
+            await this._whenVideoTextureReadyAsync(texture, video, description);
+        } else {
+            await WhenTextureReadyAsync(texture, this._disposal.signal);
+        }
+    }
+
+    /**
+     * Waits for a texture that makes its image from a video to load, and fails the export if the video failed to load
+     * or fails to while the export waits, as the texture then never loads and reports nothing.
+     * @param texture The texture
+     * @param video The video of the texture
+     * @param description The description of the texture in errors
+     */
+    private async _whenVideoTextureReadyAsync(texture: BaseTexture, video: HTMLVideoElement, description: string): Promise<void> {
+        if (video.error) {
+            throw VideoFailedError(description, video);
+        }
+        const signal = this._disposal.signal;
+        signal.throwIfAborted();
+        // Ends the wait for the texture and removes the listener of the video once either settles, or the export ends.
+        const stop = new AbortController();
+        const onAbort = () => stop.abort(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+            await Promise.race([
+                WhenTextureReadyAsync(texture, stop.signal),
+                new Promise<never>((_, reject) => {
+                    video.addEventListener("error", () => reject(VideoFailedError(description, video)), { once: true, signal: stop.signal });
+                }),
+            ]);
+        } finally {
+            signal.removeEventListener("abort", onAbort);
+            stop.abort();
+        }
     }
 
     /**

@@ -859,6 +859,51 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result).toMatchObject({ error: expect.stringContaining("disposed") });
     });
 
+    // A video texture without a poster whose video fails to load, before the export or while the export waits for it.
+    for (const when of ["before", "during"] as const) {
+        test(`fails to export a specular map whose video fails to load (${when} the export)`, async () => {
+            const result = await page.evaluate(async (when) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const element = document.createElement("video");
+                const fail = async () => {
+                    const failed = new Promise((resolve) => element.addEventListener("error", resolve, { once: true }));
+                    element.src = "data:video/mp4;base64,AAAAAAAA";
+                    await failed;
+                };
+                if (when === "before") {
+                    await fail();
+                }
+                const video = new BABYLON.VideoTexture("video", element, scene, false, false, BABYLON.Texture.BILINEAR_SAMPLINGMODE, {
+                    autoPlay: false,
+                    autoUpdateTexture: false,
+                });
+                mat.specularColorTexture = video;
+                let settled = false;
+                const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                    () => ({ error: null }),
+                    (e) => ({ error: String(e) })
+                );
+                void outcome.finally(() => (settled = true));
+                let settledBeforeFailure = false;
+                if (when === "during") {
+                    await new Promise((resolve) => setTimeout(resolve, 200));
+                    settledBeforeFailure = settled;
+                    await fail();
+                }
+                const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                video.dispose();
+                return { ...result, settledBeforeFailure };
+            }, when);
+
+            expect(result.settledBeforeFailure, "the export waits for the video").toBe(false);
+            expect(result).toMatchObject({ error: expect.stringContaining("video") });
+            expect(result).toMatchObject({ error: expect.stringContaining("failed to load") });
+        });
+    }
+
     // A nonblocking texture created without a URL and disposed before the export, in the slot the map is assigned to.
     for (const slot of ["color", "red", "alpha"] as const) {
         test(`fails to export a specular map disposed before the export (${slot})`, async () => {
