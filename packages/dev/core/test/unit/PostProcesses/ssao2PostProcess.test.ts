@@ -44,14 +44,14 @@ function mockReadySSAOEffect(scene: Scene, thinPostProcess: ThinSSAO2PostProcess
     vi.spyOn(thinPostProcess, "isReady").mockReturnValue(true);
 
     const engine = scene.getEngine();
-    const createEffect = engine.createEffect.bind(engine);
+    const createEffect = engine.createEffect;
     vi.spyOn(engine, "createEffect").mockImplementation(((...args: Parameters<typeof engine.createEffect>) => {
         const [baseName, options] = args;
         if (typeof baseName === "object" && (baseName as { fragment?: string }).fragment === ThinSSAO2PostProcess.FragmentUrl) {
             definesAtUpdate.push((options as { defines: string }).defines);
             return effect;
         }
-        return createEffect(...args);
+        return createEffect.call(engine, ...args);
     }) as typeof engine.createEffect);
 
     return { effect, updateEffect, definesAtUpdate };
