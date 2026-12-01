@@ -6158,17 +6158,28 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             this._engine.currentRenderPassId = firstCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
             // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
-            this.prePassRenderer?._updateForFrame(firstCamera, defaultCamera);
-            // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first:
-            // that camera is bound and cleared, but drawn with the prepass state computed for the previous one.
-            const drawCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
-            this._activeCamera = drawCamera;
-            if (drawCamera !== firstCamera) {
+            // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first, or
+            // disable the prepass, so the check runs again for that camera with the scene's current prepass renderer. It runs four times at most so
+            // that observers switching cameras back and forth cannot loop: if they still switch cameras after the fourth check, the camera drawn may
+            // use the prepass state of the last camera checked for that frame.
+            let drawCamera = firstCamera;
+            for (let check = 0; check < 4; check++) {
+                this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
+                const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                if (selectedCamera === drawCamera) {
+                    break;
+                }
+                drawCamera = selectedCamera;
+                this._activeCamera = drawCamera;
                 if (drawCamera !== currentActiveCamera) {
                     this._checkCameraRenderTarget(drawCamera);
                 }
                 this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+                if (!this.prePassRenderer) {
+                    break;
+                }
             }
+            this._activeCamera = drawCamera;
             if (drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }

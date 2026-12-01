@@ -166,6 +166,24 @@ describe("Babylon Scene", () => {
         expect(clears).toEqual([true]);
     });
 
+    it("Draws the active cameras that an observer sets after a camera draws", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        const replacing = new FreeCamera("replacing", Vector3.Zero(), scene);
+        scene.activeCameras = [first, second];
+        scene.onAfterRenderCameraObservable.addOnce(() => {
+            scene.activeCameras = [first, replacing];
+        });
+        const drawn: string[] = [];
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            drawn.push(camera.name);
+        });
+
+        scene.render();
+
+        expect(drawn).toEqual(["first", "replacing"]);
+    });
+
     describe("isReady with customRenderTargets", () => {
         it("should return false when a custom RTT is not ready for rendering", () => {
             const rtt = new RenderTargetTexture("testRTT", 256, scene);
