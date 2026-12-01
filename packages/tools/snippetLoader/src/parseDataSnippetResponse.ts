@@ -42,6 +42,16 @@ export function DecodeBase64ToString(base64Data: string): string {
 }
 
 /**
+ * Decodes Base64-encoded UTF-8 without silently replacing invalid bytes.
+ *
+ * @param base64Data - The Base64-encoded string.
+ * @returns The decoded string.
+ */
+export function DecodeBase64ToStringStrict(base64Data: string): string {
+    return new TextDecoder("utf-8", { fatal: true }).decode(DecodeBase64ToBinaryLegacy(base64Data));
+}
+
+/**
  * Detects the content type of a parsed jsonPayload object by checking
  * for the presence of known keys.
  *

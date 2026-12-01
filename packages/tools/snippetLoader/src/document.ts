@@ -1,5 +1,6 @@
-import { DecodeBase64ToString } from "./parseDataSnippetResponse";
+import { DecodeBase64ToStringStrict } from "./parseDataSnippetResponse";
 import { type IPlaygroundPayload, type ISnippetMetadata, type ISnippetServerResponse } from "./types";
+import { EncodeUnicode } from "./unicode";
 
 /** Current modern Playground document format version. */
 export const DocumentFormatVersion = 3;
@@ -108,12 +109,28 @@ function IsStringRecord(value: unknown): value is Record<string, string> {
     return IsRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
 }
 
+// Exact SemVer, including optional prerelease and build identifiers.
+const ExactVersion =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][\dA-Za-z-]*))*)?(?:\+[\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*)?$/;
+
 function IsFrameworkPin(value: unknown): value is IFrameworkPin {
     if (!IsRecord(value) || (value.channel !== "stable" && value.channel !== "preview" && value.channel !== "snapshot" && value.channel !== "local")) {
         return false;
     }
 
-    return (value.version === undefined || typeof value.version === "string") && (value.snapshot === undefined || typeof value.snapshot === "string");
+    const { channel, version, snapshot } = value;
+    if ((version !== undefined && typeof version !== "string") || (snapshot !== undefined && typeof snapshot !== "string")) {
+        return false;
+    }
+
+    switch (channel) {
+        case "stable":
+            return version !== undefined && version.trim() === version && ExactVersion.test(version);
+        case "snapshot":
+            return snapshot !== undefined && snapshot.trim().length > 0;
+        default:
+            return true;
+    }
 }
 
 function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
@@ -121,14 +138,20 @@ function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
         return false;
     }
 
-    return Object.values(value.dependencies).every(
-        (dependency) =>
+    return Object.entries(value.dependencies).every(
+        ([specifier, dependency]) =>
             IsRecord(dependency) &&
-            typeof dependency.specifier === "string" &&
+            specifier.length > 0 &&
+            dependency.specifier === specifier &&
             (dependency.version === undefined || typeof dependency.version === "string") &&
             typeof dependency.url === "string" &&
+            URL.canParse(dependency.url) &&
             typeof dependency.immutable === "boolean"
     );
+}
+
+function IsProjectRelativePath(path: string): boolean {
+    return !/[:\\]/.test(path) && path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
 function AssertPlaygroundDocument(value: unknown): asserts value is IPlaygroundDocument {
@@ -144,7 +167,10 @@ function AssertPlaygroundDocument(value: unknown): asserts value is IPlaygroundD
     if (value.language !== "JS" && value.language !== "TS") {
         throw new Error("Playground document language is invalid.");
     }
-    if (typeof value.entry !== "string" || !value.entry || !IsStringRecord(value.files) || !Object.prototype.hasOwnProperty.call(value.files, value.entry)) {
+    if (!IsStringRecord(value.files) || !Object.keys(value.files).every(IsProjectRelativePath)) {
+        throw new Error("Playground document files must use project-relative paths and contain source strings.");
+    }
+    if (typeof value.entry !== "string" || !Object.prototype.hasOwnProperty.call(value.files, value.entry)) {
         throw new Error("Playground document entry must identify a source file.");
     }
     if (value.backend !== "auto" && value.backend !== "webgl2" && value.backend !== "webgpu" && value.backend !== "webgl1") {
@@ -162,15 +188,6 @@ function AssertPlaygroundDocument(value: unknown): asserts value is IPlaygroundD
     if (value.assetBase !== undefined && typeof value.assetBase !== "string") {
         throw new Error("Playground document assetBase must be a string.");
     }
-}
-
-function EncodeUnicode(source: string): string | undefined {
-    const bytes = new TextEncoder().encode(source);
-    let binary = "";
-    for (const byte of bytes) {
-        binary += String.fromCharCode(byte);
-    }
-    return binary === source ? undefined : btoa(binary);
 }
 
 /**
@@ -218,17 +235,25 @@ export function ParsePlaygroundDocumentPayload(payload: unknown): IPlaygroundDoc
         return null;
     }
 
-    let code = payload.code;
-    if (typeof payload.unicode === "string") {
-        code = DecodeBase64ToString(payload.unicode);
-    }
+    const { code, unicode } = payload;
     if (typeof code !== "string") {
         throw new Error("Playground V3 payload code must be a string.");
     }
+    if (unicode !== undefined && typeof unicode !== "string") {
+        throw new Error("Playground V3 payload unicode must be a string.");
+    }
 
+    let source = code;
+    if (unicode !== undefined) {
+        try {
+            source = DecodeBase64ToStringStrict(unicode);
+        } catch (error) {
+            throw new Error("Playground V3 payload unicode must be valid Base64-encoded UTF-8.", { cause: error });
+        }
+    }
     let document: unknown;
     try {
-        document = JSON.parse(code);
+        document = JSON.parse(source);
     } catch {
         throw new Error("Playground V3 payload code must contain valid JSON.");
     }

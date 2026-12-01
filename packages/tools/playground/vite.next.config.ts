@@ -10,6 +10,8 @@ import { commonDevViteConfiguration } from "../../public/viteToolsHelper.mjs";
 const base = commonDevViteConfiguration({
     port: parseInt(process.env.PLAYGROUND_NEXT_PORT ?? "1339"),
     aliases: {
+        // The standalone preview must use the current codec even when its dist is stale.
+        "@tools/snippet-loader": path.resolve("../snippetLoader/src/index.ts"),
         core: path.resolve("../../dev/core/dist"),
         "shared-ui-components": path.resolve("../../dev/sharedUiComponents/src"),
     },

@@ -1,4 +1,5 @@
 import documentFixture from "../fixtures/playgroundDocumentV3.json";
+import responseFixture from "../fixtures/playgroundDocumentV3Response.json";
 import {
     BuildPlaygroundDocumentEnvelope,
     BuildPlaygroundDocumentPayload,
@@ -40,6 +41,32 @@ describe("Playground V3 document codec", () => {
         expect(ParsePlaygroundDocumentPayload(payload)).toEqual(asciiDocument);
     });
 
+    it("reads a fixed server envelope with authoritative Unicode and a nested entry", () => {
+        expect(ParsePlaygroundDocumentResponse(responseFixture)).toEqual({
+            formatVersion: 3,
+            executionContract: 1,
+            runtime: "esm-module",
+            language: "JS",
+            entry: "src/index.js",
+            files: { "src/index.js": "// café" },
+            backend: "auto",
+            framework: { channel: "preview" },
+            imports: {},
+        });
+    });
+
+    it("rejects malformed UTF-8 even if a replacement character would leave valid JSON", () => {
+        const code = JSON.stringify({ ...document, files: { "index.ts": "?" } });
+        const unicode = btoa(code.replace("?", "\xFF"));
+        expect(() => ParsePlaygroundDocumentPayload({ version: 3, code, unicode })).toThrow("unicode must be valid Base64-encoded UTF-8");
+    });
+
+    it("validates the raw code and Unicode fields before choosing source", () => {
+        const payload = JSON.parse(responseFixture.jsonPayload);
+        expect(() => ParsePlaygroundDocumentPayload({ ...payload, code: {} })).toThrow("code must be a string");
+        expect(() => ParsePlaygroundDocumentPayload({ ...payload, code: JSON.stringify(document), unicode: 123 })).toThrow("unicode must be a string");
+    });
+
     it("returns null for legacy V1 and V2 payloads", () => {
         expect(ParsePlaygroundDocumentPayload({ code: "var createScene = function () {}" })).toBeNull();
         expect(
@@ -62,6 +89,45 @@ describe("Playground V3 document codec", () => {
                 version: 3,
             })
         ).toThrow(message);
+    });
+
+    it.each(["/index.ts", "src/../index.ts", "C:\\index.ts"])("rejects non-project-relative files (%s)", (path) => {
+        const invalid = { ...document, entry: path, files: { [path]: "" } };
+        expect(() => BuildPlaygroundDocumentPayload(invalid)).toThrow("project-relative paths");
+    });
+
+    it("rejects an invalid file path even if the entry path itself is valid", () => {
+        expect(() => BuildPlaygroundDocumentPayload({ ...document, files: { ...document.files, "/other.ts": "" } })).toThrow("project-relative paths");
+    });
+
+    it.each([
+        { channel: "stable" },
+        { channel: "stable", version: "^9.0.0" },
+        { channel: "stable", version: "latest" },
+        { channel: "snapshot" },
+        { channel: "snapshot", snapshot: " " },
+    ] satisfies IPlaygroundDocument["framework"][])("rejects a framework pin that does not select a build (%j)", (framework) => {
+        const invalid = { ...document, framework };
+        expect(() => BuildPlaygroundDocumentPayload(invalid)).toThrow("framework pin is invalid");
+        expect(() => ParsePlaygroundDocumentPayload({ version: 3, code: JSON.stringify(invalid) })).toThrow("framework pin is invalid");
+    });
+
+    it.each([
+        { channel: "stable", version: "9.38.0-rc.1" },
+        { channel: "snapshot", snapshot: "refs/pull/19285/merge" },
+    ] satisfies IPlaygroundDocument["framework"][])("preserves exact or explicitly selected framework builds (%j)", (framework) => {
+        const pinned = { ...document, framework };
+        expect(ParsePlaygroundDocumentPayload(BuildPlaygroundDocumentPayload(pinned))).toEqual(pinned);
+    });
+
+    it.each([
+        { specifier: "different", url: "https://cdn.example.test/core.js" },
+        { specifier: "core", url: "/core.js" },
+        { specifier: "core", url: "https://[" },
+    ])("rejects dependency map mismatches and invalid or relative URLs (%j)", ({ specifier, url }) => {
+        const invalid = { ...document, resolution: { policyVersion: 1, dependencies: { core: { specifier, url, immutable: true } } } };
+        expect(() => BuildPlaygroundDocumentPayload(invalid)).toThrow("resolution snapshot is invalid");
+        expect(() => ParsePlaygroundDocumentPayload({ version: 3, code: JSON.stringify(invalid) })).toThrow("resolution snapshot is invalid");
     });
 
     it("does not reinterpret an invalid legacy envelope as V3", () => {
