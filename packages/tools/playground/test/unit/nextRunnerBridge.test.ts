@@ -11,7 +11,7 @@ import {
     RunnerErrorTextLimit,
     type RunnerBridgeContext,
 } from "../../src/next/runtime/bridge";
-import { type IExecutionSnapshot, RunnerChannel, RunnerProtocolVersion } from "../../src/next/contracts/runner";
+import { type IExecutionSnapshot, RunnerChannel, RunnerProtocolVersion, type RunnerToHostMessage } from "../../src/next/contracts/runner";
 
 const Context: RunnerBridgeContext = { runId: "run-1", nonce: "nonce-1" };
 const Envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, ...Context } as const;
@@ -173,5 +173,31 @@ describe("next runner bridge validation", () => {
             { ...Envelope, type: "console", level: "warn", text: `${"x".repeat(RunnerConsoleTextLimit - 1)}…` },
             "https://playground.babylonjs.com"
         );
+    });
+
+    it("delivers only validated fields to the host callback", () => {
+        const eventWindow = CreateMessageWindow();
+        const runnerWindow = { postMessage: vi.fn() } as unknown as Window;
+        const onMessage = vi.fn();
+        CreateHostRunnerBridge({ ...Context, eventWindow: eventWindow.window, runnerWindow, runnerOrigin: "null", onMessage });
+
+        const messages = [
+            { ...Envelope, type: "ready" },
+            { ...Envelope, type: "disposed" },
+            { ...Envelope, type: "state", state: "running" },
+            { ...Envelope, type: "state", state: "running", backend: "webgpu" },
+            { ...Envelope, type: "state", state: "stopped" },
+            { ...Envelope, type: "console", level: "info", text: "ready" },
+            { ...Envelope, type: "stats", fps: 60 },
+            { ...Envelope, type: "error", error: { phase: "runtime", message: "Failed" } },
+            { ...Envelope, type: "error", error: { phase: "load", message: "Failed", file: "index.js", line: 2, column: 3, stack: "trace" } },
+        ] satisfies RunnerToHostMessage[];
+        const extra = { unused: new Uint8Array(32) };
+        for (const message of messages) {
+            const data = message.type === "error" ? { ...message, extra, error: { ...message.error, extra } } : { ...message, extra };
+            eventWindow.dispatch({ data: structuredClone(data), origin: "null", source: runnerWindow });
+        }
+
+        expect(onMessage.mock.calls).toStrictEqual(messages.map((message) => [message]));
     });
 });

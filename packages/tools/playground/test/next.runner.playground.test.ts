@@ -39,7 +39,7 @@ test("Playground runner authenticates its host across an opaque sandbox", async 
                     return src ? new URL(src, base).origin : null;
                 });
         },
-        { html: await runnerResponse.text(), url: runnerResponse.url(), allowDevScripts: !!process.env.PLAYGROUND_NEXT_URL }
+        { html: await runnerResponse.text(), url: runnerResponse.url(), allowDevScripts: process.env.PLAYGROUND_NEXT_DEV === "1" }
     );
     expect(scriptOrigins).toEqual([new URL(runnerUrl).origin]);
 

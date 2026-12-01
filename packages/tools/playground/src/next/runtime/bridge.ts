@@ -202,6 +202,40 @@ function BoundText(text: string, limit: number): string {
     return `${text.slice(0, limit - 1)}…`;
 }
 
+function BoundRunnerError({ phase, message, stack, file, line, column }: IRunError): IRunError {
+    return {
+        phase,
+        message: BoundText(message, RunnerErrorTextLimit),
+        ...(stack !== undefined && { stack: BoundText(stack, RunnerErrorTextLimit) }),
+        ...(file !== undefined && { file: BoundText(file, RunnerErrorTextLimit) }),
+        ...(line !== undefined && { line }),
+        ...(column !== undefined && { column }),
+    };
+}
+
+function ProjectRunnerMessage(message: RunnerToHostMessage): RunnerToHostMessage {
+    const { channel, protocol, runId, nonce, type } = message;
+    const envelope = { channel, protocol, runId, nonce };
+    switch (type) {
+        case "ready":
+        case "disposed":
+            return { ...envelope, type };
+        case "state": {
+            const { state } = message;
+            if (state === "running" && message.backend !== undefined) {
+                return { ...envelope, type, state, backend: message.backend };
+            }
+            return { ...envelope, type, state };
+        }
+        case "console":
+            return { ...envelope, type, level: message.level, text: message.text };
+        case "error":
+            return { ...envelope, type, error: BoundRunnerError(message.error) };
+        case "stats":
+            return { ...envelope, type, fps: message.fps };
+    }
+}
+
 /**
  * Parses and validates the runner's fragment-only bootstrap values.
  * @param hash Runner URL fragment.
@@ -269,12 +303,13 @@ export function CreateHostRunnerBridge(
         onMessage: (message: RunnerToHostMessage) => void;
     }
 ): IRunnerBridge<HostToRunnerMessage> {
-    return CreateBridge({
+    return CreateBridge<RunnerToHostMessage, HostToRunnerMessage>({
         ...options,
         targetWindow: options.runnerWindow,
         incomingOrigin: options.runnerOrigin,
         outgoingOrigin: options.runnerOrigin === "null" ? "*" : options.runnerOrigin,
         isIncomingMessage: IsRunnerToHostMessage,
+        onMessage: (message) => options.onMessage(ProjectRunnerMessage(message)),
     });
 }
 
@@ -304,18 +339,7 @@ export function CreateRunnerHostBridge(
             if (message.type === "console" && message.text.length > RunnerConsoleTextLimit) {
                 bridge.post({ ...message, text: BoundRunnerConsoleText(message.text) });
             } else if (message.type === "error") {
-                const { phase, message: text, stack, file, line, column } = message.error;
-                bridge.post({
-                    type: "error",
-                    error: {
-                        phase,
-                        message: BoundText(text, RunnerErrorTextLimit),
-                        ...(stack !== undefined && { stack: BoundText(stack, RunnerErrorTextLimit) }),
-                        ...(file !== undefined && { file: BoundText(file, RunnerErrorTextLimit) }),
-                        ...(line !== undefined && { line }),
-                        ...(column !== undefined && { column }),
-                    },
-                });
+                bridge.post({ type: "error", error: BoundRunnerError(message.error) });
             } else {
                 bridge.post(message);
             }

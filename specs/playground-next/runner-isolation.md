@@ -61,3 +61,7 @@ Same-origin-enabled snippets on the runner can also write parent-domain cookies 
 - Serve `runner.html` with `Cache-Control: no-cache` and hashed assets with immutable caching. The host must refuse incompatible runner protocol versions.
 
 Enable the dedicated origin only after deployment verifies these requirements. No hosting or pipeline change is part of this implementation.
+
+## Runner browser test
+
+The runner Playwright test expects one same-origin script by default, even with an explicit `PLAYGROUND_NEXT_URL`. When testing against `npm run serve:next -w @tools/playground`, set `PLAYGROUND_NEXT_DEV=1` alongside the preview URL to allow the known Vite development scripts.
