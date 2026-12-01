@@ -27,6 +27,12 @@ export type SourceLanguage = "JS" | "TS";
 /** Requested rendering backend. `auto` lets the runtime pick the best supported option. */
 export type BackendPreference = "auto" | "webgl2" | "webgpu" | "webgl1";
 
+/** The backend a run actually uses, after any fallback within the same runtime. */
+export type EffectiveBackend = Exclude<BackendPreference, "auto">;
+
+/** Recursively read-only view of a value, used for service getters so consumers cannot bypass the owning service. */
+export type DeepReadonly<T> = T extends (infer Item)[] ? readonly DeepReadonly<Item>[] : T extends object ? { readonly [Key in keyof T]: DeepReadonly<T[Key]> } : T;
+
 /** Where framework packages come from. Only `stable` with an exact version is reproducible. */
 export type FrameworkChannel = "stable" | "preview" | "snapshot" | "local";
 

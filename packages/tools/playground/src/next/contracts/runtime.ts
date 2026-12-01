@@ -1,4 +1,4 @@
-import { type BackendPreference, type RuntimeProfile } from "./document";
+import { type BackendPreference, type EffectiveBackend, type RuntimeProfile } from "./document";
 
 /**
  * Runtime adapter contract, implemented inside the runner frame. Owned by stream B; adapters are
@@ -10,8 +10,8 @@ import { type BackendPreference, type RuntimeProfile } from "./document";
 
 /** What a runtime can do in the current browser. */
 export interface IRuntimeCapabilities {
-    /** Backends that are available right now (feature-detected, not just declared). */
-    backends: Exclude<BackendPreference, "auto">[];
+    /** Backends that are available right now (feature-detected, not just declared). Empty when the runtime does not own rendering. */
+    backends: EffectiveBackend[];
     /** Whether an Inspector can be shown for this runtime. */
     inspector: boolean;
 }
@@ -30,8 +30,11 @@ export interface IRuntimeRunContext {
 
 /** A live run, returned once the first frame is ready to render. */
 export interface IRuntimeRunHandle {
-    /** Backend actually in use. */
-    readonly backend: Exclude<BackendPreference, "auto">;
+    /**
+     * Backend actually in use, after any fallback (for example WebGPU requested, WebGL2 used).
+     * `undefined` when the runtime does not own rendering, as for `esm-module` entries.
+     */
+    readonly backend: EffectiveBackend | undefined;
     /** Current frames per second, when known. */
     getFps(): number | undefined;
     /** Re-read the canvas size. */

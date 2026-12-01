@@ -1,4 +1,4 @@
-import { type BackendPreference, type IFrameworkPin, type IResolutionSnapshot, type RuntimeProfile } from "./document";
+import { type BackendPreference, type EffectiveBackend, type IFrameworkPin, type IResolutionSnapshot, type RuntimeProfile } from "./document";
 
 /**
  * Host <-> runner bridge protocol. Owned by stream B.
@@ -78,11 +78,16 @@ export interface IRunnerEnvelope {
 export type HostToRunnerMessage = IRunnerEnvelope &
     ({ type: "run"; snapshot: IExecutionSnapshot } | { type: "stop" } | { type: "resize" } | { type: "setInspectorVisible"; visible: boolean });
 
-/** Messages from the runner to the host. Payloads are bounded by the runner before sending. */
+/**
+ * Messages from the runner to the host. Payloads are bounded by the runner before sending.
+ * The `running` state is sent once the first frame is ready; its `backend` is the effective
+ * backend after any fallback, omitted when the runtime does not own rendering (`esm-module`).
+ */
 export type RunnerToHostMessage = IRunnerEnvelope &
     (
         | { type: "ready" }
-        | { type: "state"; state: RunState }
+        | { type: "state"; state: Exclude<RunState, "running"> }
+        | { type: "state"; state: "running"; backend?: EffectiveBackend }
         | { type: "console"; level: ConsoleLevel; text: string }
         | { type: "error"; error: IRunError }
         | { type: "stats"; fps: number }
