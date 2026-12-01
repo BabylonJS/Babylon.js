@@ -227,30 +227,33 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
     });
 
-    it("reads the weight from the shared texture's alpha when a setter wrapper clears the weight texture twice while packing", () => {
+    it("clears a packed weight when an observer clears the weight texture through the material after the packing", () => {
         const shared = new Texture(null, scene);
         adapter.specularWeightTexture = shared;
         expect(prepareDefines(shared)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
         const property = Object.getOwnPropertyDescriptor(OpenPBRMaterial.prototype, "specularWeightTexture")!;
-        // Forwards a cleared texture twice, as a setter wrapper can.
+        let cleared = false;
+        // Clears the weight texture through the material in response to the packing clear, as a synchronous
+        // property observer can.
         Object.defineProperty(material, "specularWeightTexture", {
             configurable: true,
             get: property.get,
             set(value) {
                 property.set!.call(this, value);
-                if (!value) {
-                    property.set!.call(this, null);
+                if (!value && !cleared) {
+                    cleared = true;
+                    material.specularWeightTexture = null;
                 }
             },
         });
 
         adapter.specularColorTexture = shared;
 
-        expect(material.specularWeightTexture).toBeNull();
+        expect(cleared).toBe(true);
         const defines = prepareDefines();
         expect(defines["SPECULAR_WEIGHT"]).toBe(false);
-        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
-        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
     });
 
     it("reads a moved shared texture from red when an observer clears it and assigns it again", () => {

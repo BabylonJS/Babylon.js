@@ -1612,6 +1612,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public _onSpecularWeightTextureChanged(): void {
         const texture = this._specularWeightTexture.value;
         const packing = !texture && this._packingSpecularWeight;
+        if (packing) {
+            // Only the first assignment of null packs the weight, so a later one clears it.
+            this._packingSpecularWeight = false;
+        }
         const fromAlpha = !!texture && texture === this._specularWeightTextureFromAlpha;
         if (fromAlpha) {
             // Only the first assignment of that texture is read from alpha.
@@ -1656,8 +1660,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     /**
      * Set while specularWeightTexture is cleared to read the weight from the alpha channel of the specular color
-     * texture, so the weight is read from there by the time the observers of the property run. It stays set until
-     * _packSpecularWeightInSpecularColorTexture returns, so a setter wrapper can clear the texture more than once.
+     * texture, so the weight is read from there by the time the observers of the property run. The first assignment
+     * of null clears it, so any later one, such as an observer clearing the texture, clears the weight as documented.
      */
     private _packingSpecularWeight = false;
 
@@ -1682,21 +1686,6 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._useSpecularWeightFromSpecularColorTexture = true;
         this._useSpecularWeightFromAlpha = true;
         this._markAllSubMeshesAsTexturesDirty();
-    }
-
-    /**
-     * Clears specularWeightTexture and a weight read from the alpha channel of the specular color texture, even when
-     * called while _packSpecularWeightInSpecularColorTexture is packing that weight.
-     * @internal
-     */
-    public _clearSpecularWeightTexture(): void {
-        const pending = this._packingSpecularWeight;
-        this._packingSpecularWeight = false;
-        try {
-            this.specularWeightTexture = null;
-        } finally {
-            this._packingSpecularWeight = pending;
-        }
     }
 
     /**
