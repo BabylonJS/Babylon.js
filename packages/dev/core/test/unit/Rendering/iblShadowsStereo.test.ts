@@ -219,4 +219,36 @@ describe("IBL shadows accumulation with the eyes of a stereo camera", () => {
 
         expect(dispose).toHaveBeenCalled();
     });
+
+    it("drops the accumulation of the eye taking over the copies of an eye that went away, until both are written for it", () => {
+        const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+        accumulate(left);
+        accumulate(right);
+        expect(accumulate(left).reset).toBe(0);
+        expect(accumulate(right).reset).toBe(0);
+
+        // the eyes are replaced (an XR session reports its views again), the camera stays the active head
+        camera.setCameraRigMode(FreeCamera.RIG_MODE_NONE, {});
+        camera.setCameraRigMode(FreeCamera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+        const [newLeft, newRight] = camera.rigCameras;
+        const internals = pass as unknown as { _oldAccumulationCopy: ProceduralTexture };
+
+        // the new left eye gets the copies the old left eye wrote: it does not accumulate over them
+        const takenOver = accumulate(newLeft);
+        expect(takenOver.old).toBe(internals._oldAccumulationCopy);
+        expect(takenOver.reset).toBe(1);
+        expect(accumulate(newRight).reset).toBe(1);
+        expect(accumulate(newLeft).reset).toBe(0);
+        expect(accumulate(newRight).reset).toBe(0);
+
+        // a copy that cannot be written keeps the accumulation of the eye dropped
+        const positionCopy = accumulate(newLeft).prevPosition as ProceduralTexture;
+        // (isReady is mocked for every procedural texture: this one gets its own)
+        Object.defineProperty(positionCopy, "isReady", { value: () => false, configurable: true });
+        accumulate(newLeft);
+        expect(accumulate(newLeft).reset).toBe(1);
+        delete (positionCopy as unknown as { isReady?: unknown }).isReady;
+        accumulate(newLeft);
+        expect(accumulate(newLeft).reset).toBe(0);
+    });
 });

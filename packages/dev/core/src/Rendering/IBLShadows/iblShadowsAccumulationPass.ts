@@ -27,6 +27,11 @@ interface IAccumulationHistory {
     movingId: number;
     /** The update flag of the view matrix of the camera at the last accumulation */
     viewUpdateFlag: number;
+    /**
+     * Whether the copies hold the accumulation and the positions of this camera: false until both were written after an accumulation of
+     * the camera (copies created for the camera, or taken over from a camera that went away), the accumulation resets until then
+     */
+    written: boolean;
     /** The observer releasing the history with its camera */
     disposeObserver: Nullable<Observer<Node>>;
 }
@@ -168,6 +173,9 @@ export class _IblShadowsAccumulationPass {
     // the history of each camera accumulating its views (the eyes of a stereo or XR camera render in turn in each frame). The first camera
     // uses _oldAccumulationCopy and _oldPositionCopy
     private _histories = new Map<Nullable<Camera>, IAccumulationHistory>();
+    // whether _oldAccumulationCopy and _oldPositionCopy were the history of a camera: a camera taking them over gets the accumulation and the
+    // positions of another view
+    private _copiesHadOwner = false;
 
     private _debugPassPP: PostProcess;
     private _debugSizeParams: Vector4 = new Vector4(0.0, 0.0, 0.0, 0.0);
@@ -279,6 +287,7 @@ export class _IblShadowsAccumulationPass {
         // Create the accumulation texture for the previous frame.
         // We'll copy the output of the accumulation pass to this texture after each accumulation (for the camera of the accumulation).
         this._oldAccumulationCopy = this._createCopy("oldAccumulationRT", { width: this._engine.getRenderWidth(), height: this._engine.getRenderHeight() });
+        this._copiesHadOwner = false;
         this._oldAccumulationCopy.onBeforeGenerationObservable.add(this._setAccumulationCopyBindings.bind(this));
         this._setAccumulationCopyBindings();
 
@@ -355,13 +364,17 @@ export class _IblShadowsAccumulationPass {
             });
         }
         // the first history accumulates as the pass always did (it resets if a reset is pending, and accumulates as moving if the camera
-        // was reported moving); the other ones hold no accumulation yet: their first accumulation resets
+        // was reported moving); the other ones hold no accumulation yet, nor copies taken over from a camera that went away (the eyes of an
+        // XR session replaced, for e.g.): their accumulation resets until both copies are written for their camera
+        const copiesAreFresh = isFirst && !this._copiesHadOwner;
+        this._copiesHadOwner ||= isFirst;
         history = {
             accumulation,
             position,
             resetId: isFirst && !this._reset ? this._resetId : 0,
             movingId: isFirst && this._isMoving ? this._movingId - 1 : this._movingId,
             viewUpdateFlag: camera ? camera.getViewMatrix().updateFlag : -1,
+            written: copiesAreFresh,
             disposeObserver: null,
         };
         if (camera) {
@@ -390,7 +403,7 @@ export class _IblShadowsAccumulationPass {
         // the movement and the reset since the last accumulation of the history (camera): the eyes of a stereo or XR camera accumulate in turn
         const viewUpdateFlag = camera ? camera.getViewMatrix().updateFlag : -1;
         const isMoving = history ? history.movingId !== this._movingId || (!!camera && history.viewUpdateFlag !== viewUpdateFlag) : this._isMoving;
-        const reset = history ? history.resetId !== this._resetId : this.reset;
+        const reset = history ? !history.written || history.resetId !== this._resetId : this.reset;
         const remanence = isMoving ? this.remanence : 0.99;
         this._accumulationParams.set(remanence, reset ? 1.0 : 0.0, this._renderPipeline.voxelGridSize, 0.0);
         this._outputTexture.setTexture("spatialBlurSampler", this._renderPipeline._getSpatialBlurTexture());
@@ -438,13 +451,19 @@ export class _IblShadowsAccumulationPass {
             const history = this._getHistory(camera);
             if (this._setOutputTextureBindings(history, camera)) {
                 this._outputTexture.render();
-                // the history of the camera for its next accumulation: its accumulated shadows and its positions
+                // the history of the camera for its next accumulation: its accumulated shadows and its positions (valid once both are written)
+                let written = true;
                 if (history.accumulation.isReady()) {
                     history.accumulation.render();
+                } else {
+                    written = false;
                 }
                 if (history.position.isReady()) {
                     history.position.render();
+                } else {
+                    written = false;
                 }
+                history.written = written;
             }
         }
     }
