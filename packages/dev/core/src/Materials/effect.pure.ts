@@ -491,6 +491,8 @@ export class Effect implements IDisposable {
             includesUsed: recordUsedInputs ? {} : undefined,
             indexParametersUsed: recordUsedInputs ? { vertex: {}, fragment: {} } : undefined,
             // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
+            // This does not cover the includes a material plugin with `resolveIncludes` expands in its `processCodeAfterIncludes`
+            // hook: that hook resolves them from the includes store, and with the index parameters, as they are when it runs again.
             failOnMissingInclude: !!fallbackInputs,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
