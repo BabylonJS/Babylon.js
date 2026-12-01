@@ -3,6 +3,7 @@ import { init, parse } from "es-module-lexer";
 import postcss from "postcss";
 import postcssModules from "postcss-modules";
 import * as sass from "sass";
+import { createHash } from "node:crypto";
 import { createGzip } from "node:zlib";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -138,6 +139,22 @@ function moduleSpecifier(fromDirectory, file) {
     return path.startsWith(".") ? path : `./${path}`;
 }
 
+function publicSubpath(distDirectory, file) {
+    const path = relative(distDirectory, file).split(sep).join("/").replace(/\.js$/, "");
+    return path === "index" ? "." : path;
+}
+
+function indexSubpathAlias(subpath) {
+    return subpath.endsWith("/index") ? subpath.slice(0, -"/index".length) : undefined;
+}
+
+function bindingAlias(name, origin, distDirectory) {
+    const originPath = relative(distDirectory, origin).split(sep).join("/");
+    const suffix = originPath.replace(/\.js$/, "").replace(/[^A-Za-z0-9_$]+/g, "_");
+    const hash = createHash("sha256").update(originPath).digest("hex").slice(0, 8);
+    return `${name}__${suffix}_${hash}`;
+}
+
 function findWorkspacePackage(specifier) {
     return workspacePackages.find(
         (candidate) =>
@@ -253,9 +270,11 @@ async function createEntry(bundle) {
     const publicFiles = bundle.publicEntries?.map((entry) => resolve(distDirectory, entry)) ?? (await listCurrentCompiledFiles(bundle));
     const exportCache = new Map();
     const exportsByName = new Map();
+    const exportsByFile = new Map();
     const rootExports = await readModuleExports(resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js"), exportCache);
     for (const file of publicFiles) {
         const moduleExports = await readModuleExports(file, exportCache);
+        exportsByFile.set(file, moduleExports);
         for (const [name, origin] of moduleExports) {
             const candidates = exportsByName.get(name) ?? new Map();
             const modules = candidates.get(origin) ?? [];
@@ -265,8 +284,23 @@ async function createEntry(bundle) {
         }
     }
 
-    const supportedExports = new Map();
+    const exportBindings = new Map();
+    const subpathExports = Object.create(null);
+    const addExportBinding = (bundleExportName, sourceName, origin) => {
+        const existing = exportBindings.get(bundleExportName);
+        if (existing && (existing.sourceName !== sourceName || existing.origin !== origin)) {
+            throw new Error(
+                `${bundle.packageName} generated the duplicate bundle export ${bundleExportName} for both ${relative(distDirectory, existing.origin)} and ${relative(
+                    distDirectory,
+                    origin
+                )}.`
+            );
+        }
+        exportBindings.set(bundleExportName, { sourceName, origin });
+    };
+
     if (bundle.supportedExports) {
+        const rootTable = Object.create(null);
         for (const declaration of bundle.supportedExports) {
             const origin = resolve(distDirectory, declaration.module);
             const available = await readModuleExports(origin, exportCache);
@@ -274,17 +308,58 @@ async function createEntry(bundle) {
                 if (!available.has(name)) {
                     throw new Error(`${bundle.packageName} no longer exports ${name} from ${declaration.module}.`);
                 }
-                supportedExports.set(name, available.get(name));
+                addExportBinding(name, name, available.get(name));
+                rootTable[name] = name;
             }
         }
+        subpathExports["."] = rootTable;
     } else {
-        for (const [name, candidates] of exportsByName) {
-            if (rootExports.has(name)) {
-                supportedExports.set(name, rootExports.get(name));
-            } else if (candidates.size === 1) {
-                supportedExports.set(name, candidates.keys().next().value);
+        for (const file of publicFiles) {
+            const subpath = publicSubpath(distDirectory, file);
+            if (subpathExports[subpath]) {
+                throw new Error(`${bundle.packageName} has more than one public module for the normalized subpath ${subpath}.`);
+            }
+            const table = Object.create(null);
+            for (const [name, origin] of exportsByFile.get(file)) {
+                const candidates = exportsByName.get(name);
+                const bundleExportName = candidates.size > 1 ? bindingAlias(name, origin, distDirectory) : name;
+                addExportBinding(bundleExportName, name, origin);
+                table[name] = bundleExportName;
+            }
+            subpathExports[subpath] = table;
+        }
+        for (const [subpath, table] of Object.entries(subpathExports)) {
+            const alias = indexSubpathAlias(subpath);
+            if (alias && !subpathExports[alias]) {
+                subpathExports[alias] = table;
             }
         }
+
+        const rootTable = subpathExports["."] ?? Object.create(null);
+        for (const [name, origin] of rootExports) {
+            addExportBinding(name, name, origin);
+            rootTable[name] = name;
+        }
+        subpathExports["."] = rootTable;
+    }
+
+    const bindingIdentityGaps = [];
+    if (!bundle.supportedExports) {
+        for (const file of publicFiles) {
+            const subpath = publicSubpath(distDirectory, file);
+            for (const [name, origin] of exportsByFile.get(file)) {
+                const bundleExportName = subpathExports[subpath][name];
+                const binding = exportBindings.get(bundleExportName);
+                if (binding?.sourceName !== name || binding?.origin !== origin) {
+                    bindingIdentityGaps.push(`${subpath}:${name}`);
+                }
+            }
+        }
+    }
+    if (bindingIdentityGaps.length) {
+        throw new Error(
+            `${bundle.packageName} has ${bindingIdentityGaps.length} subpath bindings that do not point at their source module export:\n${bindingIdentityGaps.join("\n")}`
+        );
     }
 
     const conflicts = [];
@@ -292,43 +367,41 @@ async function createEntry(bundle) {
         if (candidates.size <= 1) {
             continue;
         }
-        const supportedOrigin = supportedExports.get(name);
         conflicts.push({
             name,
-            supportedOrigin: supportedOrigin ? relative(distDirectory, supportedOrigin).split(sep).join("/") : undefined,
+            supportedOrigin: rootExports.has(name) ? relative(distDirectory, rootExports.get(name)).split(sep).join("/") : undefined,
             origins: [...candidates].map(([origin, modules]) => ({
                 origin: relative(distDirectory, origin).split(sep).join("/"),
+                bundleExportName: bindingAlias(name, origin, distDirectory),
                 modules: modules.sort(),
             })),
         });
     }
 
     const exportsByOrigin = new Map();
-    for (const [name, origin] of supportedExports) {
-        const names = exportsByOrigin.get(origin) ?? [];
-        names.push(name);
-        exportsByOrigin.set(origin, names);
+    for (const [bundleExportName, binding] of exportBindings) {
+        const bindings = exportsByOrigin.get(binding.origin) ?? [];
+        bindings.push({ sourceName: binding.sourceName, bundleExportName });
+        exportsByOrigin.set(binding.origin, bindings);
     }
 
     const lines = publicFiles.map((file) => `import ${JSON.stringify(moduleSpecifier(distDirectory, file))};`);
-    for (const [origin, names] of exportsByOrigin) {
-        const defaultExport = names.includes("default");
-        const namedExports = names.filter((name) => name !== "default").sort();
-        if (namedExports.length) {
-            lines.push(`export { ${namedExports.join(", ")} } from ${JSON.stringify(moduleSpecifier(distDirectory, origin))};`);
-        }
-        if (defaultExport) {
-            lines.push(`export { default } from ${JSON.stringify(moduleSpecifier(distDirectory, origin))};`);
-        }
+    for (const [origin, bindings] of exportsByOrigin) {
+        const declarations = bindings
+            .sort((left, right) => left.bundleExportName.localeCompare(right.bundleExportName))
+            .map(({ sourceName, bundleExportName }) => (sourceName === bundleExportName ? sourceName : `${sourceName} as ${bundleExportName}`));
+        lines.push(`export { ${declarations.join(", ")} } from ${JSON.stringify(moduleSpecifier(distDirectory, origin))};`);
     }
 
     return {
         contents: lines.join("\n"),
         resolveDir: distDirectory,
-        expectedExports: [...supportedExports.keys()].sort(),
+        expectedExports: [...exportBindings.keys()].sort(),
         publicFiles,
         conflicts,
-        exportScope: bundle.supportedExports ? "standalone-runtime" : "root-and-unambiguous-deep-imports",
+        subpathExports,
+        bindingIdentityGaps,
+        exportScope: bundle.supportedExports ? "standalone-runtime" : "root-and-deep-imports",
     };
 }
 
@@ -489,25 +562,26 @@ try {
             publicModules: entry.publicFiles.length,
             exportScope: entry.exportScope,
             deepImportConflicts: entry.conflicts,
+            subpathExports: entry.subpathExports,
+            bindingIdentityGaps: entry.bindingIdentityGaps.length,
             exportGaps: missingExports.length,
             sideEffectGaps: missingSideEffects.length,
         });
-        console.log(`${bundle.packageName.padEnd(32)} ${formatBytes(bytes).padStart(9)} raw  ${formatBytes(gzipBytes).padStart(9)} gzip  ${entry.conflicts.length} conflicts`);
+        console.log(
+            `${bundle.packageName.padEnd(32)} ${formatBytes(bytes).padStart(9)} raw  ${formatBytes(gzipBytes).padStart(9)} gzip  ${entry.conflicts.length} ambiguous names`
+        );
     }
 
     const durationSeconds = (performance.now() - startedAt) / 1000;
     await writeFile(
         resolve(stagingDirectory, "manifest.json"),
-        JSON.stringify(
-            {
-                generatedAt: new Date().toISOString(),
-                durationSeconds,
-                requestCount: bundles.length,
-                bundles: summary,
-            },
-            undefined,
-            2
-        ) + "\n"
+        JSON.stringify({
+            schemaVersion: 1,
+            generatedAt: new Date().toISOString(),
+            durationSeconds,
+            requestCount: bundles.length,
+            bundles: summary,
+        }) + "\n"
     );
 
     const backupDirectory = resolve(outputRoot, `.esm-backup-${process.pid}`);
