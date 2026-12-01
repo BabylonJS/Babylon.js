@@ -47,4 +47,23 @@ describe("Post-processes of the rig cameras", () => {
         expect(dispose).not.toHaveBeenCalled();
         expect(camera._postProcesses).toEqual([postProcess]);
     });
+
+    it("disposes a post-process attached to a rig camera itself with the rig camera, and keeps it when the camera attaches another one", () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        const shared = new PassPostProcess("shared", 1, camera);
+        camera.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+        const [left] = camera.rigCameras;
+        const own = new PassPostProcess("own", 1, left);
+        const disposeShared = vi.spyOn(shared, "dispose");
+        const disposeOwn = vi.spyOn(own, "dispose");
+
+        const added = new PassPostProcess("added", 1, camera);
+        expect(left._postProcesses).toEqual([shared, added, own]);
+
+        camera.setCameraRigMode(Camera.RIG_MODE_NONE, {});
+
+        expect(disposeOwn).toHaveBeenCalled();
+        expect(disposeShared).not.toHaveBeenCalled();
+        expect(camera._postProcesses).toEqual([shared, added]);
+    });
 });

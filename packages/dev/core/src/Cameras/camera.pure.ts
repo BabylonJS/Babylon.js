@@ -456,6 +456,13 @@ export class Camera extends Node {
     /** @internal */
     public _postProcesses = new Array<Nullable<PostProcess>>();
 
+    /**
+     * @internal
+     * The post-processes of its rig parent this rig camera was given (see _cascadePostProcessesToRigCams): the other post-processes of a rig
+     * camera are its own (attached to it directly), kept when the parent gives its post-processes again, and disposed with it
+     */
+    public _rigParentPostProcesses: Nullable<Array<Nullable<PostProcess>>> = null;
+
     /** @internal */
     public _activeMeshes = new SmartArray<AbstractMesh>(256);
 
@@ -826,6 +833,8 @@ export class Camera extends Node {
         for (let i = 0, len = this._rigCameras.length; i < len; i++) {
             const cam = this._rigCameras[i];
             const rigPostProcess = cam._rigPostProcess;
+            // the post-processes attached to the rig camera itself, after the ones of this camera (and before its rig post-process)
+            const ownPostProcesses = this._getRigCameraOwnPostProcesses(cam);
 
             // for VR rig, there does not have to be a post process
             if (rigPostProcess) {
@@ -834,12 +843,30 @@ export class Camera extends Node {
                     // any rig which has a PassPostProcess for rig[0], cannot be isIntermediate when there are also user postProcesses
                     cam.isIntermediate = this._postProcesses.length === 0;
                 }
-                cam._postProcesses = this._postProcesses.slice(0).concat(rigPostProcess);
+                cam._postProcesses = ownPostProcesses ? this._postProcesses.concat(ownPostProcesses, rigPostProcess) : this._postProcesses.slice(0).concat(rigPostProcess);
                 rigPostProcess.markTextureDirty();
             } else {
-                cam._postProcesses = this._postProcesses.slice(0);
+                cam._postProcesses = ownPostProcesses ? this._postProcesses.concat(ownPostProcesses) : this._postProcesses.slice(0);
+            }
+            cam._rigParentPostProcesses = this._postProcesses.slice(0);
+        }
+    }
+
+    /**
+     * Gets the post-processes attached to a rig camera of this camera itself: not given by this camera (see _rigParentPostProcesses), and not
+     * the post-process of its rig
+     * @param rigCamera defines the rig camera
+     * @returns the post-processes, or null if it has none
+     */
+    private _getRigCameraOwnPostProcesses(rigCamera: Camera): Nullable<PostProcess[]> {
+        let own: Nullable<PostProcess[]> = null;
+        const given = rigCamera._rigParentPostProcesses;
+        for (const postProcess of rigCamera._postProcesses) {
+            if (postProcess && postProcess !== rigCamera._rigPostProcess && this._postProcesses.indexOf(postProcess) === -1 && (!given || given.indexOf(postProcess) === -1)) {
+                (own ??= []).push(postProcess);
             }
         }
+        return own;
     }
 
     /**
@@ -893,12 +920,20 @@ export class Camera extends Node {
 
     /**
      * Disposes a rig camera of this camera, without disposing the post-processes of this camera: the rig camera only shares them (see _cascadePostProcessesToRigCams),
-     * and this camera still uses them
+     * and this camera still uses them. The post-processes attached to the rig camera itself are disposed with it.
      * @param rigCamera defines the rig camera to dispose
      * @internal
      */
     public _disposeRigCamera(rigCamera: Camera): void {
+        // the post-processes attached to the rig camera itself go with it
+        const ownPostProcesses = this._getRigCameraOwnPostProcesses(rigCamera);
         rigCamera._postProcesses.length = 0;
+        rigCamera._rigParentPostProcesses = null;
+        if (ownPostProcesses) {
+            for (const postProcess of ownPostProcesses) {
+                postProcess.dispose(rigCamera);
+            }
+        }
         rigCamera.dispose();
     }
 

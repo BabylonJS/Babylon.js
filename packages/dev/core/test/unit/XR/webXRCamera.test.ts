@@ -249,6 +249,38 @@ describe("WebXRCamera", () => {
             expect(xrCamera.rigCameras[1]._postProcesses).toEqual([postProcess]);
         });
 
+        it("keeps the post-processes attached to an eye itself when the views change, and disposes them with their eye", () => {
+            xrFrameWithViews(2);
+            const shared = new PassPostProcess("shared", 1, xrCamera);
+            const [left, right] = xrCamera.rigCameras;
+            // attached to the eyes themselves, by the application
+            const leftOwn = new PassPostProcess("leftOwn", 1, left);
+            const rightOwn = new PassPostProcess("rightOwn", 1, right);
+            const disposed: string[] = [];
+            for (const postProcess of [shared, leftOwn, rightOwn]) {
+                postProcess.onDisposeObservable.add(() => disposed.push(postProcess.name));
+            }
+            expect(left._postProcesses).toEqual([shared, leftOwn]);
+
+            // a view is added: the eyes are given the post-processes of the camera again, and keep their own
+            xrFrameWithViews(3);
+            expect(left._postProcesses).toEqual([shared, leftOwn]);
+            expect(right._postProcesses).toEqual([shared, rightOwn]);
+            expect(xrCamera.rigCameras[2]._postProcesses).toEqual([shared]);
+            // and when the camera attaches or detaches a post-process
+            const added = new PassPostProcess("added", 1, xrCamera);
+            expect(right._postProcesses).toEqual([shared, added, rightOwn]);
+            xrCamera.detachPostProcess(added);
+            expect(right._postProcesses.filter((postProcess) => !!postProcess)).toEqual([shared, rightOwn]);
+
+            // the right eye goes: its own post-process goes with it, the camera's stays
+            xrFrameWithViews(1);
+            expect(right.isDisposed()).toBe(true);
+            expect(disposed).toEqual(["rightOwn"]);
+            expect(xrCamera._postProcesses.filter((postProcess) => !!postProcess)).toEqual([shared]);
+            expect(left._postProcesses.filter((postProcess) => !!postProcess)).toEqual([shared, leftOwn]);
+        });
+
         it("runs the post-processes of each eye from a multiview layer, and releases their targets when the session renders the eyes one at a time", async () => {
             engine.getCaps().multiview = { framebufferTextureMultiviewOVR: () => {} } as any;
             // the session's layer: multiview, then one texture per view
