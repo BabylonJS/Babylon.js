@@ -1,10 +1,11 @@
 import { init, parse } from "es-module-lexer";
 
 import { type DeepReadonly, type IFrameworkPin, type IPlaygroundDocument, type IResolutionSnapshot, type IResolvedDependency } from "../contracts";
+import { CreateFrameworkShimUrlAsync } from "./frameworkManifest";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 /** Current resolver policy. Increment when generated URLs or pinning rules change. */
-export const ResolutionPolicyVersion = 2;
+export const ResolutionPolicyVersion = 3;
 
 const EsmCdnBase = "https://esm.sh/";
 const ExactVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
@@ -158,18 +159,20 @@ function AssertCompatibleBabylonMapping(specifier: string, url: URL, framework: 
     }
 }
 
-function SavedPackageVersions(document: DeepReadonly<IPlaygroundDocument>): Map<string, Set<string>> {
-    const versions = new Map<string, Set<string>>();
+function SavedPackageVersions(document: DeepReadonly<IPlaygroundDocument>, specifiers: ReadonlySet<string>) {
+    const active = new Map<string, Set<string>>();
+    const unused = new Map<string, Set<string>>();
     for (const [specifier, { immutable, version, url }] of Object.entries(document.resolution?.dependencies ?? {})) {
         if (!immutable || !version || !ExactVersion.test(version) || url !== CreateThirdPartyCdnUrl(specifier, version)) {
             continue;
         }
         const packageName = PackageNameFromSpecifier(specifier);
+        const versions = specifiers.has(specifier) && !Object.prototype.hasOwnProperty.call(document.imports, specifier) ? active : unused;
         const saved = versions.get(packageName) ?? new Set<string>();
         saved.add(version);
         versions.set(packageName, saved);
     }
-    return versions;
+    return { active, unused };
 }
 
 async function CollectImports(modules: Readonly<Record<string, string>>): Promise<Set<string>> {
@@ -220,7 +223,7 @@ export async function ResolveDependenciesAsync(
     const importMap: Record<string, string> = Object.create(null);
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
-    const packageVersions = SavedPackageVersions(document);
+    const { active, unused } = SavedPackageVersions(document, specifiers);
 
     for (const specifier of specifiers) {
         signal?.throwIfAborted();
@@ -230,14 +233,25 @@ export async function ResolveDependenciesAsync(
             throw new Error(`Node builtin '${specifier}' is unavailable in the browser Playground.`);
         }
 
-        if (Object.prototype.hasOwnProperty.call(document.imports, specifier)) {
-            const explicitMapping = document.imports[specifier];
-            const url = ParseImportUrl(specifier, explicitMapping);
-            if (framework) {
-                AssertCompatibleBabylonMapping(specifier, url, framework, frameworkBundle);
-            }
-            importMap[specifier] = url.href;
-            dependencies[specifier] = { specifier, url: url.href, immutable: false };
+        const urlOverride = Object.prototype.hasOwnProperty.call(document.imports, specifier) ? ParseImportUrl(specifier, document.imports[specifier]) : undefined;
+        if (urlOverride && framework) {
+            AssertCompatibleBabylonMapping(specifier, urlOverride, framework, frameworkBundle);
+        }
+        if (framework && frameworkBundle) {
+            const bundleUrl = urlOverride?.href ?? new URL(frameworkBundle, framework.baseUrl).href;
+            importMap[specifier] = PackageSubpath(specifier, packageName)
+                ? // eslint-disable-next-line no-await-in-loop
+                  await CreateFrameworkShimUrlAsync(new URL("manifest.json", framework.baseUrl).href, packageName, specifier, bundleUrl, signal)
+                : bundleUrl;
+            dependencies[specifier] = urlOverride
+                ? { specifier, url: bundleUrl, immutable: false }
+                : { specifier, url: bundleUrl, version: framework.version, immutable: framework.immutable };
+            continue;
+        }
+
+        if (urlOverride) {
+            importMap[specifier] = urlOverride.href;
+            dependencies[specifier] = { specifier, url: urlOverride.href, immutable: false };
             continue;
         }
 
@@ -250,31 +264,20 @@ export async function ResolveDependenciesAsync(
             continue;
         }
 
-        if (frameworkBundle && framework) {
-            const url = framework.baseUrl + frameworkBundle;
-            importMap[specifier] = url;
-            dependencies[specifier] = {
-                specifier,
-                version: framework.version,
-                url,
-                immutable: framework.immutable,
-            };
-            continue;
-        }
-
-        const versions = packageVersions.get(packageName);
+        const versions = active.get(packageName);
         if (versions && versions.size > 1) {
             throw new Error(`Conflicting saved versions for '${packageName}': ${[...versions].sort().join(", ")}.`);
         }
 
+        const fallback = unused.get(packageName);
         // Package resolutions are independent, but sequential lookup avoids bursting the registry for small snippets.
         // eslint-disable-next-line no-await-in-loop
-        const version = versions ? [...versions][0] : await resolvePackageVersion(packageName, signal);
+        const version = versions ? [...versions][0] : fallback?.size === 1 ? [...fallback][0] : await resolvePackageVersion(packageName, signal);
         if (!ExactVersion.test(version)) {
             throw new Error(`Unable to resolve '${packageName}' to an exact npm version.`);
         }
         if (!versions) {
-            packageVersions.set(packageName, new Set([version]));
+            active.set(packageName, new Set([version]));
         }
         const url = CreateThirdPartyCdnUrl(specifier, version);
         importMap[specifier] = url;

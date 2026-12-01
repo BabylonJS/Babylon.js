@@ -2,6 +2,7 @@ import { type IPlaygroundDocument } from "../../src/next/contracts";
 import { ResolveDependenciesAsync } from "../../src/next/resolve/resolutionPolicy";
 import { ResolverService } from "../../src/next/resolve/resolverService";
 import { CreateWorkerCompiler, type IModuleCompiler } from "../../src/next/resolve/workerCompiler";
+import { FrameworkManifestFixture } from "../fixtures/frameworkManifest";
 
 function document(overrides: Partial<IPlaygroundDocument> = {}): IPlaygroundDocument {
     return {
@@ -19,19 +20,70 @@ function document(overrides: Partial<IPlaygroundDocument> = {}): IPlaygroundDocu
 }
 
 describe("Playground resolver", () => {
-    it("pins Babylon packages to one exact framework version", async () => {
-        const source = ['import { Scene } from "@babylonjs/core";', 'import "@babylonjs/loaders/glTF";', 'import { GridMaterial } from "@babylonjs/materials/grid";'].join("\n");
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
 
-        const result = await ResolveDependenciesAsync(document({ files: { "index.ts": source } }), { "index.ts": source }, async () => {
-            throw new Error("Babylon packages should use the framework pin.");
-        });
+    it("pins Babylon packages to one exact framework version", async () => {
+        const source = [
+            'import { Scene } from "@babylonjs/core";',
+            'import "@babylonjs/loaders/glTF";',
+            'import { GridMaterial } from "@babylonjs/materials/grid";',
+            'export { GLTFLoader as Loader1 } from "@babylonjs/loaders/glTF/1.0/glTFLoader.js";',
+            'export { GLTFLoader as Loader2 } from "@babylonjs/loaders/glTF/2.0/glTFLoader";',
+        ].join("\n");
+        const fetchManifest = vi.fn(async () => Response.json(FrameworkManifestFixture));
+        vi.stubGlobal("fetch", fetchManifest);
+
+        const files = { "index.ts": source };
+        const resolve = () =>
+            ResolveDependenciesAsync(document({ files }), files, async () => {
+                throw new Error("Babylon packages should use the framework pin.");
+            });
+        const result = await resolve();
+        await resolve();
 
         expect(result.importMap["@babylonjs/core"]).toBe("https://cdn.babylonjs.com/v9.38.0/esm/babylon.esm.js");
-        expect(result.importMap["@babylonjs/loaders/glTF"]).toBe("https://cdn.babylonjs.com/v9.38.0/esm/babylonjs.loaders.esm.js");
+        expect(decodeURIComponent(result.importMap["@babylonjs/loaders/glTF"])).toContain('"RegisterGLTFFileLoader" as "RegisterGLTFFileLoader"');
+        expect(decodeURIComponent(result.importMap["@babylonjs/loaders/glTF/1.0/glTFLoader.js"])).toContain('"GLTFLoader__glTF_1_0_glTFLoader_pure_da24f649" as "GLTFLoader"');
+        expect(decodeURIComponent(result.importMap["@babylonjs/loaders/glTF/2.0/glTFLoader"])).toContain('"GLTFLoader__glTF_2_0_glTFLoader_pure_eb486dd1" as "GLTFLoader"');
         expect(result.resolution.dependencies["@babylonjs/materials/grid"]).toMatchObject({
             version: "9.38.0",
             immutable: true,
+            url: "https://cdn.babylonjs.com/v9.38.0/esm/babylonjs.materials.esm.js",
         });
+        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("https://cdn.babylonjs.com/v9.38.0/esm/manifest.json", { credentials: "omit", signal: undefined });
+    });
+
+    it("does not fetch manifest, bundles, or Inspector for a root-only import", async () => {
+        const fetchManifest = vi.fn();
+        vi.stubGlobal("fetch", fetchManifest);
+        const files = { "index.ts": 'import "@babylonjs/core";' };
+        const imports = { "@babylonjs/inspector": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js" };
+        const result = await ResolveDependenciesAsync(document({ files, imports, framework: { channel: "stable", version: "9.39.0" } }), files, async () => "1.0.0");
+
+        expect(Object.keys(result.importMap)).toEqual(["@babylonjs/core"]);
+        expect(fetchManifest).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        [404, 1, "glTF", "HTTP 404"],
+        [200, 2, "glTF", "Unsupported Babylon.js bundle manifest schema"],
+        [200, 1, "missing", "Unresolved Babylon.js deep import"],
+    ])("reports manifest failures during resolution (%s, schema %s, %s)", async (status, schemaVersion, subpath, message) => {
+        const files = { "index.ts": `import "@babylonjs/loaders/${subpath}";` };
+        const fetchManifest = vi.fn(async () => Response.json({ ...FrameworkManifestFixture, schemaVersion }, { status }));
+        vi.stubGlobal("fetch", fetchManifest);
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: files, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ files, framework: { channel: "local" } }))).rejects.toMatchObject({
+            phase: "resolve",
+            message: expect.stringContaining(message),
+        });
+        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("http://127.0.0.1:1374/esm/manifest.json", { credentials: "omit", signal: undefined });
     });
 
     it.each([
@@ -109,7 +161,7 @@ describe("Playground resolver", () => {
     });
 
     it("rejects conflicting saved versions for an imported package", async () => {
-        const files = { "index.ts": 'import "react/jsx-runtime";' };
+        const files = { "index.ts": 'import "react"; import "react/jsx-runtime";' };
         const resolution = {
             policyVersion: 1,
             dependencies: {
@@ -117,7 +169,13 @@ describe("Playground resolver", () => {
                 "react/jsx-runtime": { specifier: "react/jsx-runtime", url: "https://esm.sh/react@19.0.0/jsx-runtime", version: "19.0.0", immutable: true },
             },
         };
-        await expect(ResolveDependenciesAsync(document({ files, resolution }), files, async () => "19.0.0")).rejects.toThrow("Conflicting saved versions for 'react'");
+        const lookup = vi.fn(async () => "20.0.0");
+        await expect(ResolveDependenciesAsync(document({ files, resolution }), files, lookup)).rejects.toThrow("Conflicting saved versions for 'react'");
+
+        const remaining = { "index.ts": 'import "react/jsx-runtime";' };
+        const result = await ResolveDependenciesAsync(document({ files: remaining, resolution }), remaining, lookup);
+        expect(result.importMap["react/jsx-runtime"]).toBe("https://esm.sh/react@19.0.0/jsx-runtime");
+        expect(lookup).not.toHaveBeenCalled();
     });
 
     it("performs a single registry lookup for multiple subpaths of a new package", async () => {
@@ -234,7 +292,7 @@ describe("Playground resolver", () => {
         const snapshot = await service.createSnapshotAsync(source);
 
         expect(snapshot.sourceMaps?.["index.ts"]).toBe('{"version":3}');
-        expect(snapshot.resolution.policyVersion).toBe(2);
+        expect(snapshot.resolution.policyVersion).toBe(3);
         expect(snapshot.importMap["@babylonjs/core"]).toContain("/v9.38.0/");
         snapshot.framework.version = "9.0.0";
         expect(source.framework.version).toBe("9.38.0");
@@ -282,6 +340,16 @@ describe("Playground resolver", () => {
         );
         await expect(service.createSnapshotAsync(document(), controller.signal)).rejects.toMatchObject({ phase: "compile", message: "Run superseded" });
         expect(resolveVersion).not.toHaveBeenCalled();
+    });
+
+    it("preserves a structured compile rejection for a null abort reason", async () => {
+        const controller = new AbortController();
+        controller.abort(null);
+        const compileAsync = vi.fn();
+        const service = new ResolverService({ compileAsync, dispose: () => {} });
+
+        await expect(service.createSnapshotAsync(document(), controller.signal)).rejects.toMatchObject({ phase: "compile", message: "null" });
+        expect(compileAsync).not.toHaveBeenCalled();
     });
 
     it("rejects cancellation immediately before returning a resolved snapshot", async () => {

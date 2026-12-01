@@ -43,7 +43,8 @@ function ResolveModuleSpecifiers(file: string, hasModule: (path: string) => bool
             } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
                 const specifier = rewrite(node.arguments[0]);
                 if (specifier) {
-                    return ts.factory.updateCallExpression(node, node.expression, node.typeArguments, [specifier, ...node.arguments.slice(1)]);
+                    const options = ts.visitNodes(node.arguments, visit, ts.isExpression, 1);
+                    return ts.factory.updateCallExpression(node, node.expression, node.typeArguments, [specifier, ...options]);
                 }
             }
             return ts.visitEachChild(node, visit, context);

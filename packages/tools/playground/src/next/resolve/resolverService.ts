@@ -18,13 +18,13 @@ const ResolvePackageVersionAsync: PackageVersionResolver = async (packageName, s
 };
 
 function RunError(phase: "compile" | "resolve", error: unknown): IRunError {
-    const detail = error as Partial<IRunError>;
+    const detail = error as Partial<IRunError> | null | undefined;
     return {
         phase,
-        message: detail.message ?? String(error),
-        file: detail.file,
-        line: detail.line,
-        column: detail.column,
+        message: typeof detail?.message === "string" ? detail.message : String(error),
+        file: typeof detail?.file === "string" ? detail.file : undefined,
+        line: typeof detail?.line === "number" ? detail.line : undefined,
+        column: typeof detail?.column === "number" ? detail.column : undefined,
         stack: error instanceof Error ? error.stack : undefined,
     };
 }
