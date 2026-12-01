@@ -49,10 +49,15 @@ describe("GeometryBufferRenderer color outputs", () => {
         try {
             const mesh = CreateBox("box", {}, scene);
             mesh.material = new StandardMaterial("material", scene);
-            for (const velocity of [false, true, false]) {
-                renderer.enableVelocity = velocity;
+            for (const colors of [2, 3, 8, 2]) {
+                renderer.enableObjectId = false;
+                renderer.enableVelocity = colors >= 3;
+                renderer.enablePosition = colors === 8;
+                renderer.enableReflectivity = colors === 8;
+                renderer.enableScreenspaceDepth = colors === 8;
+                renderer.enableIrradiance = colors === 8;
+                renderer.enableObjectId = colors === 8;
                 const target = renderer.getGBuffer();
-                const colors = velocity ? 3 : 2;
                 expect(target.count).toBe(colors);
                 expect(target.textures).toHaveLength(colors + 1);
                 await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
