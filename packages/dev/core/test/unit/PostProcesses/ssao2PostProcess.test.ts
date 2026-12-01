@@ -328,9 +328,11 @@ describe("ThinSSAO2PostProcess", () => {
         camera.dispose();
     });
 
-    it("should draw the SSAO pass with the shader code processing registered for it", () => {
+    it("should draw the SSAO pass with the defines customized for it after the pipeline was created", () => {
         // The thin pipeline builds the effect under the pipeline name before the SSAO pass renames it "ssao", and the processing
-        // can be registered after the pipeline is created: the first draw rebuilds the effect, even for a perspective camera.
+        // can be registered after the pipeline is created: the first draw rebuilds the effect, even for a perspective camera, so
+        // the customized defines apply. Code-only hooks that leave the defines unchanged are not covered: the engine returns the
+        // effect it has cached for those defines.
         engine._features.supportSSAO2 = true;
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
         scene.activeCamera = camera;

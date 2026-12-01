@@ -507,9 +507,10 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     // an intermediate camera activates it without applying it, so cameras of different modes sharing the pipeline would
     // switch the shader variant every frame. Set the camera before any effect update: the defines read its mode. The first draw
     // rebuilds the effect, which the thin pipeline built under the pipeline name before the SSAO pass renamed it "ssao", so that
-    // shader code processing registered for "ssao" applies, unless the normal-space sync has just rebuilt it for this camera.
-    // Later draws compare the camera's mode with the mode the effect was built for, not with the last camera's: other effect
-    // updates (epsilon, samples) build the variant of whatever camera the SSAO pass holds.
+    // defines customized by shader code processing registered for "ssao" apply. A normal-space sync on that draw rebuilds it for
+    // this camera already, so it is not rebuilt again. Code-only hooks that leave the defines unchanged get the engine's cached
+    // effect, as for any effect. Later draws compare the camera's mode with the mode the effect was built for, not with the last
+    // camera's: other effect updates (epsilon, samples) build the variant of whatever camera the SSAO pass holds.
     private _prepareSSAOEffect(): void {
         const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
         const camera = this._scene.activeCamera;
