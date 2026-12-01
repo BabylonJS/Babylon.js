@@ -780,6 +780,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 "view",
                 "viewProjection",
                 "vEyePosition",
+                "viewportInfo",
                 "vLightsType",
                 "vFogInfos",
                 "vFogColor",
@@ -1042,6 +1043,10 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
             BindClipPlane(this._activeEffect, this, scene);
 
             scene.bindEyePosition(effect);
+            // without a scene UBO
+            if (!scene.getEngine().supportsUniformBuffers) {
+                scene._bindViewportInfo(effect);
+            }
         } else if (needToAlwaysBindUniformBuffers) {
             this._uniformBuffer.bindToEffect(effect, "Material");
             this._needToBindSceneUbo = true;
@@ -1065,7 +1070,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
             // image processing
             if (this._imageProcessingConfiguration) {
-                this._imageProcessingConfiguration.bind(this._activeEffect);
+                this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
             }
         }
 

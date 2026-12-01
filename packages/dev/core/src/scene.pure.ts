@@ -1071,7 +1071,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Gets or sets a user defined funtion to select LOD from a mesh and a camera.
-     * By default this function is undefined and Babylon.js will select LOD based on distance to camera
+     * By default this function is undefined and Babylon.js will select LOD based on distance to camera.
+     * The camera is the one rendering the mesh, except for the cameras of the eyes of a rig (stereo, WebXR), which select from the rig's
+     * camera (the rigParent of the eye), so that both eyes see the same level.
      */
     public customLODSelector: (mesh: AbstractMesh, camera: Camera) => Nullable<AbstractMesh>;
 
@@ -1301,6 +1303,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     /**
+     * @internal
+     * Binds the viewport the pass renders to, without a scene UBO (see finalizeSceneUbo)
+     * @param effect the effect to bind the viewport to
+     */
+    public _bindViewportInfo(effect: Effect): void {
+        const viewport = this._engine._getViewportInFragmentCoordinates();
+        effect.setFloat4("viewportInfo", viewport.x, viewport.y, 1 / viewport.width, 1 / viewport.height);
+    }
+
+    /**
      * Update the scene ubo before it can be used in rendering processing
      * @returns the scene UniformBuffer
      */
@@ -1319,6 +1331,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             const right = eyes && !this._forcedViewPosition ? eyes[1].globalPosition : eyePosition;
             ubo.updateFloat4("vEyePositionR", right.x - offset.x, right.y - offset.y, right.z - offset.z, eyePosition.w);
         }
+
+        // The viewport the pass renders to: what is indexed by the position of a fragment on the screen (noise, vignette) is indexed
+        // relative to it, to be the same at the same place in each viewport (eyes side by side in a framebuffer)
+        const viewport = this._engine._getViewportInFragmentCoordinates();
+        ubo.updateFloat4("viewportInfo", viewport.x, viewport.y, 1 / viewport.width, 1 / viewport.height);
 
         // The temporal data of the view, read by WGSL shaders only (WebGPU): the camera's view-projection in the previous frame and the TAA jitter.
         // A pass that does not render the camera's view (shadow map, mirror, probe face) gets no camera motion and no jitter.
@@ -4997,6 +5014,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Check each mesh
         const len = meshes.length;
+        // The eyes of a rig select the level of detail from the rig's camera (its position is that of the head, refreshed with the camera at
+        // the start of the frame): both eyes see the same level, also near the distance of a level. The selection is kept per eye.
+        const lodCamera = this.activeCamera.rigParent ?? this.activeCamera;
+
         for (let i = 0; i < len; i++) {
             const mesh = meshes.data[i];
             let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
@@ -5024,7 +5045,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Switch to current LOD
-            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
+            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, lodCamera) : mesh.getLOD(lodCamera);
             currentLOD[0] = meshToRender;
             currentLOD[1] = this._frameId;
             if (meshToRender === undefined || meshToRender === null) {

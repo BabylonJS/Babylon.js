@@ -188,7 +188,8 @@ export class ObjectRenderer {
 
     /**
      * Define the camera used to calculate the LOD of the objects.
-     * If not defined, activeCamera will be used. If not defined nor activeCamera, scene's active camera will be used.
+     * If not defined, activeCamera will be used. If not defined nor activeCamera, scene's active camera will be used
+     * (the camera of the rig, for the camera of an eye of a rig: both eyes see the same level).
      */
     public cameraForLOD: Nullable<Camera>;
 
@@ -982,6 +983,8 @@ export class ObjectRenderer {
 
         const camera = scene.activeCamera; // note that at this point, scene.activeCamera == this.activeCamera if defined, because initRender() has been called before
         const cameraForLOD = this.cameraForLOD ?? camera;
+        // the eyes of a rig select the level of detail from the rig's camera, as the scene does (see Scene.customLODSelector)
+        const lodSelectionCamera = this.cameraForLOD ?? camera?.rigParent ?? camera;
 
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = (scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
@@ -1031,7 +1034,7 @@ export class ObjectRenderer {
                     if (cameraForLOD) {
                         const meshToRenderAndFrameId = mesh._internalAbstractMeshDataInfo._currentLOD.get(cameraForLOD);
                         if (!meshToRenderAndFrameId || meshToRenderAndFrameId[1] !== currentFrameId) {
-                            meshToRender = scene.customLODSelector ? scene.customLODSelector(mesh, cameraForLOD) : mesh.getLOD(cameraForLOD);
+                            meshToRender = scene.customLODSelector ? scene.customLODSelector(mesh, lodSelectionCamera!) : mesh.getLOD(lodSelectionCamera!);
                             if (!meshToRenderAndFrameId) {
                                 mesh._internalAbstractMeshDataInfo._currentLOD.set(cameraForLOD, [meshToRender, currentFrameId]);
                             } else {

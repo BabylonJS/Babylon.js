@@ -5,6 +5,7 @@
 fn computeClusteredLighting{X}(
     lightDataTexture: texture_2d<f32>,
     lightData: vec4f,
+    viewportOrigin: vec2f,
     sliceRange: vec2u,
     V: vec3f,
     N: vec3f,
@@ -37,9 +38,12 @@ fn computeClusteredLighting{X}(
     #endif
 
     var result: lightingInfo;
-    let tilePosition = vec2u(fragmentInputs.position.xy * lightData.xy);
+    // The tiles cover the viewport: eyes side by side in a framebuffer each have their own
+    let tilePosition = vec2u((fragmentInputs.position.xy - viewportOrigin) * lightData.xy);
+    // The masks of a tile: the batches of each eye
     let maskResolution = vec2u(lightData.zw);
     var tileIndex = (tilePosition.x * maskResolution.x + tilePosition.y) * maskResolution.y;
+    // TODO: with both eyes in one draw (WebGPU has no multiview yet), each eye has its masks: add eye * (maskResolution.y / 2)
 
     let batchRange = sliceRange / CLUSTLIGHT_BATCH;
     var batchOffset = batchRange.x * CLUSTLIGHT_BATCH;

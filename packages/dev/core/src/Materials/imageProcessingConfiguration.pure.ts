@@ -658,6 +658,25 @@ export class ImageProcessingConfiguration {
     }
 
     /**
+     * @internal
+     * Binds the image processing to the shader of a material, which places its vignette and its dithering in the viewport it renders to
+     * (see Scene.finalizeSceneUbo): eyes side by side in a framebuffer each have their vignette, of the shape of their viewport
+     * @param effect The effect to bind to
+     */
+    public _bindForViewport(effect: Effect): void {
+        let aspectRatio: number | undefined = undefined;
+        if (this._vignetteEnabled) {
+            const engine = effect.getEngine();
+            const viewport = engine._getViewportInFragmentCoordinates();
+            // the whole framebuffer: as bind computes it
+            if (viewport.width !== engine.getRenderWidth() || viewport.height !== engine.getRenderHeight()) {
+                aspectRatio = 1 / viewport.height / (1 / viewport.width);
+            }
+        }
+        this.bind(effect, aspectRatio);
+    }
+
+    /**
      * Binds the image processing to the shader.
      * @param effect The effect to bind to
      * @param overrideAspectRatio Override the aspect ratio of the effect

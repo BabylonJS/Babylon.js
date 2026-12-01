@@ -89,7 +89,12 @@ fn applyImageProcessing(result: vec4f) -> vec4f {
 
 #ifdef VIGNETTE
 		//vignette
-		var viewportXY: vec2f = fragmentInputs.position.xy * uniforms.vInverseScreenSize;
+		#ifdef SCENE_UBO
+			// relative to the viewport: eyes side by side in a framebuffer each have their vignette
+			var viewportXY: vec2f = (fragmentInputs.position.xy - scene.viewportInfo.xy) * scene.viewportInfo.zw;
+		#else
+			var viewportXY: vec2f = fragmentInputs.position.xy * uniforms.vInverseScreenSize;
+		#endif
 		viewportXY = viewportXY * 2.0 - 1.0;
 		var vignetteXY1: vec3f =  vec3f(viewportXY * uniforms.vignetteSettings1.xy + uniforms.vignetteSettings1.zw, 1.0);
 		var vignetteTerm: f32 = dot(vignetteXY1, vignetteXY1);
@@ -158,7 +163,12 @@ fn applyImageProcessing(result: vec4f) -> vec4f {
 #endif
 
 #ifdef DITHER
-	var rand: f32 = getRand(fragmentInputs.position.xy * uniforms.vInverseScreenSize);
+	#ifdef SCENE_UBO
+		// relative to the viewport: eyes side by side in a framebuffer get the same noise at the same place
+		var rand: f32 = getRand((fragmentInputs.position.xy - scene.viewportInfo.xy) * scene.viewportInfo.zw);
+	#else
+		var rand: f32 = getRand(fragmentInputs.position.xy * uniforms.vInverseScreenSize);
+	#endif
 	var dither: f32 = mix(-uniforms.ditherIntensity, uniforms.ditherIntensity, rand);
 	rgb = saturateVec3(rgb +  vec3f(dither));
 #endif

@@ -1432,6 +1432,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             "view",
             "viewProjection",
             "vEyePosition",
+            "viewportInfo",
             "vLightsType",
             "vAmbientColor",
             "vAlbedoColor",
@@ -2296,7 +2297,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
             }
 
             // image processing
-            this._imageProcessingConfiguration.bind(this._activeEffect);
+            this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
             BindLogDepth(defines, this._activeEffect, scene);
