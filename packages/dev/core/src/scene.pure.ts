@@ -6141,8 +6141,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._renderId++;
             }
 
-            // Restore back buffer. A render target can replace the first of the active cameras.
-            this.activeCamera = this.activeCameras?.length ? this.activeCameras[0] : currentActiveCamera;
+            // Restore back buffer, with its render pass for the observers of the camera change. A render target can replace the first of the active cameras.
+            const restoredCamera = this.activeCameras?.length ? this.activeCameras[0] : currentActiveCamera;
+            this._engine.currentRenderPassId = restoredCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+            this.activeCamera = restoredCamera;
             // An observer of the camera change can select another camera, but the first of the active cameras draws first: that camera is the
             // one bound, cleared and prepared for. Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged, as when it draws.
             const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
