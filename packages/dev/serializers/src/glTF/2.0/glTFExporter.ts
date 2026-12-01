@@ -953,8 +953,9 @@ export class GLTFExporter {
 
         this._listAvailableCameras();
         this._listAvailableSkeletons();
+        const collectedMeshes = new Set<Mesh>();
         for (const rootNode of [...rootNodesLH, ...rootNodesRH, ...rootNoopNodesRH]) {
-            this._collectMaterialUVKinds(rootNode);
+            this._collectMaterialUVKinds(rootNode, collectedMeshes);
         }
 
         const stateLH = new ExporterState(true, false);
@@ -1075,15 +1076,18 @@ export class GLTFExporter {
 
     /**
      * Collects the UV sets of the primitives that use each material, for the meshes of a node and its descendants that
-     * are exported, before any is exported. A line mesh is exported with a material of its own, so it uses none.
+     * are exported, before any is exported. A line mesh is exported with a material of its own, so it uses none. An
+     * instance is exported with the primitives of its source mesh, which are collected once.
      * @param babylonNode The node
+     * @param collectedMeshes The meshes collected so far
      */
-    private _collectMaterialUVKinds(babylonNode: Node): void {
+    private _collectMaterialUVKinds(babylonNode: Node, collectedMeshes: Set<Mesh>): void {
         if (this._shouldExportNode(babylonNode) && babylonNode instanceof AbstractMesh) {
             const babylonMesh = babylonNode instanceof InstancedMesh ? babylonNode.sourceMesh : (babylonNode as Mesh);
             const vertexBuffers = babylonMesh.geometry?.getVertexBuffers();
             const isLinesMesh = babylonMesh instanceof LinesMesh || babylonMesh instanceof GreasedLineBaseMesh;
-            if (vertexBuffers && babylonMesh.subMeshes && !isLinesMesh) {
+            if (vertexBuffers && babylonMesh.subMeshes && !isLinesMesh && !collectedMeshes.has(babylonMesh)) {
+                collectedMeshes.add(babylonMesh);
                 for (const subMesh of babylonMesh.subMeshes) {
                     let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
                     material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
@@ -1105,7 +1109,7 @@ export class GLTFExporter {
             }
         }
         for (const babylonChildNode of babylonNode.getChildren()) {
-            this._collectMaterialUVKinds(babylonChildNode);
+            this._collectMaterialUVKinds(babylonChildNode, collectedMeshes);
         }
     }
 
