@@ -62,6 +62,12 @@ declare module "../../scene.pure" {
     export interface Scene {
         /** @internal */
         _transformMatrixR: Matrix;
+        /** @internal The right eye's view matrix last set with multiview (the left eye's is the scene's view matrix) */
+        _viewMatrixR: Nullable<Matrix>;
+        /** @internal The right eye's projection matrix last set with multiview */
+        _projectionMatrixR: Nullable<Matrix>;
+        /** @internal The inverse of the right eye's projection matrix */
+        _inverseProjectionMatrixR: Nullable<Matrix>;
         /** @internal */
         _multiviewSceneUbo: Nullable<UniformBuffer>;
         /** @internal */

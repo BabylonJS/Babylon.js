@@ -1,8 +1,6 @@
 // Input
 varying vec3 vPositionW;
 #if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
-    varying float vEyeLayer;
-
     // The coordinates of a world position in the view of the current eye, as given by the texture matrix of a render target texture
     // in projection mode: the view of each eye, in a layer of the texture, is rendered with the view-projection of that eye
     vec3 eyeLayerProjectionCoords(vec3 positionW) {

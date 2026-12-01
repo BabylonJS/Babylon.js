@@ -268,7 +268,9 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
                 var iso_scatter_density: vec3f = vec3f(1.0f);
             #else
 
-                #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+                // With multiview, the geometry buffer holds the view of the left eye only: the right eye would convolve the irradiance
+                // of other pixels
+                #if defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) && !defined(MULTIVIEW)
                     // If we have a precomputed multi-scatter texture, we can use the scatter vector to sample it and get a more accurate scattered environment light.
                     // This allows us to capture higher order scattering effects that aren't possible with just a single scatter sample.
                     let mfp: vec3f = vec3f(100.0f) / volumeParams.extinction_coeff;

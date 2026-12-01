@@ -1,6 +1,7 @@
 #define CUSTOM_FRAGMENT_EXTENSION
 
 #include<__decl__defaultFragment>
+#include<multiviewEyeDeclaration>
 
 #if defined(BUMP) || !defined(NORMAL)
 #extension GL_OES_standard_derivatives : enable

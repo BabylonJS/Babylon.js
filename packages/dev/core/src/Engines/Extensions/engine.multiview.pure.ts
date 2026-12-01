@@ -11,6 +11,7 @@ import { type AbstractEngine } from "../abstractEngine.pure";
 import { Camera } from "../../Cameras/camera.pure";
 import { Engine } from "../../Engines/engine.pure";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
+import { AddSceneUboUniforms } from "../../Materials/sceneUniformBuffer.functions";
 
 let _Registered = false;
 /**
@@ -26,17 +27,8 @@ export function RegisterEngineMultiview(): void {
     // eslint-disable-next-line @typescript-eslint/naming-convention
     function CreateMultiviewUbo(engine: AbstractEngine, name?: string, trackUBOsInFrame?: boolean) {
         const ubo = new UniformBuffer(engine, undefined, true, name, undefined, trackUBOsInFrame);
-        ubo.addUniform("viewProjection", 16);
-        ubo.addUniform("viewProjectionR", 16);
-        ubo.addUniform("view", 16);
-        ubo.addUniform("projection", 16);
-        ubo.addUniform("vEyePosition", 4);
-        ubo.addUniform("inverseProjection", 16);
-        // the temporal data of the view, declared by the WGSL scene UBO (see Scene.finalizeSceneUbo): the layouts must match
-        if (engine.isWebGPU) {
-            ubo.addUniform("previousViewProjection", 16);
-            ubo.addUniform("taaJitter", 2);
-        }
+        // the view data of both eyes; the temporal data of the views is for WGSL shaders (see Scene.finalizeSceneUbo)
+        AddSceneUboUniforms(ubo, true, engine.isWebGPU);
         return ubo;
     }
 
@@ -144,6 +136,9 @@ export function RegisterEngineMultiview(): void {
     };
 
     Scene.prototype._transformMatrixR = Matrix.Zero();
+    Scene.prototype._viewMatrixR = null;
+    Scene.prototype._projectionMatrixR = null;
+    Scene.prototype._inverseProjectionMatrixR = null;
 
     Scene.prototype._multiviewSceneUbo = null;
 
@@ -175,6 +170,10 @@ export function RegisterEngineMultiview(): void {
     Scene.prototype._updateMultiviewUbo = function (viewR?: Matrix, projectionR?: Matrix) {
         if (viewR && projectionR) {
             viewR.multiplyToRef(projectionR, this._transformMatrixR);
+            this._viewMatrixR = viewR;
+            this._projectionMatrixR = projectionR;
+            this._inverseProjectionMatrixR ??= new Matrix();
+            projectionR.invertToRef(this._inverseProjectionMatrixR);
         }
 
         if (!this._inverseProjectionMatrix) {
@@ -193,6 +192,11 @@ export function RegisterEngineMultiview(): void {
             this._multiviewSceneUbo.updateMatrix("view", this._viewMatrix);
             this._multiviewSceneUbo.updateMatrix("projection", this._projectionMatrix);
             this._multiviewSceneUbo.updateMatrix("inverseProjection", this._inverseProjectionMatrix);
+            if (this._viewMatrixR && this._projectionMatrixR && this._inverseProjectionMatrixR) {
+                this._multiviewSceneUbo.updateMatrix("viewR", this._viewMatrixR);
+                this._multiviewSceneUbo.updateMatrix("projectionR", this._projectionMatrixR);
+                this._multiviewSceneUbo.updateMatrix("inverseProjectionR", this._inverseProjectionMatrixR);
+            }
         }
     };
 

@@ -22,7 +22,9 @@ import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
+import { sceneUboDeclaration } from "core/Shaders/ShadersInclude/sceneUboDeclaration";
 import { sceneUboDeclarationWGSL } from "core/ShadersWGSL/ShadersInclude/sceneUboDeclaration";
+import { type UniformBuffer } from "core/Materials/uniformBuffer";
 
 import "core/Engines/Extensions/engine.multiview";
 import "core/Lights/Shadows/shadowGeneratorSceneComponent";
@@ -239,6 +241,96 @@ describe("Stereo rendering", () => {
             const members = [...struct.matchAll(/(\w+)\s*:\s*[\w<>]+\s*,/g)].map((match) => match[1]);
             expect(scene._multiviewSceneUbo!.getUniformNames()).toEqual(members);
         });
+
+        // The value of a uniform of a UBO, as last written
+        function UboValue(ubo: UniformBuffer, name: string, size: number): number[] {
+            const location = (ubo as any)._uniformLocations[name] as number;
+            return Array.from(ubo.getData().subarray(location, location + size));
+        }
+
+        function Rounded(values: ArrayLike<number>): number[] {
+            // (without negative zeros)
+            return Array.from(values, (value) => Math.round(value * 1e5) / 1e5 + 0);
+        }
+
+        it("declares the uniforms of the GLSL scene block in the scene UBOs, in their order", () => {
+            const block = sceneUboDeclaration.shader.slice(sceneUboDeclaration.shader.indexOf("uniform Scene"), sceneUboDeclaration.shader.indexOf("};"));
+            const members = (multiview: boolean) => {
+                // the members declared for the views of both eyes are inside the MULTIVIEW block
+                const source = multiview ? block : block.replace(/#ifdef MULTIVIEW[\s\S]*?#endif/g, "");
+                return [...source.matchAll(/\b(?:mat4|vec4)\s+(\w+)\s*;/g)].map((match) => match[1]);
+            };
+            scene._createMultiviewUbo();
+
+            expect(scene._multiviewSceneUbo!.getUniformNames()).toEqual(members(true));
+            expect(scene.createSceneUniformBuffer("scene", { forceMono: true }).getUniformNames()).toEqual(members(false));
+        });
+
+        it("writes the view data of each eye, and the position of each eye, to the multiview scene UBO", () => {
+            const { parent, left, right } = CreateRig(scene, true);
+            // eyes looking in different directions (a canted display), with different projections
+            right.rotation.y = 0.1;
+            scene._createMultiviewUbo();
+            scene.updateTransformMatrix();
+            const ubo = scene.finalizeSceneUbo();
+
+            expect(ubo).toBe(scene._multiviewSceneUbo);
+            expect(Rounded(UboValue(ubo, "view", 16))).toEqual(Rounded(left.getViewMatrix().asArray()));
+            expect(Rounded(UboValue(ubo, "viewR", 16))).toEqual(Rounded(right.getViewMatrix().asArray()));
+            expect(Rounded(UboValue(ubo, "projection", 16))).toEqual(Rounded(left.getProjectionMatrix().asArray()));
+            expect(Rounded(UboValue(ubo, "projectionR", 16))).toEqual(Rounded(right.getProjectionMatrix().asArray()));
+            expect(Rounded(UboValue(ubo, "inverseProjection", 16))).toEqual(Rounded(Matrix.Invert(left.getProjectionMatrix()).asArray()));
+            expect(Rounded(UboValue(ubo, "inverseProjectionR", 16))).toEqual(Rounded(Matrix.Invert(right.getProjectionMatrix()).asArray()));
+            // each eye's own position, not the head's
+            expect(Rounded(UboValue(ubo, "vEyePosition", 3))).toEqual(Rounded(left.globalPosition.asArray()));
+            expect(Rounded(UboValue(ubo, "vEyePositionR", 3))).toEqual(Rounded(right.globalPosition.asArray()));
+            expect(left.globalPosition.equals(parent.globalPosition)).toBe(false);
+        });
+
+        it("writes a forced view position (a mirror's) for both eyes", () => {
+            CreateRig(scene, true);
+            scene._createMultiviewUbo();
+            scene.updateTransformMatrix();
+            scene._forcedViewPosition = new Vector3(1, 2, 3);
+            const ubo = scene.finalizeSceneUbo();
+            scene._forcedViewPosition = null;
+
+            expect(UboValue(ubo, "vEyePosition", 3)).toEqual([1, 2, 3]);
+            expect(UboValue(ubo, "vEyePositionR", 3)).toEqual([1, 2, 3]);
+        });
+
+        it("writes the position of the camera for a single view", () => {
+            const { left } = CreateRig(scene, false);
+            scene.activeCamera = left;
+            scene.updateTransformMatrix();
+            const ubo = scene.finalizeSceneUbo();
+
+            expect(ubo).toBe(scene._singleViewSceneUbo);
+            expect(Rounded(UboValue(ubo, "vEyePosition", 3))).toEqual(Rounded(left.globalPosition.asArray()));
+            expect(ubo.getUniformNames()).not.toContain("vEyePositionR");
+        });
+
+        it("keeps the view-projection of each eye in the previous frame for WGSL shaders", () => {
+            Object.defineProperty(engine, "isWebGPU", { value: true });
+            const { left, right } = CreateRig(scene, true);
+            scene._createMultiviewUbo();
+            const transform = (eye: TargetCamera) => eye.getViewMatrix(true).multiply(eye.getProjectionMatrix()).asArray();
+
+            scene.updateTransformMatrix();
+            scene.finalizeSceneUbo();
+            const [previousLeft, previousRight] = [transform(left), transform(right)];
+            engine.endFrame();
+            engine.beginFrame();
+            left.position.x -= 0.01;
+            right.position.x += 0.02;
+            [left, right].forEach((eye) => eye.getViewMatrix(true));
+            scene.updateTransformMatrix();
+            const ubo = scene.finalizeSceneUbo();
+
+            expect(Rounded(UboValue(ubo, "previousViewProjection", 16))).toEqual(Rounded(previousLeft));
+            expect(Rounded(UboValue(ubo, "previousViewProjectionR", 16))).toEqual(Rounded(previousRight));
+            expect(Rounded(UboValue(ubo, "viewProjectionR", 16))).toEqual(Rounded(transform(right)));
+        });
     });
 
     describe("cascaded shadows", () => {
@@ -414,6 +506,18 @@ describe("Stereo rendering", () => {
             expect(target._eyeLayersTexture!.getInternalTexture()!.width).toBe(64);
             expect((target as any)._eyeLayers.renderTarget.layers).toBe(2);
             expect(scene.activeCamera).toBe(rig.parent);
+        });
+
+        it.each(Glasses)("renders the view of the left eye on WebGPU, whose WGSL %s samples a 2D texture", (kind, define) => {
+            Object.defineProperty(engine, "isWebGPU", { value: true });
+            const rig = CreateRig(scene, true);
+            const target = CreateTarget();
+            const mesh = CreateMesh(scene, CreateGlass(kind, target));
+            scene.updateTransformMatrix();
+
+            expect(RenderAndRecordPasses(target)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
+            expect(target._eyeLayersTexture).toBeNull();
+            expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
         });
 
         it.each(Glasses)("renders itself with the view of the left eye in multiview otherwise, even when %s samples it", (kind, define) => {

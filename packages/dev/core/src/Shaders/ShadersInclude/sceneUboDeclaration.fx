@@ -9,5 +9,11 @@ uniform Scene {
 	mat4 projection;
     vec4 vEyePosition;
 	mat4 inverseProjection;
+#ifdef MULTIVIEW
+	mat4 viewR;
+	mat4 projectionR;
+	mat4 inverseProjectionR;
+	vec4 vEyePositionR;
+#endif
 };
 

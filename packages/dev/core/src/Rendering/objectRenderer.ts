@@ -16,6 +16,7 @@ import {
     type ISpriteManager,
 } from "core/index";
 import { UniformBuffer } from "../Materials/uniformBuffer";
+import { AddSceneUboUniforms } from "../Materials/sceneUniformBuffer.functions";
 import { Observable } from "../Misc/observable";
 import { RenderingManager } from "../Rendering/renderingManager";
 import { Constants } from "../Engines/constants";
@@ -505,19 +506,8 @@ export class ObjectRenderer {
     private _createSceneUBO(name: string, isMultiview: boolean): UniformBuffer {
         const engine = this._scene.getEngine();
         const ubo = new UniformBuffer(engine, undefined, isMultiview, name, undefined, false);
-        ubo.addUniform("viewProjection", 16);
-        if (isMultiview) {
-            ubo.addUniform("viewProjectionR", 16);
-        }
-        ubo.addUniform("view", 16);
-        ubo.addUniform("projection", 16);
-        ubo.addUniform("vEyePosition", 4);
-        ubo.addUniform("inverseProjection", 16);
-        // the temporal data of the view, for WGSL shaders (see Scene.finalizeSceneUbo)
-        if (engine.isWebGPU) {
-            ubo.addUniform("previousViewProjection", 16);
-            ubo.addUniform("taaJitter", 2);
-        }
+        // the temporal data of the view is for WGSL shaders (see Scene.finalizeSceneUbo)
+        AddSceneUboUniforms(ubo, isMultiview, engine.isWebGPU);
         return ubo;
     }
 

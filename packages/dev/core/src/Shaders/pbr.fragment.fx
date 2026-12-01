@@ -30,6 +30,7 @@ precision highp float;
 
 // Declaration
 #include<__decl__pbrFragment>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<__decl__lightFragment>[0..maxSimultaneousLights]

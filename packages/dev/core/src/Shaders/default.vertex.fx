@@ -1,6 +1,7 @@
 ﻿#define CUSTOM_VERTEX_EXTENSION
 
 #include<__decl__defaultVertex>
+#include<multiviewEyeDeclaration>
 // Attributes
 
 #define CUSTOM_VERTEX_BEGIN
@@ -81,6 +82,10 @@ varying float vViewDepth;
 void main(void) {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
+
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
 
 	vec3 positionUpdated = position;
 #ifdef NORMAL

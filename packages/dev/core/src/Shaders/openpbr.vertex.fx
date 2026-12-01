@@ -5,6 +5,7 @@
 precision highp float;
 
 #include<__decl__openpbrVertex>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -73,10 +74,6 @@ attribute vec4 color;
 
 // Output
 varying vec3 vPositionW;
-#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
-    // the layer of the eye in the textures holding the view of each eye
-    varying float vEyeLayer;
-#endif
 #if DEBUGMODE > 0
     varying vec4 vClipSpacePosition;
 #endif
@@ -116,6 +113,10 @@ varying vec3 vDirectionW;
 void main(void) {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
+
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
 
     vec3 positionUpdated = position;
 #ifdef NORMAL
@@ -204,10 +205,6 @@ void main(void) {
 #endif
 
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
-
-#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
-    vEyeLayer = float(gl_ViewID_OVR);
-#endif
 
 #ifdef MULTIVIEW
 	if (gl_ViewID_OVR == 0u) {

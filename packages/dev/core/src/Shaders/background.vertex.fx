@@ -1,6 +1,7 @@
 ﻿precision highp float;
 
 #include<__decl__backgroundVertex>
+#include<multiviewEyeDeclaration>
 
 #include<helperFunctions>
 
@@ -58,6 +59,10 @@ varying vec3 vDirectionW;
 void main(void) {
 
 #define CUSTOM_VERTEX_MAIN_BEGIN
+
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
 
 
 #ifdef REFLECTIONMAP_SKYBOX

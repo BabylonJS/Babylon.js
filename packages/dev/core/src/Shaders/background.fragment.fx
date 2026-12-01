@@ -5,6 +5,7 @@
 precision highp float;
 
 #include<__decl__backgroundFragment>
+#include<multiviewEyeDeclaration>
 #include<helperFunctions>
 
 // Input

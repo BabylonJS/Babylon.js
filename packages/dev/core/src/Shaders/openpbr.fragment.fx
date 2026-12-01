@@ -28,6 +28,7 @@ precision highp float;
 
 // Declaration
 #include<__decl__openpbrFragment>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<__decl__lightFragment>[0..maxSimultaneousLights]
@@ -287,7 +288,9 @@ void main(void) {
                 // transmission_roughness_alpha = transmission_roughness;
             #else
 
-                #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+                // With multiview, the geometry buffer holds the view of the left eye only: the right eye would convolve the irradiance
+                // of other pixels
+                #if defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) && !defined(MULTIVIEW)
                     // If we have a precomputed multi-scatter texture, we can use the scatter vector to sample it and get a more accurate scattered environment light.
                     // This allows us to capture higher order scattering effects that aren't possible with just a single scatter sample.
                     vec3 mfp = vec3(100.0) / volumeParams.extinction_coeff;

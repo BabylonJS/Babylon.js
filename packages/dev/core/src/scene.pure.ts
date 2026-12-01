@@ -21,6 +21,7 @@ import { type KeyboardInfoPre, type KeyboardInfo } from "./Events/keyboardEvents
 import { ActionEvent } from "./Actions/actionEvent";
 import { PostProcessManager } from "./PostProcesses/postProcessManager";
 import { type IOfflineProvider } from "./Offline/IOfflineProvider";
+import { AddSceneUboUniforms } from "./Materials/sceneUniformBuffer.functions";
 import { FloatingOriginCurrentScene, OverrideMatrixFunctions, ResetMatrixFunctions } from "./Materials/floatingOriginMatrixOverrides";
 import { type RenderingGroupInfo, type IRenderingManagerAutoClearSetup, RenderingManager } from "./Rendering/renderingManager";
 import {
@@ -1306,16 +1307,29 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public finalizeSceneUbo(): UniformBuffer {
         const ubo = this.getSceneUniformBuffer();
         const eyePosition = this.bindEyePosition(null);
-
         const offset = this.floatingOriginOffset;
-        ubo.updateFloat4("vEyePosition", eyePosition.x - offset.x, eyePosition.y - offset.y, eyePosition.z - offset.z, eyePosition.w);
+        const camera = this._activeCamera;
+        // With multiview, both eyes render in one draw and the views are those of the camera's rig: each eye sees from its own position
+        // (view direction, reflections, refraction). A forced view position applies to both.
+        const stereo = this._transformIsStereo;
+        const eyes = stereo && camera && camera._rigCameras.length >= 2 ? camera._rigCameras : null;
+        const left = eyes && !this._forcedViewPosition ? eyes[0].globalPosition : eyePosition;
+        ubo.updateFloat4("vEyePosition", left.x - offset.x, left.y - offset.y, left.z - offset.z, eyePosition.w);
+        if (stereo) {
+            const right = eyes && !this._forcedViewPosition ? eyes[1].globalPosition : eyePosition;
+            ubo.updateFloat4("vEyePositionR", right.x - offset.x, right.y - offset.y, right.z - offset.z, eyePosition.w);
+        }
 
         // The temporal data of the view, read by WGSL shaders only (WebGPU): the camera's view-projection in the previous frame and the TAA jitter.
         // A pass that does not render the camera's view (shadow map, mirror, probe face) gets no camera motion and no jitter.
         if (this._engine.isWebGPU) {
-            const camera = this._activeCamera;
-            const cameraView = camera && this._viewMatrix === camera._computedViewMatrix ? camera : null;
-            ubo.updateMatrix("previousViewProjection", cameraView ? this._getPreviousViewProjection(cameraView) : this._transformMatrix);
+            const leftCamera = eyes ? eyes[0] : camera;
+            const cameraView = leftCamera && this._viewMatrix === leftCamera._computedViewMatrix ? leftCamera : null;
+            ubo.updateMatrix("previousViewProjection", cameraView ? this._getPreviousViewProjection(cameraView, this._transformMatrix) : this._transformMatrix);
+            if (stereo) {
+                const rightView = eyes && this._viewMatrixR === eyes[1]._computedViewMatrix ? eyes[1] : null;
+                ubo.updateMatrix("previousViewProjectionR", rightView ? this._getPreviousViewProjection(rightView, this._transformMatrixR) : this._transformMatrixR);
+            }
             const jitter = cameraView ? this._getTaaJitter(cameraView) : Vector2.ZeroReadOnly;
             ubo.updateFloat2("taaJitter", jitter.x, jitter.y);
         }
@@ -1338,11 +1352,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * Gets the camera's view-projection of the previous frame in the current pass, advancing the history on its first use in a frame.
      * It starts again when the camera did not render in that pass in the previous frame.
      * @param camera the camera whose view is being rendered
+     * @param transform the camera's view-projection in the current frame
      * @returns the previous view-projection
      */
-    private _getPreviousViewProjection(camera: Camera): Matrix {
+    private _getPreviousViewProjection(camera: Camera, transform: Matrix): Matrix {
         const frameId = this._engine.frameId;
-        const transform = this._transformMatrix;
         const histories = camera._viewHistories;
         const history = histories.get(this._viewPassId);
         if (this._viewHistoryIsReadOnly) {
@@ -3076,16 +3090,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public createSceneUniformBuffer(name?: string, trackUBOsInFrameOrOptions?: boolean | ICreateSceneUboOptions): UniformBuffer {
         const trackUBOsInFrame = typeof trackUBOsInFrameOrOptions === "boolean" ? trackUBOsInFrameOrOptions : trackUBOsInFrameOrOptions?.trackUBOsInFrame;
         const sceneUbo = new UniformBuffer(this._engine, undefined, false, name ?? "scene", undefined, trackUBOsInFrame);
-        sceneUbo.addUniform("viewProjection", 16);
-        sceneUbo.addUniform("view", 16);
-        sceneUbo.addUniform("projection", 16);
-        sceneUbo.addUniform("vEyePosition", 4);
-        sceneUbo.addUniform("inverseProjection", 16);
-        // the temporal data of the view, for WGSL shaders (see finalizeSceneUbo)
-        if (this._engine.isWebGPU) {
-            sceneUbo.addUniform("previousViewProjection", 16);
-            sceneUbo.addUniform("taaJitter", 2);
-        }
+        // the temporal data of the view is for WGSL shaders (see finalizeSceneUbo)
+        AddSceneUboUniforms(sceneUbo, false, this._engine.isWebGPU);
         return sceneUbo;
     }
 
