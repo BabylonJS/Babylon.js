@@ -1605,8 +1605,9 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     }
 
     // An OpenPBR specular weight map on TEXCOORD_1 of a material whose primitives all lack it: a texture without an
-    // image, which the export would wait for, or a weight map read from red, which it would repack.
-    for (const map of ["noSource", "red"] as const) {
+    // image, which the export would wait for, or a weight map read from red, which it would repack, also when a line
+    // mesh with TEXCOORD_1 shares the material, as a line mesh is exported with a material of its own.
+    for (const map of ["noSource", "red", "redWithLines"] as const) {
         test(`leaves out a specular map that no primitive can sample (${map})`, async () => {
             const result = await page.evaluate(
                 async ({ map, weightTexels }) => {
@@ -1635,10 +1636,17 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     for (const name of ["first", "second"]) {
                         BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene).material = mat;
                     }
+                    if (map === "redWithLines") {
+                        const lines = BABYLON.MeshBuilder.CreateLines("lines", { points: [BABYLON.Vector3.Zero(), BABYLON.Vector3.One()] }, scene);
+                        lines.setVerticesData(BABYLON.VertexBuffer.UV2Kind, [0, 0, 1, 1]);
+                        lines.material = mat;
+                        // A line mesh draws its material as lines; draw the boxes as triangles still.
+                        mat.fillMode = BABYLON.Material.TriangleFillMode;
+                    }
                     const warnings: string[] = [];
                     const warn = BABYLON.Logger.Warn;
                     BABYLON.Logger.Warn = (message, limit) => {
-                        if (message.includes("KHR_materials_specular")) {
+                        if (typeof message === "string" && message.includes("KHR_materials_specular")) {
                             warnings.push(message);
                         }
                         warn(message, limit);
@@ -1680,11 +1688,12 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             expect(result.outcome, "the export neither waits for the map nor fails").toEqual({ error: null });
             expect(result.warnings, "the export does not warn about the map").toEqual([]);
             expect(result.bakes, "the map is not repacked").toBe(0);
-            // One material, with the specular factor and no map, and no image or texture for the map.
-            expect(result.materials).toHaveLength(1);
+            // One material for the boxes, with the specular factor and no map, and no image or texture for the map. The
+            // line mesh has a material of its own.
+            expect(result.materials).toHaveLength(map === "redWithLines" ? 2 : 1);
             expect(result.materials![0]).toMatchObject({ specularFactor: 0.5 });
             expect(result.materials![0]).not.toHaveProperty("specularTexture");
-            expect(result.primitiveMaterials).toEqual([0, 0]);
+            expect(result.primitiveMaterials!.slice(0, 2)).toEqual([0, 0]);
             expect(result.imageCount).toBe(0);
             expect(result.textureCount).toBe(0);
         });

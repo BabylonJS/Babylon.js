@@ -1072,14 +1072,15 @@ export class GLTFExporter {
 
     /**
      * Collects the UV sets of the primitives that use each material, for the meshes of a node and its descendants that
-     * are exported, before any is exported.
+     * are exported, before any is exported. A line mesh is exported with a material of its own, so it uses none.
      * @param babylonNode The node
      */
     private _collectMaterialUVKinds(babylonNode: Node): void {
         if (this._shouldExportNode(babylonNode) && babylonNode instanceof AbstractMesh) {
             const babylonMesh = babylonNode instanceof InstancedMesh ? babylonNode.sourceMesh : (babylonNode as Mesh);
             const vertexBuffers = babylonMesh.geometry?.getVertexBuffers();
-            if (vertexBuffers && babylonMesh.subMeshes) {
+            const isLinesMesh = babylonMesh instanceof LinesMesh || babylonMesh instanceof GreasedLineBaseMesh;
+            if (vertexBuffers && babylonMesh.subMeshes && !isLinesMesh) {
                 for (const subMesh of babylonMesh.subMeshes) {
                     let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
                     material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
