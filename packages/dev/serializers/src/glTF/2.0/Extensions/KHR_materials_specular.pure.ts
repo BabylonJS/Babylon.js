@@ -63,7 +63,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     private _repackedSpecularWeightTextures = new Map<string, ProceduralTexture>();
 
     /** OpenPBR specular color textures that store linear RGB, encoded as sRGB as glTF stores it */
-    private _encodedSpecularColorTextures = new Map<string, BaseTexture>();
+    private _encodedSpecularColorTextures = new Map<string, ProceduralTexture>();
 
     /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
     private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture> }>();
@@ -146,14 +146,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
             return texture;
         }
-        const key = GetBakedTextureKey(texture);
-        let encoded = this._encodedSpecularColorTextures.get(key);
+        let encoded = this._encodedSpecularColorTextures.get(GetBakedTextureKey(texture));
         if (!encoded) {
             const source = CreateTextureOperand(texture);
             const outputOptions = { samplingMode: texture.samplingMode };
             const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, outputOptions);
-            encoded = output.texture!;
-            this._encodedSpecularColorTextures.set(key, encoded);
+            encoded = output.texture as ProceduralTexture;
+            // The copy takes the UV set, wrapping and transform the source has once it is rendered; give it the filtering
+            // the source has then too, and cache it under that sampling.
+            encoded.updateSamplingMode(texture.samplingMode);
+            this._encodedSpecularColorTextures.set(GetBakedTextureKey(texture), encoded);
         }
         return encoded;
     }
