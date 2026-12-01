@@ -74,14 +74,6 @@ export class WebXRFeaturePointSystem extends WebXRAbstractFeature {
     }
 
     /**
-     * Babylon Native turns the feature point cloud on when this feature initializes, so it does not need a session grant there.
-     * @returns true if the native session can enable the feature point cloud on demand.
-     */
-    protected override _isEnabledOnDemand(): boolean {
-        return this._xrSessionManager.isNative && !!this._xrSessionManager.session?.trySetFeaturePointCloudEnabled;
-    }
-
-    /**
      * Detach this feature.
      * Will usually be called by the features manager
      *

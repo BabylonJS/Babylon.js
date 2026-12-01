@@ -146,14 +146,6 @@ export class WebXRMeshDetector extends WebXRAbstractFeature {
         }
     }
 
-    /**
-     * Babylon Native turns mesh detection on when this feature initializes, so it does not need a session grant there.
-     * @returns true if the native session can enable mesh detection on demand.
-     */
-    protected override _isEnabledOnDemand(): boolean {
-        return this._xrSessionManager.isNative && !!this._xrSessionManager.session?.trySetMeshDetectorEnabled;
-    }
-
     public override detach(): boolean {
         if (!super.detach()) {
             return false;

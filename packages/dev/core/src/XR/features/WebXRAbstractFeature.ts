@@ -43,7 +43,7 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
     public set xrNativeFeatureName(name: string) {
         // check if feature was initialized while in session but needs to be initialized before the session starts.
         // Sessions that do not report enabledFeatures are not checked.
-        if (name && this._xrSessionManager.inXRSession && this._xrSessionManager.enabledFeatures?.indexOf(name) === -1 && !this._isEnabledOnDemand()) {
+        if (name && this._xrSessionManager.inXRSession && this._xrSessionManager.enabledFeatures?.indexOf(name) === -1) {
             Logger.Warn(`The feature ${name} needs to be enabled before starting the XR session. Note - It is still possible it is not supported.`);
         }
         this._xrNativeFeatureName = name;
@@ -103,7 +103,7 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
         const enabledFeatures = this._xrSessionManager.enabledFeatures;
         if (!enabledFeatures) {
             Logger.Warn("session.enabledFeatures is not available on this device. It is possible that this feature is not supported.");
-        } else if (this.xrNativeFeatureName && enabledFeatures.indexOf(this.xrNativeFeatureName) === -1 && !this._isEnabledOnDemand()) {
+        } else if (this.xrNativeFeatureName && enabledFeatures.indexOf(this.xrNativeFeatureName) === -1) {
             return false;
         }
 
@@ -111,15 +111,6 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
         this._addNewAttachObserver(this._xrSessionManager.onXRFrameObservable, (frame) => this._onXRFrame(frame));
         this.onFeatureAttachObservable.notifyObservers(this);
         return true;
-    }
-
-    /**
-     * Whether the current session can turn this feature on after it started, so it does not need to be in session.enabledFeatures.
-     * Babylon Native can enable some features mid-session (for example the feature point cloud or mesh detection).
-     * @returns true if this feature can attach without a session grant. Defaults to false.
-     */
-    protected _isEnabledOnDemand(): boolean {
-        return false;
     }
 
     /**
