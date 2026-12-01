@@ -1075,7 +1075,13 @@ export class StandardMaterial extends StandardMaterialBase {
         // In multiview, a mirror or a refraction (2D textures sampled in projection mode) can hold the view of each eye in a layer
         const samplesEyeLayers = this._samplesEyeLayers();
         PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, samplesEyeLayers);
-        PrepareDefinesForEyeLayers(this._refractionTexture, defines, "REFRACTIONMAP_EYE_LAYERS", samplesEyeLayers && defines.REFRACTION && !defines.REFRACTIONMAP_3D);
+        PrepareDefinesForEyeLayers(
+            this._refractionTexture,
+            defines,
+            "REFRACTIONMAP_EYE_LAYERS",
+            "REFRACTIONMAP_EYE_LAYERS_HIGHP",
+            samplesEyeLayers && defines.REFRACTION && !defines.REFRACTIONMAP_3D
+        );
 
         // External config
         this._eventInfo.defines = defines;

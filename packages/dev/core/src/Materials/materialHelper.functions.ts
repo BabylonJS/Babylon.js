@@ -380,7 +380,11 @@ export function BindIBLSamplers(
 ): void {
     if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
         if (defines.LODBASEDMICROSFURACE) {
-            ubo.setTexture("reflectionSampler", GetReflectionSamplerTexture(reflectionTexture, defines, effect));
+            // (bound for each draw: a single view checks no more than its defines)
+            ubo.setTexture(
+                "reflectionSampler",
+                defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS ? GetReflectionSamplerTexture(reflectionTexture, defines, effect) : reflectionTexture
+            );
         } else if ((defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS) && EffectHasDefine(effect, "REFLECTIONMAP_EYE_LAYERS")) {
             // sampled with texture LOD (the background material's TEXTURELODSUPPORT)
             ubo.setTexture("reflectionSampler", GetReflectionSamplerTexture(reflectionTexture, defines, effect));
@@ -1453,12 +1457,18 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
  * @param canSampleLayers whether the material's shader can sample the layers in its current configuration
  */
 export function PrepareDefinesForReflectionEyeLayers(texture: Nullable<BaseTexture>, defines: any, canSampleLayers = true): void {
-    PrepareDefinesForEyeLayers(
-        texture,
-        defines,
-        "REFLECTIONMAP_EYE_LAYERS",
-        canSampleLayers && defines.REFLECTION && !defines.REFLECTIONMAP_3D && defines.REFLECTIONMAP_PROJECTION
-    );
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines.REFLECTIONMAP_EYE_LAYERS) {
+        return;
+    }
+    const eyeLayers =
+        canSampleLayers && defines.REFLECTION && !defines.REFLECTIONMAP_3D && defines.REFLECTIONMAP_PROJECTION ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
+    const highp = EyeLayersNeedHighPrecision(eyeLayers);
+    if (defines.REFLECTIONMAP_EYE_LAYERS !== !!eyeLayers || defines.REFLECTIONMAP_EYE_LAYERS_HIGHP !== highp) {
+        defines.REFLECTIONMAP_EYE_LAYERS = !!eyeLayers;
+        defines.REFLECTIONMAP_EYE_LAYERS_HIGHP = highp;
+        defines.markAsUnprocessed();
+    }
 }
 
 /**
@@ -1466,13 +1476,17 @@ export function PrepareDefinesForReflectionEyeLayers(texture: Nullable<BaseTextu
  * the view of each eye in a layer (see GetMultiviewEyeLayers), the material samples its eye's layer with its eye's view-projection.
  * @param texture the texture
  * @param defines the defines of the material (MULTIVIEW prepared)
- * @param define the define of the layers (its "_HIGHP" variant selects their precision)
+ * @param define the define of the layers
+ * @param highpDefine the define selecting their precision (the define of the layers with "_HIGHP")
  * @param sampledInProjection whether the material samples the texture in projection mode, in a configuration that can sample the layers
  */
-export function PrepareDefinesForEyeLayers(texture: Nullable<BaseTexture>, defines: any, define: string, sampledInProjection: boolean): void {
+export function PrepareDefinesForEyeLayers(texture: Nullable<BaseTexture>, defines: any, define: string, highpDefine: string, sampledInProjection: boolean): void {
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines[define]) {
+        return;
+    }
     const eyeLayers = sampledInProjection ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
     const highp = EyeLayersNeedHighPrecision(eyeLayers);
-    const highpDefine = define + "_HIGHP";
     if (defines[define] !== !!eyeLayers || defines[highpDefine] !== highp) {
         defines[define] = !!eyeLayers;
         defines[highpDefine] = highp;
