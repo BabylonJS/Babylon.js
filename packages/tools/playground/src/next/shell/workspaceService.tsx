@@ -7,18 +7,31 @@ import { type IShellService, ShellServiceIdentity } from "shared-ui-components/m
 import { type IToastService, ToastServiceIdentity } from "shared-ui-components/modularTool/services/toastService";
 
 import { type NarrowWorkspaceView, type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery, Workspace } from "../components/workspace";
-import { CurrentPlaygroundLink, WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
-import { type IDocumentService, type IEditorService, type IRunService, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity } from "../contracts/services";
+import { WorkspaceStatus } from "../components/workspaceStatus";
+import { CurrentPlaygroundLink, WorkspaceCommandBar, WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
+import {
+    type IDocumentService,
+    type IEditorService,
+    type IResolverService,
+    type IRunService,
+    DocumentServiceIdentity,
+    EditorServiceIdentity,
+    ResolverServiceIdentity,
+    RunServiceIdentity,
+} from "../contracts/services";
+import { MakeWorkspaceActions } from "./workspaceActions";
 
 /**
  * Creates the workspace shell service for the root containing both the toolbar and the panes.
  * @param root Playground root.
  * @returns The workspace service definition.
  */
-export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IRunService, IToastService]> => ({
+export const MakeWorkspaceServiceDefinition = (
+    root: HTMLElement
+): ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IResolverService, IRunService, IToastService]> => ({
     friendlyName: "Playground Workspace",
-    consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity, ToastServiceIdentity],
-    factory: (shellService, documentService, editorService, runService, toastService) => {
+    consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, ResolverServiceIdentity, RunServiceIdentity, ToastServiceIdentity],
+    factory: (shellService, documentService, editorService, resolverService, runService, toastService) => {
         const onChanged = new Observable<void>();
         let view: WorkspaceView = "split";
         let narrowView: NarrowWorkspaceView = "code";
@@ -26,6 +39,7 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
         // Fluent menus portal to the document body rather than the Playground root.
         const fullscreenTarget = fullscreenDocument.documentElement;
         const narrowQuery = fullscreenDocument.defaultView?.matchMedia(NarrowWorkspaceQuery);
+        const actions = MakeWorkspaceActions(fullscreenDocument, documentService, resolverService, runService, toastService);
 
         const notifyViewChanged = () => onChanged.notifyObservers();
         fullscreenDocument.addEventListener("fullscreenchange", notifyViewChanged);
@@ -74,6 +88,8 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
 
         const workspaceContent: FunctionComponent = () => <Workspace editorService={editorService} runService={runService} controller={controller} />;
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
+        const commandBarContent: FunctionComponent = () => <WorkspaceCommandBar actions={actions} documentService={documentService} runService={runService} />;
+        const statusContent: FunctionComponent = () => <WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />;
         const viewControlsContent: FunctionComponent = () => <WorkspaceViewControls controller={controller} />;
 
         const registrations = [
@@ -98,6 +114,14 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
                 component: identityContent,
             }),
             shellService.addToolbarItem({
+                key: "PlaygroundCommands",
+                horizontalLocation: "left",
+                verticalLocation: "top",
+                order: -900,
+                teachingMoment: false,
+                component: commandBarContent,
+            }),
+            shellService.addToolbarItem({
                 key: "PlaygroundViewControls",
                 horizontalLocation: "right",
                 verticalLocation: "top",
@@ -105,10 +129,18 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
                 teachingMoment: false,
                 component: viewControlsContent,
             }),
+            shellService.addToolbarItem({
+                key: "PlaygroundStatus",
+                horizontalLocation: "left",
+                verticalLocation: "bottom",
+                teachingMoment: false,
+                component: statusContent,
+            }),
         ];
 
         return {
             dispose: () => {
+                actions.dispose();
                 fullscreenDocument.removeEventListener("fullscreenchange", notifyViewChanged);
                 narrowQuery?.removeEventListener("change", notifyViewChanged);
                 onChanged.clear();

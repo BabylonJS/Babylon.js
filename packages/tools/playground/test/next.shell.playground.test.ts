@@ -38,32 +38,98 @@ test.describe("Playground next workspace", () => {
     });
 
     test("switches panes on narrow screens without detaching them", async ({ page }) => {
-        await page.setViewportSize({ width: 600, height: 800 });
+        await page.setViewportSize({ width: 320, height: 800 });
         await OpenWorkspaceAsync(page);
 
         const codePane = page.getByTestId("playground-next-code-pane");
         const previewPane = page.getByTestId("playground-next-preview-pane");
         const codeButton = page.getByRole("button", { name: "Code view" });
         const previewButton = page.getByRole("button", { name: "Preview view" });
-        await expect(codeButton).toHaveAttribute("aria-pressed", "true");
         await expect(codePane).toBeVisible();
         await expect(previewPane).toBeHidden();
+        await expect(codeButton).toHaveAttribute("aria-pressed", "true");
+        await expect(codeButton).toHaveCSS("border-bottom-width", "2px");
 
         await codePane.getByRole("textbox").evaluate((editor) => editor.setAttribute("data-original-editor", ""));
         await page.getByTestId("playground-next-mock-runner").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
         const originalEditor = codePane.locator("[data-original-editor]");
         const originalRunner = previewPane.locator("[data-original-runner]");
 
+        await expect(previewButton).toBeInViewport({ ratio: 1 });
         await previewButton.click();
+        await expect(previewButton).toHaveAttribute("aria-pressed", "true");
+        await expect(previewButton).toHaveCSS("border-bottom-width", "2px");
+        await expect(codeButton).toHaveAttribute("aria-pressed", "false");
         await expect(codePane).toBeHidden();
         await expect(originalEditor).toBeAttached();
         await expect(previewPane).toBeVisible();
         await expect(originalRunner).toBeAttached();
 
+        const run = page.getByRole("button", { name: "Run", exact: true });
+        await expect(run).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("button", { name: "Enter fullscreen" })).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("link", { name: "Classic" })).toBeInViewport({ ratio: 1 });
+        await run.click();
+        const status = page.getByRole("group", { name: "Playground status" });
+        await expect(status.getByText("Running", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "More actions" }).click();
+        await page.getByRole("menuitem", { name: "Stop" }).click();
+        await expect(status.getByText("Stopped", { exact: true })).toBeVisible();
+
         await codeButton.click();
         await expect(originalEditor).toBeVisible();
         await expect(previewPane).toBeHidden();
         await expect(originalRunner).toBeAttached();
+    });
+
+    test("reports the effective run and save status when using shortcuts from the editor", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const status = page.getByRole("group", { name: "Playground status" });
+        await expect(status.getByText("Babylon.js ESM")).toBeVisible();
+        await expect(status.getByText("Version 0.0.0-mock")).toBeVisible();
+        await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
+        await expect(status.getByText("Idle", { exact: true })).toBeVisible();
+        await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
+
+        const editor = page.getByRole("textbox", { name: "Mock editor: index.js" });
+        await editor.fill("// Edited before running");
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
+        await editor.press("Alt+Enter");
+        await expect(editor).toHaveValue("// Edited before running");
+        await expect(status.getByText("Running", { exact: true })).toBeVisible();
+        await expect(status.getByText("WebGL 2")).toBeVisible();
+        await expect(status.getByText("60 FPS")).toBeVisible();
+
+        for (const shortcut of ["Control+s", "Meta+s"]) {
+            await editor.fill(`// Edited before ${shortcut}`);
+            await expect(status.getByText("Unsaved changes")).toBeVisible();
+            await editor.press(shortcut);
+            await expect(status.getByText("Saved", { exact: true })).toBeVisible();
+        }
+
+        await page.getByRole("button", { name: "Stop", exact: true }).click();
+        await expect(status.getByText("Stopped", { exact: true })).toBeVisible();
+        await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
+    });
+
+    test("confirms before replacing a snippet with unsaved edits", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const editor = page.getByRole("textbox", { name: "Mock editor: index.js" });
+        const template = await editor.inputValue();
+        await editor.fill("// Keep this until confirmed");
+        const newSnippet = page.getByRole("button", { name: "New", exact: true });
+        const confirmation = page.getByRole("dialog", { name: "Start a new snippet?" });
+
+        await newSnippet.click();
+        await confirmation.getByRole("button", { name: "Cancel" }).click();
+        await expect(editor).toHaveValue("// Keep this until confirmed");
+
+        await newSnippet.click();
+        await confirmation.getByRole("button", { name: "Discard and start new" }).click();
+        await expect(editor).toHaveValue(template);
+        await expect(page.getByRole("group", { name: "Playground status" }).getByText("Not saved", { exact: true })).toBeVisible();
     });
 
     test("resizes from an off-center grab without jumping", async ({ page }) => {
@@ -156,7 +222,7 @@ test.describe("Playground next workspace", () => {
         await OpenWorkspaceAsync(page);
 
         const workspace = page.getByTestId("playground-next-workspace");
-        const themeMenu = page.locator("button[aria-haspopup='menu']");
+        const themeMenu = page.locator("button[aria-haspopup='menu']:not([aria-label='More actions'])");
         await page.getByRole("button", { name: "Enter fullscreen" }).click();
         await expect(page.locator("html:fullscreen")).toBeAttached();
         await themeMenu.click();
