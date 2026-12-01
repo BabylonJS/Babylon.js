@@ -12,7 +12,7 @@ import {
 } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { Matrix } from "core/Maths/math.vector.pure";
-import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphTask } from "../../frameGraphTask";
 
 /**
@@ -239,6 +239,10 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
             this._executeContext = context;
             const eyes = this._getEyes();
             if (eyes) {
+                // the pixels outside the viewports of the eyes keep the source, when the eyes do not cover the output (no copy otherwise)
+                if (this.sourceTexture !== undefined && !EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)) {
+                    context.copyTexture(this.sourceTexture, false, this.viewport !== undefined);
+                }
                 // one draw per eye, with the matrices of the eye, restricted to its viewport: the texture coordinates still address the
                 // whole textures, and the matrices project to them (_currentEyeClipToTarget)
                 for (const eye of eyes) {

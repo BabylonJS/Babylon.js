@@ -10,9 +10,11 @@ import {
     type Camera,
     type Nullable,
     type FrameGraphRenderContext,
+    type IViewportLike,
+    type InternalTexture,
 } from "core/index";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
-import { GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { EyesCoverTarget, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 import { Constants } from "core/Engines/constants";
 
@@ -162,6 +164,12 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
     private readonly _viewportRect = { x: 0, y: 0, width: 0, height: 0 };
     private readonly _resolveRect = { x: 0, y: 0, width: 0, height: 0 };
     private _historyHandle: FrameGraphTextureHandle;
+    // the textures (ping and pong) holding the history last resolved: every history is dropped when they are created again (a graph rebuild)
+    private _historyTexture0: Nullable<InternalTexture> = null;
+    private _historyTexture1: Nullable<InternalTexture> = null;
+    // the rectangle of the history each eye resolved last, in pixels: the history of an eye is dropped when its rectangle changes (the eyes
+    // of several cameras rendered in turn each keep theirs)
+    private readonly _eyeHistoryRects = new WeakMap<Camera, IViewportLike>();
     // the context of the pass being executed, for the bindings of the effect (no closure is created in each frame)
     private _resolveContext: Nullable<FrameGraphRenderContext> = null;
 
@@ -179,13 +187,33 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
         context.setTextureSamplingMode(this._historyHandle, Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
 
+        // The history textures are created again when the graph is rebuilt (at the same size too): they hold no history of any camera
+        const textureManager = this._frameGraph.textureManager;
+        const historyRead = textureManager.getTextureFromHandle(this._historyHandle);
+        const historyWrite = textureManager.getTextureFromHandle(this._historyHandle, true);
+        if (
+            !(historyRead === this._historyTexture0 && historyWrite === this._historyTexture1) &&
+            !(historyRead === this._historyTexture1 && historyWrite === this._historyTexture0)
+        ) {
+            this._historyTexture0 = historyRead;
+            this._historyTexture1 = historyWrite;
+            this.postProcess._invalidateHistories();
+        }
+
         const eyes = GetCameraEyes(this.objectRendererTask.camera);
         if (eyes) {
+            // the pixels outside the rectangles of the eyes keep the source, when the eyes do not cover the texture (no copy otherwise)
+            if (!EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)) {
+                context.copyTexture(this.sourceTexture!);
+            }
             // The eyes of a stereo or XR camera render side by side, each one jittered with its own projection: each eye resolves its own
-            // rectangle of the shared history, with the history validity (first update, reset) and the movement of the eye
+            // rectangle of the shared history, with the history validity (first update, reset, a rectangle moved or resized) and the
+            // movement of the eye
             for (const eye of eyes) {
                 this.postProcess.camera = eye;
-                context._setScissor(GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._resolveRect));
+                const rect = GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._resolveRect);
+                this._checkEyeHistoryRect(eye, rect);
+                context._setScissor(rect);
                 this._applyTAA(context);
             }
             context._setScissor(null);
@@ -196,6 +224,23 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         this.postProcess.camera = objectRenderer.activeCamera;
         this._resolveContext = null;
     };
+
+    // drops the history of an eye whose rectangle of the history changed (its viewport, or the size of the textures)
+    private _checkEyeHistoryRect(eye: Camera, rect: IViewportLike): void {
+        const last = this._eyeHistoryRects.get(eye);
+        if (!last) {
+            // (an eye resolving for the first time has no history yet)
+            this._eyeHistoryRects.set(eye, { x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+            return;
+        }
+        if (last.x !== rect.x || last.y !== rect.y || last.width !== rect.width || last.height !== rect.height) {
+            this.postProcess._invalidateHistory(eye);
+            last.x = rect.x;
+            last.y = rect.y;
+            last.width = rect.width;
+            last.height = rect.height;
+        }
+    }
 
     private _applyTAA(context: FrameGraphRenderContext): void {
         context.applyFullScreenEffect(this._postProcessDrawWrapper, this._bindTAA, this.stencilState, this.disableColorWrite, this.drawBackFace, this.depthTest);

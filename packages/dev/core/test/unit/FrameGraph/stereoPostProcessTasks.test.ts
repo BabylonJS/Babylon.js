@@ -518,6 +518,106 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(left.rigParent).toBe(camera);
     });
 
+    // the null engine allocates no texture: each build gives the history textures new objects, as the texture manager creates them again
+    function allocateHistoryTexturesOnBuild() {
+        vi.mocked(frameGraph.textureManager._allocateTextures).mockImplementation(() => {
+            frameGraph.textureManager._historyTextures.forEach((entry) => {
+                entry.textures[0] = { name: "ping" } as never;
+                entry.textures[1] = { name: "pong" } as never;
+            });
+        });
+    }
+
+    it.each([
+        ["a stereo camera", true],
+        ["a camera without rig", false],
+    ])("drops every history when the graph is rebuilt at the same size, or the context is restored, for %s", async (_name, stereo) => {
+        const camera = stereo ? CreateSideBySideStereoCamera(scene).camera : new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        allocateHistoryTexturesOnBuild();
+        let execute = await recordResolves(taaTask);
+        const factor = taaTask.postProcess.factor;
+        const dropped = stereo ? [1, 1] : [1];
+        const accumulated = stereo ? [factor, factor] : [factor];
+
+        expect(execute().factors).toEqual(dropped);
+        // (the history textures swap in every frame: the same allocation)
+        expect(execute().factors).toEqual(accumulated);
+        expect(execute().factors).toEqual(accumulated);
+
+        // the graph is rebuilt, at the same size: new history textures
+        execute = await recordResolves(taaTask);
+        expect(execute().factors).toEqual(dropped);
+        expect(execute().factors).toEqual(accumulated);
+
+        // a lost context loses the content of the history textures
+        engine.onContextRestoredObservable.notifyObservers(engine);
+        expect(execute().factors).toEqual(dropped);
+        expect(execute().factors).toEqual(accumulated);
+    });
+
+    it("drops the history of an eye whose rectangle changes, and only its", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation(() => {});
+        const execute = await recordResolves(taaTask);
+        const factor = taaTask.postProcess.factor;
+        execute();
+        expect(execute().factors).toEqual([factor, factor]);
+
+        // the right eye moves in the texture
+        right.viewport = new Viewport(0.4, 0, 0.5, 1);
+        expect(execute().factors).toEqual([factor, 1]);
+        expect(execute().factors).toEqual([factor, factor]);
+
+        // both eyes are resized
+        left.viewport = new Viewport(0, 0, 0.6, 1);
+        right.viewport = new Viewport(0.6, 0, 0.4, 1);
+        expect(execute().factors).toEqual([1, 1]);
+        expect(execute().factors).toEqual([factor, factor]);
+    });
+
+    // viewports of the eyes in the textures, and whether pixels are outside them
+    const EyeLayouts = [
+        ["side by side", [new Viewport(0, 0, 0.5, 1), new Viewport(0.5, 0, 0.5, 1)], false],
+        ["over and under", [new Viewport(0, 0.5, 1, 0.5), new Viewport(0, 0, 1, 0.5)], false],
+        // (in whole pixels: the viewports are rounded down)
+        ["overlapping, covering the texture", [new Viewport(0, 0, 0.625, 1), new Viewport(0.375, 0, 0.625, 1)], false],
+        ["with a gap between the eyes", [new Viewport(0, 0, 0.45, 1), new Viewport(0.55, 0, 0.45, 1)], true],
+        ["away from an edge", [new Viewport(0, 0, 0.5, 0.9), new Viewport(0.5, 0, 0.5, 0.9)], true],
+        ["overlapping, away from an edge", [new Viewport(0, 0, 0.6, 1), new Viewport(0.3, 0, 0.6, 1)], true],
+    ] as const;
+
+    it.each(EyeLayouts)("keeps the source outside the eyes, with a copy only when there are pixels outside them (eyes %s)", async (_name, viewports, uncovered) => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        left.viewport = viewports[0].clone();
+        right.viewport = viewports[1].clone();
+        const events: string[] = [];
+        vi.mocked(FrameGraphRenderContext.prototype._setScissor).mockImplementation((rect) => void events.push(rect ? "eye" : "whole"));
+        const copies: unknown[] = [];
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation((source) => {
+            copies.push(source);
+            events.push("copy");
+        });
+        const taaTask = createTAATasks(camera);
+        const ssrTask = createSSRTask(camera);
+        frameGraph.addTask(ssrTask);
+        const execute = await recordResolves(taaTask);
+        ssrTask.drawWrapper.effect = recordingEffect().effect as never;
+
+        execute();
+
+        // the copy of the source into the output, before the eyes draw (TAA, then SSR)
+        const expected = uncovered ? ["copy", "eye", "eye", "whole"] : ["eye", "eye", "whole"];
+        expect(events).toEqual([...expected, ...expected]);
+        expect(copies).toEqual(uncovered ? [taaTask.sourceTexture, ssrTask.sourceTexture] : []);
+    });
+
     it("resolves the TAA of a camera without rig once, over the whole texture, as before", async () => {
         const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
         scene.activeCamera = camera;

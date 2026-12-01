@@ -38,6 +38,42 @@ export function GetViewportRectToRef<T extends IViewportLike>(viewport: IViewpor
 }
 
 /**
+ * Gets whether the viewports of the eyes of a camera cover their whole render target. The pixels outside the viewports are not written when
+ * each eye renders in its viewport (a rig with gaps between the viewports of its eyes, or not reaching the edges).
+ * @param eyes defines the eyes (see GetCameraEyes)
+ * @param width defines the width of the render target
+ * @param height defines the height of the render target
+ * @returns true if the viewports of the eyes cover the render target (false for more than two eyes)
+ * @internal
+ */
+export function EyesCoverTarget(eyes: Camera[], width: number, height: number): boolean {
+    if (eyes.length === 0 || eyes.length > 2) {
+        return false;
+    }
+    const first = ClampRect(GetViewportRectToRef(eyes[0].viewport, width, height, TmpCoverRects[0]), width, height);
+    let covered = first.width * first.height;
+    if (eyes.length === 2) {
+        const second = ClampRect(GetViewportRectToRef(eyes[1].viewport, width, height, TmpCoverRects[1]), width, height);
+        // the area of their union: both areas, less the area they share
+        const sharedWidth = Math.max(0, Math.min(first.x + first.width, second.x + second.width) - Math.max(first.x, second.x));
+        const sharedHeight = Math.max(0, Math.min(first.y + first.height, second.y + second.height) - Math.max(first.y, second.y));
+        covered += second.width * second.height - sharedWidth * sharedHeight;
+    }
+    return covered >= width * height;
+}
+
+// restricts a rectangle in pixels to the render target
+function ClampRect(rect: IViewportLike, width: number, height: number): IViewportLike {
+    const x = Math.max(0, rect.x);
+    const y = Math.max(0, rect.y);
+    rect.width = Math.max(0, Math.min(width, rect.x + rect.width) - x);
+    rect.height = Math.max(0, Math.min(height, rect.y + rect.height) - y);
+    rect.x = x;
+    rect.y = y;
+    return rect;
+}
+
+/**
  * Computes the transformation from the clip space of a viewport to the clip space of its whole render target.
  * A projection followed by this transformation projects to the normalized device coordinates of the render target, so the shaders
  * reconstructing positions from the coordinates of the render target (gl_FragCoord / size, uv) reconstruct them in the viewport.
@@ -62,3 +98,7 @@ export function ComputeViewportClipToTargetClipToRef(viewport: IViewportLike, wi
 }
 
 const TmpRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+const TmpCoverRects: IViewportLike[] = [
+    { x: 0, y: 0, width: 0, height: 0 },
+    { x: 0, y: 0, width: 0, height: 0 },
+];

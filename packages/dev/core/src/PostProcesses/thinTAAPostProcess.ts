@@ -1,4 +1,4 @@
-import { type Nullable, type EffectWrapperCreationOptions, type Scene } from "core/index";
+import { type Nullable, type EffectWrapperCreationOptions, type Scene, type Observer, type AbstractEngine } from "core/index";
 import { Camera } from "../Cameras/camera.pure";
 import { Halton2DSequence } from "core/Maths/halton2DSequence";
 import { type Matrix, Vector2 } from "core/Maths/math.vector.pure";
@@ -146,6 +146,16 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     /**
+     * @internal
+     * Drops the history of every camera at its next update (the texture holding the histories was created again, at the same size too),
+     * without changing the jitter
+     */
+    public _invalidateHistories(): void {
+        this._firstUpdate = true;
+        this._updatedCameras = new WeakSet<Camera>();
+    }
+
+    /**
      * Disable TAA on camera move (default: true).
      * You generally want to keep this enabled, otherwise you will get a ghost effect when the camera moves (but if it's what you want, go for it!)
      */
@@ -213,6 +223,8 @@ export class ThinTAAPostProcess extends EffectWrapper {
     // jitter (not recomputed since, or frozen): row 2 (m8, m9) of a perspective projection, row 3 (m12, m13) of an orthographic one
     private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; row: number; x: number; y: number }>();
     private readonly _sample = new Vector2();
+    // a lost context loses the content of the history textures, which are created again empty
+    private _contextRestoredObserver: Nullable<Observer<AbstractEngine>>;
 
     /**
      * Constructs a new TAA post process
@@ -234,6 +246,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
 
         this._scene = scene;
         this._hs = new Halton2DSequence(this.samples);
+        this._contextRestoredObserver = scene.getEngine().onContextRestoredObservable.add(() => this._invalidateHistories());
     }
 
     /** @internal */
@@ -427,6 +440,8 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     public override dispose() {
+        this._scene.getEngine().onContextRestoredObservable.remove(this._contextRestoredObserver);
+        this._contextRestoredObserver = null;
         this._taaMaterialManager?.dispose();
         super.dispose();
     }
