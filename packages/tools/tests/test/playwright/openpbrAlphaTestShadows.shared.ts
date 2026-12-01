@@ -481,8 +481,9 @@ export const expectOpenPBRAlphaTest = ({ cases, gpuErrors }: OpenPBRAlphaTestRes
         const floorDepth = 12;
 
         if (translucent) {
-            // About half as green as the floor seen through the cut-out half.
-            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane`).toBeLessThan(0.75 * color.cutOut);
+            // About half as green as the floor seen through the cut-out half: neither the red plane alone nor the floor alone.
+            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane, not the floor alone`).toBeLessThan(0.75 * color.cutOut);
+            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane, not the plane alone`).toBeGreaterThan(0.25 * color.cutOut);
         } else {
             expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
         }

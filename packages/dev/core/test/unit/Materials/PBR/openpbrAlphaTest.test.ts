@@ -236,13 +236,20 @@ describe("OpenPBRMaterial alpha test texture", () => {
 
         const lastDefines = () => (createEffect.mock.calls[createEffect.mock.calls.length - 1][1] as { defines?: string }).defines ?? "";
 
-        type ShadowOptions = { useOpacityTextureForTransparentShadow?: boolean; enableSoftTransparentShadow?: boolean };
+        type ShadowOptions = {
+            useOpacityTextureForTransparentShadow?: boolean;
+            enableSoftTransparentShadow?: boolean;
+            customShaderOptions?: ShadowGenerator["customShaderOptions"];
+        };
+        // The generator of the last shadowDefinesAsync call.
+        let generator: ShadowGenerator;
 
         // The defines of the shadow map of a caster, once the shadow generator is ready to draw it.
         const shadowDefinesAsync = async (options: ShadowOptions = {}) => {
-            const generator = new ShadowGenerator(64, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+            generator = new ShadowGenerator(64, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
             generator.useOpacityTextureForTransparentShadow = !!options.useOpacityTextureForTransparentShadow;
             generator.enableSoftTransparentShadow = !!options.enableSoftTransparentShadow;
+            generator.customShaderOptions = options.customShaderOptions!;
             // As the shadow generator does, draw a blended caster as a transparent one.
             const isTransparent = material.needAlphaBlendingForMesh(mesh);
             createEffect.mockClear();
@@ -321,6 +328,18 @@ describe("OpenPBRMaterial alpha test texture", () => {
             configure();
 
             expect(await shadowDefinesAsync()).not.toContain("#define ALPHATEXTURE");
+        });
+
+        it.each([
+            ["base color alpha", () => withBaseColorAlpha(material)],
+            ["a geometry opacity texture", () => (material.geometryOpacityTexture = createTexture(false))],
+        ])("give %s to a custom shader for the hard shadow of a blended caster", async (_name, configure) => {
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            const texture = configure();
+
+            // The stock shader under another name: a custom shader may read the texture whatever the stock shader does with it.
+            expect(await shadowDefinesAsync({ customShaderOptions: { shaderName: "shadowMap" } })).toContain("#define ALPHATEXTURE");
+            expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(texture);
         });
 
         it.each([

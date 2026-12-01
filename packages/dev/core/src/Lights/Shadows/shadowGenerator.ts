@@ -1798,9 +1798,9 @@ export class ShadowGenerator implements IShadowGenerator {
                 let alphaFromRed = false;
                 if (material._alphaTestsAllPassesAlike()) {
                     // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow. The
-                    // shadow map only reads it to alpha test or to dither a soft transparent shadow: a hard transparent shadow is solid,
-                    // and does not wait for the texture.
-                    if (needAlphaTesting || (isTransparent && this.enableSoftTransparentShadow)) {
+                    // stock shadow map only reads it to alpha test or to dither a soft transparent shadow: a hard transparent shadow is
+                    // solid, and does not wait for the texture. A custom shadow map shader can read it in any case.
+                    if (needAlphaTesting || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
                         const redChannelTexture = material._getRedChannelAlphaTestTexture();
                         alphaFromRed = !!redChannelTexture;
                         this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
