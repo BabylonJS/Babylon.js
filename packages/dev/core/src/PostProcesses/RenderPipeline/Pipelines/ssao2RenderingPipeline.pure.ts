@@ -507,26 +507,34 @@ export class SSAO2RenderingPipeline extends PostProcessRenderPipeline {
     // an intermediate camera activates it without applying it, so cameras of different modes sharing the pipeline would
     // switch the shader variant every frame. Set the camera before any effect update: the defines read its mode. The first draw
     // rebuilds the effect, which the thin pipeline built under the pipeline name before the SSAO pass renamed it "ssao", so that
-    // shader code processing registered for "ssao" applies. Later draws compare the camera's mode with the mode the effect was
-    // built for, not with the last camera's: other effect updates (epsilon, samples) build the variant of whatever camera the
-    // SSAO pass holds.
+    // shader code processing registered for "ssao" applies, unless the normal-space sync has just rebuilt it for this camera.
+    // Later draws compare the camera's mode with the mode the effect was built for, not with the last camera's: other effect
+    // updates (epsilon, samples) build the variant of whatever camera the SSAO pass holds.
     private _prepareSSAOEffect(): void {
         const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
         const camera = this._scene.activeCamera;
         ssaoPostProcess.camera = camera;
-        this._syncNormalsInWorldSpace();
+        const isEffectUpdated = this._syncNormalsInWorldSpace();
         if (camera && !this._isSSAOEffectPrepared) {
             this._isSSAOEffectPrepared = true;
-            ssaoPostProcess.updateEffect();
+            if (!isEffectUpdated) {
+                ssaoPostProcess.updateEffect();
+            }
         } else {
             ssaoPostProcess.updateEffectForCameraMode();
         }
     }
 
-    private _syncNormalsInWorldSpace(): void {
+    // Returns true if the normal space changed, which updates the SSAO effect.
+    private _syncNormalsInWorldSpace(): boolean {
         const renderer = this._forceGeometryBuffer ? this._geometryBufferRenderer : this._prePassRenderer;
         const normalsInWorldSpace = !!renderer?.generateNormalsInWorldSpace;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        const ssaoPostProcess = this._thinSSAORenderingPipeline._ssaoPostProcess;
+        if (ssaoPostProcess.normalsInWorldSpace === normalsInWorldSpace) {
+            return false;
+        }
+        ssaoPostProcess.normalsInWorldSpace = normalsInWorldSpace;
+        return true;
     }
 
     /** @internal */

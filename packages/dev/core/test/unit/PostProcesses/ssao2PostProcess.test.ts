@@ -9,6 +9,7 @@ import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipel
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
 import { ThinSSAO2PostProcess } from "core/PostProcesses/thinSSAO2PostProcess";
 import { type PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
+import { type Nullable } from "core/types";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -347,6 +348,39 @@ describe("ThinSSAO2PostProcess", () => {
             expect(thinPostProcess.name).toBe("ssao");
             expect(definesAtUpdate).toHaveLength(1);
             expect(definesAtUpdate[0]).toContain("#define CUSTOM_SSAO");
+        } finally {
+            EffectWrapper.RegisterShaderCodeProcessing("ssao");
+            pipeline.dispose();
+        }
+    });
+
+    it("should build the SSAO effect once on the first draw when the normal space changed after the pipeline was created", () => {
+        // The normal-space sync on the first draw rebuilds the effect under the "ssao" name for the drawing camera, so the first
+        // draw must not rebuild it again: that would set up the same variant twice and call the custom bindings twice.
+        engine._features.supportSSAO2 = true;
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const pipeline = new SSAO2RenderingPipeline("ssaoPipeline", scene, 1, [camera]);
+        const thinPostProcess = getSSAO2PostProcess(pipeline);
+        const ssaoPostProcess = getSSAOPostProcess(pipeline);
+        const { effect, updateEffect, definesAtUpdate } = mockReadySSAOEffect(scene, thinPostProcess);
+        const defineCustomBindings = vi.fn((_name: string, defines: Nullable<string>) => defines);
+        EffectWrapper.RegisterShaderCodeProcessing("ssao", { defineCustomBindings });
+        try {
+            scene.prePassRenderer!.generateNormalsInWorldSpace = true;
+
+            ssaoPostProcess.activate(camera);
+            expect(ssaoPostProcess.apply()).toBe(effect);
+
+            expect(updateEffect).toHaveBeenCalledTimes(1);
+            expect(defineCustomBindings).toHaveBeenCalledTimes(1);
+            expect(definesAtUpdate).toHaveLength(1);
+            expect(definesAtUpdate[0]).toContain("#define NORMAL_WORLDSPACE");
+
+            // Later draws do not rebuild it either.
+            ssaoPostProcess.activate(camera);
+            expect(ssaoPostProcess.apply()).toBe(effect);
+            expect(updateEffect).toHaveBeenCalledTimes(1);
         } finally {
             EffectWrapper.RegisterShaderCodeProcessing("ssao");
             pipeline.dispose();
