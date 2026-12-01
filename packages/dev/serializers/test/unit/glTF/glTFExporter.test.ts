@@ -5,10 +5,12 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { VertexBuffer } from "core/Buffers/buffer";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { Logger } from "core/Misc/logger";
-import { type IAccessor, type ICamera } from "babylonjs-gltf2interface";
+import { type IAccessor, type ICamera, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
@@ -345,5 +347,72 @@ describe("glTF exporter", () => {
                 expect(loggedErrors).toEqual([expect.stringContaining("Forced cleanup failure")]);
             });
         }
+    });
+
+    describe("OpenPBR specular textures on primitives without their UV set", () => {
+        // Writes a KHR_materials_specular texture on TEXCOORD_1, as the extension does for a specular map on that UV set,
+        // and records the glTF material the exporter resolves the material to.
+        let materialIndex: number | undefined | null = null;
+        let material: Material;
+
+        beforeEach(() => {
+            materialIndex = null;
+            GLTFExporter.RegisterExtension(
+                "test_specular_texture",
+                (exporter) => ({
+                    name: "test_specular_texture",
+                    enabled: true,
+                    required: false,
+                    wasUsed: false,
+                    postExportMaterialAsync: async (_context: string, node: IMaterial) => {
+                        node.extensions = { ...node.extensions, KHR_materials_specular: { specularFactor: 0.5, specularTexture: { index: 0, texCoord: 1 } } };
+                        return node;
+                    },
+                    preGenerateBinaryAsync: async () => {
+                        materialIndex = exporter._getMaterialIndex(material);
+                    },
+                    dispose: () => {},
+                }),
+                1000
+            );
+            material = new OpenPBRMaterial("shared", testScene.scene);
+        });
+
+        afterEach(() => {
+            GLTFExporter.UnregisterExtension("test_specular_texture");
+        });
+
+        const createBox = (name: string, uv2: boolean) => {
+            const box = CreateBox(name, {}, testScene.scene);
+            if (uv2) {
+                box.setVerticesData(VertexBuffer.UV2Kind, box.getVerticesData(VertexBuffer.UVKind)!);
+            }
+            box.material = material;
+        };
+
+        it("gives a primitive without the UV set a copy of the material without the texture, and no unique material index", async () => {
+            createBox("withUV2", true);
+            createBox("withoutUV2", false);
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            const materials = gltf.materials as IMaterial[];
+            expect(materials).toHaveLength(2);
+            expect(materials[0].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5, specularTexture: { index: 0, texCoord: 1 } });
+            expect(materials[1].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
+            const meshes = gltf.meshes as { primitives: { material: number }[] }[];
+            expect(meshes.map((mesh) => mesh.primitives[0].material)).toEqual([0, 1]);
+            expect(materialIndex).toBeUndefined();
+        });
+
+        it("keeps one material, and its index, when every primitive has the UV set", async () => {
+            createBox("first", true);
+            createBox("second", true);
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            expect(gltf.materials).toHaveLength(1);
+            expect(materialIndex).toBe(0);
+        });
     });
 });

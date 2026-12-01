@@ -15,6 +15,7 @@ import {
     type ITextureInfo,
     type ISkin,
     type ICamera,
+    type IKHRMaterialsSpecular,
     AccessorComponentType,
     AccessorType,
     CameraType,
@@ -80,6 +81,9 @@ import { Epsilon } from "core/Maths/math.constants";
 import { DataWriter } from "./dataWriter";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { type AnimationGroup } from "core/Animations/animationGroup";
+
+// The vertex buffer kinds of the UV sets, by texCoord
+const UVKinds = [VertexBuffer.UVKind, VertexBuffer.UV2Kind, VertexBuffer.UV3Kind, VertexBuffer.UV4Kind, VertexBuffer.UV5Kind, VertexBuffer.UV6Kind];
 
 class ExporterState {
     // Babylon indices array, start, count, offset, flip -> glTF accessor index
@@ -271,6 +275,10 @@ export class GLTFExporter {
     private readonly _nodesCameraMap = new Map<ICamera, INode[]>();
     private readonly _skinMap = new Map<Skeleton, ISkin>();
     private readonly _nodesSkinMap = new Map<ISkin, INode[]>();
+
+    // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
+    // that primitives lacking their UV sets cannot sample, by the missing UV sets
+    private readonly _openPBRSpecularMaterialCopies = new Map<number, Map<string, number>>();
 
     // A material in this set requires UVs
     public readonly _materialNeedsUVsSet = new Set<Material>();
@@ -975,7 +983,9 @@ export class GLTFExporter {
 
     /** @internal */
     public _getMaterialIndex(material: Material): number | undefined {
-        return this._materialMap.get(material);
+        const index = this._materialMap.get(material);
+        // A material split into copies for primitives without the UV sets of its specular maps has no unique index.
+        return index !== undefined && this._openPBRSpecularMaterialCopies.has(index) ? undefined : index;
     }
 
     /** @internal */
@@ -1576,7 +1586,55 @@ export class GLTFExporter {
             this._materialMap.set(babylonMaterial, materialIndex);
         }
 
+        if (babylonMaterial instanceof OpenPBRMaterial) {
+            materialIndex = this._getOpenPBRSpecularMaterialForPrimitive(materialIndex, vertexBuffers);
+        }
         primitive.material = materialIndex;
+    }
+
+    /**
+     * Gets the glTF material of an OpenPBR material for a primitive. The material is exported once, with its
+     * KHR_materials_specular textures, but a primitive that lacks the UV set of one of them cannot sample it, so it
+     * gets a copy of the material without those textures, which keeps the specular factors.
+     * @param materialIndex The index of the exported glTF material
+     * @param vertexBuffers The vertex buffers of the primitive
+     * @returns The index of the glTF material for the primitive
+     */
+    private _getOpenPBRSpecularMaterialForPrimitive(materialIndex: number, vertexBuffers: { [kind: string]: VertexBuffer }): number {
+        const specular = this._materials[materialIndex].extensions?.["KHR_materials_specular"] as Nullable<IKHRMaterialsSpecular> | undefined;
+        if (!specular) {
+            return materialIndex;
+        }
+        const hasUVSet = (texCoord: number | undefined) => !!vertexBuffers?.[UVKinds[texCoord ?? 0]];
+        const isSampled = (info: ITextureInfo | undefined) => {
+            if (!info) {
+                return true;
+            }
+            // KHR_texture_transform can name another UV set than the texture info's own.
+            const transform = info.extensions?.["KHR_texture_transform"] as { texCoord?: number } | undefined;
+            return hasUVSet(info.texCoord) && hasUVSet(transform?.texCoord ?? info.texCoord);
+        };
+        const unsampled = (["specularTexture", "specularColorTexture"] as const).filter((slot) => !isSampled(specular[slot]));
+        if (unsampled.length === 0) {
+            return materialIndex;
+        }
+        const key = unsampled.join(",");
+        let copies = this._openPBRSpecularMaterialCopies.get(materialIndex);
+        let copyIndex = copies?.get(key);
+        if (copyIndex === undefined) {
+            const copy = JSON.parse(JSON.stringify(this._materials[materialIndex])) as IMaterial;
+            for (const slot of unsampled) {
+                delete (copy.extensions!["KHR_materials_specular"] as IKHRMaterialsSpecular)[slot];
+            }
+            copyIndex = this._materials.length;
+            this._materials.push(copy);
+            if (!copies) {
+                copies = new Map();
+                this._openPBRSpecularMaterialCopies.set(materialIndex, copies);
+            }
+            copies.set(key, copyIndex);
+        }
+        return copyIndex;
     }
 
     private async _exportMeshAsync(babylonMesh: Mesh, state: ExporterState): Promise<number> {

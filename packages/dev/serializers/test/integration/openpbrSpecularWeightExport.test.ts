@@ -1301,4 +1301,137 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.repackedTypes, "the weight is repacked into an unsigned byte texture").toEqual([0]); // TEXTURETYPE_UNSIGNED_BYTE
         expectTexelsClose(result.alpha, channel(WeightTexels, 0), 1, "the exported alpha holds the weight read from red");
     });
+
+    // One OpenPBR material shared by two boxes, only one of which has the UV set (TEXCOORD_1) of a specular map, exported
+    // in both orders, as a material is exported for the first primitive that uses it. Its emission map is on TEXCOORD_0,
+    // which both boxes have.
+    for (const slot of ["weight", "color"] as const) {
+        for (const first of ["with", "without"] as const) {
+            test(`references a specular ${slot} map only on a primitive with its UV set (${first} it first)`, async () => {
+                const result = await page.evaluate(
+                    async ({ slot, first, weightTexels, colorTexels }) => {
+                        const scene = window.scene!;
+                        const mat = new BABYLON.OpenPBRMaterial("shared", scene);
+                        mat.specularWeight = 0.5;
+                        mat.specularColor = new BABYLON.Color3(1, 0.5, 0.25);
+                        const map = new BABYLON.RawTexture(
+                            new Uint8Array((slot === "weight" ? weightTexels : colorTexels).flat()),
+                            2,
+                            2,
+                            BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            scene,
+                            false,
+                            false,
+                            BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                        );
+                        map.coordinatesIndex = 1;
+                        if (slot === "weight") {
+                            mat.specularWeightTexture = map;
+                        } else {
+                            mat.specularColorTexture = map;
+                        }
+                        mat.emissionColorTexture = new BABYLON.RawTexture(
+                            new Uint8Array(colorTexels.flat()),
+                            2,
+                            2,
+                            BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            scene,
+                            false,
+                            false,
+                            BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                        );
+                        // The specular textures baked for the export: the weight map, read from red, is repacked.
+                        let bakes = 0;
+                        const render = BABYLON.ProceduralTexture.prototype.render;
+                        BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
+                            if (this.name.startsWith("Specular")) {
+                                bakes++;
+                            }
+                            return render.apply(this, args);
+                        };
+                        const createBox = (name: string, uv2: boolean) => {
+                            const box = BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene);
+                            if (uv2) {
+                                box.setVerticesData(BABYLON.VertexBuffer.UV2Kind, box.getVerticesData(BABYLON.VertexBuffer.UVKind)!);
+                            }
+                            box.material = mat;
+                            return box;
+                        };
+                        // The scene's nodes are exported in the order they were created.
+                        if (first === "with") {
+                            createBox("withUV2", true);
+                            createBox("withoutUV2", false);
+                        } else {
+                            createBox("withoutUV2", false);
+                            createBox("withUV2", true);
+                        }
+                        // The glTF material the exporter resolves the Babylon material to, as KHR_interactivity does.
+                        let materialIndex: number | undefined | null = null;
+                        const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter
+                            .Extensions;
+                        extensions.KHR_materials_sheen.prototype.preGenerateBinaryAsync = async function (this: {
+                            _exporter: { _getMaterialIndex: (material: unknown) => number | undefined };
+                        }) {
+                            materialIndex = this._exporter._getMaterialIndex(mat);
+                        };
+
+                        const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                        const json = JSON.parse(exported.files["rt.gltf"] as string);
+                        // The texCoord of every texture a material references, which its primitive must have.
+                        const texCoords = (value: unknown, key = ""): number[] =>
+                            typeof value !== "object" || value === null
+                                ? []
+                                : key.endsWith("Texture") && "index" in value
+                                  ? [((value as { texCoord?: number }).texCoord ?? 0) as number]
+                                  : Object.entries(value).flatMap(([k, v]) => texCoords(v, k));
+                        const primitive = (name: string) => {
+                            const node = json.nodes.find((n: { name: string }) => n.name === name);
+                            const p = json.meshes[node.mesh].primitives[0];
+                            const material = json.materials[p.material];
+                            const specular = material.extensions?.KHR_materials_specular ?? {};
+                            return {
+                                material: p.material as number,
+                                attributes: Object.keys(p.attributes).filter((a) => a.startsWith("TEXCOORD")),
+                                missingTexCoords: texCoords(material).filter((texCoord) => !(`TEXCOORD_${texCoord}` in p.attributes)),
+                                specularFactor: (specular.specularFactor ?? null) as number | null,
+                                specularColorFactor: (specular.specularColorFactor ?? null) as number[] | null,
+                                specularTexture: specular.specularTexture ?? null,
+                                specularColorTexture: specular.specularColorTexture ?? null,
+                                emissiveTexture: (material.emissiveTexture?.index ?? null) as number | null,
+                            };
+                        };
+                        return {
+                            withUV2: primitive("withUV2"),
+                            withoutUV2: primitive("withoutUV2"),
+                            materialCount: json.materials.length as number,
+                            imageCount: (json.images?.length ?? 0) as number,
+                            bakes,
+                            // undefined does not survive page.evaluate, so report whether there was an index.
+                            materialIndex: materialIndex === undefined ? "none" : materialIndex,
+                        };
+                    },
+                    { slot, first, weightTexels: WeightTexels, colorTexels: ColorTexels }
+                );
+
+                const factors = { specularFactor: 0.5, specularColorFactor: [1, 0.5, 0.25] };
+                const mapSlot = slot === "weight" ? "specularTexture" : "specularColorTexture";
+                const otherSlot = slot === "weight" ? "specularColorTexture" : "specularTexture";
+                // The primitive with the UV set references the map on it.
+                expect(result.withUV2).toMatchObject({ ...factors, attributes: ["TEXCOORD_0", "TEXCOORD_1"], missingTexCoords: [], [otherSlot]: null });
+                expect(result.withUV2[mapSlot], "the map is referenced where it can be sampled").toMatchObject({ texCoord: 1 });
+                // The other keeps the factors, without the map. It keeps TEXCOORD_0 only when the material needs it,
+                // as for the material exported first.
+                expect(result.withoutUV2).toMatchObject({ ...factors, missingTexCoords: [], specularTexture: null, specularColorTexture: null });
+                expect(result.withoutUV2.attributes).not.toContain("TEXCOORD_1");
+                expect(result.materialCount).toBe(2);
+                // Both glTF materials share the emission map, and the specular map is exported and baked once.
+                expect(result.withUV2.emissiveTexture).not.toBeNull();
+                expect(result.withoutUV2.emissiveTexture).toBe(result.withUV2.emissiveTexture);
+                expect(result.imageCount, "the specular and emission maps are each exported once").toBe(2);
+                expect(result.bakes).toBe(slot === "weight" ? 1 : 0);
+                // The Babylon material has no unique glTF material once split.
+                expect(result.materialIndex).toBe("none");
+            });
+        }
+    }
 });
