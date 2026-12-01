@@ -31,7 +31,13 @@ function resolveArgument(name, fallback) {
 }
 
 const server = createServer(async (request, response) => {
-    const pathname = decodeURIComponent(new URL(request.url ?? "/", `http://${request.headers.host ?? host}`).pathname);
+    let pathname;
+    try {
+        pathname = decodeURIComponent(new URL(request.url ?? "/", `http://${request.headers.host ?? host}`).pathname);
+    } catch {
+        response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }).end("Bad request");
+        return;
+    }
     const requestedPath = resolve(root, `.${pathname}`);
     if (requestedPath !== root && !requestedPath.startsWith(`${root}${sep}`)) {
         response.writeHead(403).end("Forbidden");
@@ -44,13 +50,23 @@ const server = createServer(async (request, response) => {
         return;
     }
 
-    response.writeHead(200, {
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "no-store",
-        "Content-Length": fileStats.size,
-        "Content-Type": contentTypes.get(extname(requestedPath)) ?? "application/octet-stream",
+    const stream = createReadStream(requestedPath);
+    stream.once("error", () => {
+        if (!response.headersSent) {
+            response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" }).end("Unable to read file");
+        } else {
+            response.destroy();
+        }
     });
-    createReadStream(requestedPath).pipe(response);
+    stream.once("open", () => {
+        response.writeHead(200, {
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+            "Content-Length": fileStats.size,
+            "Content-Type": contentTypes.get(extname(requestedPath)) ?? "application/octet-stream",
+        });
+        stream.pipe(response);
+    });
 });
 
 server.listen(port, host, () => {

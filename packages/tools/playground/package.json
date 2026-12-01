@@ -15,7 +15,7 @@
         "serve:https": "vite --host :: --https",
         "serve:dev": "vite",
         "serve:next": "vite -c vite.next.config.ts",
-        "test:esm": "npm run build:esm && npx playwright test -c ../../../playwright.config.ts --project=playground test/esmBundles.playground.test.ts",
+        "test:esm": "npm run build:esm && playwright test --config playwright.esm.config.ts",
         "clean": "rimraf dist"
     },
     "devDependencies": {
@@ -32,8 +32,11 @@
         "@typescript/ata": "^0.9.8",
         "es-module-lexer": "^1.7.0",
         "monaco-editor": "^0.57.0",
+        "postcss": "^8.5.13",
+        "postcss-modules": "^6.0.1",
         "react": "^18.3.1",
         "react-dom": "^18.3.1",
+        "sass": "^1.106.1",
         "uuid": "^14.0.3",
         "vite-plugin-svgr": "^5.2.0"
     },

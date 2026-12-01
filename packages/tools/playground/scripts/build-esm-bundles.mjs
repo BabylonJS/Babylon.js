@@ -5,7 +5,7 @@ import postcssModules from "postcss-modules";
 import * as sass from "sass";
 import { createGzip } from "node:zlib";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -16,26 +16,71 @@ const outputRoot = resolveArgument("--outdir", defaultOutputRoot);
 const outputDirectory = resolve(outputRoot, "esm");
 
 const bundles = [
-    { packageName: "@babylonjs/core", alias: "core", source: "packages/dev/core/dist", file: "babylon.esm.js" },
-    { packageName: "@babylonjs/gui", alias: "gui", source: "packages/dev/gui/dist", file: "babylon.gui.esm.js" },
-    { packageName: "@babylonjs/loaders", alias: "loaders", source: "packages/dev/loaders/dist", file: "babylonjs.loaders.esm.js" },
-    { packageName: "@babylonjs/materials", alias: "materials", source: "packages/dev/materials/dist", file: "babylonjs.materials.esm.js" },
-    { packageName: "@babylonjs/serializers", alias: "serializers", source: "packages/dev/serializers/dist", file: "babylonjs.serializers.esm.js" },
-    { packageName: "@babylonjs/post-processes", alias: "post-processes", source: "packages/dev/postProcesses/dist", file: "babylonjs.postProcess.esm.js" },
+    { packageName: "@babylonjs/core", alias: "core", source: "packages/dev/core/src", dist: "packages/dev/core/dist", file: "babylon.esm.js" },
+    { packageName: "@babylonjs/gui", alias: "gui", source: "packages/dev/gui/src", dist: "packages/dev/gui/dist", file: "babylon.gui.esm.js" },
+    {
+        packageName: "@babylonjs/loaders",
+        alias: "loaders",
+        source: "packages/dev/loaders/src",
+        dist: "packages/dev/loaders/dist",
+        file: "babylonjs.loaders.esm.js",
+    },
+    {
+        packageName: "@babylonjs/materials",
+        alias: "materials",
+        source: "packages/dev/materials/src",
+        dist: "packages/dev/materials/dist",
+        file: "babylonjs.materials.esm.js",
+    },
+    {
+        packageName: "@babylonjs/serializers",
+        alias: "serializers",
+        source: "packages/dev/serializers/src",
+        dist: "packages/dev/serializers/dist",
+        file: "babylonjs.serializers.esm.js",
+    },
+    {
+        packageName: "@babylonjs/post-processes",
+        alias: "post-processes",
+        source: "packages/dev/postProcesses/src",
+        dist: "packages/dev/postProcesses/dist",
+        file: "babylonjs.postProcess.esm.js",
+    },
     {
         packageName: "@babylonjs/procedural-textures",
         alias: "procedural-textures",
-        source: "packages/dev/proceduralTextures/dist",
+        source: "packages/dev/proceduralTextures/src",
+        dist: "packages/dev/proceduralTextures/dist",
         file: "babylonjs.proceduralTextures.esm.js",
     },
-    { packageName: "@babylonjs/addons", alias: "addons", source: "packages/dev/addons/dist", file: "babylonjs.addons.esm.js" },
+    { packageName: "@babylonjs/addons", alias: "addons", source: "packages/dev/addons/src", dist: "packages/dev/addons/dist", file: "babylonjs.addons.esm.js" },
     {
         packageName: "@babylonjs/inspector",
         alias: "inspector",
-        source: "packages/dev/inspector-v2/dist",
+        source: "packages/dev/inspector-v2/src",
+        dist: "packages/dev/inspector-v2/dist",
         file: "babylon.inspector-v2.esm.js",
         publicEntries: ["index.js"],
+        supportedExports: [
+            { module: "inspector.js", names: ["ShowInspector"] },
+            { module: "inspectable.js", names: ["StartInspectable"] },
+            { module: "legacy/debugLayer.js", names: ["AttachDebugLayer", "DetachDebugLayer"] },
+            { module: "legacy/inspector.js", names: ["ConvertOptions", "Inspector"] },
+        ],
     },
+];
+
+const workspacePackages = [
+    ...bundles,
+    { alias: "shared-ui-components", packageName: "@dev/shared-ui-components", dist: "packages/dev/sharedUiComponents/dist" },
+    { alias: "node-editor", packageName: "@tools/node-editor", dist: "packages/tools/nodeEditor/dist" },
+    { alias: "node-geometry-editor", packageName: "@tools/node-geometry-editor", dist: "packages/tools/nodeGeometryEditor/dist" },
+    { alias: "node-render-graph-editor", packageName: "@tools/node-render-graph-editor", dist: "packages/tools/nodeRenderGraphEditor/dist" },
+    { alias: "node-particle-editor", packageName: "@tools/node-particle-editor", dist: "packages/tools/nodeParticleEditor/dist" },
+    { alias: "gui-editor", packageName: "@tools/gui-editor", dist: "packages/tools/guiEditor/dist" },
+    { alias: "mcp-server-core", packageName: "@tools/mcp-server-core", dist: "packages/tools/mcp-server-core/dist" },
+    { alias: "nge-mcp-common", packageName: "@tools/nge-mcp-common", dist: "packages/tools/ngeMcpCommon/dist" },
+    { alias: "snippet-loader", packageName: "@tools/snippet-loader", dist: "packages/tools/snippetLoader/dist" },
 ];
 
 function resolveArgument(name, fallback) {
@@ -50,18 +95,42 @@ function resolveArgument(name, fallback) {
     return resolve(process.cwd(), value);
 }
 
-async function listJavaScriptFiles(directory) {
+async function listFiles(directory, predicate) {
     const entries = await readdir(directory, { withFileTypes: true });
     const files = [];
     for (const entry of entries) {
         const path = resolve(directory, entry.name);
         if (entry.isDirectory()) {
-            files.push(...(await listJavaScriptFiles(path)));
-        } else if (entry.name.endsWith(".js")) {
+            files.push(...(await listFiles(path, predicate)));
+        } else if (predicate(entry.name)) {
             files.push(path);
         }
     }
     return files.sort();
+}
+
+async function listCurrentCompiledFiles(bundle) {
+    const sourceDirectory = resolve(repoRoot, bundle.source);
+    const distDirectory = resolve(repoRoot, bundle.dist);
+    const sourceFiles = await listFiles(sourceDirectory, (name) => /\.(?:ts|tsx|js|jsx)$/.test(name) && !/\.(?:d|test|spec)\.(?:ts|tsx|js|jsx)$/.test(name));
+    const compiledFiles = [];
+    const missingFiles = [];
+
+    for (const sourceFile of sourceFiles) {
+        const compiledFile = resolve(distDirectory, `${relative(sourceDirectory, sourceFile).replace(/\.(?:ts|tsx|jsx)$/, "")}.js`);
+        if ((await stat(compiledFile).catch(() => undefined))?.isFile()) {
+            compiledFiles.push(compiledFile);
+        } else {
+            missingFiles.push(relative(sourceDirectory, sourceFile));
+        }
+    }
+
+    if (missingFiles.length) {
+        throw new Error(
+            `${bundle.packageName} is missing ${missingFiles.length} compiled modules. Run 'npm run build:dev' before building Playground ESM bundles:\n${missingFiles.join("\n")}`
+        );
+    }
+    return compiledFiles.sort();
 }
 
 function moduleSpecifier(fromDirectory, file) {
@@ -69,27 +138,39 @@ function moduleSpecifier(fromDirectory, file) {
     return path.startsWith(".") ? path : `./${path}`;
 }
 
+function findWorkspacePackage(specifier) {
+    return workspacePackages.find(
+        (candidate) =>
+            specifier === candidate.alias ||
+            specifier.startsWith(`${candidate.alias}/`) ||
+            specifier === `@dev/${candidate.alias}` ||
+            specifier.startsWith(`@dev/${candidate.alias}/`) ||
+            (candidate.packageName && (specifier === candidate.packageName || specifier.startsWith(`${candidate.packageName}/`)))
+    );
+}
+
+function packageSubpath(workspacePackage, specifier) {
+    for (const prefix of [`@dev/${workspacePackage.alias}`, workspacePackage.packageName, workspacePackage.alias].filter(Boolean)) {
+        if (specifier === prefix) {
+            return "index";
+        }
+        if (specifier.startsWith(`${prefix}/`)) {
+            return specifier.slice(prefix.length + 1);
+        }
+    }
+    return undefined;
+}
+
 async function resolveModuleFile(fromFile, specifier) {
     let target;
     if (specifier.startsWith(".")) {
         target = resolve(dirname(fromFile), specifier);
     } else {
-        const dependency = bundles.find(
-            (candidate) =>
-                specifier === candidate.alias ||
-                specifier.startsWith(`${candidate.alias}/`) ||
-                specifier === `@dev/${candidate.alias}` ||
-                specifier.startsWith(`@dev/${candidate.alias}/`) ||
-                specifier === candidate.packageName ||
-                specifier.startsWith(`${candidate.packageName}/`)
-        );
+        const dependency = findWorkspacePackage(specifier);
         if (!dependency) {
             return undefined;
         }
-        const packageSubpath = specifier
-            .replace(new RegExp(`^(?:@dev/)?${dependency.alias}(?:/|$)`), "")
-            .replace(new RegExp(`^${dependency.packageName.replace("/", "\\/")}(?:/|$)`), "");
-        target = resolve(repoRoot, dependency.source, packageSubpath || "index");
+        target = resolve(repoRoot, dependency.dist, packageSubpath(dependency, specifier));
     }
 
     for (const candidate of [target, `${target}.js`, resolve(target, "index.js")]) {
@@ -110,9 +191,29 @@ async function readModuleExports(file, cache) {
     cache.set(file, result);
     const source = await readFile(file, "utf8");
     const [imports, exports] = parse(source);
+    const ambiguousStarExports = new Set();
+    const explicitExportNames = new Set();
 
     for (const exported of exports) {
-        result.set(exported.n, file);
+        explicitExportNames.add(exported.n);
+        const reexport = imports.find((imported) => imported.ss === exported.ss);
+        if (!reexport?.n) {
+            result.set(exported.n, file);
+            continue;
+        }
+        const targetFile = await resolveModuleFile(file, reexport.n);
+        if (!targetFile) {
+            continue;
+        }
+        const targetExports = await readModuleExports(targetFile, cache);
+        const statement = source.slice(exported.ss, reexport.se);
+        const declaration = statement.match(/\{([^}]+)\}/)?.[1];
+        const importedName =
+            declaration
+                ?.split(",")
+                .map((part) => part.trim().split(/\s+as\s+/))
+                .find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ?? exported.n;
+        result.set(exported.n, targetExports.get(importedName) ?? targetFile);
     }
 
     for (const imported of imports) {
@@ -125,8 +226,16 @@ async function readModuleExports(file, cache) {
         }
         const nested = await readModuleExports(targetFile, cache);
         for (const [name, origin] of nested) {
-            if (name !== "default" && !result.has(name)) {
+            if (name === "default" || ambiguousStarExports.has(name)) {
+                continue;
+            }
+            if (!result.has(name)) {
                 result.set(name, origin);
+            } else if (explicitExportNames.has(name)) {
+                continue;
+            } else if (result.get(name) !== origin) {
+                result.delete(name);
+                ambiguousStarExports.add(name);
             }
         }
     }
@@ -135,44 +244,92 @@ async function readModuleExports(file, cache) {
 }
 
 async function createEntry(bundle) {
-    const sourceDirectory = resolve(repoRoot, bundle.source);
-    const sourceStats = await stat(sourceDirectory).catch(() => undefined);
-    if (!sourceStats?.isDirectory()) {
-        throw new Error(`Missing ${bundle.source}. Run 'npm run build:dev' before building Playground ESM bundles.`);
+    const distDirectory = resolve(repoRoot, bundle.dist);
+    const distStats = await stat(distDirectory).catch(() => undefined);
+    if (!distStats?.isDirectory()) {
+        throw new Error(`Missing ${bundle.dist}. Run 'npm run build:dev' before building Playground ESM bundles.`);
     }
 
-    const publicFiles = bundle.publicEntries?.map((entry) => resolve(sourceDirectory, entry)) ?? (await listJavaScriptFiles(sourceDirectory));
+    const publicFiles = bundle.publicEntries?.map((entry) => resolve(distDirectory, entry)) ?? (await listCurrentCompiledFiles(bundle));
     const exportCache = new Map();
     const exportsByName = new Map();
+    const rootExports = await readModuleExports(resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js"), exportCache);
     for (const file of publicFiles) {
         const moduleExports = await readModuleExports(file, exportCache);
-        for (const name of moduleExports.keys()) {
-            if (!exportsByName.has(name)) {
-                exportsByName.set(name, file);
+        for (const [name, origin] of moduleExports) {
+            const candidates = exportsByName.get(name) ?? new Map();
+            const modules = candidates.get(origin) ?? [];
+            modules.push(relative(distDirectory, file).split(sep).join("/"));
+            candidates.set(origin, modules);
+            exportsByName.set(name, candidates);
+        }
+    }
+
+    const supportedExports = new Map();
+    if (bundle.supportedExports) {
+        for (const declaration of bundle.supportedExports) {
+            const origin = resolve(distDirectory, declaration.module);
+            const available = await readModuleExports(origin, exportCache);
+            for (const name of declaration.names) {
+                if (!available.has(name)) {
+                    throw new Error(`${bundle.packageName} no longer exports ${name} from ${declaration.module}.`);
+                }
+                supportedExports.set(name, available.get(name));
+            }
+        }
+    } else {
+        for (const [name, candidates] of exportsByName) {
+            if (rootExports.has(name)) {
+                supportedExports.set(name, rootExports.get(name));
+            } else if (candidates.size === 1) {
+                supportedExports.set(name, candidates.keys().next().value);
             }
         }
     }
 
+    const conflicts = [];
+    for (const [name, candidates] of exportsByName) {
+        if (candidates.size <= 1) {
+            continue;
+        }
+        const supportedOrigin = supportedExports.get(name);
+        conflicts.push({
+            name,
+            supportedOrigin: supportedOrigin ? relative(distDirectory, supportedOrigin).split(sep).join("/") : undefined,
+            origins: [...candidates].map(([origin, modules]) => ({
+                origin: relative(distDirectory, origin).split(sep).join("/"),
+                modules: modules.sort(),
+            })),
+        });
+    }
+
     const exportsByOrigin = new Map();
-    for (const [name, origin] of exportsByName) {
+    for (const [name, origin] of supportedExports) {
         const names = exportsByOrigin.get(origin) ?? [];
         names.push(name);
         exportsByOrigin.set(origin, names);
     }
 
-    const lines = publicFiles.map((file) => `import ${JSON.stringify(moduleSpecifier(sourceDirectory, file))};`);
+    const lines = publicFiles.map((file) => `import ${JSON.stringify(moduleSpecifier(distDirectory, file))};`);
     for (const [origin, names] of exportsByOrigin) {
         const defaultExport = names.includes("default");
         const namedExports = names.filter((name) => name !== "default").sort();
         if (namedExports.length) {
-            lines.push(`export { ${namedExports.join(", ")} } from ${JSON.stringify(moduleSpecifier(sourceDirectory, origin))};`);
+            lines.push(`export { ${namedExports.join(", ")} } from ${JSON.stringify(moduleSpecifier(distDirectory, origin))};`);
         }
         if (defaultExport) {
-            lines.push(`export { default } from ${JSON.stringify(moduleSpecifier(sourceDirectory, origin))};`);
+            lines.push(`export { default } from ${JSON.stringify(moduleSpecifier(distDirectory, origin))};`);
         }
     }
 
-    return { contents: lines.join("\n"), resolveDir: sourceDirectory, expectedExports: [...exportsByName.keys()].sort(), publicFiles };
+    return {
+        contents: lines.join("\n"),
+        resolveDir: distDirectory,
+        expectedExports: [...supportedExports.keys()].sort(),
+        publicFiles,
+        conflicts,
+        exportScope: bundle.supportedExports ? "standalone-runtime" : "root-and-unambiguous-deep-imports",
+    };
 }
 
 function createFrameworkExternalPlugin(bundle) {
@@ -180,22 +337,14 @@ function createFrameworkExternalPlugin(bundle) {
         name: "playground-framework-externals",
         setup(buildContext) {
             buildContext.onResolve({ filter: /^[^./].*/ }, async (args) => {
-                const dependency = bundles.find(
-                    (candidate) =>
-                        args.path === candidate.alias ||
-                        args.path.startsWith(`${candidate.alias}/`) ||
-                        args.path === `@dev/${candidate.alias}` ||
-                        args.path.startsWith(`@dev/${candidate.alias}/`) ||
-                        args.path === candidate.packageName ||
-                        args.path.startsWith(`${candidate.packageName}/`)
-                );
+                const dependency = findWorkspacePackage(args.path);
                 if (!dependency) {
                     return undefined;
                 }
-                if (dependency !== bundle) {
+                if (dependency.file && dependency !== bundle) {
                     return { path: `./${dependency.file}`, external: true };
                 }
-                const path = await resolveModuleFile(resolve(repoRoot, bundle.source, "index.js"), args.path);
+                const path = await resolveModuleFile(resolve(repoRoot, bundle.dist, "index.js"), args.path);
                 return path ? { path } : undefined;
             });
         },
@@ -262,91 +411,122 @@ function formatBytes(bytes) {
 }
 
 await init;
-await mkdir(outputDirectory, { recursive: true });
+await mkdir(outputRoot, { recursive: true });
+const stagingDirectory = await mkdtemp(resolve(outputRoot, ".esm-build-"));
 const startedAt = performance.now();
 const summary = [];
 
-for (const bundle of bundles) {
-    const entry = await createEntry(bundle);
-    const outfile = resolve(outputDirectory, bundle.file);
-    const result = await build({
-        stdin: {
-            contents: entry.contents,
-            resolveDir: entry.resolveDir,
-            sourcefile: `${bundle.alias}-bundle-entry.js`,
-            loader: "js",
-        },
-        absWorkingDir: repoRoot,
-        outfile,
-        bundle: true,
-        format: "esm",
-        platform: "browser",
-        target: "es2022",
-        minify: true,
-        treeShaking: false,
-        ignoreAnnotations: true,
-        legalComments: "none",
-        metafile: true,
-        plugins: [createFrameworkExternalPlugin(bundle), createStylePlugin()],
-        loader: {
-            ".gif": "dataurl",
-            ".jpg": "dataurl",
-            ".jpeg": "dataurl",
-            ".png": "dataurl",
-            ".svg": "dataurl",
-            ".ttf": "dataurl",
-            ".woff": "dataurl",
-            ".woff2": "dataurl",
-        },
-        logLevel: "warning",
-    });
+try {
+    for (const bundle of bundles) {
+        const entry = await createEntry(bundle);
+        const outfile = resolve(stagingDirectory, bundle.file);
+        const result = await build({
+            stdin: {
+                contents: entry.contents,
+                resolveDir: entry.resolveDir,
+                sourcefile: `${bundle.alias}-bundle-entry.js`,
+                loader: "js",
+            },
+            absWorkingDir: repoRoot,
+            outfile,
+            bundle: true,
+            format: "esm",
+            platform: "browser",
+            target: "es2022",
+            minify: true,
+            treeShaking: false,
+            ignoreAnnotations: true,
+            legalComments: "none",
+            metafile: true,
+            plugins: [createFrameworkExternalPlugin(bundle), createStylePlugin()],
+            loader: {
+                ".gif": "dataurl",
+                ".jpg": "dataurl",
+                ".jpeg": "dataurl",
+                ".png": "dataurl",
+                ".svg": "dataurl",
+                ".ttf": "dataurl",
+                ".woff": "dataurl",
+                ".woff2": "dataurl",
+            },
+            logLevel: "warning",
+        });
 
-    const outputSource = await readFile(outfile, "utf8");
-    const [, outputExports] = parse(outputSource);
-    const actualExports = new Set(outputExports.map((entry) => entry.n));
-    const missingExports = entry.expectedExports.filter((name) => !actualExports.has(name));
-    if (missingExports.length) {
-        throw new Error(`${bundle.packageName} is missing ${missingExports.length} deep-import exports in ${bundle.file}:\n${missingExports.join("\n")}`);
+        const outputSource = await readFile(outfile, "utf8");
+        const [, outputExports] = parse(outputSource);
+        const actualExports = new Set(outputExports.map((outputExport) => outputExport.n));
+        const missingExports = entry.expectedExports.filter((name) => !actualExports.has(name));
+        if (missingExports.length) {
+            throw new Error(`${bundle.packageName} is missing ${missingExports.length} supported exports in ${bundle.file}:\n${missingExports.join("\n")}`);
+        }
+
+        const includedInputs = new Set(Object.keys(result.metafile.inputs).map((input) => resolve(repoRoot, input)));
+        const missingSideEffects = entry.publicFiles.filter((file) => !includedInputs.has(file));
+        if (missingSideEffects.length) {
+            throw new Error(
+                `${bundle.packageName} omitted ${missingSideEffects.length} public modules, so side-effect deep imports are not covered:\n${missingSideEffects
+                    .map((file) => relative(entry.resolveDir, file))
+                    .join("\n")}`
+            );
+        }
+        const sourceInputs = [...includedInputs].filter((input) => input.startsWith(resolve(repoRoot, "packages") + sep) && input.split(sep).includes("src"));
+        if (sourceInputs.length) {
+            throw new Error(
+                `${bundle.packageName} unexpectedly bundled ${sourceInputs.length} workspace source files instead of compiled output:\n${sourceInputs
+                    .map((file) => relative(repoRoot, file))
+                    .join("\n")}`
+            );
+        }
+
+        const bytes = (await stat(outfile)).size;
+        const gzipBytes = await gzipSize(outfile);
+        summary.push({
+            packageName: bundle.packageName,
+            file: bundle.file,
+            bytes,
+            gzipBytes,
+            exports: actualExports.size,
+            publicModules: entry.publicFiles.length,
+            exportScope: entry.exportScope,
+            deepImportConflicts: entry.conflicts,
+            exportGaps: missingExports.length,
+            sideEffectGaps: missingSideEffects.length,
+        });
+        console.log(`${bundle.packageName.padEnd(32)} ${formatBytes(bytes).padStart(9)} raw  ${formatBytes(gzipBytes).padStart(9)} gzip  ${entry.conflicts.length} conflicts`);
     }
 
-    const includedInputs = new Set(Object.keys(result.metafile.inputs).map((input) => resolve(repoRoot, input)));
-    const missingSideEffects = entry.publicFiles.filter((file) => !includedInputs.has(file));
-    if (missingSideEffects.length) {
-        throw new Error(
-            `${bundle.packageName} omitted ${missingSideEffects.length} public modules, so side-effect deep imports are not covered:\n${missingSideEffects
-                .map((file) => relative(entry.resolveDir, file))
-                .join("\n")}`
-        );
-    }
+    const durationSeconds = (performance.now() - startedAt) / 1000;
+    await writeFile(
+        resolve(stagingDirectory, "manifest.json"),
+        JSON.stringify(
+            {
+                generatedAt: new Date().toISOString(),
+                durationSeconds,
+                requestCount: bundles.length,
+                bundles: summary,
+            },
+            undefined,
+            2
+        ) + "\n"
+    );
 
-    const bytes = (await stat(outfile)).size;
-    const gzipBytes = await gzipSize(outfile);
-    summary.push({
-        packageName: bundle.packageName,
-        file: bundle.file,
-        bytes,
-        gzipBytes,
-        exports: actualExports.size,
-        publicModules: entry.publicFiles.length,
-        exportGaps: missingExports.length,
-        sideEffectGaps: missingSideEffects.length,
-    });
-    console.log(`${bundle.packageName.padEnd(32)} ${formatBytes(bytes).padStart(9)} raw  ${formatBytes(gzipBytes).padStart(9)} gzip`);
+    const backupDirectory = resolve(outputRoot, `.esm-backup-${process.pid}`);
+    await rm(backupDirectory, { recursive: true, force: true });
+    const existingOutput = await stat(outputDirectory).catch(() => undefined);
+    if (existingOutput) {
+        await rename(outputDirectory, backupDirectory);
+    }
+    try {
+        await rename(stagingDirectory, outputDirectory);
+    } catch (error) {
+        if (existingOutput) {
+            await rename(backupDirectory, outputDirectory);
+        }
+        throw error;
+    }
+    await rm(backupDirectory, { recursive: true, force: true });
+
+    console.log(`Built ${summary.length} ESM bundles in ${durationSeconds.toFixed(1)}s at ${outputDirectory}`);
+} finally {
+    await rm(stagingDirectory, { recursive: true, force: true });
 }
-
-const durationSeconds = (performance.now() - startedAt) / 1000;
-await writeFile(
-    resolve(outputDirectory, "manifest.json"),
-    JSON.stringify(
-        {
-            generatedAt: new Date().toISOString(),
-            durationSeconds,
-            requestCount: bundles.length,
-            bundles: summary,
-        },
-        undefined,
-        2
-    ) + "\n"
-);
-
-console.log(`Built ${summary.length} ESM bundles in ${durationSeconds.toFixed(1)}s at ${outputDirectory}`);
