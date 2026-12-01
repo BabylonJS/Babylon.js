@@ -154,7 +154,8 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 targetOutput.clearColor = new B.Color4(1, 1, 0, 1);
                 targetCamera.outputRenderTarget = targetOutput;
                 createTarget("replacing", null).useCameraPostProcesses = false;
-                scene.activeCameras = [viewport, capture];
+                // Without the prepass, the target camera draws first in the first frames, so its output render target was cleared in an earlier frame.
+                scene.activeCameras = scenario === "firstCameraReplaced" ? [viewport, capture] : [targetCamera, capture];
             }
             if (
                 scenario === "inheritingRenderTarget" ||
@@ -260,10 +261,16 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 // The scene render target makes the target camera the first camera, so it must draw with its own prepass state, to its own output
                 // render target, in that frame.
                 const output = targetOutput!;
+                if (scene.activeCameras![0] === targetCamera) {
+                    // A frame drawn by the viewport, which leaves the target camera's output render target as cleared in an earlier frame.
+                    scene.activeCameras![0] = viewport;
+                    await waitForFrames(1);
+                }
                 let replaced = false;
                 scene.customRenderTargets[0].onAfterRenderObservable.addOnce(() => {
                     scene.activeCameras![0] = targetCamera;
-                    // A new clear color shows whether the viewport output render target is cleared in that frame, which it must not be.
+                    // New clear colors show whether the output render targets are cleared in that frame: the target camera's must be, the viewport's not.
+                    output.clearColor = new B.Color4(1, 0, 1, 1);
                     viewportOutput!.clearColor = new B.Color4(0, 1, 0, 1);
                     replaced = true;
                 });
@@ -561,6 +568,9 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         const result = await runScenarioAsync(page, "firstCameraReplaced");
 
         expect(result.prePassAtTargetCameraDraw).toEqual(viewportPrePass);
+        // The target camera's output render target has the post-processed image, on its new clear color.
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([255, 0, 255, 255]);
         expect(result.replacedOutputCorner).not.toEqual([0, 255, 0, 255]);
     });
 
@@ -569,7 +579,7 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
 
         expect(result.outputFrame).toEqual({ boundToOutput: true, prePass: false });
         expect(result.center).toEqual([255, 0, 0, 255]);
-        expect(result.corner).toEqual([255, 255, 0, 255]);
+        expect(result.corner).toEqual([255, 0, 255, 255]);
         // The replaced viewport's output render target is not cleared in that frame.
         expect(result.replacedOutputCorner).not.toEqual([0, 255, 0, 255]);
     });
