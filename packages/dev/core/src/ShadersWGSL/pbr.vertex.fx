@@ -255,11 +255,22 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
-    // TODO: with both eyes in one draw (WebGPU has no multiview yet), the depth in the view of the eye (scene.viewR for the second)
-    #ifdef RIGHT_HANDED
-        vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+    // each eye finds the depth slice of a fragment from its own view (the slices of a light cover its depths in both eyes)
+    #ifdef MULTIVIEW
+        var clusteredView = scene.view;
+        if (vertexInputs.viewIndex != 0u) {
+            clusteredView = scene.viewR;
+        }
+        vertexOutputs.vViewDepth = (clusteredView * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -vertexOutputs.vViewDepth;
+        #endif
     #else
-        vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
+        #else
+            vertexOutputs.vViewDepth = (scene.view * worldPos).z;
+        #endif
     #endif
 #endif
 

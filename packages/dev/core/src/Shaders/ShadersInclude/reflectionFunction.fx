@@ -118,7 +118,7 @@ vec3 computeReflectionCoords(vec4 worldPos, vec3 worldNormal)
 #endif
 
 #ifdef REFLECTIONMAP_SPHERICAL
-	#ifdef SCENE_EYE_DATA
+	#ifdef MULTIVIEW_EYE_LAYER
 	return computeSphericalCoords(worldPos, worldNormal, sceneEyeView, reflectionMatrix);
 	#else
 	return computeSphericalCoords(worldPos, worldNormal, view, reflectionMatrix);

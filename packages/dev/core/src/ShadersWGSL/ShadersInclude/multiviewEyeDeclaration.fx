@@ -3,6 +3,7 @@
     // layer of the eye in the textures holding the view of each eye. The view data of that eye is selected from the scene UBO, which holds the
     // data of both eyes: each eye sees from its own position (view direction, reflections, refraction, parallax).
     flat varying vEyeLayer: u32;
+    #define MULTIVIEW_EYE_LAYER
 
     // The position of the eye rendered, which each stage selects first thing in main
     var<private> multiviewEyePosition: vec3f;
