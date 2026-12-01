@@ -2940,10 +2940,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     /**
      * Wraps an external web gpu texture in a Babylon texture.
      * @param texture defines the external texture
+     * @param ownsTexture defines whether disposing the Babylon texture destroys the external texture (default: true). Pass false for a
+     * texture that someone else owns and destroys, such as a texture provided by an XR compositor. It also applies to the textures
+     * later passed to {@link updateWrappedWebGPUTexture}.
      * @returns the babylon internal texture
      */
-    public wrapWebGPUTexture(texture: GPUTexture): InternalTexture {
-        const hardwareTexture = new WebGPUHardwareTexture(this, texture);
+    public wrapWebGPUTexture(texture: GPUTexture, ownsTexture = true): InternalTexture {
+        const hardwareTexture = new WebGPUHardwareTexture(this, texture, ownsTexture);
         // Report the real format of the wrapped texture. The hardware texture otherwise keeps its
         // default (RGBA8Unorm); the render-pass color attachment view + pipeline color target are
         // built from hardwareTexture.format (see _setColorFormat / bindFramebuffer), so an external
@@ -2971,6 +2974,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      *
      * The new GPUTexture must have the same dimensions as the original. To change dimensions, dispose the wrapped
      * texture and call {@link wrapWebGPUTexture} again.
+     *
+     * Ownership is fixed when the texture is wrapped (the `ownsTexture` parameter of {@link wrapWebGPUTexture}) and applies to
+     * every GPUTexture passed here: if the wrapper owns its texture, disposing it destroys the texture passed last. To change
+     * ownership, dispose the wrapped texture and wrap the new GPUTexture again.
      *
      * Throws if the target was not produced by {@link wrapWebGPUTexture}, or if the new GPUTexture's dimensions don't
      * match.
