@@ -6,6 +6,7 @@ import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
 import { RegisterWebXRLayers, type WebXRLayers } from "core/XR/features/WebXRLayers.pure";
 import { WebXRFeatureName, WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
+import { type WebXRLayerWrapper, type WebXRSupportedLayerType } from "core/XR/webXRLayerWrapper";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 
 type Backend = "WebGL" | "WebGPU" | "native";
@@ -13,7 +14,8 @@ type Backend = "WebGL" | "WebGPU" | "native";
 type Host = "void" | "promise" | "rejects";
 // The request made in the same turn as the action, before it.
 type Writer = "updateRenderState" | "updateRenderStateAsync" | "removeLayer";
-type Action = "detach" | "disable" | "re-enable" | "dispose manager" | "end with event" | "end without event";
+// "exit fails": exitXRAsync() cannot end the session, so the runtime may still be composing its layers.
+type Action = "detach" | "disable" | "re-enable" | "dispose manager" | "end with event" | "end without event" | "exit fails" | "dispose manager, exit fails";
 
 interface MockLayer {
     name: string;
@@ -169,8 +171,9 @@ describe("WebXRLayers lifecycle", () => {
             markEnded: () => {
                 ended = true;
             },
-            // Starts an XR frame: the runtime applies the latest accepted render state first.
-            frame: () => {
+            // Starts an XR frame: the runtime applies the latest accepted render state first. Through the render loop, the
+            // session manager's frame callback runs instead of only notifying the frame observers.
+            frame: (throughRenderLoop = false) => {
                 for (let index = requests.length - 1; index > applied; index--) {
                     if (requests[index].state === "accepted") {
                         if (requests[index].layers) {
@@ -181,8 +184,13 @@ describe("WebXRLayers lifecycle", () => {
                     }
                 }
                 const frame = { getViewerPose: vi.fn() } as unknown as XRFrame;
+                const timestamp = sessionManager.currentTimestamp + 1000 / 72;
+                if (throughRenderLoop) {
+                    (engine.customAnimationFrameRequester as unknown as { renderFunction: (timestamp: number, frame: XRFrame) => void }).renderFunction(timestamp, frame);
+                    return;
+                }
                 sessionManager.currentFrame = frame;
-                sessionManager.currentTimestamp += 1000 / 72;
+                sessionManager.currentTimestamp = timestamp;
                 sessionManager.onXRFrameObservable.notifyObservers(frame);
             },
         };
@@ -205,7 +213,7 @@ describe("WebXRLayers lifecycle", () => {
     const backends: Backend[] = ["WebGL", "WebGPU", "native"];
     const hosts: Host[] = ["void", "promise", "rejects"];
     const writers: Writer[] = ["updateRenderState", "updateRenderStateAsync", "removeLayer"];
-    const actions: Action[] = ["detach", "disable", "re-enable", "dispose manager", "end with event", "end without event"];
+    const actions: Action[] = ["detach", "disable", "re-enable", "dispose manager", "end with event", "end without event", "exit fails", "dispose manager, exit fails"];
     const cases = backends.flatMap((backend) => hosts.flatMap((host) => writers.flatMap((writer) => actions.map((action) => ({ backend, host, writer, action })))));
 
     it.each(cases)("$backend, $host host: $writer, then $action in the same turn", async ({ backend, host, writer, action }) => {
@@ -261,11 +269,23 @@ describe("WebXRLayers lifecycle", () => {
             harness.markEnded();
             sessionManager.inXRSession && harness.session.dispatchEvent(new Event("end"));
             sessionEnded = true;
-        } else {
+        } else if (action === "end without event") {
             harness.markEnded();
             await sessionManager.exitXRAsync();
             sessionEnded = true;
+        } else {
+            // Babylon cleans up, but the session is not known to have ended: the harness keeps treating its layers as in use.
+            harness.session.end.mockImplementation(async () => {
+                throw new DOMException("end failed", "InvalidStateError");
+            });
+            if (action === "exit fails") {
+                await sessionManager.exitXRAsync();
+            } else {
+                sessionManager.dispose();
+            }
+            sessionEnded = true;
         }
+        const exitFailed = action === "exit fails" || action === "dispose manager, exit fails";
 
         if (!sessionEnded) {
             // The session keeps rendering through the projection layer it has: its eye target must survive the action.
@@ -302,7 +322,9 @@ describe("WebXRLayers lifecycle", () => {
         expect(harness.destroyedInUse).toEqual([]);
         expect(appLayer.destroy).not.toHaveBeenCalled();
         expect(secondAppLayer.destroy).not.toHaveBeenCalled();
-        expect(quadLayer.destroy).toHaveBeenCalledOnce();
+        // If ending the session failed, only what Babylon owns is released: the runtime may still compose the quad.
+        expect(quadLayer.destroy).toHaveBeenCalledTimes(exitFailed ? 0 : 1);
+        expect(quad.transformNode.isDisposed()).toBe(true);
         expect(disposeEyeTarget?.mock.calls.length ?? 1).toBe(1);
         expect((sessionManager as any)._retiredLayers).toHaveLength(0);
         expect((sessionManager as any)._removeRetirementObservers).toBeNull();
@@ -358,7 +380,7 @@ describe("WebXRLayers lifecycle", () => {
         }
     );
 
-    it("keeps a layer the app added when a layer is removed, and keeps a removed layer whose removal was rejected until the session ends", async () => {
+    it("keeps a layer the app added when a layer is removed, and keeps a layer whose removal was rejected until the session ends", async () => {
         const { harness, feature } = await startSession("WebGL", "void");
         const quad = feature.createQuadLayer()!;
         harness.frame();
@@ -378,12 +400,236 @@ describe("WebXRLayers lifecycle", () => {
 
         const secondQuad = feature.createQuadLayer()!;
         harness.frame();
-        // Adding a layer edits the render state: the app's layer stays, and the retired quad finally leaves.
-        expect(harness.renderState.layers).toEqual([harness.renderState.layers[0], appLayer, secondQuad.layer]);
+        // Adding a layer edits the render state: the app's layer and the quad the session kept stay.
+        expect(harness.renderState.layers).toEqual([harness.renderState.layers[0], quad.layer, appLayer, secondQuad.layer]);
         harness.frame();
+        expect((quad.layer as unknown as MockLayer).destroy).not.toHaveBeenCalled();
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
         expect((quad.layer as unknown as MockLayer).destroy).toHaveBeenCalledOnce();
         expect(harness.destroyedInUse).toEqual([]);
     });
+
+    // Every way the session can reject a removal: synchronously (void host) or through the returned promise.
+    const rejectingHosts: Host[] = ["void", "promise"];
+    const removalCases = rejectingHosts.flatMap((host) => [true, false].map((dispose) => ({ host, dispose })));
+
+    it.each(removalCases)("$host host: keeps a layer tracked when its removal is rejected, and removes it on retry (dispose: $dispose)", async ({ host, dispose }) => {
+        const { harness, feature } = await startSession("WebGL", host);
+        const quad = feature.createQuadLayer()!;
+        await flush();
+        harness.frame();
+        const quadLayer = quad.layer as unknown as MockLayer;
+        const rendersQuad = () => (feature as any)._layerToRTTProviderMapping.has(quad.layer);
+        expect(rendersQuad()).toBe(true);
+
+        harness.rejectNextRequest();
+        expect(feature.removeLayer(quad, dispose)).toBe(true);
+        await flush();
+        harness.frame();
+        harness.frame();
+
+        // Rejected: the session still composes the quad, so the feature still tracks it and renders into it.
+        expect(harness.renderState.layers).toContain(quadLayer);
+        expect(rendersQuad()).toBe(true);
+        expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+        expect(feature.removeLayer(quad, dispose)).toBe(true);
+        expect(harness.requests.at(-1)!.layers).not.toContain(quadLayer);
+        await flush();
+        // Accepted, not yet in effect.
+        expect(quadLayer.destroy).not.toHaveBeenCalled();
+        harness.frame();
+        expect(harness.renderState.layers).not.toContain(quadLayer);
+        harness.frame();
+        expect(quadLayer.destroy).toHaveBeenCalledTimes(dispose ? 1 : 0);
+        expect(rendersQuad()).toBe(false);
+        expect(feature.removeLayer(quad, dispose)).toBe(false);
+
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+        await flush();
+        expect(quadLayer.destroy).toHaveBeenCalledTimes(dispose ? 1 : 0);
+        expect(harness.destroyedInUse).toEqual([]);
+    });
+
+    it.each(rejectingHosts)("%s host: stops tracking a layer whose addition is rejected, so it can be added again", async (host) => {
+        const { harness, feature } = await startSession("WebGL", host);
+        Object.defineProperty(harness.session, "maxRenderLayers", { configurable: true, value: 2 });
+
+        harness.rejectNextRequest();
+        const quad = feature.createQuadLayer()!;
+        await flush();
+        harness.frame();
+        const quadLayer = quad.layer as unknown as MockLayer;
+        expect(harness.renderState.layers).not.toContain(quadLayer);
+        // Not in the render state: it neither counts against the limit nor is removable, and the app still owns it.
+        expect(feature.removeLayer(quad)).toBe(false);
+        expect(quadLayer.destroy).not.toHaveBeenCalled();
+
+        feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
+        await flush();
+        harness.frame();
+        expect(harness.renderState.layers).toContain(quadLayer);
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+        expect(quadLayer.destroy).toHaveBeenCalledOnce();
+    });
+
+    it.each([true, false])("disposes a layer removed while its addition is pending once the session rejects the addition (dispose: %s)", async (dispose) => {
+        const { harness, feature } = await startSession("WebGL", "promise");
+        harness.rejectNextRequest();
+        const quad = feature.createQuadLayer()!;
+        const quadLayer = quad.layer as unknown as MockLayer;
+
+        expect(feature.removeLayer(quad, dispose)).toBe(true);
+        await flush();
+        harness.frame();
+        harness.frame();
+
+        expect(harness.renderState.layers).not.toContain(quadLayer);
+        expect(quadLayer.destroy).toHaveBeenCalledTimes(dispose ? 1 : 0);
+        expect(quad.transformNode.isDisposed()).toBe(dispose);
+        expect(feature.removeLayer(quad)).toBe(false);
+        expect(harness.destroyedInUse).toEqual([]);
+    });
+
+    // A request is pending on a promise-returning host until its promise settles; edits made meanwhile wait for it.
+    const limitCases = (["void", "promise"] as const).flatMap((host) => [false, true].map((afterPendingRequest) => ({ host, afterPendingRequest })));
+
+    it.each(limitCases)(
+        "$host host: counts layers added in the same turn against the layer limit (after a pending request: $afterPendingRequest)",
+        async ({ host, afterPendingRequest }) => {
+            const { harness, feature } = await startSession("WebGL", host);
+            Object.defineProperty(harness.session, "maxRenderLayers", { configurable: true, value: 3 });
+            sessionManager.updateRenderState({ layers: [...harness.renderState.layers, harness.createLayer("app")] as unknown as XRLayer[] });
+            await flush();
+            harness.frame();
+            if (afterPendingRequest) {
+                sessionManager.updateRenderState({ depthNear: 0.2 });
+            }
+
+            feature.createQuadLayer();
+            expect(() => feature.createQuadLayer()).toThrow("The XR session supports at most 3 render layers, but 4 were provided.");
+            await flush();
+            harness.frame();
+            expect(harness.renderState.layers).toHaveLength(3);
+        }
+    );
+
+    // The camera renders through the base layer's provider; it must be the projection layer the compositor uses.
+    type Replacement = "re-attach" | "re-enable";
+    const baseLayerCases = backends.flatMap((backend) =>
+        rejectingHosts.flatMap((host) =>
+            (["re-attach", "re-enable"] as Replacement[]).flatMap((replacement) => [true, false].map((accepted) => ({ backend, host, replacement, accepted })))
+        )
+    );
+
+    it.each(baseLayerCases)(
+        "$backend, $host host: switches the camera to the projection layer of a $replacement once it takes effect (accepted: $accepted)",
+        async ({ backend, host, replacement, accepted }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, host);
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer;
+            const oldProjection = harness.renderState.layers[0];
+            expect(baseLayer()).toBe(oldProjection);
+            const eyeTarget = backend === "WebGL" ? null : sessionManager.getRenderTargetTextureForView(leftEye);
+            const disposeEyeTarget = eyeTarget ? vi.spyOn(eyeTarget, "dispose") : null;
+            const firstRequest = harness.requests.length;
+
+            if (!accepted) {
+                harness.rejectNextRequest();
+            }
+            if (replacement === "re-attach") {
+                feature.detach();
+                feature.attach();
+            } else {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+            }
+            const newProjection = harness.requests[firstRequest].layers![0];
+            expect(newProjection).not.toBe(oldProjection);
+
+            // Requested, not in effect: the camera keeps rendering through the projection layer the compositor uses.
+            expect(baseLayer()).toBe(oldProjection);
+            expect(disposeEyeTarget?.mock.calls.length ?? 0).toBe(0);
+            for (let frame = 0; frame < 3; frame++) {
+                await flush();
+                harness.frame();
+                expect(baseLayer()).toBe(harness.renderState.layers[0]);
+                const rendersThroughOldEyeTarget = eyeTarget ? sessionManager.getRenderTargetTextureForView(leftEye) === eyeTarget : null;
+                expect(rendersThroughOldEyeTarget).toBe(eyeTarget ? harness.renderState.layers[0] === oldProjection : null);
+            }
+            expect(harness.renderState.layers[0]).toBe(accepted ? newProjection : oldProjection);
+            expect(disposeEyeTarget?.mock.calls.length ?? 0).toBe(accepted && eyeTarget ? 1 : 0);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            expect(disposeEyeTarget?.mock.calls.length ?? 1).toBe(1);
+            expect(harness.destroyedInUse).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
+        }
+    );
+
+    const baseLayerApiCases = rejectingHosts.flatMap((host) =>
+        (["updateRenderState", "updateRenderStateAsync"] as const).flatMap((api) =>
+            [false, true].flatMap((throughRenderLoop) => [true, false].map((accepted) => ({ host, api, throughRenderLoop, accepted })))
+        )
+    );
+
+    it.each(baseLayerApiCases)(
+        "$host host: switches to a base layer requested through $api once it takes effect (render loop: $throughRenderLoop, accepted: $accepted)",
+        async ({ host, api, throughRenderLoop, accepted }) => {
+            const harness = createHarness("WebGL", host);
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer;
+            const request = (baseLayer: XRWebGLLayer) => {
+                if (api === "updateRenderState") {
+                    sessionManager.updateRenderState({ baseLayer });
+                } else {
+                    sessionManager.updateRenderStateAsync({ baseLayer } as unknown as XRRenderState).catch(() => {});
+                }
+            };
+            const first = { framebufferWidth: 512, framebufferHeight: 512 } as unknown as XRWebGLLayer;
+            const second = { framebufferWidth: 1024, framebufferHeight: 1024 } as unknown as XRWebGLLayer;
+            // Before the first frame, nothing renders through a base layer yet.
+            request(first);
+            await flush();
+            expect(baseLayer()).toBe(first);
+            // Each frame renders with the framebuffer of the base layer it renders through.
+            const framebufferMismatches: string[] = [];
+            sessionManager.onXRFrameObservable.add(() => {
+                // The engine only exposes a setter for it.
+                const framebufferWidth = (engine as any)._framebufferDimensionsObject?.framebufferWidth;
+                if (throughRenderLoop && framebufferWidth !== (baseLayer() as XRWebGLLayer | undefined)?.framebufferWidth) {
+                    framebufferMismatches.push(`${framebufferWidth}`);
+                }
+            });
+            if (throughRenderLoop) {
+                sessionManager.runXRRenderLoop();
+            }
+            harness.frame(throughRenderLoop);
+
+            if (!accepted) {
+                harness.rejectNextRequest();
+            }
+            try {
+                request(second);
+            } catch {
+                // A void host rejects synchronously.
+            }
+            expect(baseLayer()).toBe(first);
+            await flush();
+            expect(baseLayer()).toBe(first);
+            harness.frame(throughRenderLoop);
+            expect(baseLayer()).toBe(accepted ? second : first);
+            harness.frame(throughRenderLoop);
+            expect(baseLayer()).toBe(accepted ? second : first);
+            expect(framebufferMismatches).toEqual([]);
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+        }
+    );
 
     it("counts the layers the app added against the session's layer limit before creating a layer", async () => {
         const { harness, feature } = await startSession("WebGL", "void");
