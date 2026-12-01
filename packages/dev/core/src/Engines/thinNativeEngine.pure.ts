@@ -365,9 +365,7 @@ function ResolveRawUploadLayout(data: ArrayBufferView, texelCount: number, layou
  */
 const _AllAttachmentsMask = 0xff;
 
-/**
- * Native engine for rendering with or without a Scene.
- */
+/** @internal */
 export class ThinNativeEngine extends ThinEngine {
     // This must match the protocol version in NativeEngine.cpp
     private static readonly PROTOCOL_VERSION = 9;
