@@ -619,6 +619,67 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // A nonblocking texture created without a URL that an application gives its image itself, from the callback of the
+    // export's warning, with the image already decoded and the scene's loading ending in the same callback.
+    for (const supplier of ["warningCallback"] as const) {
+        test(`exports a specular map an application gives its image (${supplier})`, async () => {
+            const result = await page.evaluate(
+                async ({ supplier, colorTexels }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const pending = new BABYLON.Texture(null, scene, { noMipmap: true });
+                    pending.name = "pending";
+                    pending.isBlocking = false;
+                    mat.specularColorTexture = pending;
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(colorTexels.flat()), 2, 2), 0, 0);
+                    const png = new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer());
+                    // A decoded image loads synchronously.
+                    const bitmap = await createImageBitmap(canvas);
+
+                    await scene.whenReadyAsync();
+                    const loading = {};
+                    const onNewCacheEntry = BABYLON.Logger.OnNewCacheEntry;
+                    if (supplier === "warningCallback") {
+                        scene.addPendingData(loading);
+                        BABYLON.Logger.OnNewCacheEntry = (entry) => {
+                            onNewCacheEntry?.(entry);
+                            if (entry.includes("no image yet")) {
+                                pending.updateURL("data:pending", bitmap);
+                                scene.removePendingData(loading);
+                            }
+                        };
+                    }
+                    let settled = false;
+                    const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                        (exported) => ({
+                            error: null,
+                            specularColorTexture: (JSON.parse(exported.files["rt.gltf"] as string).materials[0].extensions?.KHR_materials_specular?.specularColorTexture ??
+                                null) as unknown,
+                        }),
+                        (e) => ({ error: String(e) })
+                    );
+                    void outcome.finally(() => (settled = true));
+                    let settledBeforeImage = false;
+                    if (supplier === "application") {
+                        await new Promise((resolve) => setTimeout(resolve, 200));
+                        settledBeforeImage = settled;
+                        pending.updateURL("data:pending", png);
+                    }
+                    const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                    BABYLON.Logger.OnNewCacheEntry = onNewCacheEntry;
+                    return { ...result, settledBeforeImage };
+                },
+                { supplier, colorTexels: ColorTexels }
+            );
+
+            expect(result.settledBeforeImage, "the export waits for the texture").toBe(false);
+            expect(result).toMatchObject({ error: null, specularColorTexture: expect.anything() });
+        });
+    }
+
     // A subclass of Texture created without a URL that gives itself its image later, which the export waits for
     // though nothing is loading into the scene.
     test("waits for a specular map of a texture subclass that supplies its own image", async () => {

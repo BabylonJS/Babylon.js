@@ -380,7 +380,6 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         const signal = this._disposal.signal;
         signal.throwIfAborted();
-        Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if the scene finishes loading first.`);
         // Once the texture loads or fails to, the caller reads the outcome from it.
         await new Promise<void>((resolve, reject) => {
             let settled = false;
@@ -419,6 +418,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             const onDispose = texture.onDisposeObservable.add(() => settle(DisposedTextureError(description)));
             const onAbort = () => settle(signal.reason);
             signal.addEventListener("abort", onAbort, { once: true });
+            // Warn once subscribed, as a logging callback runs synchronously and can give the texture its image or
+            // finish loading the scene, then check what it did.
+            Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if the scene finishes loading first.`);
+            if (texture.getInternalTexture()) {
+                settle(null);
+            } else if (!scene.isLoading) {
+                settle(noImage());
+            }
         });
     }
 
