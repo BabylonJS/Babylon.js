@@ -3,6 +3,9 @@
  */
 
 import { NullEngine } from "core/Engines/nullEngine";
+import { WebGPUHardwareTexture } from "core/Engines/WebGPU/webgpuHardwareTexture";
+import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
+import { WebGPUEngine } from "core/Engines/webgpuEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
@@ -42,14 +45,14 @@ describe("WebXRWebGPUCompositionLayerRenderTargetTextureProvider", () => {
     let wrapSpy: ReturnType<typeof vi.fn>;
     let updateSpy: ReturnType<typeof vi.fn>;
 
-    function createRenderTargetProvider() {
+    function createRenderTargetProvider(depthStencilFormat?: GPUTextureFormat) {
         const wrapper = new WebXRWebGPUCompositionLayerWrapper(
             () => 2,
             () => 1,
             layer,
             "XRQuadLayer",
             false,
-            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper)
+            (sessionManager) => new WebXRWebGPUCompositionLayerRenderTargetTextureProvider(sessionManager, binding as unknown as GPUBinding, wrapper, depthStencilFormat)
         );
         return wrapper.createRenderTargetTextureProvider({ scene, currentFrame } as unknown as WebXRSessionManager);
     }
@@ -172,5 +175,96 @@ describe("WebXRWebGPUCompositionLayerRenderTargetTextureProvider", () => {
 
         expect(provider.getRenderTargetTextureForEye("left")).toBeNull();
         expect(binding.getSubImage).not.toHaveBeenCalled();
+    });
+
+    describe("textures of the XR compositor", () => {
+        // A GPUTexture the compositor hands out: only the compositor may destroy it.
+        function createCompositorTexture(name: string, width: number, height: number) {
+            return { label: name, width, height, format: "rgba8unorm", destroy: vi.fn(), createView: vi.fn(() => ({})) } as unknown as GPUTexture & {
+                destroy: ReturnType<typeof vi.fn>;
+            };
+        }
+
+        beforeEach(() => {
+            // Wrap and repoint the textures as the WebGPU engine does, and release the wrapped ones as it does at the end of the
+            // frame (the render target shells of NullEngine carry WebGL stand-ins, which it never releases).
+            (engine as any).wrapWebGPUTexture = WebGPUEngine.prototype.wrapWebGPUTexture;
+            (engine as any).updateWrappedWebGPUTexture = WebGPUEngine.prototype.updateWrappedWebGPUTexture;
+            vi.spyOn(engine, "_releaseTexture").mockImplementation((texture) => {
+                if (texture._hardwareTexture instanceof WebGPUHardwareTexture) {
+                    texture._hardwareTexture.release();
+                }
+            });
+        });
+
+        it("are not destroyed when an eye's render target is replaced after a resize", () => {
+            const first = [createCompositorTexture("color-1", 512, 256), createCompositorTexture("depth-1", 512, 256)] as const;
+            const resized = [createCompositorTexture("color-2", 256, 128), createCompositorTexture("depth-2", 256, 128)] as const;
+            binding.getSubImage.mockReturnValueOnce(createSubImage(...first)).mockReturnValueOnce(createSubImage(...resized));
+            const provider = createRenderTargetProvider("depth24plus");
+
+            const target = provider.getRenderTargetTextureForEye("left")!;
+            const color = target.getInternalTexture()!._hardwareTexture!;
+            const depthStencil = target.renderTarget!._depthStencilTexture!._hardwareTexture!;
+            expect(provider.getRenderTargetTextureForEye("left")).not.toBe(target);
+
+            // The replaced target released its wrappers, without destroying the compositor's textures.
+            expect(color.underlyingResource).toBeNull();
+            expect(depthStencil.underlyingResource).toBeNull();
+            for (const texture of first) {
+                expect(texture.destroy).not.toHaveBeenCalled();
+            }
+            provider.dispose();
+            for (const texture of resized) {
+                expect(texture.destroy).not.toHaveBeenCalled();
+            }
+        });
+
+        it("are not destroyed when the provider is disposed, after the compositor rotated them", () => {
+            const first = [createCompositorTexture("color-1", 512, 256), createCompositorTexture("depth-1", 512, 256)] as const;
+            const next = [createCompositorTexture("color-2", 512, 256), createCompositorTexture("depth-2", 512, 256)] as const;
+            binding.getSubImage.mockReturnValueOnce(createSubImage(...first)).mockReturnValueOnce(createSubImage(...next));
+            const provider = createRenderTargetProvider("depth24plus");
+
+            const target = provider.getRenderTargetTextureForEye("left")!;
+            expect(provider.getRenderTargetTextureForEye("left")).toBe(target);
+            expect(target.getInternalTexture()!._hardwareTexture!.underlyingResource).toBe(next[0]);
+            provider.dispose();
+
+            expect(target.getInternalTexture()).toBeNull();
+            for (const texture of [...first, ...next]) {
+                expect(texture.destroy).not.toHaveBeenCalled();
+            }
+        });
+
+        it("keep a borrowed texture alive while the Babylon-owned MSAA texture of the same wrapper is destroyed once", () => {
+            const borrowed = createCompositorTexture("color", 512, 256);
+            const msaa = createCompositorTexture("color-msaa", 512, 256);
+            // The WebGPU engine releases textures at the end of the frame, through its texture manager's deferred queue.
+            const textureManager = Object.assign(Object.create(WebGPUTextureManager.prototype), {
+                _deferredReleaseTextures: [],
+                createMSAATexture: vi.fn(() => msaa),
+            }) as WebGPUTextureManager;
+            (engine as any)._textureHelper = textureManager;
+            vi.spyOn(engine, "_releaseTexture").mockImplementation((texture) => textureManager.releaseTexture(texture));
+            const internalTexture = (engine as unknown as WebGPUEngine).wrapWebGPUTexture(borrowed, false);
+            const hardwareTexture = internalTexture._hardwareTexture as WebGPUHardwareTexture;
+            expect(hardwareTexture.getMSAATexture(4)).toBe(msaa);
+
+            internalTexture.dispose();
+            expect(msaa.destroy).not.toHaveBeenCalled();
+            textureManager.destroyDeferredTextures();
+            textureManager.destroyDeferredTextures();
+
+            expect(borrowed.destroy).not.toHaveBeenCalled();
+            expect(msaa.destroy).toHaveBeenCalledOnce();
+        });
+
+        it("leaves the engine's own textures destroyed on release", () => {
+            const owned = createCompositorTexture("owned", 4, 4);
+            const internalTexture = (engine as unknown as WebGPUEngine).wrapWebGPUTexture(owned);
+            internalTexture.dispose();
+            expect(owned.destroy).toHaveBeenCalledOnce();
+        });
     });
 });
