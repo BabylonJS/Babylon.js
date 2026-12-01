@@ -718,6 +718,12 @@ export class ThinNativeEngine extends ThinEngine {
      * End a successfully started scope even when rendering throws, and do not leave it open across
      * asynchronous work. If both rendering and submission fail, handle both errors explicitly to
      * preserve the rendering error.
+     *
+     * Ordering applies only to encoded commands. Texture readbacks such as `readPixels()`, texture data
+     * uploads and dynamic buffer updates reach native immediately, ahead of commands still queued in the
+     * scope. End the scope before initiating a readback that depends on those commands, or an update whose
+     * order relative to them matters; a readback initiated inside the scope can return stale output even
+     * if it is awaited after the scope ends.
      * @example
      * ```ts
      * engine.beginCommandScope();
