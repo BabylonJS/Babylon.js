@@ -217,6 +217,21 @@ for (const pipelineName of Cases) {
                     // the eyes are where they were (TAA drops the history of a camera that moved)
                     eyes.forEach((eye) => eye.getViewMatrix(true));
                     const pipeline = createPipeline([head]);
+                    // the first frames, while the shaders of the path of the eyes compile (held pending here): the head renders as without
+                    // its post-processes, the prepass of an effect included, in one mode (a multiview draw into the single-view textures of
+                    // the prepass, or a single view drawn into both layers, is a GL error)
+                    gl.getError();
+                    const isReady = BABYLON.PostProcess.prototype.isReady;
+                    BABYLON.PostProcess.prototype.isReady = function (this: any) {
+                        return this.name === "multiviewLayer" ? false : isReady.call(this);
+                    };
+                    for (let frame = 0; frame < 3; frame++) {
+                        engine.beginFrame();
+                        scene.render();
+                        engine.endFrame();
+                    }
+                    BABYLON.PostProcess.prototype.isReady = isReady;
+                    const pendingError = gl.getError();
                     await render();
                     const readLayer = (layer: number) => {
                         const pixels = new Uint8Array(size * size * 4);
@@ -265,6 +280,7 @@ for (const pipelineName of Cases) {
 
                     return {
                         error,
+                        pendingError,
                         released,
                         postProcessesVsNone: differing(alone[0], withoutPostProcesses),
                         fromHeadVsAlone: [differing(fromHead[0], alone[0]), differing(fromHead[1], alone[1])],
@@ -289,6 +305,7 @@ for (const pipelineName of Cases) {
             contentType: "text/html",
         });
         expect(result.error).toBe(0);
+        expect(result.pendingError).toBe(0);
         // the post-processes change the image, and the eyes see from their own positions
         // (TAA changes the edges)
         expect(result.postProcessesVsNone).toBeGreaterThan(pipelineName === "TAA" ? 0.01 : 0.05);

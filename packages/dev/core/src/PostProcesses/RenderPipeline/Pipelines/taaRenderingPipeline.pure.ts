@@ -243,7 +243,14 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
     private _jitterEyesOfMultiviewCamera(camera: Camera): void {
         const taaPostProcess = this._taaPostProcess;
-        if (!camera._renderingMultiview || !taaPostProcess || !this._scene.postProcessesEnabled || camera._postProcesses.indexOf(taaPostProcess) === -1) {
+        // (only when the post-processes of the eyes run in this frame: until then, the eyes render without them, and without jitter)
+        if (
+            !camera._renderingMultiview ||
+            !taaPostProcess ||
+            !this._scene.postProcessesEnabled ||
+            camera._postProcesses.indexOf(taaPostProcess) === -1 ||
+            !camera._multiviewPostProcessing?.isRenderingScene
+        ) {
             return;
         }
         for (const eye of camera._rigCameras) {

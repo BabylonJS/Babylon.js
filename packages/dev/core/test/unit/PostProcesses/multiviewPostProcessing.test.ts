@@ -5,7 +5,10 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
-import { Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { TAARenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/taaRenderingPipeline";
+import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
+import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
 import { Logger } from "core/Misc/logger";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
@@ -635,7 +638,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // the prepass is on (the effect asks for it), but the head draws as without it: into its output, with the attachment of its
             // output only, and materials without prepass outputs; nothing composes the prepass, and no single view is drawn into both eyes
             expect(scene.prePassRenderer!.defaultRT.enabled).toBe(true);
-            expect(head._multiviewPostProcessing!.isRenderingScene).toBe(false);
+            expect((head._multiviewPostProcessing as any)._sceneTarget).toBeNull();
             expect(draws.length).toBeGreaterThan(0);
             for (const draw of draws) {
                 expect(draw).toEqual({ target: output.renderTarget, prePassAttachments: false, prePassDefines: false });
@@ -654,6 +657,33 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(postProcessing.renderingPrePass).toBe(true);
             expect(draws[draws.length - 1]).toEqual({ target: postProcessing._sceneTarget, prePassAttachments: true, prePassDefines: true });
             expect(finalized.slice(-2).map(({ camera }) => camera)).toEqual(["eye0", "eye1"]);
+        });
+
+        it("does not jitter the eyes for TAA while the path of the eyes is not ready, as they render without it", async () => {
+            RegisterPostProcessRenderPipelineManagerSceneComponent(PostProcessRenderPipelineManager);
+            engine.getCaps().texelFetch = true;
+            const head = createHead();
+            const eyes = addEyes(head);
+            const projections = eyes.map((eye) => {
+                eye.freezeProjectionMatrix(Matrix.PerspectiveFovLH(1.2, 1, 0.1, 100));
+                return eye.getProjectionMatrix().clone();
+            });
+            renderMultiview(head);
+            const pipeline = new TAARenderingPipeline("taa", scene, [head]);
+            const jittered = () => eyes.some((eye, index) => !eye.getProjectionMatrix().equals(projections[index]));
+            const pending = pendEyePath();
+
+            const finalized = spyOnPostProcessing();
+            await renderFrames();
+            expect(finalized).toEqual([]);
+            expect(jittered()).toBe(false);
+
+            pending.mockRestore();
+            await renderFrames();
+            expect(finalized.slice(-2).map(({ camera, postProcesses }) => `${camera}: ${postProcesses.join(", ")}`)).toEqual(["eye0: TAA, TAAPass", "eye1: TAA, TAAPass"]);
+            expect(jittered()).toBe(true);
+            pipeline.dispose();
+            expect(jittered()).toBe(false);
         });
 
         it("keeps the prepass of a camera rendering a single view, before and after a camera rendering both eyes at once without it", async () => {
