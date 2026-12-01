@@ -12,6 +12,7 @@
 
 // Declaration
 #include<openpbrUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<lightUboDeclaration>[0..maxSimultaneousLights]
@@ -62,6 +63,10 @@ fn layer(slab_bottom: vec3f, slab_top: vec3f, lerp_factor: f32, bottom_multiplie
 // _____________________________ MAIN FUNCTION ____________________________
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
+#ifdef MULTIVIEW
+    // the position of the eye rendered (see multiviewEyeDeclaration)
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, fragmentInputs.vEyeLayer != 0u).xyz;
+#endif
 
     #ifdef PREPASS_IRRADIANCE
         var total_direct_diffuse: vec3f = vec3f(0.0f);

@@ -25,6 +25,10 @@ import { Scene } from "core/scene";
 import { sceneUboDeclaration } from "core/Shaders/ShadersInclude/sceneUboDeclaration";
 import { sceneUboDeclarationWGSL } from "core/ShadersWGSL/ShadersInclude/sceneUboDeclaration";
 import { type UniformBuffer } from "core/Materials/uniformBuffer";
+import { type Effect } from "core/Materials/effect";
+import { ShaderLanguage } from "core/Materials/shaderLanguage";
+
+import { ProcessEffectWGSL, TextureViewDimension } from "../Materials/helpers/effectWGSL";
 
 import "core/Engines/Extensions/engine.multiview";
 import "core/Lights/Shadows/shadowGeneratorSceneComponent";
@@ -44,6 +48,10 @@ import "core/Shaders/pass.fragment";
 import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { Plane } from "core/Maths/math.plane";
+import "core/ShadersWGSL/openpbr.fragment";
+import "core/ShadersWGSL/openpbr.vertex";
+import "core/ShadersWGSL/pbr.fragment";
+import "core/ShadersWGSL/pbr.vertex";
 
 // A stereo rig built the way WebXRCamera builds it: rig cameras with frozen, asymmetric per-eye projections (the outer half of each
 // eye's field of view is wider), and the parent at the head with the left eye's projection. With multiview, the parent renders both
@@ -511,16 +519,52 @@ describe("Stereo rendering", () => {
             expect(scene.activeCamera).toBe(rig.parent);
         });
 
-        it.each(Glasses)("renders the view of the left eye on WebGPU, whose WGSL %s samples a 2D texture", (kind, define) => {
+        it.each(Glasses)("renders the view of each eye on WebGPU too, which the WGSL %s declares as a texture array when it samples it", async (kind, define, sampler) => {
             Object.defineProperty(engine, "isWebGPU", { value: true });
             const rig = CreateRig(scene, true);
             const target = CreateTarget();
-            const mesh = CreateMesh(scene, CreateGlass(kind, target));
+            const material = CreateGlass(kind, target);
+            const mesh = CreateMesh(scene, material);
+            const subMesh = mesh.subMeshes[0];
             scene.updateTransformMatrix();
+            const bound = new Map<Effect, unknown[]>();
+            const bind = async (effect: Effect) => {
+                // the effect loads its shaders before it can be bound
+                await vi.waitFor(() => expect(effect.getPipelineContext()).not.toBeNull());
+                bound.set(effect, []);
+                vi.spyOn(effect, "setTexture").mockImplementation((name, texture) => {
+                    if (name === sampler) {
+                        bound.get(effect)!.push(texture);
+                    }
+                });
+                material.bindForSubMesh(mesh.getWorldMatrix(), mesh, subMesh);
+                return bound.get(effect);
+            };
 
-            expect(RenderAndRecordPasses(target)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
-            expect(target._eyeLayersTexture).toBeNull();
+            // before the layers: a 2D texture
             expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
+            const previousEffect = subMesh.effect!;
+            expect(previousEffect.shaderLanguage).toBe(ShaderLanguage.WGSL);
+            expect(TextureViewDimension(ProcessEffectWGSL(previousEffect, engine), sampler)).toBe("2d");
+
+            expect(RenderAndRecordPasses(target)).toEqual([
+                { camera: rig.left, multiviewUbo: false },
+                { camera: rig.right, multiviewUbo: false },
+            ]);
+            expect((target as any)._eyeLayers.renderTarget.layers).toBe(2);
+
+            // the defines select the variant with layers; the previous variant still draws (hot swapping keeps it until the next is
+            // ready): it gets the 2D texture it declares
+            (subMesh.materialDefines as any)[define] = true;
+            expect(await bind(previousEffect)).toEqual([target]);
+
+            // the variant with layers declares a texture array, and gets the layers
+            (subMesh.materialDefines as any)[define] = false;
+            expect(CompiledDefines(mesh)).toContain(`#define ${define}`);
+            const effect = subMesh.effect!;
+            expect(effect).not.toBe(previousEffect);
+            expect(TextureViewDimension(ProcessEffectWGSL(effect, engine), sampler)).toBe("2d-array");
+            expect(await bind(effect)).toEqual([target._eyeLayersTexture]);
         });
 
         // A mirror on the floor, facing up, reflecting a wall
