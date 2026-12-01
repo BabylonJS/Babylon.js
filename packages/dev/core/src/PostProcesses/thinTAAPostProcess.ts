@@ -6,6 +6,26 @@ import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { TAAMaterialManager } from "./RenderPipeline/Pipelines/taaMaterialManager.pure";
 
 /**
+ * The accumulation state of one camera. A TAA shared by several cameras, or by the eyes of a rig, keeps one per camera, so that
+ * switching between cameras (whose textures can have different sizes) neither restarts nor mixes their accumulations
+ */
+interface IThinTAACameraState {
+    /** the jitter sequence, scaled for the size of the camera's texture */
+    halton: Halton2DSequence;
+    /** the sample count the sequence was generated for */
+    samples: number;
+    /** the size of the texture the sequence is scaled for */
+    width: number;
+    height: number;
+    /** the camera's color history is dropped at its next resolve */
+    firstUpdate: boolean;
+    /** the last reset of the whole TAA applied to this camera */
+    resetId: number;
+    /** the last camera.resetViewHistory applied to this camera */
+    viewHistoryResetId: number;
+}
+
+/**
  * Simple implementation of Temporal Anti-Aliasing (TAA).
  * This can be used to improve image quality for still pictures (screenshots for e.g.).
  */
@@ -44,7 +64,9 @@ export class ThinTAAPostProcess extends EffectWrapper {
         }
 
         this._samples = samples;
-        this._hs.regenerate(samples);
+        // the other cameras regenerate their sequence when the TAA switches to them
+        this._state.halton.regenerate(samples);
+        this._state.samples = samples;
     }
 
     public get samples(): number {
@@ -56,10 +78,23 @@ export class ThinTAAPostProcess extends EffectWrapper {
      */
     public factor = 0.05;
 
+    private _camera: Nullable<Camera> = null;
     /**
-     * The camera to use for the post process
+     * The camera to use for the post process. Each camera keeps its own accumulation state (jitter sequence, history reset)
      */
-    public camera: Nullable<Camera>;
+    public get camera(): Nullable<Camera> {
+        return this._camera;
+    }
+
+    public set camera(camera: Nullable<Camera>) {
+        if (this._camera === camera) {
+            return;
+        }
+        this._camera = camera;
+        if (camera) {
+            this._useStateOf(camera);
+        }
+    }
 
     private _disabled = false;
     /**
@@ -89,11 +124,10 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     public set textureWidth(width: number) {
-        if (this._textureWidth === width) {
-            return;
-        }
         this._textureWidth = width;
-        this._reset();
+        if (this._state.width !== width) {
+            this._resetState(this._state);
+        }
     }
 
     private _textureHeight = 0;
@@ -105,11 +139,10 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     public set textureHeight(height: number) {
-        if (this._textureHeight === height) {
-            return;
-        }
         this._textureHeight = height;
-        this._reset();
+        if (this._state.height !== height) {
+            this._resetState(this._state);
+        }
     }
 
     /**
@@ -166,10 +199,13 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     private _scene: Scene;
-    private _hs: Halton2DSequence;
-    private _firstUpdate = true;
     private _taaMaterialManager: Nullable<TAAMaterialManager>;
-    private _viewHistoryResetIds = new WeakMap<Camera, number>();
+    /** the state of the current camera */
+    private _state: IThinTAACameraState;
+    /** the state set up before the TAA has a camera (its texture size, its resets) becomes the state of its first camera */
+    private _stateHasCamera = false;
+    private _cameraStates = new WeakMap<Camera, IThinTAACameraState>();
+    private _resetId = 0;
 
     /**
      * Constructs a new TAA post process
@@ -190,18 +226,70 @@ export class ThinTAAPostProcess extends EffectWrapper {
         });
 
         this._scene = scene;
-        this._hs = new Halton2DSequence(this.samples);
+        this._state = this._createState();
     }
 
-    /** @internal */
+    /**
+     * Restarts the accumulation of every camera
+     * @internal
+     */
     public _reset(): void {
-        this._hs.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
-        this._hs.next();
-        this._firstUpdate = true;
+        // the other cameras restart when the TAA switches to them
+        this._resetId++;
+        this._resetState(this._state);
+    }
+
+    private _createState(): IThinTAACameraState {
+        return {
+            halton: new Halton2DSequence(this._samples),
+            samples: this._samples,
+            width: 0,
+            height: 0,
+            firstUpdate: true,
+            resetId: this._resetId,
+            viewHistoryResetId: 0,
+        };
+    }
+
+    private _resetState(state: IThinTAACameraState): void {
+        state.width = this._textureWidth;
+        state.height = this._textureHeight;
+        state.halton.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
+        state.halton.next();
+        state.firstUpdate = true;
+        state.resetId = this._resetId;
+    }
+
+    private _useStateOf(camera: Camera): void {
+        let state = this._cameraStates.get(camera);
+        if (!state) {
+            if (this._stateHasCamera) {
+                // a new camera has no history yet: it starts its own accumulation
+                state = this._createState();
+                this._resetState(state);
+            } else {
+                state = this._state;
+                this._stateHasCamera = true;
+            }
+            this._cameraStates.set(camera, state);
+        }
+        this._state = state;
+        if (state.samples !== this._samples) {
+            state.samples = this._samples;
+            state.halton.regenerate(this._samples);
+        }
+        if (state.resetId !== this._resetId) {
+            this._resetState(state);
+        }
     }
 
     /** @internal */
     public _updateJitter() {
+        // the texture size was set before switching to this camera
+        const state = this._state;
+        if (state.width !== this._textureWidth || state.height !== this._textureHeight) {
+            this._resetState(state);
+        }
         if (this.reprojectHistory && this._taaMaterialManager) {
             // Applying jitter to the projection matrix messes with the velocity buffer,
             // so we do it as a final vertex step in a material plugin instead
@@ -220,9 +308,9 @@ export class ThinTAAPostProcess extends EffectWrapper {
 
     protected _nextJitterOffset(output = new Vector2()): Vector2 {
         if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
-            this._hs.next();
+            this._state.halton.next();
         }
-        output.set(this._hs.x, this._hs.y);
+        output.set(this._state.halton.x, this._state.halton.y);
         return output;
     }
 
@@ -231,18 +319,19 @@ export class ThinTAAPostProcess extends EffectWrapper {
             return;
         }
 
+        const halton = this._state.halton;
         if (this.camera && !this.camera.hasMoved) {
             if (this.camera.mode === Camera.PERSPECTIVE_CAMERA) {
                 const projMat = this.camera.getProjectionMatrix();
-                projMat.setRowFromFloats(2, this._hs.x, this._hs.y, projMat.m[10], projMat.m[11]);
+                projMat.setRowFromFloats(2, halton.x, halton.y, projMat.m[10], projMat.m[11]);
             } else {
                 // We must force the update of the projection matrix so that m[12] and m[13] are recomputed, as we modified them the previous frame
                 const projMat = this.camera.getProjectionMatrix(true);
-                projMat.setRowFromFloats(3, this._hs.x + projMat.m[12], this._hs.y + projMat.m[13], projMat.m[14], projMat.m[15]);
+                projMat.setRowFromFloats(3, halton.x + projMat.m[12], halton.y + projMat.m[13], projMat.m[14], projMat.m[15]);
             }
         }
 
-        this._hs.next();
+        halton.next();
     }
 
     public override bind(noDefaultBindings = false) {
@@ -257,16 +346,17 @@ export class ThinTAAPostProcess extends EffectWrapper {
         // camera.resetViewHistory (a cut): drop the history in the same frame. The resets are tracked per camera, so that the reset of a
         // camera the TAA switches to, or of one of the eyes it alternates between, is not lost
         const camera = this.camera;
+        const state = this._state;
         let viewHistoryReset = false;
         if (camera) {
             const resetId = camera._viewHistoryResetId;
-            viewHistoryReset = resetId !== (this._viewHistoryResetIds.get(camera) ?? 0);
-            this._viewHistoryResetIds.set(camera, resetId);
+            viewHistoryReset = resetId !== state.viewHistoryResetId;
+            state.viewHistoryResetId = resetId;
         }
 
-        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || this._firstUpdate || viewHistoryReset ? 1 : this.factor);
+        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || state.firstUpdate || viewHistoryReset ? 1 : this.factor);
 
-        this._firstUpdate = false;
+        state.firstUpdate = false;
     }
 
     public override dispose() {

@@ -6,7 +6,9 @@ import { Scene } from "core/scene";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
+import { Viewport } from "core/Maths/math.viewport";
 import { Tags } from "core/Misc";
+import { vi } from "vitest";
 
 describe("Babylon Scene", () => {
     let subject: Engine;
@@ -38,6 +40,52 @@ describe("Babylon Scene", () => {
         camera.outputRenderTarget = null;
         scene.render();
         expect([postProcess.width, postProcess.height]).toEqual([128, 128]);
+    });
+
+    describe("keeps at least one pixel on each axis of a ratio-scaled first post-process", () => {
+        // [output (null: the 256x256 canvas), ratio, viewport width (with adaptScaleToCurrentViewport), expected texture size]
+        const cases: [string, { width: number; height: number } | null, number, number | null, number[]][] = [
+            ["a 1-pixel wide output", { width: 1, height: 128 }, 0.5, null, [1, 64]],
+            ["a 1-pixel high output", { width: 128, height: 1 }, 0.5, null, [64, 1]],
+            ["a 1x1 output", { width: 1, height: 1 }, 0.25, null, [1, 1]],
+            ["a 3x5 output at a small ratio", { width: 3, height: 5 }, 0.1, null, [1, 1]],
+            ["a regular output", { width: 96, height: 128 }, 0.5, null, [48, 64]],
+            ["the canvas", null, 0.5, null, [128, 128]],
+            ["the canvas through a thin viewport", null, 0.5, 0.001, [1, 128]],
+        ];
+        for (const [name, outputSize, ratio, viewportWidth, expected] of cases) {
+            for (const pixelPerfect of [false, true]) {
+                it(`${name} at ratio ${ratio}${pixelPerfect ? ", in pixel-perfect mode" : ""}`, () => {
+                    const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+                    const postProcess = new PassPostProcess("scaled", ratio, camera);
+                    postProcess.enablePixelPerfectMode = pixelPerfect;
+                    if (viewportWidth !== null) {
+                        camera.viewport = new Viewport(0, 0, viewportWidth, 1);
+                        postProcess.adaptScaleToCurrentViewport = true;
+                    }
+                    if (outputSize) {
+                        camera.outputRenderTarget = new RenderTargetTexture("camera output", outputSize, scene);
+                    }
+                    const created: { width: number; height: number }[] = [];
+                    const createRenderTargetTexture = subject.createRenderTargetTexture.bind(subject);
+                    vi.spyOn(subject, "createRenderTargetTexture").mockImplementation((size: any, options: any) => {
+                        created.push({ width: size.width, height: size.height });
+                        return createRenderTargetTexture(size, options);
+                    });
+                    const bindFramebuffer = vi.spyOn(subject, "bindFramebuffer");
+
+                    scene.render();
+
+                    expect([postProcess.width, postProcess.height]).toEqual(expected);
+                    expect(created).toEqual([{ width: expected[0], height: expected[1] }]);
+                    const binds = bindFramebuffer.mock.calls.filter((call) => call[0] === postProcess.inputTexture);
+                    expect(binds.length).toBe(1);
+                    // in pixel-perfect mode, the viewport it binds covers the scaled size of the output (not reduced by the viewport), of at least one pixel
+                    const pixelPerfectViewport = viewportWidth === null ? expected : [128, 128];
+                    expect([binds[0][2], binds[0][3]]).toEqual(pixelPerfect ? pixelPerfectViewport : [undefined, undefined]);
+                });
+            }
+        }
     });
 
     it("Tags", () => {
