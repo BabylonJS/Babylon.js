@@ -34,7 +34,7 @@ export default defineConfig({
         open: "/next/",
     },
     define: {
-        // Lets the standalone preview link to the legacy dev server, which follows PLAYGROUND_PORT.
-        "import.meta.env.PLAYGROUND_LEGACY_PORT": JSON.stringify(process.env.PLAYGROUND_PORT ?? "1338"),
+        // Lets the standalone preview link to the legacy dev server, parsing PLAYGROUND_PORT exactly as vite.config.ts does.
+        "import.meta.env.PLAYGROUND_LEGACY_PORT": JSON.stringify(String(parseInt(process.env.PLAYGROUND_PORT ?? "1338"))),
     },
 });
