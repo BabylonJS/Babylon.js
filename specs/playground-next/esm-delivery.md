@@ -31,6 +31,20 @@ The CDN results rule out third-party transformation for Babylon itself:
 - Both esm.sh (`X-TypeScript-Types`) and jsDelivr expose exact package declarations suitable for the editor.
 - `@babylonjs/lite-gl@1.26.0` loaded from exact-pinned esm.sh and exposed `createGLEngine`.
 
+## Local self-hosted results
+
+Stream F's [local bundle build (#19290)](https://github.com/BabylonJS/Babylon.js/pull/19290) built all nine bundles in 6.1 s. Loading the complete validation graph made nine JavaScript requests. These are build and request measurements, not cold or warm first-frame timings.
+
+| Bundles              |       Raw |     Gzip |
+| -------------------- | --------: | -------: |
+| Core                 |  8.36 MiB | 1.87 MiB |
+| Inspector            | 21.72 MiB | 5.01 MiB |
+| Total (nine bundles) | 33.24 MiB | 7.64 MiB |
+
+The audit found zero export gaps and zero side-effect gaps across 4,206 public modules. glTF and debug-layer registration passed, and GUI, materials, and Inspector shared one core instance. All 122 generated UMD JS/CSS artifacts were byte-identical to the baseline.
+
+The validation graph deliberately loads Inspector. Normal Playground startup must not fetch its 5.01 MiB gzip bundle unless the snippet imports it itself; the built-in Inspector action should load it only on first open.
+
 ## Existing evidence
 
 BabylonJS/Babylon.js#18603 demonstrated a self-hosted single-file core bundle at about 7.0 MB raw / 1.57 MB gzip, externalized core from secondary bundles, and wired stable/snapshot/local URL selection. Its published snapshot has expired, so its size and wiring evidence were reused rather than represented as a fresh network measurement. The earlier implementation self-registered globals; Playground next needs module-shaped exports while retaining the same shared-core invariant.
@@ -48,12 +62,4 @@ BabylonJS/Babylon-Lite#944 independently reduced the self-hosted Lite engine's e
 
 ## Publishing follow-up (Stream F)
 
-Prototype module-shaped bundles locally and validate:
-
-- loaders/glTF registration;
-- shared class/singleton identity across core, GUI, materials, loaders, and Inspector;
-- stable, preview, snapshot, and local URL layouts;
-- declaration profile alignment;
-- cold and warm browser measurements against the local port `1374` server.
-
-After local validation, Stream F will propose the build, snapshot, and CDN publishing changes in a separate PR.
+The [local build (#19290)](https://github.com/BabylonJS/Babylon.js/pull/19290) validates bundle contents, registration, and shared core identity on port `1374`. Snapshot and CDN delivery for stable and preview builds remain separate follow-ups. Declaration profile alignment and cold and warm first-frame measurements still need validation.
