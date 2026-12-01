@@ -65,6 +65,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     /** OpenPBR specular color textures that store linear RGB, encoded as sRGB as glTF stores it */
     private _encodedSpecularColorTextures = new Map<string, BaseTexture>();
 
+    /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
+    private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture> }>();
+
     constructor(exporter: GLTFExporter) {
         this._exporter = exporter;
     }
@@ -79,6 +82,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             texture.dispose();
         }
         this._encodedSpecularColorTextures.clear();
+        this._openPBRSpecularTextures.clear();
     }
 
     /** @internal */
@@ -107,46 +111,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 return additionalTextures;
             }
         } else if (babylonMaterial instanceof OpenPBRMaterial) {
-            const colorSource = babylonMaterial.specularColorTexture;
-            if (colorSource) {
-                // The encoded texture takes its size and texels from the source, so wait for it to load.
-                await WhenTextureReadyAsync(colorSource);
-                // glTF reads the specular color as sRGB, but the exporter writes texels as stored. A texture that stores
-                // linear RGB is encoded into a copy, keeping alpha (which can hold the specular weight) unchanged, and the
-                // UV set, wrapping, transform and filtering of the source. A hardware sRGB buffer already stores sRGB bytes.
-                const key = GetBakedTextureKey(colorSource);
-                if (!colorSource.gammaSpace && !colorSource.getInternalTexture()?._useSRGBBuffer && !this._encodedSpecularColorTextures.has(key)) {
-                    const encoded = await ExtractChannelAsync(
-                        "SpecularColorTexture",
-                        CreateTextureOperand(colorSource),
-                        TextureChannel.RGBA,
-                        babylonMaterial.getScene(),
-                        TextureColorSpace.SRGB,
-                        undefined,
-                        { samplingMode: colorSource.samplingMode }
-                    );
-                    this._encodedSpecularColorTextures.set(key, encoded.texture!);
-                }
-                additionalTextures.push(this._getOpenPBRSpecularColorTexture(babylonMaterial)!);
+            const colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial);
+            const specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, colorTexture);
+            // Keep the selection for postExportMaterialAsync, as the source sampling can change while textures export.
+            this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, specularTexture });
+            if (colorTexture) {
+                additionalTextures.push(colorTexture);
             }
-            const weightSource = GetOpenPBRSpecularWeightSource(babylonMaterial);
-            if (weightSource && !weightSource.inAlpha) {
-                // The repacked texture takes its size and texels from the source, so wait for it to load.
-                await WhenTextureReadyAsync(weightSource.texture);
-                // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
-                const key = GetBakedTextureKey(weightSource.texture);
-                if (!this._repackedSpecularWeightTextures.has(key)) {
-                    const weight = CreateTextureInput(weightSource.texture, 0);
-                    const repacked = await MergeTexturesAsync("SpecularWeightTexture", CreateRGBAConfiguration(weight, weight, weight, weight), babylonMaterial.getScene());
-                    // The merge renders with nearest filtering; export the filtering of the source instead.
-                    repacked.updateSamplingMode(weightSource.texture.samplingMode);
-                    this._repackedSpecularWeightTextures.set(key, repacked);
-                }
-            }
-            const specularTexture = this._getOpenPBRSpecularTexture(babylonMaterial);
             // A weight packed in the specular color texture is exported with it: the textures are exported
             // concurrently, so a second request for the same texture could create a duplicate glTF texture.
-            if (specularTexture && specularTexture !== this._getOpenPBRSpecularColorTexture(babylonMaterial)) {
+            if (specularTexture && specularTexture !== colorTexture) {
                 additionalTextures.push(specularTexture);
             }
         }
@@ -155,35 +129,64 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     /**
-     * Gets the texture exported as the glTF specular color texture of an OpenPBR material: its sRGB-encoded copy
-     * when the material's texture stores linear RGB, or else the material's texture.
+     * Gets the texture to export as the glTF specular color texture of an OpenPBR material. glTF reads it as sRGB, but
+     * the exporter writes texels as stored, so a texture that stores linear RGB is encoded into a copy that keeps its
+     * alpha (which can hold the specular weight) unchanged, and the UV set, wrapping, transform and filtering of the
+     * source. A texture in gamma space or in a hardware sRGB buffer already stores sRGB bytes and is exported as is.
      * @param material The OpenPBR material
      * @returns The texture, or null when the material has no specular color texture
      */
-    private _getOpenPBRSpecularColorTexture(material: OpenPBRMaterial): Nullable<BaseTexture> {
+    private async _exportedOpenPBRSpecularColorTextureAsync(material: OpenPBRMaterial): Promise<Nullable<BaseTexture>> {
         const texture = material.specularColorTexture;
         if (!texture) {
             return null;
         }
-        return this._encodedSpecularColorTextures.get(GetBakedTextureKey(texture)) ?? texture;
+        // The encoded texture takes its size and texels from the source, so wait for it to load.
+        await WhenTextureReadyAsync(texture);
+        if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
+            return texture;
+        }
+        const key = GetBakedTextureKey(texture);
+        let encoded = this._encodedSpecularColorTextures.get(key);
+        if (!encoded) {
+            const source = CreateTextureOperand(texture);
+            const outputOptions = { samplingMode: texture.samplingMode };
+            const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, outputOptions);
+            encoded = output.texture!;
+            this._encodedSpecularColorTextures.set(key, encoded);
+        }
+        return encoded;
     }
 
     /**
-     * Gets the texture exported as the glTF specular texture of an OpenPBR material, whose alpha channel holds the
+     * Gets the texture to export as the glTF specular texture of an OpenPBR material, whose alpha channel holds the
      * specular weight: the texture the material reads the weight from when that is alpha (the exported specular color
-     * texture when that is where the weight is), or else its repacked copy.
+     * texture when the weight is packed there), or else a copy repacked with the weight in alpha.
      * @param material The OpenPBR material
-     * @returns The texture, or null when the material has no specular weight texture or it was not repacked
+     * @param colorTexture The texture exported as the glTF specular color texture of the material
+     * @returns The texture, or null when the material has no specular weight texture
      */
-    private _getOpenPBRSpecularTexture(material: OpenPBRMaterial): Nullable<BaseTexture> {
+    private async _exportedOpenPBRSpecularTextureAsync(material: OpenPBRMaterial, colorTexture: Nullable<BaseTexture>): Promise<Nullable<BaseTexture>> {
         const weightSource = GetOpenPBRSpecularWeightSource(material);
         if (!weightSource) {
             return null;
         }
         if (weightSource.inAlpha) {
-            return weightSource.texture === material.specularColorTexture ? this._getOpenPBRSpecularColorTexture(material) : weightSource.texture;
+            return weightSource.texture === material.specularColorTexture ? colorTexture : weightSource.texture;
         }
-        return this._repackedSpecularWeightTextures.get(GetBakedTextureKey(weightSource.texture)) ?? null;
+        // The repacked texture takes its size and texels from the source, so wait for it to load.
+        await WhenTextureReadyAsync(weightSource.texture);
+        // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
+        const key = GetBakedTextureKey(weightSource.texture);
+        let repacked = this._repackedSpecularWeightTextures.get(key);
+        if (!repacked) {
+            const weight = CreateTextureInput(weightSource.texture, 0);
+            repacked = await MergeTexturesAsync("SpecularWeightTexture", CreateRGBAConfiguration(weight, weight, weight, weight), material.getScene());
+            // The merge renders with nearest filtering; export the filtering of the source instead.
+            repacked.updateSamplingMode(weightSource.texture.samplingMode);
+            this._repackedSpecularWeightTextures.set(key, repacked);
+        }
+        return repacked;
     }
 
     private _isExtensionEnabled(mat: PBRMaterial): boolean {
@@ -239,8 +242,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             } else if (babylonMaterial instanceof OpenPBRMaterial) {
                 node.extensions = node.extensions || {};
 
-                const specularWeightTexture = this._exporter._materialExporter.getTextureInfo(this._getOpenPBRSpecularTexture(babylonMaterial)) ?? undefined;
-                const specularColorTexture = this._exporter._materialExporter.getTextureInfo(this._getOpenPBRSpecularColorTexture(babylonMaterial)) ?? undefined;
+                const exportedTextures = this._openPBRSpecularTextures.get(babylonMaterial);
+                const specularWeightTexture = this._exporter._materialExporter.getTextureInfo(exportedTextures?.specularTexture ?? null) ?? undefined;
+                const specularColorTexture = this._exporter._materialExporter.getTextureInfo(exportedTextures?.colorTexture ?? null) ?? undefined;
                 const specularWeight = babylonMaterial.specularWeight == 1.0 ? undefined : babylonMaterial.specularWeight;
                 const specularColor = babylonMaterial.specularColor.equalsFloats(1.0, 1.0, 1.0) ? undefined : babylonMaterial.specularColor.asArray();
 
