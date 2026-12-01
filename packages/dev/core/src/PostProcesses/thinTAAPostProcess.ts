@@ -1,7 +1,7 @@
 import { type Nullable, type EffectWrapperCreationOptions, type Scene } from "core/index";
 import { Camera } from "../Cameras/camera.pure";
 import { Halton2DSequence } from "core/Maths/halton2DSequence";
-import { Vector2 } from "core/Maths/math.vector.pure";
+import { type Matrix, Vector2 } from "core/Maths/math.vector.pure";
 import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { TAAMaterialManager } from "./RenderPipeline/Pipelines/taaMaterialManager.pure";
 
@@ -170,6 +170,15 @@ export class ThinTAAPostProcess extends EffectWrapper {
     private _firstUpdate = true;
     private _taaMaterialManager: Nullable<TAAMaterialManager>;
     private _viewHistoryResetIds = new WeakMap<Camera, number>();
+    // the cameras whose history was started since the last reset: the first update of each camera drops its history (each camera has its own)
+    private _updatedCameras = new WeakSet<Camera>();
+    // the eyes of a rig (stereo or XR camera) are rendered in turn in each frame: they take the same sample of the sequence in a frame, so that each
+    // eye goes through the whole sequence (taking every other sample, each eye would only get half of the sequence, offset to one side of the pixel)
+    private readonly _rigSamples = new WeakMap<Camera, { frameId: number; x: number; y: number }>();
+    // the off-axis terms of the projections jittered in a previous frame (the asymmetric frustums of the eyes of XR headsets, tilted projection
+    // planes), for the projections that still hold that jitter (not recomputed since, or frozen)
+    private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; m8: number; m9: number }>();
+    private readonly _sample = new Vector2();
 
     /**
      * Constructs a new TAA post process
@@ -198,6 +207,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
         this._hs.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
         this._hs.next();
         this._firstUpdate = true;
+        this._updatedCameras = new WeakSet<Camera>();
     }
 
     /** @internal */
@@ -219,10 +229,14 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     protected _nextJitterOffset(output = new Vector2()): Vector2 {
+        if (this._getRigSampleOfFrame(output)) {
+            return output;
+        }
         if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
             this._hs.next();
         }
         output.set(this._hs.x, this._hs.y);
+        this._setRigSampleOfFrame(output);
         return output;
     }
 
@@ -231,18 +245,84 @@ export class ThinTAAPostProcess extends EffectWrapper {
             return;
         }
 
+        const sample = this._sample;
+        const isRigSampleOfFrame = this._getRigSampleOfFrame(sample);
+        if (!isRigSampleOfFrame) {
+            sample.set(this._hs.x, this._hs.y);
+            this._setRigSampleOfFrame(sample);
+        }
+
         if (this.camera && !this.camera.hasMoved) {
             if (this.camera.mode === Camera.PERSPECTIVE_CAMERA) {
-                const projMat = this.camera.getProjectionMatrix();
-                projMat.setRowFromFloats(2, this._hs.x, this._hs.y, projMat.m[10], projMat.m[11]);
+                this._jitterPerspectiveProjection(this.camera.getProjectionMatrix(), sample.x, sample.y);
             } else {
                 // We must force the update of the projection matrix so that m[12] and m[13] are recomputed, as we modified them the previous frame
                 const projMat = this.camera.getProjectionMatrix(true);
-                projMat.setRowFromFloats(3, this._hs.x + projMat.m[12], this._hs.y + projMat.m[13], projMat.m[14], projMat.m[15]);
+                projMat.setRowFromFloats(3, sample.x + projMat.m[12], sample.y + projMat.m[13], projMat.m[14], projMat.m[15]);
             }
         }
 
-        this._hs.next();
+        if (!isRigSampleOfFrame) {
+            this._hs.next();
+        }
+    }
+
+    /**
+     * Offsets the projection by the jitter. The jitter is added to the off-axis terms of the projection (m8, m9), which are not zero for
+     * the asymmetric frustums of the eyes of XR headsets and for tilted projection planes
+     * @param projection defines the perspective projection to jitter
+     * @param x defines the horizontal jitter
+     * @param y defines the vertical jitter
+     */
+    private _jitterPerspectiveProjection(projection: Matrix, x: number, y: number): void {
+        const m = projection.m;
+        let m8 = m[8];
+        let m9 = m[9];
+        const unjittered = this._unjitteredProjections.get(projection);
+        if (unjittered && unjittered.updateFlag === projection.updateFlag) {
+            // the projection still holds the jitter of a previous frame
+            m8 = unjittered.m8;
+            m9 = unjittered.m9;
+        }
+        projection.setRowFromFloats(2, m8 + x, m9 + y, m[10], m[11]);
+        if (unjittered) {
+            unjittered.updateFlag = projection.updateFlag;
+            unjittered.m8 = m8;
+            unjittered.m9 = m9;
+        } else {
+            this._unjitteredProjections.set(projection, { updateFlag: projection.updateFlag, m8, m9 });
+        }
+    }
+
+    /**
+     * Gets the sample of the sequence taken in this frame by another eye of the rig of the camera, if any
+     * @param output defines the vector receiving the sample
+     * @returns true if an eye of the rig of the camera took a sample in this frame
+     */
+    private _getRigSampleOfFrame(output: Vector2): boolean {
+        const rigParent = this.camera?.rigParent;
+        const sample = rigParent ? this._rigSamples.get(rigParent) : undefined;
+        if (!sample || sample.frameId !== this._scene.getEngine().frameId) {
+            return false;
+        }
+        output.set(sample.x, sample.y);
+        return true;
+    }
+
+    private _setRigSampleOfFrame(value: Vector2): void {
+        const rigParent = this.camera?.rigParent;
+        if (!rigParent) {
+            return;
+        }
+        const frameId = this._scene.getEngine().frameId;
+        const sample = this._rigSamples.get(rigParent);
+        if (sample) {
+            sample.frameId = frameId;
+            sample.x = value.x;
+            sample.y = value.y;
+        } else {
+            this._rigSamples.set(rigParent, { frameId, x: value.x, y: value.y });
+        }
     }
 
     public override bind(noDefaultBindings = false) {
@@ -264,9 +344,15 @@ export class ThinTAAPostProcess extends EffectWrapper {
             this._viewHistoryResetIds.set(camera, resetId);
         }
 
-        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || this._firstUpdate || viewHistoryReset ? 1 : this.factor);
+        // each camera has its own history (the eyes of a rig, the cameras of a TAA shared by several cameras): its first update drops it
+        const firstUpdate = camera ? !this._updatedCameras.has(camera) : this._firstUpdate;
+
+        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || firstUpdate || viewHistoryReset ? 1 : this.factor);
 
         this._firstUpdate = false;
+        if (camera) {
+            this._updatedCameras.add(camera);
+        }
     }
 
     public override dispose() {

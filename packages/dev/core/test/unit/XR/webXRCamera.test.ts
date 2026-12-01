@@ -9,6 +9,11 @@ import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { Vector3, Quaternion, Matrix } from "core/Maths/math.vector";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Camera } from "core/Cameras/camera";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
+import { PostProcessRenderPipeline } from "core/PostProcesses/RenderPipeline/postProcessRenderPipeline";
+import { PostProcessRenderEffect } from "core/PostProcesses/RenderPipeline/postProcessRenderEffect";
+import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
+import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 
 describe("WebXRCamera", () => {
@@ -153,6 +158,86 @@ describe("WebXRCamera", () => {
 
             expect(xrCamera.rigCameras[0].outputRenderTarget).toBeNull();
             expect(xrCamera.rigCameras[1].outputRenderTarget).toBeNull();
+        });
+    });
+
+    describe("post-processes of the views", () => {
+        beforeEach(() => {
+            sessionManager.session = { renderState: { depthNear: 0.1 }, updateRenderState: vi.fn() } as unknown as XRSession;
+        });
+
+        // an XR frame whose viewer pose has this number of views (the session reports the views of the device in its first frames)
+        function xrFrameWithViews(count: number) {
+            const transform = { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } };
+            const projectionMatrix = Float32Array.from(Matrix.PerspectiveFovRH(Math.PI / 2, 1, 0.1, 100).asArray());
+            const eyes = ["left", "right", "none"];
+            const pose = {
+                emulatedPosition: false,
+                transform,
+                views: Array.from({ length: count }, (_, i) => ({ eye: eyes[i], transform, projectionMatrix })),
+            };
+            const frame = { getViewerPose: () => pose } as unknown as XRFrame;
+            sessionManager.currentFrame = frame;
+            sessionManager.onXRFrameObservable.notifyObservers(frame);
+        }
+
+        it("gives the post-processes attached to the camera to the rig cameras of the views reported after they were attached", () => {
+            const postProcess = new PassPostProcess("pass", 1, xrCamera);
+            expect(xrCamera.rigCameras.length).toBe(1);
+
+            xrFrameWithViews(2);
+
+            expect(xrCamera.rigCameras.length).toBe(2);
+            for (const rigCamera of xrCamera.rigCameras) {
+                expect(rigCamera._postProcesses).toEqual([postProcess]);
+            }
+        });
+
+        it("gives the post-processes of a rendering pipeline attached to the camera to the rig cameras of the views reported after it was attached", () => {
+            RegisterPostProcessRenderPipelineManagerSceneComponent(PostProcessRenderPipelineManager);
+            const postProcess = new PassPostProcess("pass", 1, null, undefined, engine);
+            const pipeline = new PostProcessRenderPipeline(engine, "pipeline");
+            pipeline.addEffect(new PostProcessRenderEffect(engine, "effect", () => postProcess));
+            scene.postProcessRenderPipelineManager.addPipeline(pipeline);
+            scene.postProcessRenderPipelineManager.attachCamerasToRenderPipeline("pipeline", xrCamera);
+
+            xrFrameWithViews(2);
+
+            for (const rigCamera of xrCamera.rigCameras) {
+                expect(rigCamera._postProcesses).toEqual([postProcess]);
+            }
+
+            // and detaching the pipeline takes them from all the views
+            scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline("pipeline", xrCamera);
+            for (const rigCamera of xrCamera.rigCameras) {
+                expect(rigCamera._getFirstPostProcess()).toBeNull();
+            }
+        });
+
+        it("keeps the post-processes of the camera when the session removes a view", () => {
+            xrFrameWithViews(2);
+            const postProcess = new PassPostProcess("pass", 1, xrCamera);
+            const dispose = vi.spyOn(postProcess, "dispose");
+            const removedRigCamera = xrCamera.rigCameras[1];
+
+            xrFrameWithViews(1);
+
+            expect(removedRigCamera.isDisposed()).toBe(true);
+            expect(dispose).not.toHaveBeenCalled();
+            expect(xrCamera._postProcesses).toEqual([postProcess]);
+            expect(xrCamera.rigCameras[0]._postProcesses).toEqual([postProcess]);
+
+            // and a view added again gets them back
+            xrFrameWithViews(2);
+            expect(xrCamera.rigCameras[1]._postProcesses).toEqual([postProcess]);
+        });
+
+        it("gives the post-processes of the camera to the rig cameras of the dual eye debugging", () => {
+            const postProcess = new PassPostProcess("pass", 1, xrCamera);
+
+            xrCamera._updateForDualEyeDebugging();
+
+            expect(xrCamera.rigCameras[1]._postProcesses).toEqual([postProcess]);
         });
     });
 

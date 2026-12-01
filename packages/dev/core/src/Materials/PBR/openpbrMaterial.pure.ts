@@ -268,6 +268,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public DEPTHPREPASS = false;
     public ALPHABLEND = false;
     public ALPHA_FROM_BASE_COLOR_TEXTURE = false;
+    public TRANSPARENCY_MODE_BLENDS = false;
     public ALPHATESTVALUE = "0.5";
     public PREMULTIPLYALPHA = false;
 
@@ -607,10 +608,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _specularWeight: Property<number> = new Property<number>("specular_weight", 1, "vReflectanceInfo", 4, 3);
 
     /**
-     * Weight texture of the specular lobe.
+     * Weight texture of the specular lobe, read from its red channel.
      * See OpenPBR's specs for specular_weight
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
+    @addAccessorsForMaterialProperty("_onSpecularWeightTextureChanged")
     accessor specularWeightTexture: Nullable<BaseTexture>;
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _specularWeightTexture: Sampler = new Sampler("specular_weight", "specularWeight", "SPECULAR_WEIGHT");
@@ -1585,13 +1586,26 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies that the specular weight will be read from the alpha channel.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * It applies to the current specular weight texture only: assigning another one resets it.
      * @internal
      */
     public _useSpecularWeightFromAlpha = false;
 
     /**
+     * Called when specularWeightTexture changes. The channel choices belong to the textures they were made for,
+     * so a newly assigned texture is read from its own red channel until its loader selects otherwise.
+     * @internal
+     */
+    public _onSpecularWeightTextureChanged(): void {
+        this._useSpecularWeightFromAlpha = false;
+        this._useSpecularWeightFromSpecularColorTexture = false;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
+
+    /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * Assigning a specular weight texture resets it.
      * @internal
      */
     public _useSpecularWeightFromSpecularColorTexture = false;
@@ -2172,7 +2186,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @returns whether or not the alpha value of the albedo texture should be used for alpha blending.
      */
     protected _shouldUseAlphaFromBaseColorTexture(): boolean {
-        return this._hasAlphaChannel() && this._transparencyMode !== Material.MATERIAL_OPAQUE && !this.geometryOpacityTexture;
+        return this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture && this._transparencyMode !== Material.MATERIAL_OPAQUE;
     }
 
     /**
@@ -3299,6 +3313,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             defines.ALPHATESTVALUE = `${this._alphaCutOff}${this._alphaCutOff % 1 === 0 ? "." : ""}`;
             defines.PREMULTIPLYALPHA = this.alphaMode === Constants.ALPHA_PREMULTIPLIED || this.alphaMode === Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
             defines.ALPHABLEND = this.needAlphaBlendingForMesh(mesh);
+            // Geometry opacity also makes opaque and alpha-tested materials blend. Alpha sources that only affect blending,
+            // such as vertex and instance color alpha, apply only when the transparency mode blends or is left unset.
+            defines.TRANSPARENCY_MODE_BLENDS = this._transparencyMode == null || this._transparencyModeIsBlend;
         }
 
         if (defines._areTexturesDirty) {
@@ -3424,7 +3441,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
 
         // Attribs
-        PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== Material.MATERIAL_OPAQUE);
+        // Vertex alpha is gated by TRANSPARENCY_MODE_BLENDS in the shader, which follows transparencyMode changes.
+        PrepareDefinesForAttributes(mesh, defines, true, true, true, true);
 
         // External config
         this._callbackPluginEventPrepareDefines(this._eventInfo);

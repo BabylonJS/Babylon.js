@@ -9,6 +9,7 @@ import { type Effect } from "../Materials/effect.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { Color4 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
+import { type Observer } from "../Misc/observable";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
 import { type Camera } from "../Cameras/camera.pure";
 import { Material } from "../Materials/material.pure";
@@ -285,6 +286,7 @@ export class PrePassRenderer {
     private readonly _clearDepthColor = new Color4(0, 0, 0, 1); //  // sets an invalid value by default - depth in the depth texture is view.z, so 0 is not possible because view.z can't be less than camera.minZ
 
     private _enabled: boolean = false;
+    private _activeCameraChangedObserver: Nullable<Observer<Scene>>;
 
     private readonly _geometryBufferRenderList: AbstractMesh[] = [];
     private _needsCompositionForThisPass = false;
@@ -341,6 +343,10 @@ export class PrePassRenderer {
         PrePassRenderer._SceneComponentInitialization(this._scene);
         this.defaultRT = this._createRenderTarget("sceneprePassRT", null);
         this._currentTarget = this.defaultRT;
+
+        // What the prepass renders comes from the post-processes of the active camera (see _update): another camera can need other textures,
+        // or none (an XR session makes its camera active, with the post-processes attached to it before the session)
+        this._activeCameraChangedObserver = scene.onActiveCameraChanged.add(() => this.markAsDirty());
     }
 
     /**
@@ -980,6 +986,8 @@ export class PrePassRenderer {
      */
     public dispose() {
         this._scene._setPreviousWorldMatricesRequired(this, false);
+        this._scene.onActiveCameraChanged.remove(this._activeCameraChangedObserver);
+        this._activeCameraChangedObserver = null;
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }

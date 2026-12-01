@@ -5174,7 +5174,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         } else if (camera && camera.outputRenderTarget && !camera._renderingMultiview) {
             const rtt = camera.outputRenderTarget;
             if (rtt.onClearObservable.hasObservers()) {
-                rtt.onClearObservable.notifyObservers(this._engine);
+                rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
                 if (this.autoClear) {
                     this._engine.clear(rtt.clearColor || this._clearColor, !rtt._cleared, true, true);

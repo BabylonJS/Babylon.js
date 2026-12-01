@@ -10,6 +10,8 @@ import { PostProcessRenderEffect } from "../postProcessRenderEffect";
 import { type Scene } from "../../../scene.pure";
 import { Constants } from "../../../Engines/constants";
 import { type Nullable } from "../../../types";
+import { type Observer } from "../../../Misc/observable";
+import { type Node } from "../../../node";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess.pure";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
@@ -20,6 +22,16 @@ import { RegisterPrePassRendererSceneComponent } from "../../../Rendering/prePas
 import { PrePassRenderer } from "../../../Rendering/prePassRenderer.pure";
 
 /* eslint-disable @typescript-eslint/naming-convention */
+
+/**
+ * The color history of a camera: the TAA reads the history from one texture and writes the new one to the other, and they swap in the next frame
+ */
+interface ITAAHistory {
+    ping: RenderTargetWrapper;
+    pong: RenderTargetWrapper;
+    pingpong: number;
+    onCameraDisposeObserver: Nullable<Observer<Node>>;
+}
 
 class TAAEffectConfiguration implements PrePassEffectConfiguration {
     public name = "taa";
@@ -176,9 +188,10 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     private _taaPostProcess: Nullable<PostProcess>;
     private _taaThinPostProcess: ThinTAAPostProcess;
     private _passPostProcess: Nullable<PassPostProcess>;
-    private _ping: RenderTargetWrapper;
-    private _pong: RenderTargetWrapper;
-    private _pingpong = 0;
+    // each camera has its own history: the eyes of a rig (stereo or XR camera) are post-processed in turn, and so are the cameras the pipeline
+    // is attached to
+    private _histories = new Map<Nullable<Camera>, ITAAHistory>();
+    private _currentHistory: Nullable<ITAAHistory> = null;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -211,7 +224,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         this._taaThinPostProcess = new ThinTAAPostProcess("TAA", this._scene);
 
         if (this.isSupported) {
-            this._createPingPongTextures(engine.getRenderWidth(), engine.getRenderHeight());
+            this._taaThinPostProcess.textureWidth = engine.getRenderWidth();
+            this._taaThinPostProcess.textureHeight = engine.getRenderHeight();
 
             scene.postProcessRenderPipelineManager.addPipeline(this);
 
@@ -243,6 +257,10 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
         this._camerasToBeAttached.splice(index, 1);
+        this._disposeHistory(camera);
+        for (const rigCamera of camera._rigCameras) {
+            this._disposeHistory(rigCamera);
+        }
         this._buildPipeline();
     }
 
@@ -256,30 +274,69 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
-        this._ping.dispose();
-        this._pong.dispose();
+        for (const camera of Array.from(this._histories.keys())) {
+            this._disposeHistory(camera);
+        }
+        this._currentHistory = null;
 
         super.dispose();
     }
 
-    private _createPingPongTextures(width: number, height: number) {
-        const engine = this._scene.getEngine();
-
-        this._ping?.dispose();
-        this._pong?.dispose();
-
-        this._ping = engine.createRenderTargetTexture(
-            { width, height },
-            { generateMipMaps: false, generateDepthBuffer: false, type: Constants.TEXTURETYPE_HALF_FLOAT, samplingMode: Constants.TEXTURE_LINEAR_LINEAR }
-        );
-
-        this._pong = engine.createRenderTargetTexture(
-            { width, height },
-            { generateMipMaps: false, generateDepthBuffer: false, type: Constants.TEXTURETYPE_HALF_FLOAT, samplingMode: Constants.TEXTURE_LINEAR_LINEAR }
-        );
+    /**
+     * Gets the history of the camera, of this size
+     * @param camera defines the camera whose view is post-processed
+     * @param width defines the width of the history
+     * @param height defines the height of the history
+     * @returns the history of the camera
+     */
+    private _getHistory(camera: Nullable<Camera>, width: number, height: number): ITAAHistory {
+        let history = this._histories.get(camera);
+        if (history) {
+            if (history.ping.width === width && history.ping.height === height) {
+                return history;
+            }
+            history.ping.dispose();
+            history.pong.dispose();
+            history.ping = this._createHistoryTexture(width, height);
+            history.pong = this._createHistoryTexture(width, height);
+        } else {
+            history = {
+                ping: this._createHistoryTexture(width, height),
+                pong: this._createHistoryTexture(width, height),
+                pingpong: 0,
+                // the history of a camera (an eye of a rig removed by an XR session, for e.g.) is released with it
+                onCameraDisposeObserver: camera ? camera.onDisposeObservable.addOnce(() => this._disposeHistory(camera)) : null,
+            };
+            this._histories.set(camera, history);
+        }
 
         this._taaThinPostProcess.textureWidth = width;
         this._taaThinPostProcess.textureHeight = height;
+
+        return history;
+    }
+
+    private _createHistoryTexture(width: number, height: number): RenderTargetWrapper {
+        return this._scene
+            .getEngine()
+            .createRenderTargetTexture(
+                { width, height },
+                { generateMipMaps: false, generateDepthBuffer: false, type: Constants.TEXTURETYPE_HALF_FLOAT, samplingMode: Constants.TEXTURE_LINEAR_LINEAR }
+            );
+    }
+
+    private _disposeHistory(camera: Nullable<Camera>): void {
+        const history = this._histories.get(camera);
+        if (!history) {
+            return;
+        }
+        camera?.onDisposeObservable.remove(history.onCameraDisposeObserver);
+        history.ping.dispose();
+        history.pong.dispose();
+        this._histories.delete(camera);
+        if (this._currentHistory === history) {
+            this._currentHistory = null;
+        }
     }
 
     private _updateReprojection(reproject: boolean) {
@@ -353,7 +410,11 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             this._taaPostProcess?.dispose(camera);
             this._passPostProcess?.dispose(camera);
 
-            camera.getProjectionMatrix(true); // recompute the projection matrix
+            // recompute the projection matrices, without the jitter (the rig cameras of the camera render its views with their own projections)
+            camera.getProjectionMatrix(true);
+            for (const rigCamera of camera._rigCameras) {
+                rigCamera.getProjectionMatrix(true);
+            }
         }
 
         this._taaPostProcess = null;
@@ -377,12 +438,11 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         this._taaPostProcess.samples = this._msaaSamples;
 
         this._taaPostProcess.onActivateObservable.add(() => {
-            this._taaThinPostProcess.camera = this._scene.activeCamera;
+            const camera = this._scene.activeCamera;
+            this._taaThinPostProcess.camera = camera;
 
-            if (this._taaPostProcess?.width !== this._ping.width || this._taaPostProcess?.height !== this._ping.height) {
-                const engine = this._scene.getEngine();
-                this._createPingPongTextures(engine.getRenderWidth(), engine.getRenderHeight());
-            }
+            const history = this._getHistory(camera, this._taaPostProcess!.width, this._taaPostProcess!.height);
+            this._currentHistory = history;
 
             this._taaThinPostProcess._updateJitter();
 
@@ -391,13 +451,16 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             }
 
             if (this._passPostProcess) {
-                this._passPostProcess.inputTexture = this._pingpong ? this._ping : this._pong;
+                this._passPostProcess.inputTexture = history.pingpong ? history.ping : history.pong;
             }
-            this._pingpong = this._pingpong ^ 1;
+            history.pingpong = history.pingpong ^ 1;
         });
 
         this._taaPostProcess.onApplyObservable.add((effect: Effect) => {
-            effect._bindTexture("historySampler", this._pingpong ? this._ping.texture : this._pong.texture);
+            const history = this._currentHistory;
+            if (history) {
+                effect._bindTexture("historySampler", history.pingpong ? history.ping.texture : history.pong.texture);
+            }
 
             const prePassRenderer = this._scene.prePassRenderer;
             if (this.reprojectHistory && prePassRenderer) {
@@ -412,7 +475,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         const engine = this._scene.getEngine();
 
         this._passPostProcess = new PassPostProcess("TAAPass", 1, null, Constants.TEXTURE_NEAREST_NEAREST, engine);
-        this._passPostProcess.inputTexture = this._ping;
+        // (its input, the history written by the TAA, is the history of the camera, set when the TAA is activated)
         this._passPostProcess.autoClear = false;
     }
 

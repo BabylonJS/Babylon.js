@@ -39,8 +39,7 @@ varying vec2 vUV;
 #ifdef ORTHOGRAPHIC_CAMERA
 	uniform vec4 viewport;
 #else
-	uniform float xViewport;
-	uniform float yViewport;
+	uniform mat4 inverseProjection;
 #endif
 	uniform mat3 depthProjection;
 	uniform float maxZ;
@@ -74,7 +73,10 @@ varying vec2 vUV;
 	#ifdef ORTHOGRAPHIC_CAMERA
 		vec3 vViewRay = vec3(mix(viewport.x, viewport.y, vUV.x), mix(viewport.z, viewport.w, vUV.y), depthSign);
 	#else
-		vec3 vViewRay = vec3((vUV.x * 2.0 - 1.0)*xViewport, (vUV.y * 2.0 - 1.0)*yViewport, depthSign);
+		// the view ray of the pixel, scaled to the unit view depth: any depth between the near and far planes unprojects to a point of the ray,
+		// with both depth ranges ([-1, 1] and [0, 1]) and with reversed depth (and its w is positive). The projection may be off-axis (eyes of XR headsets)
+		vec4 viewRayPoint = inverseProjection * vec4(vUV * 2.0 - 1.0, 0.5, 1.0);
+		vec3 vViewRay = vec3(viewRayPoint.xy / abs(viewRayPoint.z), depthSign);
 	#endif
 		vec3 vDepthFactor = depthProjection * vec3(1.0, 1.0, depth);
 		vec3 origin = vViewRay * vDepthFactor;

@@ -1,6 +1,7 @@
+import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
-import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector";
 import { SSAO2RenderingPipeline } from "core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline";
 import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
@@ -8,6 +9,7 @@ import { ThinSSAO2PostProcess } from "core/PostProcesses/thinSSAO2PostProcess";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CreateOffAxisStereoCamera, OffAxisProjection } from "./helpers/stereoCameras";
 
 function getSSAO2PostProcess(pipeline: SSAO2RenderingPipeline): ThinSSAO2PostProcess {
     return (pipeline as unknown as { _thinSSAORenderingPipeline: { _ssaoPostProcess: ThinSSAO2PostProcess } })._thinSSAORenderingPipeline._ssaoPostProcess;
@@ -96,6 +98,133 @@ describe("ThinSSAO2PostProcess", () => {
 
         postProcess.dispose();
         camera.dispose();
+    });
+
+    describe("view position reconstruction", () => {
+        // the view position reconstruction of the shader with the uniforms bound for the camera: the view position of the pixel at ndc, at the
+        // view depth (signed, as the depth texture stores it)
+        const boundReconstruction = (camera: Camera) => {
+            const postProcess = new ThinSSAO2PostProcess("ssao", scene);
+            postProcess.camera = camera;
+            postProcess.textureWidth = 4;
+            postProcess.textureHeight = 4;
+            const effect = {
+                dispose: vi.fn(),
+                setArray3: vi.fn(),
+                setFloat: vi.fn(),
+                setFloat2: vi.fn(),
+                setFloat4: vi.fn(),
+                setMatrix: vi.fn(),
+                setMatrix3x3: vi.fn(),
+                setTexture: vi.fn(),
+            };
+            (postProcess as unknown as { _drawWrapper: { effect: typeof effect } })._drawWrapper.effect = effect;
+            postProcess.bind(true);
+            postProcess.dispose();
+            const matrix = (name: string) => effect.setMatrix.mock.calls.find(([uniform]) => uniform === name)?.[1] as Matrix | undefined;
+            const float = (name: string) => effect.setFloat.mock.calls.find(([uniform]) => uniform === name)?.[1] as number;
+            const projection = matrix("projection")!.clone();
+            const inverseProjection = matrix("inverseProjection")?.clone();
+            const reconstruct = (ndcX: number, ndcY: number, depth: number) => {
+                if (!inverseProjection) {
+                    // (a symmetric frustum: the half extents of the frustum at the unit depth)
+                    return new Vector3(ndcX * float("xViewport") * Math.abs(depth), ndcY * float("yViewport") * Math.abs(depth), depth);
+                }
+                // vec4 viewRayPoint = inverseProjection * vec4(ndc, 0.5, 1.0); vViewRay = vec3(viewRayPoint.xy / abs(viewRayPoint.z), depthSign)
+                const viewRayPoint = Vector4.TransformCoordinates(new Vector3(ndcX, ndcY, 0.5), inverseProjection);
+                return new Vector3((viewRayPoint.x / Math.abs(viewRayPoint.z)) * Math.abs(depth), (viewRayPoint.y / Math.abs(viewRayPoint.z)) * Math.abs(depth), depth);
+            };
+            return { projection, reconstruct };
+        };
+
+        const ndcs = [
+            [0, 0],
+            [-1, -1],
+            [1, 1],
+            [0.5, -0.75],
+            [-0.3, 0.9],
+        ];
+
+        // the reconstructed view positions must project back to their pixels, with the projection the samples are projected with: the largest
+        // distance between a pixel and the projection of its reconstructed view position
+        const reprojectionError = (camera: Camera, depthSign: number) => {
+            const { projection, reconstruct } = boundReconstruction(camera);
+            let error = 0;
+            for (const [ndcX, ndcY] of ndcs) {
+                for (const depth of [0.5, 3, 40]) {
+                    const projected = Vector3.TransformCoordinates(reconstruct(ndcX, ndcY, depthSign * depth), projection);
+                    error = Math.max(error, Math.abs(projected.x - ndcX), Math.abs(projected.y - ndcY));
+                }
+            }
+            return error;
+        };
+
+        it("reconstructs the view positions of a symmetric projection as from its field of view and aspect ratio", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            camera.fov = 1.1;
+            for (const fovMode of [Camera.FOVMODE_VERTICAL_FIXED, Camera.FOVMODE_HORIZONTAL_FIXED]) {
+                camera.fovMode = fovMode;
+                const aspect = engine.getAspectRatio(camera, true);
+                const tan = Math.tan(camera.fov / 2);
+                const [xViewport, yViewport] = fovMode === Camera.FOVMODE_VERTICAL_FIXED ? [tan * aspect, tan] : [tan, tan / aspect];
+                const { reconstruct } = boundReconstruction(camera);
+
+                for (const [ndcX, ndcY] of ndcs) {
+                    const position = reconstruct(ndcX, ndcY, 7);
+                    expect(position.x).toBeCloseTo(ndcX * xViewport * 7, 5);
+                    expect(position.y).toBeCloseTo(ndcY * yViewport * 7, 5);
+                    expect(position.z).toBe(7);
+                }
+                expect(reprojectionError(camera, 1)).toBeLessThan(1e-5);
+            }
+        });
+
+        it("reconstructs the view positions of an off-axis projection with its inverse", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            camera.freezeProjectionMatrix(OffAxisProjection(-1.2, 0.8, -1.1, 0.9));
+
+            expect(reprojectionError(camera, 1)).toBeLessThan(1e-5);
+
+            // the view ray of the center of the screen is off the view direction
+            const center = boundReconstruction(camera).reconstruct(0, 0, 1);
+            expect(center.x).toBeCloseTo(-0.2, 5);
+            expect(center.y).toBeCloseTo(-0.1, 5);
+        });
+
+        it("reconstructs the view positions of each eye of a stereo camera with the off-axis projection of the eye", () => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+
+            expect(reprojectionError(left, 1)).toBeLessThan(1e-5);
+            expect(reprojectionError(right, 1)).toBeLessThan(1e-5);
+            expect(boundReconstruction(left).reconstruct(0, 0, 1).x).toBeCloseTo(-0.2, 5);
+            expect(boundReconstruction(right).reconstruct(0, 0, 1).x).toBeCloseTo(0.2, 5);
+        });
+
+        it("reconstructs the view positions of off-axis projections in a right handed system, and with the [0, 1] depth range and reversed depth", () => {
+            const rightHanded = OffAxisProjection(-1.2, 0.8, -1.1, 0.9);
+            rightHanded.toggleProjectionMatrixHandInPlace();
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            camera.freezeProjectionMatrix(rightHanded);
+            // the depth texture stores negative view depths in a right handed system
+            expect(reprojectionError(camera, -1)).toBeLessThan(1e-5);
+
+            const halfZRange = OffAxisProjection(-1.2, 0.8, -1.1, 0.9)._convertProjectionToHalfZRangeInPlace();
+            camera.freezeProjectionMatrix(halfZRange);
+            expect(reprojectionError(camera, 1)).toBeLessThan(1e-5);
+
+            // (reversed depth: the near and far planes are swapped)
+            const reverseDepth = Matrix.PerspectiveFovLH(1, 1.5, 100, 0.1, true, 0, true);
+            reverseDepth.setRowFromFloats(2, 0.2, -0.1, reverseDepth.m[10], reverseDepth.m[11]);
+            camera.freezeProjectionMatrix(reverseDepth);
+            expect(reprojectionError(camera, 1)).toBeLessThan(1e-5);
+        });
+
+        it("reconstructs the view positions of a camera with a tilted projection plane", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            camera.projectionPlaneTilt = 0.3;
+
+            expect(reprojectionError(camera, 1)).toBeLessThan(1e-5);
+        });
     });
 
     it("should sync late geometry-buffer normal-space changes", () => {
