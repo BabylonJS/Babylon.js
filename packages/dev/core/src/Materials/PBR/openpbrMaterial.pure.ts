@@ -1614,14 +1614,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         const packing = !texture && this._packingSpecularWeight;
         this._useSpecularWeightFromAlpha = packing || (!!texture && texture === this._specularWeightTextureFromAlpha);
         this._useSpecularWeightFromSpecularColorTexture = packing;
-        this._specularWeightTextureFromAlpha = null;
         this._packingSpecularWeight = false;
         this._markAllSubMeshesAsTexturesDirty();
     }
 
     /**
      * The texture being assigned to specularWeightTexture by _setSpecularWeightTextureFromAlpha, so it is read from
-     * alpha by the time the observers of the property run. Any other texture is read from red.
+     * alpha by the time the observers of the property run. Any other texture is read from red. It stays set until
+     * that method returns, so a setter wrapper can assign another texture, such as null, before forwarding this one.
      */
     private _specularWeightTextureFromAlpha: Nullable<BaseTexture> = null;
 
@@ -1640,11 +1640,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
             return;
         }
+        const pending = this._specularWeightTextureFromAlpha;
         this._specularWeightTextureFromAlpha = texture;
         try {
             this.specularWeightTexture = texture;
         } finally {
-            this._specularWeightTextureFromAlpha = null;
+            this._specularWeightTextureFromAlpha = pending;
         }
     }
 
