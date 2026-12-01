@@ -10,14 +10,26 @@ import { Logger } from "core/Misc/logger";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { type PostProcess } from "core/PostProcesses/postProcess";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { type Nullable } from "core/types";
 import { Scene } from "core/scene";
 import "core/Materials/standardMaterial";
 
 import "core/Engines/Extensions/engine.multiview";
+import "core/Engines/Extensions/engine.multiRender";
 import "core/Shaders/default.fragment";
 import "core/Shaders/default.vertex";
 import "core/Shaders/pass.fragment";
 import "core/Shaders/vrMultiviewToSingleview.fragment";
+import "core/Shaders/geometry.fragment";
+import "core/Shaders/geometry.vertex";
+import "core/Shaders/depth.fragment";
+import "core/Shaders/depth.vertex";
+import "core/Rendering/geometryBufferRendererSceneComponent";
+import "core/Rendering/depthRendererSceneComponent";
 
 // A rig rendered the way WebXR renders it with multiview layers: the parent camera renders both eyes at once into the two layers of its
 // output, and the post-processes attached to the parent are given to the eyes (its rig cameras), which run them each for its own view.
@@ -250,5 +262,185 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         await render();
 
         expect(bound).toEqual([output.renderTarget]);
+    });
+
+    describe("textures the post-processes sample in screen space", () => {
+        beforeEach(() => {
+            // multi render targets, which NullEngine does not create
+            engine.getCaps().maxDrawBuffers = 8;
+            engine.getCaps().drawBuffersExtension = true;
+            vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+            vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+                const target = new RenderTargetWrapper(true, false, size, engine);
+                target.setTextures(
+                    Array.from({ length: options.textureCount! + (options.generateDepthTexture ? 1 : 0) }, () => {
+                        const texture = new InternalTexture(engine, InternalTextureSource.MultiRenderTarget);
+                        texture.width = target.width;
+                        texture.height = target.height;
+                        return texture;
+                    })
+                );
+                return target;
+            });
+            vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation((target, isCube, onBeforeUnbind) =>
+                engine.unBindFramebuffer(target, isCube, onBeforeUnbind)
+            );
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+        });
+
+        // the passes of a texture: the camera of the scene and the render target bound
+        const renderAndRecordPasses = (target: RenderTargetTexture) => {
+            const passes: { camera: string; target: unknown }[] = [];
+            const observer = target.onBeforeRenderObservable.add(() => passes.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget }));
+            target.render();
+            target.onBeforeRenderObservable.remove(observer);
+            return passes;
+        };
+
+        const createTarget = (multi = false) => {
+            const target = multi ? new MultiRenderTarget("gbuffer", 64, 2, scene, { generateDepthTexture: true }) : new RenderTargetTexture("depth", 64, scene);
+            target.renderList = scene.meshes.slice();
+            target._renderEyeTargetsInMultiview = true;
+            return target;
+        };
+
+        it.each([
+            ["a texture", false],
+            ["a multi render target", true],
+        ])("renders %s into a target of each eye, and holds the view of an eye while its post-processes run", (_name, multi) => {
+            const head = createHead();
+            addEyes(head);
+            renderMultiview(head);
+            scene.updateTransformMatrix();
+            const target = createTarget(multi as boolean);
+            const own = target.renderTarget!;
+            const ownTextures = multi ? (target as MultiRenderTarget).textures.map((texture) => texture.getInternalTexture()) : [];
+
+            const passes = renderAndRecordPasses(target);
+
+            expect(passes.map(({ camera }) => camera)).toEqual(["eye0", "eye1"]);
+            expect(passes[0].target).toBe(own);
+            const eyeTarget = target._getEyeTarget(1)!;
+            expect(passes[1].target).toBe(eyeTarget);
+            expect(eyeTarget).not.toBe(own);
+            expect(eyeTarget.width).toBe(own.width);
+            // the texture holds the view of the left eye, and the scene the textures holding the view of each eye
+            expect(target.renderTarget).toBe(own);
+            expect(scene._eyeTargetTextures).toContain(target);
+            expect(scene.activeCamera).toBe(head);
+
+            target._useEyeTarget(1);
+            expect(target.renderTarget).toBe(eyeTarget);
+            expect(target.getInternalTexture()).toBe(eyeTarget.texture);
+            if (multi) {
+                const textures = (target as MultiRenderTarget).textures;
+                expect(textures.map((texture) => texture.getInternalTexture())).toEqual(eyeTarget.textures);
+                expect(textures[0].getInternalTexture()).not.toBe(ownTextures[0]);
+            }
+            target._useEyeTarget(0);
+            expect(target.renderTarget).toBe(own);
+            if (multi) {
+                expect((target as MultiRenderTarget).textures.map((texture) => texture.getInternalTexture())).toEqual(ownTextures);
+            }
+        });
+
+        it("renders the view of the camera, and releases the targets of the eyes, when the eyes render one at a time", () => {
+            const head = createHead();
+            const eyes = addEyes(head);
+            renderMultiview(head);
+            scene.updateTransformMatrix();
+            const target = createTarget();
+            target.render();
+            const eyeTarget = target._getEyeTarget(1)!;
+            const release = vi.spyOn(eyeTarget, "dispose");
+
+            head._renderingMultiview = false;
+            head.outputRenderTarget = null;
+            scene.activeCamera = eyes[1];
+            const passes = renderAndRecordPasses(target);
+
+            expect(passes).toEqual([{ camera: "eye1", target: target.renderTarget }]);
+            expect(release).toHaveBeenCalled();
+            expect(target._eyeTargetCount).toBe(0);
+            expect(scene._eyeTargetTextures).not.toContain(target);
+        });
+
+        it("creates the targets of the eyes again when the texture is resized, and releases them with the texture", () => {
+            const head = createHead();
+            addEyes(head);
+            renderMultiview(head);
+            scene.updateTransformMatrix();
+            const target = createTarget();
+            target.render();
+            const eyeTarget = target._getEyeTarget(1)!;
+            const release = vi.spyOn(eyeTarget, "dispose");
+
+            target.resize(32);
+            expect(release).toHaveBeenCalled();
+            target.render();
+            const resized = target._getEyeTarget(1)!;
+            expect(resized).not.toBe(eyeTarget);
+            expect(resized.width).toBe(32);
+
+            const releaseResized = vi.spyOn(resized, "dispose");
+            target.dispose();
+            expect(releaseResized).toHaveBeenCalled();
+            expect(scene._eyeTargetTextures).not.toContain(target);
+        });
+
+        it("renders with the view of the left eye a texture that does not ask for the views of the eyes, or renders another camera", () => {
+            const head = createHead();
+            addEyes(head);
+            renderMultiview(head);
+            scene.updateTransformMatrix();
+            const target = createTarget();
+            target._renderEyeTargetsInMultiview = false;
+            expect(renderAndRecordPasses(target).map(({ camera }) => camera)).toEqual(["eye0"]);
+
+            const other = new FreeCamera("other", new Vector3(0, 0, -5), scene);
+            const ofOther = createTarget();
+            ofOther.activeCamera = other;
+            expect(renderAndRecordPasses(ofOther).map(({ camera }) => camera)).toEqual(["other"]);
+            expect(ofOther._eyeTargetCount).toBe(0);
+            expect(ofOther.activeCamera).toBe(other);
+
+            // a texture rendering the view of the camera itself renders the views of its eyes, and keeps its camera
+            const ofHead = createTarget();
+            ofHead.activeCamera = head;
+            expect(renderAndRecordPasses(ofHead).map(({ camera }) => camera)).toEqual(["eye0", "eye1"]);
+            expect(ofHead.activeCamera).toBe(head);
+        });
+
+        it("gives the post-processes of each eye the geometry buffer and the depth map of the eye", async () => {
+            const head = createHead();
+            const geometryBuffer = scene.enableGeometryBufferRenderer()!;
+            const depthRenderer = scene.enableDepthRenderer();
+            const pass = new PassPostProcess("pass", 1, head);
+            const sampled: { camera: string; geometry: Nullable<InternalTexture>; depth: Nullable<InternalTexture> }[] = [];
+            pass.onApplyObservable.add(() => {
+                sampled.push({
+                    camera: scene.activeCamera!.name,
+                    geometry: geometryBuffer.getGBuffer().textures[0].getInternalTexture(),
+                    depth: depthRenderer.getDepthMap().getInternalTexture(),
+                });
+            });
+            addEyes(head);
+            renderMultiview(head);
+
+            await render();
+
+            const gBuffer = geometryBuffer.getGBuffer();
+            const depthMap = depthRenderer.getDepthMap();
+            expect(sampled).toEqual([
+                { camera: "eye0", geometry: gBuffer._getEyeTarget(0)!.textures![0], depth: depthMap._getEyeTarget(0)!.texture },
+                { camera: "eye1", geometry: gBuffer._getEyeTarget(1)!.textures![0], depth: depthMap._getEyeTarget(1)!.texture },
+            ]);
+            expect(sampled[0].geometry).not.toBe(sampled[1].geometry);
+            expect(sampled[0].depth).not.toBe(sampled[1].depth);
+            // the left eye's views again once the post-processes ran
+            expect(gBuffer.textures[0].getInternalTexture()).toBe(sampled[0].geometry);
+            expect(depthMap.getInternalTexture()).toBe(sampled[0].depth);
+        });
     });
 });

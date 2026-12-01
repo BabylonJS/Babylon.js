@@ -5,7 +5,7 @@ import { getGlobalConfig } from "@tools/test-tools";
 // the two layers of its output, and the post-processes of the parent run for each eye (its rig camera). Each eye must look as it does when
 // it renders on its own with the same post-processes: the post-processes of an eye read the view of the eye, with the matrices and the
 // histories of the eye, and write the layer of the eye.
-const Cases = ["image processing", "TAA"] as const;
+const Cases = ["image processing", "TAA", "SSAO2 (geometry buffer)", "SSR (geometry buffer)"] as const;
 
 for (const pipelineName of Cases) {
     test(`runs the post-processes of each eye with multiview: ${pipelineName}`, async ({ page }) => {

@@ -1924,6 +1924,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _activeMeshes = new SmartArray<AbstractMesh>(256);
     private _processedMaterials = new SmartArray<Material>(256);
     private _renderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
+    /**
+     * @internal
+     * The textures holding the view of each eye of a camera rendering both eyes at once (see RenderTargetTexture._renderEyeTargetsInMultiview)
+     */
+    public readonly _eyeTargetTextures: RenderTargetTexture[] = [];
     private _materialsRenderTargets = new SmartArrayNoDuplicate<RenderTargetTexture>(256);
     /** @internal */
     public _activeParticleSystems = new SmartArray<IParticleSystem>(256);

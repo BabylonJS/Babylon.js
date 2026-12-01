@@ -300,6 +300,8 @@ export class GeometryBufferRenderer {
         this._scene._setPreviousWorldMatricesRequired(this, false);
 
         if (this._multiRenderTarget) {
+            // its textures are the prepass's
+            this._multiRenderTarget._renderEyeTargetsInMultiview = false;
             // prevents clearing of the RT since it's done by prepass
             this._multiRenderTarget.onClearObservable.clear();
             this._multiRenderTarget.onClearObservable.add(() => {
@@ -1424,6 +1426,8 @@ export class GeometryBufferRenderer {
         this._multiRenderTarget.refreshRate = 1;
         this._multiRenderTarget.renderParticles = false;
         this._multiRenderTarget.renderList = null;
+        // with multiview, it holds the view of each eye, for the post-processes of each eye and the materials of both
+        this._multiRenderTarget._renderEyeTargetsInMultiview = !this._linkedWithPrePass;
 
         // Depth is always the first texture in the geometry buffer renderer!
         const layoutAttachmentsAll = [true];

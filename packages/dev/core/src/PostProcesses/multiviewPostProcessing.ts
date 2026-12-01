@@ -204,6 +204,8 @@ export class MultiviewPostProcessing {
         this._outputLayers = engine._wrapMultiviewColorLayers(output, this._outputLayers);
         this._getLayerPostProcess(engine);
         const eyes = camera._rigCameras;
+        // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
+        const eyeTargetTextures = scene._eyeTargetTextures;
 
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
@@ -212,6 +214,9 @@ export class MultiviewPostProcessing {
                 // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
                 scene._activeCamera = eyeCamera;
                 scene.updateTransformMatrix();
+                for (const texture of eyeTargetTextures) {
+                    texture._useEyeTarget(eye);
+                }
                 // the eye renders in the viewport of the camera, in its layer
                 engine.setViewport(camera.viewport);
                 if (!manager._prepareFrame(output.texture, postProcesses)) {
@@ -223,6 +228,9 @@ export class MultiviewPostProcessing {
                 manager._finalizeFrame(eyeCamera.isIntermediate, this._outputLayers, 0, postProcesses, false, eye);
             }
         } finally {
+            for (const texture of eyeTargetTextures) {
+                texture._useEyeTarget(0);
+            }
             scene._activeCamera = camera;
             scene.updateTransformMatrix();
         }
