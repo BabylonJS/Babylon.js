@@ -378,6 +378,8 @@ function EvaluatePreProcessors(
     // Decompose (We keep it in 2 steps so it is easier to maintain and perf hit is insignificant)
     MoveCursor(cursor, rootNode, preProcessorsFromCode);
 
+    options.conditionalsEvaluated = true;
+
     // Recompose
     return rootNode.process(preprocessors, options, preProcessorsFromCode);
 }
@@ -434,7 +436,6 @@ function ProcessShaderConversion(sourceCode: string, options: _IProcessingOption
     const preProcessorsFromCode: { [key: string]: string } = {};
 
     preparedSourceCode = EvaluatePreProcessors(preparedSourceCode, preprocessors, options, preProcessorsFromCode);
-    options.conditionalsEvaluated = true;
 
     // Post processing
     if (options.processor.postProcessor) {
@@ -476,7 +477,6 @@ function ApplyPreProcessing(sourceCode: string, options: _IProcessingOptions, en
     const preProcessorsFromCode: { [key: string]: string } = {};
 
     preparedSourceCode = EvaluatePreProcessors(preparedSourceCode, preprocessors, options, preProcessorsFromCode);
-    options.conditionalsEvaluated = true;
 
     // Post processing
     if (options.processor?.postProcessor) {

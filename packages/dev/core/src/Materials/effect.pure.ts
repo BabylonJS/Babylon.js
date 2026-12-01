@@ -465,12 +465,14 @@ export class Effect implements IDisposable {
         }
 
         this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
-        // Copied now, as the WebGPU shader processors clear them from the processing context.
-        const vertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
-        const integerVertexInputs = vertexInputs && { ...vertexInputs };
         const defines = this.defines;
+        // The integer vertex inputs are read now, as the WebGPU shader processors replace them in the processing context.
+        const prepared: _IPreparedSources = { defines, integerVertexInputs: this._processingContext?.vertexBufferKindToNumberOfComponents };
         // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
-        const recordUsedInputs = !!this._fallbacks?.hasMoreFallbacks;
+        if (this._fallbacks?.hasMoreFallbacks) {
+            prepared.includes = {};
+            prepared.indexParameters = { vertex: {}, fragment: {} };
+        }
 
         const processorOptions: _IProcessingOptions = {
             defines: defines.split("\n"),
@@ -481,8 +483,8 @@ export class Effect implements IDisposable {
             supportsUniformBuffers: this._engine.supportsUniformBuffers,
             shadersRepository: EngineShaderStore.GetShadersRepository(this._shaderLanguage),
             includesShadersStore: EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
-            includesUsed: recordUsedInputs ? {} : undefined,
-            indexParametersUsed: recordUsedInputs ? { vertex: {}, fragment: {} } : undefined,
+            includesUsed: prepared.includes,
+            indexParametersUsed: prepared.indexParameters,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
             processingContext: this._processingContext,
@@ -503,7 +505,8 @@ export class Effect implements IDisposable {
 
                 this._vertexSourceCode = migratedVertexCode;
                 this._fragmentSourceCode = migratedFragmentCode;
-                this._preparedSources = { defines, options: processorOptions, integerVertexInputs };
+                // Only sources whose conditionals Babylon evaluated are prepared again for a define fallback.
+                this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
                 this._prepareEffect(keepExistingPipelineContext);
             },
@@ -947,7 +950,7 @@ export class Effect implements IDisposable {
     }
 
     /** @internal */
-    public _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true, preparationFailed = false) {
+    public _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true, unpreparedDefines?: string) {
         this._compilationError = typeof e?.stack === "string" ? e.stack : (e?.message ?? String(e));
         const attributesNames = this._attributesNames;
         const fallbacks = this._fallbacks;
@@ -1002,8 +1005,7 @@ export class Effect implements IDisposable {
         // Lets try to compile fallbacks as long as we have some.
         if (fallbacks && allowFallbacks) {
             this._pipelineContext = null;
-            // Once a variant fails to prepare, a rank that leaves its defines unchanged would only prepare it again.
-            const unpreparedDefines = preparationFailed ? this.defines : null;
+            // When the error is a variant failing to prepare, a rank that leaves its defines unchanged would only prepare it again.
             let hasNextVariant = false;
             while (!hasNextVariant && fallbacks.hasMoreFallbacks) {
                 this.defines = fallbacks.reduce(this.defines, this);
@@ -1583,9 +1585,7 @@ export class Effect implements IDisposable {
         this._fragmentSourceCode = "";
         this._fragmentSourceCodeBeforeMigration = "";
         this._vertexSourceCodeBeforeMigration = "";
-        if (this._preparedSources) {
-            this._preparedSources.options.includesUsed = undefined;
-        }
+        delete this._preparedSources?.includes;
     }
 
     /**

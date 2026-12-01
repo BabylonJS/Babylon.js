@@ -211,7 +211,7 @@ export class EffectFallbacks implements IEffectFallbacks {
      */
     public _prepareSourcesAgain(effect: Effect): boolean {
         const prepared = effect._preparedSources;
-        if (!prepared?.options.conditionalsEvaluated || effect.defines === prepared.defines || !effect._rawVertexSourceCode || !effect._rawFragmentSourceCode) {
+        if (!prepared || effect.defines === prepared.defines || !effect._rawVertexSourceCode || !effect._rawFragmentSourceCode) {
             return false;
         }
         const name = typeof effect.name === "string" ? { spectorName: effect.name } : effect.name;
@@ -225,11 +225,11 @@ export class EffectFallbacks implements IEffectFallbacks {
         // This does not cover the includes a material plugin with `resolveIncludes` expands in its `processCodeAfterIncludes`
         // hook: that hook resolves them from the includes store, and with the index parameters, as they are when it runs again.
         const options: Partial<_IProcessingOptions> = {
-            includesShadersStore: { ...ShaderStore.GetIncludesShadersStore(effect.shaderLanguage), ...prepared.options.includesUsed },
+            includesShadersStore: { ...ShaderStore.GetIncludesShadersStore(effect.shaderLanguage), ...prepared.includes },
             failOnMissingInclude: true,
             // Likewise for the index parameters each stage expanded its indexed includes with, which the caller may have changed since.
             // Any other is read from the caller's index parameters, and an effect created without any expands no copies of a range it did not record.
-            recordedIndexParameters: prepared.options.indexParametersUsed,
+            recordedIndexParameters: prepared.indexParameters,
             indexParameters: effect.getIndexParameters() ?? {},
         };
         // The previous pipeline is gone: the effect is ready again once the retry compiles.
@@ -242,7 +242,7 @@ export class EffectFallbacks implements IEffectFallbacks {
                 return;
             }
             // Preparing the sources can depend on the defines, so the remaining fallbacks may still produce a variant that prepares.
-            effect._processCompilationErrors(error, null, true, true);
+            effect._processCompilationErrors(error, null, true, effect.defines);
         });
         return true;
     }

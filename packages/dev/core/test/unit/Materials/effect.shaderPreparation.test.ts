@@ -239,10 +239,62 @@ describe("Effect shader preparation", () => {
         expect(effect.getCompilationError()).toContain("The shader requires OPTIONAL");
     });
 
+    it("keeps no include for another retry but those its sources expanded, and none once the code cache is cleared", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        fallbacks.addFallback(1, "SECOND");
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackRetainedUsed"] = "// retained used include";
+        includes["fallbackRetainedUnused"] = "// retained unused include";
+        const prepare = vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+        // Whether a string is reachable from a value through its properties.
+        const reaches = (root: unknown, text: string) => {
+            const seen = new Set<unknown>();
+            const visit = (value: unknown): boolean => {
+                if (typeof value === "string") {
+                    return value.includes(text);
+                }
+                if (!value || typeof value !== "object" || seen.has(value)) {
+                    return false;
+                }
+                seen.add(value);
+                return Object.values(value).some(visit);
+            };
+            return visit(root);
+        };
+
+        try {
+            const effect = new Effect(
+                {
+                    vertexSource: "void main() { gl_Position = vec4(0.0); }",
+                    fragmentSource:
+                        "#include<fallbackRetainedUsed>\nvoid main() {\n#ifdef OPTIONAL\n    gl_FragColor = vec4(0.25);\n#else\n    gl_FragColor = vec4(0.75);\n#endif\n}",
+                },
+                { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL\n#define SECOND", fallbacks } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            // The retry prepared the sources again, from a copy of the includes store.
+            expect(prepare).toHaveBeenCalledTimes(2);
+            expect(effect.fragmentSourceCode).toContain("0.75");
+            expect(reaches(effect._preparedSources, "retained unused include")).toBe(false);
+            expect(effect._preparedSources?.includes).toEqual({ fallbackRetainedUsed: includes["fallbackRetainedUsed"] });
+
+            effect.clearCodeCache();
+            expect(reaches(effect._preparedSources, "retained used include")).toBe(false);
+        } finally {
+            delete includes["fallbackRetainedUsed"];
+            delete includes["fallbackRetainedUnused"];
+        }
+    });
+
     it("records the includes and index parameters its sources used only while a fallback rank remains", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();
         includes["fallbackRecordedWeight"] = "uniform float weight{X};";
-        const recordedInputs = (effect: Effect) => effect._preparedSources!.options;
+        const recordedInputs = (effect: Effect) => effect._preparedSources!;
         const createEffectWithFallbacks = (effectFallbacks: EffectFallbacks) =>
             new Effect(
                 {
@@ -265,10 +317,10 @@ describe("Effect shader preparation", () => {
             const withRanks = createEffectWithFallbacks(fallbacks);
             await vi.waitFor(() => expect(withoutRanks.isReady() && withRanks.isReady()).toBe(true));
 
-            expect(recordedInputs(withoutRanks).includesUsed).toBeUndefined();
-            expect(recordedInputs(withoutRanks).indexParametersUsed).toBeUndefined();
-            expect(recordedInputs(withRanks).includesUsed).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
-            expect(recordedInputs(withRanks).indexParametersUsed).toEqual({ vertex: {}, fragment: { weightCount: 2 } });
+            expect(recordedInputs(withoutRanks).includes).toBeUndefined();
+            expect(recordedInputs(withoutRanks).indexParameters).toBeUndefined();
+            expect(recordedInputs(withRanks).includes).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
+            expect(recordedInputs(withRanks).indexParameters).toEqual({ vertex: {}, fragment: { weightCount: 2 } });
         } finally {
             delete includes["fallbackRecordedWeight"];
         }
