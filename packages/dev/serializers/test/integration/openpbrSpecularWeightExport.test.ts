@@ -556,4 +556,68 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             expect(result.textureCountAfter, "no texture made for the export is left behind").toBe(result.textureCount);
         });
     }
+
+    // How the material changes while its specular color is baked: the color slot is cleared, with the weight packed
+    // in its alpha, or the separate weight map is assigned to the color slot.
+    for (const change of ["clearColor", "weightAsColor"] as const) {
+        test(`exports the specular textures the material had when the export started (${change})`, async () => {
+            const result = await page.evaluate(
+                async ({ change, weightTexels, colorTexels }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const createTexture = (name: string, texels: number[][]) => {
+                        const texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false);
+                        texture.name = name;
+                        return texture;
+                    };
+                    const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
+                    const adapter = new gltf.OpenPBRMaterialLoadingAdapter(mat);
+                    // A color that stores linear RGB, which is baked into an sRGB copy, with the weight in its alpha or in a
+                    // weight map of its own read from alpha.
+                    const color = createTexture("color", change === "clearColor" ? weightTexels : colorTexels);
+                    color.gammaSpace = false;
+                    const weight = createTexture("weight", weightTexels);
+                    adapter.specularColorTexture = color;
+                    adapter.specularWeightTexture = change === "clearColor" ? color : weight;
+
+                    // The scene makes textures of its own once its materials are ready, before the export starts.
+                    await scene.whenReadyAsync();
+                    // Change the material once the bake has created its texture, which is named after the constructor.
+                    const observer = scene.onNewTextureAddedObservable.add((texture) => {
+                        queueMicrotask(() => {
+                            if (texture.name === "SpecularColorTexture") {
+                                scene.onNewTextureAddedObservable.remove(observer);
+                                mat.specularColorTexture = change === "clearColor" ? null : weight;
+                            }
+                        });
+                    });
+                    const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                    const json = JSON.parse(exported.files["rt.gltf"] as string);
+                    const specular = json.materials[0].extensions?.KHR_materials_specular ?? {};
+                    return {
+                        changed: mat.specularColorTexture !== color,
+                        specularTexture: (specular.specularTexture?.index ?? null) as number | null,
+                        specularColorTexture: (specular.specularColorTexture?.index ?? null) as number | null,
+                        imageCount: (json.images?.length ?? 0) as number,
+                    };
+                },
+                { change, weightTexels: WeightTexels, colorTexels: ColorTexels }
+            );
+
+            expect(result.changed, "the material changed during the bake").toBe(true);
+            expect(result.specularColorTexture, "the color map is exported").not.toBeNull();
+            expect(result.specularTexture, "the weight map is exported").not.toBeNull();
+            if (change === "clearColor") {
+                // The weight stays packed in the exported color texture.
+                expect(result.specularTexture).toBe(result.specularColorTexture);
+                expect(result.imageCount).toBe(1);
+            } else {
+                // The weight map keeps its own texture rather than the color texture baked from another image.
+                expect(result.specularTexture).not.toBe(result.specularColorTexture);
+                expect(result.imageCount).toBe(2);
+            }
+        });
+    }
 });

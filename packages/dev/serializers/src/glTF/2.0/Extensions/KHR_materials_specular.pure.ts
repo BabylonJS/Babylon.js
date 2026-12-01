@@ -150,8 +150,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 return additionalTextures;
             }
         } else if (babylonMaterial instanceof OpenPBRMaterial) {
-            const colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial);
-            const specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, colorTexture);
+            // Read the textures before exporting any, so that a change to the material while they export cannot pair the
+            // weight with another color texture.
+            const colorSource = babylonMaterial.specularColorTexture;
+            const weightSource = GetOpenPBRSpecularWeightSource(babylonMaterial);
+            const colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource);
+            const specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture);
             // Keep the selection for postExportMaterialAsync, as the source sampling can change while textures export.
             this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, specularTexture });
             if (colorTexture) {
@@ -173,10 +177,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * alpha (which can hold the specular weight) unchanged, and the UV set, wrapping, transform and filtering of the
      * source. A texture in gamma space or in a hardware sRGB buffer already stores sRGB bytes and is exported as is.
      * @param material The OpenPBR material
+     * @param texture The specular color texture of the material
      * @returns The texture, or null when the material has no specular color texture
      */
-    private async _exportedOpenPBRSpecularColorTextureAsync(material: OpenPBRMaterial): Promise<Nullable<BaseTexture>> {
-        const texture = material.specularColorTexture;
+    private async _exportedOpenPBRSpecularColorTextureAsync(material: OpenPBRMaterial, texture: Nullable<BaseTexture>): Promise<Nullable<BaseTexture>> {
         if (!texture) {
             return null;
         }
@@ -206,15 +210,21 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * specular weight: the texture the material reads the weight from when that is alpha (the exported specular color
      * texture when the weight is packed there), or else a copy repacked with the weight in alpha.
      * @param material The OpenPBR material
+     * @param weightSource The texture the material reads its specular weight from, and whether from alpha
+     * @param colorSource The specular color texture of the material
      * @param colorTexture The texture exported as the glTF specular color texture of the material
      * @returns The texture, or null when the material has no specular weight texture
      */
-    private async _exportedOpenPBRSpecularTextureAsync(material: OpenPBRMaterial, colorTexture: Nullable<BaseTexture>): Promise<Nullable<BaseTexture>> {
-        const weightSource = GetOpenPBRSpecularWeightSource(material);
+    private async _exportedOpenPBRSpecularTextureAsync(
+        material: OpenPBRMaterial,
+        weightSource: ReturnType<typeof GetOpenPBRSpecularWeightSource>,
+        colorSource: Nullable<BaseTexture>,
+        colorTexture: Nullable<BaseTexture>
+    ): Promise<Nullable<BaseTexture>> {
         if (!weightSource) {
             return null;
         }
-        if (weightSource.inAlpha && weightSource.texture === material.specularColorTexture) {
+        if (weightSource.inAlpha && weightSource.texture === colorSource) {
             return colorTexture;
         }
         // The repacked texture takes its size and texels from the source, and the exporter reads the image of a
