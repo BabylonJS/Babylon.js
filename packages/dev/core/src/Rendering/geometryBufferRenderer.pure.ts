@@ -1203,7 +1203,7 @@ export class GeometryBufferRenderer {
         if (this._linkedWithPrePass) {
             defines.push("#define SCENE_MRT_COUNT " + this._attachmentsFromPrePass.length);
         } else {
-            defines.push("#define SCENE_MRT_COUNT " + this._multiRenderTarget.textures.length);
+            defines.push("#define SCENE_MRT_COUNT " + this._multiRenderTarget.count);
         }
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);

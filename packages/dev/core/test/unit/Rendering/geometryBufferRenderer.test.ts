@@ -27,19 +27,49 @@ import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
 import { geometryVertexShaderWGSL } from "core/ShadersWGSL/geometry.vertex";
 
+function mockMultipleRenderTargets(engine: NullEngine) {
+    engine.getCaps().maxDrawBuffers = 8;
+    engine.getCaps().drawBuffersExtension = true;
+    vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+    vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+        const target = new RenderTargetWrapper(true, false, size, engine);
+        target.setTextures(
+            Array.from({ length: options.textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget))
+        );
+        return target;
+    });
+}
+
+describe("GeometryBufferRenderer color outputs", () => {
+    it("counts optional color outputs but not the sampleable depth attachment", async () => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = new StandardMaterial("material", scene);
+            for (const velocity of [false, true, false]) {
+                renderer.enableVelocity = velocity;
+                const target = renderer.getGBuffer();
+                const colors = velocity ? 3 : 2;
+                expect(target.count).toBe(colors);
+                expect(target.textures).toHaveLength(colors + 1);
+                await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+                expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
+            }
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+});
+
 describe("GeometryBufferRenderer baked vertex animation", () => {
     it("selects the VAT shader variant and uses per-instance settings only for instanced draws", async () => {
         const engine = new NullEngine();
-        engine.getCaps().maxDrawBuffers = 8;
-        engine.getCaps().drawBuffersExtension = true;
-        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
-        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
-            const target = new RenderTargetWrapper(true, false, size, engine);
-            target.setTextures(
-                Array.from({ length: options.textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget))
-            );
-            return target;
-        });
+        mockMultipleRenderTargets(engine);
         const scene = new Scene(engine);
         const renderer = new GeometryBufferRenderer(scene);
 
