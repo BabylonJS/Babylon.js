@@ -1,7 +1,9 @@
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
@@ -103,6 +105,26 @@ describe("Babylon Scene", () => {
 
         const getByTags3 = scene.getMeshesByTags("tag1", (mesh) => mesh.name === "mesh2");
         expect(getByTags3).toEqual([mesh2]);
+    });
+
+    it("Restores the first of the active cameras with its render pass", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        scene.activeCameras = [first, second];
+        // The first frame leaves the second camera active, with its render pass, so the next frame restores the first camera.
+        scene.render();
+
+        // Observers of the camera change, which can read pass-specific state such as materials, see the restored camera's render pass.
+        const passes: number[] = [];
+        scene.onActiveCameraChanged.add(() => {
+            if (scene.activeCamera === first) {
+                passes.push(subject.currentRenderPassId);
+            }
+        });
+        scene.render();
+
+        expect(first.renderPassId).not.toBe(second.renderPassId);
+        expect(passes).toEqual([first.renderPassId]);
     });
 
     describe("isReady with customRenderTargets", () => {
