@@ -1,4 +1,4 @@
-import { type Camera } from "core/Cameras/camera";
+import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
@@ -80,6 +80,103 @@ describe("TAA of the eyes of a stereo camera", () => {
             }
 
             pipeline.dispose();
+        });
+
+        // the TAA of the view of an eye rendering at its own size, and the history weight it binds (1 drops the accumulated color)
+        const resolveAtSize = (pipeline: TAARenderingPipeline, camera: Camera, width: number, height: number) => {
+            const { taa } = postProcessesOf(pipeline);
+            taa.width = width;
+            taa.height = height;
+            scene.activeCamera = camera;
+            taa.onActivateObservable.notifyObservers(camera);
+            const thin = (pipeline as unknown as { _taaThinPostProcess: ThinTAAPostProcess })._taaThinPostProcess;
+            const effect = thin.drawWrapper.effect!;
+            const setFloat = vi.spyOn(effect, "setFloat").mockImplementation(() => effect);
+            thin.bind(true);
+            const factor = setFloat.mock.calls.find((call) => call[0] === "factor")![1];
+            setFloat.mockRestore();
+            return factor;
+        };
+
+        it("jitters each camera over its own pixels when cameras of different sizes alternate, without dropping their histories", () => {
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const unjittered = [left, right].map((eye) => eye.getProjectionMatrix().clone());
+            const pipeline = new TAARenderingPipeline("taa", scene, [camera]);
+            const thin = (pipeline as unknown as { _taaThinPostProcess: ThinTAAPostProcess })._taaThinPostProcess;
+            thin.disableOnCameraMove = false;
+            const sizes = [
+                [64, 64],
+                [32, 16],
+            ];
+
+            for (let frame = 0; frame < 6; frame++) {
+                const factors = [left, right].map((eye, index) => resolveAtSize(pipeline, eye, sizes[index][0], sizes[index][1]));
+                // both eyes take the same sample of the sequence in a frame: the jitter of each eye is that sample over its own pixels
+                const jitters = [left, right].map((eye, index) => {
+                    const m = eye.getProjectionMatrix().m;
+                    return [m[8] - unjittered[index].m[8], m[9] - unjittered[index].m[9]];
+                });
+                expect(jitters[1][0]).toBeCloseTo((jitters[0][0] * 64) / 32, 5);
+                expect(jitters[1][1]).toBeCloseTo((jitters[0][1] * 64) / 16, 5);
+                // each eye drops its history once, when it is created, not when the other eye's size is used
+                expect(factors).toEqual(frame === 0 ? [1, 1] : [thin.factor, thin.factor]);
+                engine.endFrame();
+            }
+
+            // the history of an eye created again at another size is dropped, the other one is kept
+            expect([resolveAtSize(pipeline, left, 48, 48), resolveAtSize(pipeline, right, 32, 16)]).toEqual([1, thin.factor]);
+
+            pipeline.dispose();
+        });
+
+        it("gives the frozen projections of the eyes their terms without the jitter back when it stops jittering them", () => {
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const original = [left, right].map((eye) => eye.getProjectionMatrix().clone());
+            const expectOriginal = () => [left, right].forEach((eye, index) => expect(eye.getProjectionMatrix().asArray()).toEqual(original[index].asArray()));
+            const expectJittered = () => expect([left, right].some((eye, index) => !eye.getProjectionMatrix().equals(original[index]))).toBe(true);
+            const pipeline = new TAARenderingPipeline("taa", scene, [camera]);
+            const jitter = () => {
+                for (let frame = 0; frame < 3; frame++) {
+                    // the eyes do not move (the camera updates its state at the start of each frame)
+                    left.update();
+                    right.update();
+                    resolve(pipeline, left);
+                    resolve(pipeline, right);
+                    engine.endFrame();
+                }
+            };
+
+            jitter();
+            expectJittered();
+            pipeline.isEnabled = false;
+            expectOriginal();
+
+            pipeline.isEnabled = true;
+            jitter();
+            expectJittered();
+            // removing the camera rebuilds the pipeline
+            pipeline.removeCamera(camera);
+            expectOriginal();
+
+            pipeline.addCamera(camera);
+            jitter();
+            expectJittered();
+            pipeline.dispose();
+            expectOriginal();
+        });
+
+        it("leaves the projection of a camera without frozen projection as before when it stops jittering it", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            const original = camera.getProjectionMatrix(true).clone();
+            const pipeline = new TAARenderingPipeline("taa", scene, [camera]);
+            for (let frame = 0; frame < 3; frame++) {
+                resolve(pipeline, camera);
+                engine.endFrame();
+            }
+            expect(camera.getProjectionMatrix().equals(original)).toBe(false);
+
+            pipeline.dispose();
+            expect(camera.getProjectionMatrix().asArray()).toEqual(original.asArray());
         });
 
         it("releases the history of an eye with the eye, and all the histories with the pipeline", () => {
@@ -181,13 +278,42 @@ describe("TAA of the eyes of a stereo camera", () => {
 
             taa.camera = camera;
             for (let frame = 0; frame < 10; frame++) {
+                // the samples of the sequence are in pixels: the jitter is in the normalized device coordinates of the 64x64 textures
                 // (the projection stores 32 bit floats)
-                const sample = [Math.fround(hs.x), Math.fround(hs.y)];
+                const sample = [Math.fround(hs.x / (64 / 2)), Math.fround(hs.y / (64 / 2))];
                 taa._updateJitter();
                 const m = camera.getProjectionMatrix().m;
                 expect([m[8], m[9]]).toEqual(sample);
                 engine.endFrame();
             }
+
+            taa.dispose();
+        });
+
+        it("jitters a frozen orthographic projection without accumulating the jitter, and gives its terms back once disabled", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
+            camera.orthoLeft = -2;
+            camera.orthoRight = 2;
+            camera.orthoBottom = -1;
+            camera.orthoTop = 1;
+            camera.freezeProjectionMatrix(camera.getProjectionMatrix(true).clone());
+            const original = camera.getProjectionMatrix().clone();
+            const taa = createTAA();
+            const halfPixel = 1 / 64;
+
+            for (let frame = 0; frame < 10; frame++) {
+                taa.camera = camera;
+                taa._updateJitter();
+                const m = camera.getProjectionMatrix().m;
+                expect(Math.abs(m[12] - original.m[12])).toBeLessThanOrEqual(halfPixel + 1e-6);
+                expect(Math.abs(m[13] - original.m[13])).toBeLessThanOrEqual(halfPixel + 1e-6);
+                engine.endFrame();
+            }
+
+            taa.disabled = true;
+            taa._updateJitter();
+            expect(camera.getProjectionMatrix().asArray()).toEqual(original.asArray());
 
             taa.dispose();
         });

@@ -232,9 +232,8 @@ for (const pipelineName of Cases) {
                     const error = gl.getError();
 
                     // the pipeline goes away: the eyes render without post-processes again, and the targets of the eyes are released
+                    // (the pipeline gives the frozen projections of the eyes their terms without the jitter of TAA back)
                     pipeline.dispose();
-                    // (the jitter of TAA stays in the frozen projections of the eyes)
-                    eyes.forEach((eye, index) => eye.freezeProjectionMatrix(projections[index].clone()));
                     await render();
                     const afterDispose = readLayer(0);
                     const released = !multiviewHead._multiviewPostProcessing || multiviewHead._multiviewPostProcessing._sceneColors.length === 0;

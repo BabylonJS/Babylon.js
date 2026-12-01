@@ -158,6 +158,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         this._taaThinPostProcess.disabled = !value;
 
         if (!value) {
+            // the cameras are no longer jittered: a frozen projection (the eyes of an XR camera) would keep the jitter
+            this._restoreProjections();
             if (this._cameras !== null) {
                 this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
                 this._cameras = this._camerasToBeAttached.slice();
@@ -246,6 +248,11 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         }
         for (const eye of camera._rigCameras) {
             this._taaThinPostProcess.camera = eye;
+            // the jitter spans the pixels of the history of the eye (the size its post-processes run at), once it has one
+            const history = this._histories.get(eye);
+            if (history) {
+                this._taaThinPostProcess._setCameraTextureSize(history.ping.width, history.ping.height);
+            }
             this._taaThinPostProcess._updateJitter();
         }
         if (!this.reprojectHistory) {
@@ -313,6 +320,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      * @returns the history of the camera
      */
     private _getHistory(camera: Nullable<Camera>, width: number, height: number): ITAAHistory {
+        // The TAA samples the pixels of the camera's texture: its size is set for each camera, even when the history of the camera exists
+        // (cameras of different sizes alternate). The size does not reset the histories: only the history created again is dropped.
+        this._taaThinPostProcess._setCameraTextureSize(width, height);
         let history = this._histories.get(camera);
         if (history) {
             if (history.ping.width === width && history.ping.height === height) {
@@ -333,8 +343,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             this._histories.set(camera, history);
         }
 
-        this._taaThinPostProcess.textureWidth = width;
-        this._taaThinPostProcess.textureHeight = height;
+        this._taaThinPostProcess._invalidateHistory(camera);
 
         return history;
     }
@@ -432,16 +441,24 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
             this._taaPostProcess?.dispose(camera);
             this._passPostProcess?.dispose(camera);
-
-            // recompute the projection matrices, without the jitter (the rig cameras of the camera render its views with their own projections)
-            camera.getProjectionMatrix(true);
-            for (const rigCamera of camera._rigCameras) {
-                rigCamera.getProjectionMatrix(true);
-            }
         }
+        this._restoreProjections();
 
         this._taaPostProcess = null;
         this._passPostProcess = null;
+    }
+
+    // Recomputes the projection matrices of the cameras, without the jitter (the rig cameras of a camera render its views with their own
+    // projections). A frozen projection (the eyes of an XR camera) is not recomputed: it gets its terms without the jitter back.
+    private _restoreProjections(): void {
+        for (const camera of this._cameras) {
+            camera.getProjectionMatrix(true);
+            this._taaThinPostProcess._restoreProjection(camera);
+            for (const rigCamera of camera._rigCameras) {
+                rigCamera.getProjectionMatrix(true);
+                this._taaThinPostProcess._restoreProjection(rigCamera);
+            }
+        }
     }
 
     private _createTAAPostProcess(): void {

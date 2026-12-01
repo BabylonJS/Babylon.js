@@ -89,6 +89,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     public set textureWidth(width: number) {
+        this._cameraTextureWidth = width;
         if (this._textureWidth === width) {
             return;
         }
@@ -105,11 +106,43 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     public set textureHeight(height: number) {
+        this._cameraTextureHeight = height;
         if (this._textureHeight === height) {
             return;
         }
         this._textureHeight = height;
         this._reset();
+    }
+
+    // The size of the texture of the camera being post-processed, which the jitter spans the pixels of (see _setCameraTextureSize). The
+    // samples of the sequence are kept in pixels, and scaled to the camera that takes them.
+    private _cameraTextureWidth = 0;
+    private _cameraTextureHeight = 0;
+
+    /**
+     * @internal
+     * Sets the size of the texture of the camera about to be post-processed, without resetting the history of any camera: the cameras sharing
+     * the TAA (the eyes of a rig, the cameras of a pipeline) can render at different sizes, each one with its own history (see
+     * _invalidateHistory). The jitter of the camera spans its pixels.
+     * @param width defines the width of the texture of the camera
+     * @param height defines the height of the texture of the camera
+     */
+    public _setCameraTextureSize(width: number, height: number): void {
+        this._cameraTextureWidth = width;
+        this._cameraTextureHeight = height;
+    }
+
+    /**
+     * @internal
+     * Drops the history of a camera at its next update (its history texture was created again, at another size, for e.g.), and only its
+     * @param camera defines the camera, or null for the history of a TAA without camera
+     */
+    public _invalidateHistory(camera: Nullable<Camera>): void {
+        if (camera) {
+            this._updatedCameras.delete(camera);
+        } else {
+            this._firstUpdate = true;
+        }
     }
 
     /**
@@ -175,9 +208,10 @@ export class ThinTAAPostProcess extends EffectWrapper {
     // the eyes of a rig (stereo or XR camera) are rendered in turn in each frame: they take the same sample of the sequence in a frame, so that each
     // eye goes through the whole sequence (taking every other sample, each eye would only get half of the sequence, offset to one side of the pixel)
     private readonly _rigSamples = new WeakMap<Camera, { frameId: number; x: number; y: number }>();
-    // the off-axis terms of the projections jittered in a previous frame (the asymmetric frustums of the eyes of XR headsets, tilted projection
-    // planes), for the projections that still hold that jitter (not recomputed since, or frozen)
-    private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; m8: number; m9: number }>();
+    // the terms of the projections jittered in a previous frame without the jitter (the off-axis terms of the asymmetric frustums of the eyes
+    // of XR headsets, tilted projection planes, or the translation of an orthographic projection), for the projections that still hold that
+    // jitter (not recomputed since, or frozen): row 2 (m8, m9) of a perspective projection, row 3 (m12, m13) of an orthographic one
+    private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; row: number; x: number; y: number }>();
     private readonly _sample = new Vector2();
 
     /**
@@ -204,7 +238,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
 
     /** @internal */
     public _reset(): void {
-        this._hs.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
+        // (the samples of the sequence are in pixels: see _toTextureSpace)
         this._hs.next();
         this._firstUpdate = true;
         this._updatedCameras = new WeakSet<Camera>();
@@ -229,19 +263,29 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     protected _nextJitterOffset(output = new Vector2()): Vector2 {
-        if (this._getRigSampleOfFrame(output)) {
-            return output;
+        if (!this._getRigSampleOfFrame(output)) {
+            if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
+                this._hs.next();
+            }
+            output.set(this._hs.x, this._hs.y);
+            this._setRigSampleOfFrame(output);
         }
-        if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
-            this._hs.next();
-        }
-        output.set(this._hs.x, this._hs.y);
-        this._setRigSampleOfFrame(output);
-        return output;
+        return this._toTextureSpace(output);
+    }
+
+    // scales a sample of the sequence (in pixels) to the texture of the camera being post-processed (normalized device coordinates)
+    private _toTextureSpace(sample: Vector2): Vector2 {
+        sample.x = sample.x / (this._cameraTextureWidth / 2);
+        sample.y = sample.y / (this._cameraTextureHeight / 2);
+        return sample;
     }
 
     protected _updateProjectionMatrix(): void {
         if (this.disabled) {
+            // the camera is no longer jittered
+            if (this.camera) {
+                this._restoreProjection(this.camera);
+            }
             return;
         }
 
@@ -251,14 +295,15 @@ export class ThinTAAPostProcess extends EffectWrapper {
             sample.set(this._hs.x, this._hs.y);
             this._setRigSampleOfFrame(sample);
         }
+        this._toTextureSpace(sample);
 
         if (this.camera && !this.camera.hasMoved) {
             if (this.camera.mode === Camera.PERSPECTIVE_CAMERA) {
-                this._jitterPerspectiveProjection(this.camera.getProjectionMatrix(), sample.x, sample.y);
+                this._jitterProjection(this.camera.getProjectionMatrix(), 2, sample.x, sample.y);
             } else {
-                // We must force the update of the projection matrix so that m[12] and m[13] are recomputed, as we modified them the previous frame
-                const projMat = this.camera.getProjectionMatrix(true);
-                projMat.setRowFromFloats(3, sample.x + projMat.m[12], sample.y + projMat.m[13], projMat.m[14], projMat.m[15]);
+                // We must force the update of the projection matrix so that m[12] and m[13] are recomputed, as we modified them the previous
+                // frame (a frozen projection is not recomputed: its terms without the jitter are kept)
+                this._jitterProjection(this.camera.getProjectionMatrix(true), 3, sample.x, sample.y);
             }
         }
 
@@ -268,29 +313,55 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     /**
-     * Offsets the projection by the jitter. The jitter is added to the off-axis terms of the projection (m8, m9), which are not zero for
-     * the asymmetric frustums of the eyes of XR headsets and for tilted projection planes
-     * @param projection defines the perspective projection to jitter
+     * Offsets the projection by the jitter. The jitter is added to the off-axis terms of a perspective projection (row 2: m8, m9), which are
+     * not zero for the asymmetric frustums of the eyes of XR headsets and for tilted projection planes, or to the translation of an
+     * orthographic projection (row 3: m12, m13). The terms without the jitter are kept while the projection holds it, so that a projection
+     * that is not recomputed (frozen) does not accumulate the jitter over the frames, and gets its terms back (see _restoreProjection).
+     * @param projection defines the projection to jitter
+     * @param row defines the row of the terms to offset
      * @param x defines the horizontal jitter
      * @param y defines the vertical jitter
      */
-    private _jitterPerspectiveProjection(projection: Matrix, x: number, y: number): void {
+    private _jitterProjection(projection: Matrix, row: number, x: number, y: number): void {
         const m = projection.m;
-        let m8 = m[8];
-        let m9 = m[9];
+        const index = row * 4;
+        let baseX = m[index];
+        let baseY = m[index + 1];
         const unjittered = this._unjitteredProjections.get(projection);
-        if (unjittered && unjittered.updateFlag === projection.updateFlag) {
+        if (unjittered && unjittered.updateFlag === projection.updateFlag && unjittered.row === row) {
             // the projection still holds the jitter of a previous frame
-            m8 = unjittered.m8;
-            m9 = unjittered.m9;
+            baseX = unjittered.x;
+            baseY = unjittered.y;
         }
-        projection.setRowFromFloats(2, m8 + x, m9 + y, m[10], m[11]);
+        projection.setRowFromFloats(row, baseX + x, baseY + y, m[index + 2], m[index + 3]);
         if (unjittered) {
             unjittered.updateFlag = projection.updateFlag;
-            unjittered.m8 = m8;
-            unjittered.m9 = m9;
+            unjittered.row = row;
+            unjittered.x = baseX;
+            unjittered.y = baseY;
         } else {
-            this._unjitteredProjections.set(projection, { updateFlag: projection.updateFlag, m8, m9 });
+            this._unjitteredProjections.set(projection, { updateFlag: projection.updateFlag, row, x: baseX, y: baseY });
+        }
+    }
+
+    /**
+     * @internal
+     * Gives the projection of a camera its terms without the jitter, if it still holds the jitter of this TAA: the TAA stops jittering the
+     * camera (it is disabled, disposed, or the camera leaves it). A projection recomputed since it was jittered has no jitter; a frozen one
+     * (the eyes of an XR camera) would keep it.
+     * @param camera defines the camera
+     */
+    public _restoreProjection(camera: Camera): void {
+        const projection = camera.getProjectionMatrix();
+        const unjittered = this._unjitteredProjections.get(projection);
+        if (!unjittered) {
+            return;
+        }
+        this._unjitteredProjections.delete(projection);
+        if (unjittered.updateFlag === projection.updateFlag) {
+            const m = projection.m;
+            const index = unjittered.row * 4;
+            projection.setRowFromFloats(unjittered.row, unjittered.x, unjittered.y, m[index + 2], m[index + 3]);
         }
     }
 

@@ -9,6 +9,7 @@ import {
     type Scene,
     type Camera,
     type Nullable,
+    type FrameGraphRenderContext,
 } from "core/index";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
 import { GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
@@ -68,7 +69,13 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
         objectRenderer.onInitRenderingObservable.remove(this._initRenderingObserver);
         this._initRenderingObserver = objectRenderer.onInitRenderingObservable.add(() => {
-            if (!this.postProcess.reprojectHistory && !this.disabled) {
+            if (this.disabled) {
+                // the camera is no longer jittered: a frozen projection (an eye of an XR camera) would keep the jitter
+                const renderedCamera = objectRenderer.activeCamera;
+                if (renderedCamera) {
+                    this.postProcess._restoreProjection(renderedCamera);
+                }
+            } else if (!this.postProcess.reprojectHistory) {
                 // the camera being rendered: each eye of a stereo or XR camera jitters its own (off-axis) projection, with the same sample
                 const renderedCamera = objectRenderer.activeCamera;
                 const head = this.objectRendererTask.camera;
@@ -119,6 +126,7 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         };
 
         const pingPongHandle = textureManager.createRenderTargetTexture(`${this.name} history`, pingPongTextureCreationOptions);
+        this._historyHandle = pingPongHandle;
 
         textureManager.resolveDanglingHandle(this.outputTexture, pingPongHandle);
 
@@ -131,35 +139,7 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
         pass.setRenderTarget(this.outputTexture);
         pass.setRenderTargetDepth(this.depthAttachmentTexture);
-        pass.setExecuteFunc((context) => {
-            objectRenderer.dontSetTransformationMatrix = !this.postProcess.reprojectHistory;
-            this.postProcess.camera = objectRenderer.activeCamera;
-
-            if (this.sourceTexture !== undefined) {
-                context.setTextureSamplingMode(this.sourceTexture, this.sourceSamplingMode);
-            }
-            if (this.velocityTexture !== undefined) {
-                context.setTextureSamplingMode(this.velocityTexture, Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
-            }
-
-            context.setTextureSamplingMode(pingPongHandle, Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
-
-            context.applyFullScreenEffect(
-                this._postProcessDrawWrapper,
-                () => {
-                    context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture!);
-                    context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "historySampler", pingPongHandle);
-                    if (this.postProcess.reprojectHistory && this.velocityTexture !== undefined) {
-                        context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "velocitySampler", this.velocityTexture);
-                    }
-                    this.postProcess.bind();
-                },
-                this.stencilState,
-                this.disableColorWrite,
-                this.drawBackFace,
-                this.depthTest
-            );
-        });
+        pass.setExecuteFunc(this._executeTAA);
 
         const passDisabled = this._frameGraph.addRenderPass(this.name + "_disabled", true);
 
@@ -180,6 +160,57 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
     private _renderTextureWidth = 0;
     private _renderTextureHeight = 0;
     private readonly _viewportRect = { x: 0, y: 0, width: 0, height: 0 };
+    private readonly _resolveRect = { x: 0, y: 0, width: 0, height: 0 };
+    private _historyHandle: FrameGraphTextureHandle;
+    // the context of the pass being executed, for the bindings of the effect (no closure is created in each frame)
+    private _resolveContext: Nullable<FrameGraphRenderContext> = null;
+
+    private readonly _executeTAA = (context: FrameGraphRenderContext): void => {
+        const objectRenderer = this.objectRendererTask.objectRenderer;
+        objectRenderer.dontSetTransformationMatrix = !this.postProcess.reprojectHistory;
+        this._resolveContext = context;
+
+        if (this.sourceTexture !== undefined) {
+            context.setTextureSamplingMode(this.sourceTexture, this.sourceSamplingMode);
+        }
+        if (this.velocityTexture !== undefined) {
+            context.setTextureSamplingMode(this.velocityTexture, Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
+        }
+
+        context.setTextureSamplingMode(this._historyHandle, Constants.TEXTURE_BILINEAR_SAMPLINGMODE);
+
+        const eyes = GetCameraEyes(this.objectRendererTask.camera);
+        if (eyes) {
+            // The eyes of a stereo or XR camera render side by side, each one jittered with its own projection: each eye resolves its own
+            // rectangle of the shared history, with the history validity (first update, reset) and the movement of the eye
+            for (const eye of eyes) {
+                this.postProcess.camera = eye;
+                context._setScissor(GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._resolveRect));
+                this._applyTAA(context);
+            }
+            context._setScissor(null);
+        } else {
+            this.postProcess.camera = objectRenderer.activeCamera;
+            this._applyTAA(context);
+        }
+        this.postProcess.camera = objectRenderer.activeCamera;
+        this._resolveContext = null;
+    };
+
+    private _applyTAA(context: FrameGraphRenderContext): void {
+        context.applyFullScreenEffect(this._postProcessDrawWrapper, this._bindTAA, this.stencilState, this.disableColorWrite, this.drawBackFace, this.depthTest);
+    }
+
+    private readonly _bindTAA = (): void => {
+        const context = this._resolveContext!;
+        const effect = this._postProcessDrawWrapper.effect!;
+        context.bindTextureHandle(effect, "textureSampler", this.sourceTexture!);
+        context.bindTextureHandle(effect, "historySampler", this._historyHandle);
+        if (this.postProcess.reprojectHistory && this.velocityTexture !== undefined) {
+            context.bindTextureHandle(effect, "velocitySampler", this.velocityTexture);
+        }
+        this.postProcess.bind();
+    };
 
     /**
      * Sizes the jitter to the pixels of the viewport the camera renders in: the eyes of a stereo or XR camera render side by side in the texture
@@ -192,11 +223,19 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
             return;
         }
         const rect = GetViewportRectToRef(viewportCamera.viewport, this._renderTextureWidth, this._renderTextureHeight, this._viewportRect);
-        this.postProcess.textureWidth = rect.width;
-        this.postProcess.textureHeight = rect.height;
+        // (without resetting the histories: the cameras of the task can render at different sizes)
+        this.postProcess._setCameraTextureSize(rect.width, rect.height);
     }
 
     public override dispose() {
+        // the cameras are no longer jittered: a frozen projection (an eye of an XR camera) would keep the jitter
+        const camera = this.objectRendererTask?.camera;
+        if (camera) {
+            this.postProcess._restoreProjection(camera);
+            for (const eye of camera._rigCameras) {
+                this.postProcess._restoreProjection(eye);
+            }
+        }
         this.objectRendererTask?.objectRenderer.onInitRenderingObservable.remove(this._initRenderingObserver);
         this._frameGraph.scene.onBeforeRenderObservable.remove(this._onBeforeRenderSceneObserver);
         super.dispose();

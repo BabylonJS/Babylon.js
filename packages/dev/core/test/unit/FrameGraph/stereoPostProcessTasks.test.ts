@@ -413,11 +413,107 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(jitters[0][0]).toBeCloseTo(jitters[1][0], 6);
         expect(jitters[0][1]).toBeCloseTo(jitters[1][1], 6);
         expect(Math.abs(jitters[0][0]) + Math.abs(jitters[0][1])).toBeGreaterThan(0);
-        // the eyes render in halves of the texture: the jitter spans their pixels
-        expect(taaTask.postProcess.textureWidth).toBe(Width / 2);
-        expect(taaTask.postProcess.textureHeight).toBe(Height);
+        // the eyes render in halves of the texture: the jitter spans their pixels (without resetting the histories)
+        const jitterSize = taaTask.postProcess as unknown as { _cameraTextureWidth: number; _cameraTextureHeight: number };
+        expect(jitterSize._cameraTextureWidth).toBe(Width / 2);
+        expect(jitterSize._cameraTextureHeight).toBe(Height);
         // the eyes are attached to their camera again
         expect(left.rigParent).toBe(camera);
         expect(right.rigParent).toBe(camera);
+    });
+
+    function createTAATasks(camera: Camera) {
+        const objectRendererTask = new FrameGraphObjectRendererTask("objects", frameGraph, scene);
+        objectRendererTask.targetTexture = createTexture("color");
+        objectRendererTask.camera = camera;
+        objectRendererTask.objectList = { meshes: [], particleSystems: [] };
+        const taaTask = new FrameGraphTAATask("taa", frameGraph);
+        taaTask.sourceTexture = objectRendererTask.outputTexture;
+        taaTask.objectRendererTask = objectRendererTask;
+        frameGraph.addTask(objectRendererTask);
+        frameGraph.addTask(taaTask);
+        return taaTask;
+    }
+
+    // the history weight of each resolve of a frame (1 drops the accumulated color), with the rectangle it is restricted to
+    async function recordResolves(taaTask: FrameGraphTAATask) {
+        await frameGraph.buildAsync(false);
+        const recording = recordingEffect();
+        taaTask.drawWrapper.effect = recording.effect as never;
+        const setFloat = (recording.effect as unknown as { setFloat: ReturnType<typeof vi.fn> }).setFloat;
+        return () => {
+            setFloat.mockClear();
+            scissors.length = 0;
+            frameGraph.execute();
+            const factors = setFloat.mock.calls.filter((call) => call[0] === "factor").map((call) => call[1]);
+            return { factors, scissors: scissors.slice() };
+        };
+    }
+
+    it("resolves the TAA of each eye in its rectangle, with the history validity and the movement of the eye", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const execute = await recordResolves(taaTask);
+        const factor = taaTask.postProcess.factor;
+        const halves = [{ x: 0, y: 0, width: Width / 2, height: Height }, { x: Width / 2, y: 0, width: Width / 2, height: Height }, null];
+
+        // each eye drops its history at its first resolve, then accumulates
+        expect(execute()).toEqual({ factors: [1, 1], scissors: halves });
+        expect(execute()).toEqual({ factors: [factor, factor], scissors: halves });
+
+        // a cut in the right eye only: the left eye keeps its accumulation
+        right.resetViewHistory();
+        expect(execute().factors).toEqual([factor, 1]);
+        expect(execute().factors).toEqual([factor, factor]);
+
+        // the left eye moves (its history is dropped while it moves, when the TAA is disabled on camera move): the right eye keeps its own
+        taaTask.postProcess.disableOnCameraMove = true;
+        (left as unknown as { _hasMoved: boolean })._hasMoved = true;
+        (right as unknown as { _hasMoved: boolean })._hasMoved = false;
+        expect(execute().factors).toEqual([1, factor]);
+        expect(left.rigParent).toBe(camera);
+    });
+
+    it("resolves the TAA of a camera without rig once, over the whole texture, as before", async () => {
+        const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const execute = await recordResolves(taaTask);
+
+        expect(execute()).toEqual({ factors: [1], scissors: [] });
+        expect(execute()).toEqual({ factors: [taaTask.postProcess.factor], scissors: [] });
+    });
+
+    it("gives the frozen projections of the eyes their terms without the jitter back when the task is disabled or disposed", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const original = [left, right].map((eye) => eye.getProjectionMatrix().clone());
+        const taaTask = createTAATasks(camera);
+        const execute = await recordResolves(taaTask);
+        // (the disabled task copies its source)
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation(() => {});
+        const jittered = () => [left, right].some((eye, index) => !eye.getProjectionMatrix().equals(original[index]));
+        const frame = () => {
+            // the eyes do not move
+            for (const eye of [left, right]) {
+                (eye as unknown as { _hasMoved: boolean })._hasMoved = false;
+            }
+            execute();
+        };
+
+        frame();
+        expect(jittered()).toBe(true);
+        taaTask.disabled = true;
+        frame();
+        expect(jittered()).toBe(false);
+
+        taaTask.disabled = false;
+        frame();
+        expect(jittered()).toBe(true);
+        taaTask.dispose();
+        expect(jittered()).toBe(false);
     });
 });
