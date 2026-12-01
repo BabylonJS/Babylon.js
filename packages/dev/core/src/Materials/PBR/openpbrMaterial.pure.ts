@@ -1650,6 +1650,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * @internal
      */
     public _setSpecularWeightTextureFromAlpha(texture: BaseTexture): void {
+        if (this._specularWeightTexture.value === texture && this._useSpecularWeightFromAlpha && !this._useSpecularWeightFromSpecularColorTexture) {
+            // Already assigned and read from alpha, so there is nothing for observers to see.
+            return;
+        }
         const pending = this._specularWeightTextureFromAlpha;
         this._specularWeightTextureFromAlpha = texture;
         try {

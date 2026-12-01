@@ -201,6 +201,30 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
     });
 
+    it("does not assign a specular texture again when an observer echoes it through the adapter", () => {
+        const weight = new Texture(null, scene);
+        const property = Object.getOwnPropertyDescriptor(OpenPBRMaterial.prototype, "specularWeightTexture")!;
+        let calls = 0;
+        // Writes the assigned texture back through the adapter, as a synchronous observer can. Bounded, so a repeated
+        // assignment fails the test instead of overflowing the stack.
+        Object.defineProperty(material, "specularWeightTexture", {
+            configurable: true,
+            get: property.get,
+            set(value) {
+                property.set!.call(this, value);
+                calls++;
+                if (value && calls < 5) {
+                    adapter.specularWeightTexture = value;
+                }
+            },
+        });
+
+        adapter.specularWeightTexture = weight;
+
+        expect(calls).toBe(1);
+        expect(prepareDefines(weight)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+    });
+
     it("reads a distinct specular texture from alpha when a setter wrapper clears the previous texture first", () => {
         const previous = new Texture(null, scene);
         const weight = new Texture(null, scene);
