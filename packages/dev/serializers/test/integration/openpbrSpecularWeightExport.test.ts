@@ -1603,4 +1603,132 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             });
         }
     }
+
+    // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or
+    // while the export waits. The first source fails right away; the last one only once its response arrives.
+    for (const when of ["before", "during"] as const) {
+        test(`fails to export a specular map whose video sources all fail to load (${when} the export)`, async () => {
+            const missingUrl = `${getGlobalConfig().baseUrl}/missing-specular-video.webm`;
+            let releaseResponse!: () => void;
+            const responseReleased = new Promise<void>((resolve) => (releaseResponse = resolve));
+            await page.route(missingUrl, async (route) => {
+                await responseReleased;
+                await route.fulfill({ status: 404, body: "" });
+            });
+            if (when === "before") {
+                releaseResponse();
+            }
+            await page.evaluate(
+                async ({ when, missingUrl }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const video = new BABYLON.VideoTexture("video", ["data:video/mp4;base64,AAAAAAAA", missingUrl], scene, false, false, BABYLON.Texture.BILINEAR_SAMPLINGMODE, {
+                        autoPlay: false,
+                        autoUpdateTexture: false,
+                    });
+                    const sources = video.video.querySelectorAll("source");
+                    const state = window as unknown as { firstFailed: Promise<unknown>; lastFailed: Promise<unknown>; outcome: Promise<unknown>; settled: boolean };
+                    state.firstFailed = new Promise((resolve) => sources[0].addEventListener("error", resolve, { once: true }));
+                    state.lastFailed = new Promise((resolve) => sources[sources.length - 1].addEventListener("error", resolve, { once: true }));
+                    if (when === "before") {
+                        await state.lastFailed;
+                    }
+                    mat.specularColorTexture = video;
+                    state.settled = false;
+                    state.outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                        () => ({ error: null }),
+                        (e) => ({ error: String(e) })
+                    );
+                    void state.outcome.finally(() => (state.settled = true));
+                },
+                { when, missingUrl }
+            );
+            let settledBeforeLastFailure = false;
+            if (when === "during") {
+                // The first source has failed, and the export still waits for the last one.
+                settledBeforeLastFailure = await page.evaluate(async () => {
+                    const state = window as unknown as { firstFailed: Promise<unknown>; settled: boolean };
+                    await state.firstFailed;
+                    await new Promise((resolve) => setTimeout(resolve, 200));
+                    return state.settled;
+                });
+                releaseResponse();
+            }
+            const result = await page.evaluate(async () => {
+                const state = window as unknown as { lastFailed: Promise<unknown>; outcome: Promise<unknown> };
+                await state.lastFailed;
+                const outcome = await Promise.race([state.outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                const video = window.scene!.textures.find((texture) => texture.name === "video");
+                return { ...(outcome as object), disposed: !video || !video.getScene() };
+            });
+            await page.unroute(missingUrl);
+
+            expect(settledBeforeLastFailure, "the export waits for the next source when one fails").toBe(false);
+            expect(result).toMatchObject({ error: expect.stringContaining("video") });
+            expect(result).toMatchObject({ error: expect.stringContaining("failed to load") });
+            expect(result.disposed, "the export fails without the texture being disposed").toBe(false);
+        });
+    }
+
+    // A video texture without a poster created from several URLs, whose first source fails to load and whose second
+    // one plays.
+    test("exports a specular map whose video plays from a later source after one fails", async () => {
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+            box.material = mat;
+            // A short WebM video recorded from a canvas.
+            const canvas = document.createElement("canvas");
+            canvas.width = 16;
+            canvas.height = 16;
+            const context = canvas.getContext("2d")!;
+            const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: "video/webm" });
+            const chunks: Blob[] = [];
+            recorder.ondataavailable = (event) => chunks.push(event.data);
+            recorder.start();
+            for (let frame = 0; frame < 10; frame++) {
+                context.fillStyle = `rgb(${frame * 20}, 100, 50)`;
+                context.fillRect(0, 0, 16, 16);
+                await new Promise((resolve) => setTimeout(resolve, 30));
+            }
+            const stopped = new Promise((resolve) => (recorder.onstop = resolve));
+            recorder.stop();
+            await stopped;
+            const playable = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+
+            const video = new BABYLON.VideoTexture("video", ["data:video/mp4;base64,AAAAAAAA", playable], scene, false, false, BABYLON.Texture.BILINEAR_SAMPLINGMODE, {
+                autoPlay: false,
+                autoUpdateTexture: false,
+            });
+            let firstSourceFailed = false;
+            video.video.querySelector("source")!.addEventListener("error", () => (firstSourceFailed = true), { once: true });
+            mat.specularColorTexture = video;
+            const outcome = await Promise.race([
+                BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                    (exported) => ({ json: JSON.parse(exported.files["rt.gltf"] as string), error: null }),
+                    (e) => ({ json: null, error: String(e) })
+                ),
+                new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+            ]);
+            video.dispose();
+            URL.revokeObjectURL(playable);
+            if (!("json" in outcome) || !outcome.json) {
+                return { outcome, firstSourceFailed };
+            }
+            return {
+                outcome: { error: null },
+                firstSourceFailed,
+                specularColorTexture: outcome.json.materials[0].extensions?.KHR_materials_specular?.specularColorTexture ?? null,
+                imageCount: (outcome.json.images?.length ?? 0) as number,
+            };
+        });
+
+        expect(result.firstSourceFailed, "the first source failed to load").toBe(true);
+        expect(result.outcome).toEqual({ error: null });
+        expect(result.specularColorTexture).toMatchObject({ index: 0 });
+        expect(result.imageCount).toBe(1);
+    });
 });

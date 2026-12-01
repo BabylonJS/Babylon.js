@@ -405,6 +405,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     /**
      * Waits for a texture that makes its image from a video to load, and fails the export if the video failed to load
      * or fails to while the export waits, as the texture then never loads and reports nothing.
+     * A video loads from its src, or else tries its source elements in turn, as a video texture created from several
+     * URLs does. A src that fails sets the error of the video and raises error on it. A source that fails raises error
+     * on that source instead, and the video tries the next one; once every source has failed, the video waits for
+     * another to be added, with networkState NETWORK_NO_SOURCE, and raises nothing more.
      * @param texture The texture
      * @param video The video of the texture
      * @param description The description of the texture in errors
@@ -415,15 +419,31 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         const signal = this._disposal.signal;
         signal.throwIfAborted();
-        // Ends the wait for the texture and removes the listener of the video once either settles, or the export ends.
+        // Ends the wait for the texture and removes the listeners of the video once either settles, or the export ends.
         const stop = new AbortController();
         const onAbort = () => stop.abort(signal.reason);
         signal.addEventListener("abort", onAbort, { once: true });
+        const sourcesFailed = () => video.networkState === video.NETWORK_NO_SOURCE && !video.hasAttribute("src") && !!video.querySelector("source");
         try {
             await Promise.race([
                 WhenTextureReadyAsync(texture, stop.signal),
                 new Promise<never>((_, reject) => {
-                    video.addEventListener("error", () => reject(VideoFailedError(description, video)), { once: true, signal: stop.signal });
+                    const fail = () => reject(VideoFailedError(description, video));
+                    // The error of a source does not bubble, so listen while it is captured.
+                    const onError = (event: Event) => {
+                        const sources = video.querySelectorAll("source");
+                        if (event.target === video || event.target === sources[sources.length - 1] || sourcesFailed()) {
+                            fail();
+                        }
+                    };
+                    video.addEventListener("error", onError, { capture: true, signal: stop.signal });
+                    // Sources that all failed before the wait raise nothing more. A video also has networkState
+                    // NETWORK_NO_SOURCE while it starts to select a source, until the task that started it ends, so
+                    // check again after that.
+                    if (sourcesFailed()) {
+                        const timer = setTimeout(() => sourcesFailed() && fail(), 0);
+                        stop.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+                    }
                 }),
             ]);
         } finally {
