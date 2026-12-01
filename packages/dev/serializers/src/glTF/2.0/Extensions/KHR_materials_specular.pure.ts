@@ -236,9 +236,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             }
         } else if (babylonMaterial instanceof OpenPBRMaterial) {
             // Read the textures before exporting any, so that a change to the material while they export cannot pair the
-            // weight with another color texture.
-            const colorSource = babylonMaterial.specularColorTexture;
-            const weightSource = GetOpenPBRSpecularWeightSource(babylonMaterial);
+            // weight with another color texture. Leave out a texture that no primitive using the material can sample, as
+            // none has its UV set, rather than wait for, bake and export it.
+            const isSampled = (texture: Nullable<BaseTexture>) => !!texture && this._exporter._hasPrimitiveWithUVSet(babylonMaterial, texture.coordinatesIndex);
+            const colorSource = isSampled(babylonMaterial.specularColorTexture) ? babylonMaterial.specularColorTexture : null;
+            const weight = GetOpenPBRSpecularWeightSource(babylonMaterial);
+            const weightSource = weight && isSampled(weight.texture) ? weight : null;
             // Note the textures disposed from now on, as a disposed texture never gets ready.
             const disposalObservers = [colorSource, weightSource?.texture].map(
                 (texture) => texture && { texture, observer: texture.onDisposeObservable.add(() => this._disposedSources.add(texture)) }

@@ -1604,6 +1604,92 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         }
     }
 
+    // An OpenPBR specular weight map on TEXCOORD_1 of a material whose primitives all lack it: a texture without an
+    // image, which the export would wait for, or a weight map read from red, which it would repack.
+    for (const map of ["noSource", "red"] as const) {
+        test(`leaves out a specular map that no primitive can sample (${map})`, async () => {
+            const result = await page.evaluate(
+                async ({ map, weightTexels }) => {
+                    const scene = window.scene!;
+                    const mat = new BABYLON.OpenPBRMaterial("shared", scene);
+                    mat.specularWeight = 0.5;
+                    let texture: InstanceType<typeof BABYLON.Texture>;
+                    if (map === "noSource") {
+                        texture = new BABYLON.Texture(null, scene);
+                        texture.isBlocking = false;
+                    } else {
+                        texture = new BABYLON.RawTexture(
+                            new Uint8Array(weightTexels.flat()),
+                            2,
+                            2,
+                            BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            scene,
+                            false,
+                            false,
+                            BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                        );
+                    }
+                    texture.name = "unsampled";
+                    texture.coordinatesIndex = 1;
+                    mat.specularWeightTexture = texture;
+                    for (const name of ["first", "second"]) {
+                        BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene).material = mat;
+                    }
+                    const warnings: string[] = [];
+                    const warn = BABYLON.Logger.Warn;
+                    BABYLON.Logger.Warn = (message, limit) => {
+                        if (message.includes("KHR_materials_specular")) {
+                            warnings.push(message);
+                        }
+                        warn(message, limit);
+                    };
+                    let bakes = 0;
+                    const render = BABYLON.ProceduralTexture.prototype.render;
+                    BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
+                        if (this.name.startsWith("Specular")) {
+                            bakes++;
+                        }
+                        return render.apply(this, args);
+                    };
+                    // The export would wait ten seconds for a texture without an image.
+                    const outcome = await Promise.race([
+                        BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                            (exported) => ({ json: JSON.parse(exported.files["rt.gltf"] as string), error: null }),
+                            (e) => ({ json: null, error: String(e) })
+                        ),
+                        new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000)),
+                    ]);
+                    BABYLON.Logger.Warn = warn;
+                    if (!("json" in outcome) || !outcome.json) {
+                        return { outcome };
+                    }
+                    const json = outcome.json;
+                    return {
+                        outcome: { error: null },
+                        warnings,
+                        bakes,
+                        materials: json.materials.map((m: { extensions?: Record<string, unknown> }) => m.extensions?.KHR_materials_specular ?? null),
+                        primitiveMaterials: json.meshes.map((mesh: { primitives: { material: number }[] }) => mesh.primitives[0].material),
+                        imageCount: (json.images?.length ?? 0) as number,
+                        textureCount: (json.textures?.length ?? 0) as number,
+                    };
+                },
+                { map, weightTexels: WeightTexels }
+            );
+
+            expect(result.outcome, "the export neither waits for the map nor fails").toEqual({ error: null });
+            expect(result.warnings, "the export does not warn about the map").toEqual([]);
+            expect(result.bakes, "the map is not repacked").toBe(0);
+            // One material, with the specular factor and no map, and no image or texture for the map.
+            expect(result.materials).toHaveLength(1);
+            expect(result.materials![0]).toMatchObject({ specularFactor: 0.5 });
+            expect(result.materials![0]).not.toHaveProperty("specularTexture");
+            expect(result.primitiveMaterials).toEqual([0, 0]);
+            expect(result.imageCount).toBe(0);
+            expect(result.textureCount).toBe(0);
+        });
+    }
+
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or
     // while the export waits. The first source fails right away; the last one only once its response arrives.
     for (const when of ["before", "during"] as const) {

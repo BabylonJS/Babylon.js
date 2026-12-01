@@ -276,6 +276,9 @@ export class GLTFExporter {
     private readonly _skinMap = new Map<Skeleton, ISkin>();
     private readonly _nodesSkinMap = new Map<ISkin, INode[]>();
 
+    // Babylon material -> the UV sets (vertex buffer kinds) of the primitives that use it
+    private readonly _materialUVKinds = new Map<Material, Set<string>>();
+
     // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
     // that primitives lacking their UV sets cannot sample, by the missing UV sets
     private readonly _openPBRSpecularMaterialCopies = new Map<number, Map<string, number>>();
@@ -947,6 +950,9 @@ export class GLTFExporter {
 
         this._listAvailableCameras();
         this._listAvailableSkeletons();
+        for (const rootNode of [...rootNodesLH, ...rootNodesRH, ...rootNoopNodesRH]) {
+            this._collectMaterialUVKinds(rootNode);
+        }
 
         const stateLH = new ExporterState(true, false);
         scene.nodes.push(...(await this._exportNodesAsync(rootNodesLH, stateLH)));
@@ -1062,6 +1068,50 @@ export class GLTFExporter {
         }
         node.extensions ||= {};
         node.extensions[extensionName] = value;
+    }
+
+    /**
+     * Collects the UV sets of the primitives that use each material, for the meshes of a node and its descendants that
+     * are exported, before any is exported.
+     * @param babylonNode The node
+     */
+    private _collectMaterialUVKinds(babylonNode: Node): void {
+        if (this._shouldExportNode(babylonNode) && babylonNode instanceof AbstractMesh) {
+            const babylonMesh = babylonNode instanceof InstancedMesh ? babylonNode.sourceMesh : (babylonNode as Mesh);
+            const vertexBuffers = babylonMesh.geometry?.getVertexBuffers();
+            if (vertexBuffers && babylonMesh.subMeshes) {
+                for (const subMesh of babylonMesh.subMeshes) {
+                    let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
+                    material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
+                    let kinds = this._materialUVKinds.get(material);
+                    if (!kinds) {
+                        kinds = new Set();
+                        this._materialUVKinds.set(material, kinds);
+                    }
+                    for (const kind of UVKinds) {
+                        if (vertexBuffers[kind]) {
+                            kinds.add(kind);
+                        }
+                    }
+                }
+            }
+        }
+        for (const babylonChildNode of babylonNode.getChildren()) {
+            this._collectMaterialUVKinds(babylonChildNode);
+        }
+    }
+
+    /**
+     * Gets whether a primitive that uses a material has a UV set, and so can sample a texture of the material on it.
+     * @param material The material
+     * @param texCoord The UV set
+     * @returns Whether an exported primitive that uses the material has the UV set, or true when no exported mesh uses
+     * the material
+     * @internal
+     */
+    public _hasPrimitiveWithUVSet(material: Material, texCoord: number): boolean {
+        const kinds = this._materialUVKinds.get(material);
+        return !kinds || kinds.has(UVKinds[texCoord]);
     }
 
     private _shouldExportNode(babylonNode: Node): boolean {
