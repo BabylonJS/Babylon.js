@@ -34,12 +34,29 @@ export class WebGPUComputeContext implements IComputeContext {
 
     private _device: GPUDevice;
     private _cacheSampler: WebGPUCacheSampler;
-    private _bindGroups: GPUBindGroup[];
+    private _bindGroups: GPUBindGroup[] = [];
+    private _bindGroupsExposed = false;
     private _bindGroupEntries: GPUBindGroupEntry[][];
     private _pipeline?: GPUComputePipeline;
     private _recentGroups?: ICachedComputeGroup[][];
 
     public getBindGroups(bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): GPUBindGroup[] {
+        this._prepareBindGroups(bindings, computePipeline, bindingsMapping);
+        this._bindGroupsExposed = true;
+        return this._bindGroups;
+    }
+
+    public bindGroupsToPass(pass: GPUComputePassEncoder, bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): void {
+        this._prepareBindGroups(bindings, computePipeline, bindingsMapping);
+        for (let i = 0; i < this._bindGroups.length; ++i) {
+            const group = this._bindGroups[i];
+            if (group) {
+                pass.setBindGroup(i, group);
+            }
+        }
+    }
+
+    private _prepareBindGroups(bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): void {
         if (!bindingsMapping) {
             throw new Error("WebGPUComputeContext.getBindGroups: bindingsMapping is required until browsers support reflection for wgsl shaders!");
         }
@@ -189,8 +206,6 @@ export class WebGPUComputeContext implements IComputeContext {
 
             this._bindGroups.length = this._bindGroupEntries.length;
         }
-
-        return this._bindGroups;
     }
 
     constructor(device: GPUDevice, cacheSampler: WebGPUCacheSampler) {
@@ -251,7 +266,13 @@ export class WebGPUComputeContext implements IComputeContext {
 
     public clear(reuseMatchingGroups = false): void {
         this._recentGroups = reuseMatchingGroups ? (this._recentGroups ?? []) : undefined;
-        this._bindGroups = [];
+        // Dispatch consumes the list immediately. Only detach storage returned to a caller.
+        if (this._bindGroupsExposed) {
+            this._bindGroups = [];
+            this._bindGroupsExposed = false;
+        } else {
+            this._bindGroups.length = 0;
+        }
         // Don't reset _bindGroupEntries if they have already been created, they are still ok even if we have to clear _bindGroups (the layout of the compute shader can't change once created)
     }
 }

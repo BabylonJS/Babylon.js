@@ -13,6 +13,28 @@ function setup() {
 }
 
 describe("WebGPU compute binding reuse", () => {
+    it("reuses dispatch storage until a caller retains the group list", () => {
+        const { context, pipeline } = setup();
+        const data = { underlyingResource: {}, capacity: 16 };
+        const bindings = { data: { type: ComputeBindingType.DataBuffer, object: data } };
+        const mapping = { data: { group: 2, binding: 0 } };
+        const setBindGroup = vi.fn();
+        const dispatch = () => context.bindGroupsToPass({ setBindGroup } as unknown as GPUComputePassEncoder, bindings, pipeline, mapping);
+        dispatch();
+        const storage = context["_bindGroups"];
+        context.clear(true);
+        dispatch();
+        expect(context["_bindGroups"]).toBe(storage);
+        expect(setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([2, 2]);
+        const retained = context.getBindGroups(bindings, pipeline, mapping);
+        const oldGroup = retained[2];
+        context.clear(true);
+        data.underlyingResource = {};
+        dispatch();
+        expect(retained[2]).toBe(oldGroup);
+        expect(setBindGroup.mock.lastCall![1]).not.toBe(oldGroup);
+    });
+
     it("reuses both ping-pong states without changing the other group", () => {
         const { context, pipeline, createBindGroup } = setup();
         const a = {},
