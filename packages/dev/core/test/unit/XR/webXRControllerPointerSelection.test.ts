@@ -8,6 +8,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
 import { PickingInfo } from "core/Collisions/pickingInfo";
+import { PointerEventTypes } from "core/Events/pointerEvents";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
 
@@ -646,6 +647,370 @@ describe("WebXRControllerPointerSelection", () => {
 
             expect(removals.get(laserPointerMaterial)).toBe(1);
             expect(removals.get(selectionMeshMaterial)).toBe(1);
+        });
+
+        it.each([
+            ["the input source is removed", false],
+            ["the feature is detached", true],
+        ])("disposes each mesh once when %s during the session and an application's end observer disposes the scene", async (_, detachFeature) => {
+            const { fireEnd } = await startSession();
+            const { feature, xrInput } = createAttachedFeature();
+            const inputSource = createInputSource("ctrl-right", "right");
+            xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+            const meshDisposals = spyOnMeshDisposal((feature as any)._controllers["ctrl-right"]);
+
+            // The teardown waits for the next frame or the session's cleanup...
+            if (detachFeature) {
+                feature.detach();
+            } else {
+                xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
+            }
+            // ...and an application observer registered after the feature disposes the scene when the session ends.
+            sessionManager.onXRSessionEnded.add(() => scene.dispose());
+            fireEnd();
+
+            for (const dispose of meshDisposals) {
+                expect(dispose).toHaveBeenCalledTimes(1);
+            }
+        });
+
+        it("queues a select for the next frame only on the controller whose input source sent it, and applies the pick of that frame", async () => {
+            const { sessionListeners } = await startSession();
+            const { feature, xrInput } = createAttachedFeature({ enablePointerSelectionOnAllControllers: true });
+            const listeners: Array<Map<string, (event: any) => void>> = [];
+            const inputSources = ["left", "right"].map((handedness) => {
+                const inputSource = createInputSource(`ctrl-${handedness}`, handedness as XRHandedness);
+                inputSource.inputSource.gamepad = undefined;
+                inputSource.getWorldPointerRayToRef = vi.fn();
+                xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+                // The mock session keeps the last listener per type, so collect each controller's own.
+                listeners.push(new Map(sessionListeners));
+                return inputSource;
+            });
+            const frameObservers = () => sessionManager.onXRFrameObservable.observers.length;
+            const observersBefore = frameObservers();
+            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+
+            // A select from the left input source reaches both controllers' listeners; only the left one waits for a frame.
+            for (const controllerListeners of listeners) {
+                controllerListeners.get("selectstart")!({ inputSource: inputSources[0].inputSource });
+            }
+            expect(frameObservers()).toBe(observersBefore + 1);
+            expect((feature as any)._controllers["ctrl-left"].pendingSelectObservers.size).toBe(1);
+            expect((feature as any)._controllers["ctrl-right"].pendingSelectObservers.size).toBe(0);
+
+            // The pick is read when the frame applies the select, after the frame updated it: there was none at the event.
+            const leftData = (feature as any)._controllers["ctrl-left"];
+            expect(leftData.pick).toBeNull();
+            sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+            expect(pointerDown).toHaveBeenCalledTimes(1);
+            expect(pointerDown.mock.calls[0][0]).toBe(leftData.pick);
+            expect(pointerDown.mock.calls[0][1]).toMatchObject({ pointerId: leftData.id });
+            expect(leftData.pendingSelectObservers.size).toBe(0);
+        });
+
+        describe("pointer release when the feature is torn down", () => {
+            type InputPath = "gamepad button" | "select events" | "screen touch";
+            const inputPaths: InputPath[] = ["gamepad button", "select events", "screen touch"];
+
+            /** Pointer events the scene delivered to application observers, and whether each arrived inside another one. */
+            type DeliveredEvent = { type: number; pointerId: number; nested: boolean };
+
+            /**
+             * A feature attached in a running session with one input source of the given kind. Input arrives the way the
+             * runtime delivers it: frames and button changes inside the XR frame loop, select events and input-source
+             * changes between frames. Pointer events go through the real scene to an application pointer observer.
+             */
+            async function setUpInput(path: InputPath, overrides?: Partial<IWebXRControllerPointerSelectionOptions>) {
+                const { sessionListeners, fireEnd } = await startSession();
+                const { feature, xrInput } = createAttachedFeature(overrides);
+                const inputSource = createInputSource("input-0", "right");
+                inputSource.getWorldPointerRayToRef = vi.fn();
+                inputSource.onDisposeObservable = new Observable();
+                const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                if (path === "gamepad button") {
+                    inputSource.motionController = { getComponent: () => null, getMainComponent: () => component };
+                } else {
+                    inputSource.inputSource.gamepad = undefined;
+                    if (path === "screen touch") {
+                        inputSource.inputSource.targetRayMode = "screen";
+                    }
+                }
+                xrInput.controllers.push(inputSource);
+                xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+                const pointerId: number = (feature as any)._controllers["input-0"].id;
+
+                const inFrameLoop = (callback: () => void) => {
+                    sessionManager.inXRFrameLoop = true;
+                    try {
+                        callback();
+                    } finally {
+                        sessionManager.inXRFrameLoop = false;
+                    }
+                };
+                const frame = () => inFrameLoop(() => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame));
+                const button = (pressed: boolean) =>
+                    inFrameLoop(() => {
+                        component.changes = { pressed: { current: pressed, previous: !pressed } };
+                        component.onButtonStateChangedObservable.notifyObservers(component);
+                    });
+                const select = (type: string) => sessionListeners.get(type)?.({ inputSource: inputSource.inputSource });
+                /** Removes the input source the way WebXRInput does: removed notification, then disposal. */
+                const removeInput = () => {
+                    const index = xrInput.controllers.indexOf(inputSource);
+                    if (index === -1) {
+                        return;
+                    }
+                    xrInput.controllers.splice(index, 1);
+                    xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
+                    inputSource.onDisposeObservable.notifyObservers(inputSource);
+                };
+
+                if (path !== "screen touch") {
+                    // A first frame computes the pick that a button press or select uses.
+                    frame();
+                }
+                const press = () => {
+                    switch (path) {
+                        case "gamepad button":
+                            return button(true);
+                        case "select events":
+                            select("selectstart");
+                            return frame();
+                        case "screen touch":
+                            // A touch is down from its first frame.
+                            return frame();
+                    }
+                };
+                const release = () => {
+                    switch (path) {
+                        case "gamepad button":
+                            return button(false);
+                        case "select events":
+                            select("selectend");
+                            return frame();
+                        case "screen touch":
+                            // The touch ends: the input source goes away.
+                            removeInput();
+                            return frame();
+                    }
+                };
+
+                const delivered: DeliveredEvent[] = [];
+                let dispatchDepth = 0;
+                let onEvent: ((type: number) => void) | null = null;
+                scene.onPointerObservable.add((pointerInfo) => {
+                    const type = pointerInfo.type;
+                    if (type !== PointerEventTypes.POINTERDOWN && type !== PointerEventTypes.POINTERUP && type !== PointerEventTypes.POINTERMOVE) {
+                        return;
+                    }
+                    delivered.push({ type, pointerId: (pointerInfo.event as PointerEvent).pointerId, nested: dispatchDepth > 0 });
+                    dispatchDepth++;
+                    try {
+                        onEvent?.(type);
+                    } finally {
+                        dispatchDepth--;
+                    }
+                });
+                /** Runs the action once, from the application's observer of the first pointer event of the given type. */
+                const onNext = (type: number, action: () => void) => {
+                    onEvent = (deliveredType) => {
+                        if (deliveredType === type) {
+                            onEvent = null;
+                            action();
+                        }
+                    };
+                };
+                const count = (type: number) => delivered.filter((event) => event.pointerId === pointerId && event.type === type).length;
+
+                return { feature, fireEnd, frame, select, press, release, removeInput, onNext, count, delivered, inputSource, pointerId };
+            }
+
+            type Setup = Awaited<ReturnType<typeof setUpInput>>;
+            const teardowns: Array<[string, (setup: Setup) => void]> = [
+                ["the feature is detached", ({ feature }) => feature.detach()],
+                [
+                    "the feature is detached and attached again",
+                    ({ feature }) => {
+                        feature.detach();
+                        feature.attach();
+                    },
+                ],
+                ["the input source is removed", ({ removeInput }) => removeInput()],
+                ["the feature is disposed", ({ feature }) => feature.dispose()],
+            ];
+
+            /** No pointer event was delivered from inside another one, and the pointer ends up released exactly once. */
+            async function expectReleasedOnce(setup: Setup) {
+                expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                // Later frames and the end of the session release nothing again.
+                setup.frame();
+                setup.frame();
+                setup.fireEnd();
+                setup.frame();
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+            }
+
+            const pathsAndTeardowns = inputPaths.flatMap((path) => teardowns.map(([name, teardown]) => [path, name, teardown] as const));
+
+            it.each(pathsAndTeardowns)("%s: when a pointer-down observer tears down (%s), the press is released once, after the down", async (path, _, teardown) => {
+                const setup = await setUpInput(path);
+                setup.onNext(PointerEventTypes.POINTERDOWN, () => teardown(setup));
+                if (path === "select events") {
+                    // A tap: both select events are waiting for the same frame, so the teardown drops the queued selectend.
+                    setup.select("selectstart");
+                    setup.select("selectend");
+                    setup.frame();
+                } else {
+                    setup.press();
+                }
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                await expectReleasedOnce(setup);
+            });
+
+            it.each(pathsAndTeardowns)(
+                "%s: when a pointer-move observer tears down (%s) while the pointer is held, it is released once, after the move",
+                async (path, _, teardown) => {
+                    const setup = await setUpInput(path);
+                    setup.press();
+                    setup.onNext(PointerEventTypes.POINTERMOVE, () => teardown(setup));
+                    setup.frame();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    await expectReleasedOnce(setup);
+                }
+            );
+
+            it.each(pathsAndTeardowns)("%s: when a pointer-up observer tears down (%s), no second release follows", async (path, _, teardown) => {
+                const setup = await setUpInput(path);
+                setup.press();
+                setup.onNext(PointerEventTypes.POINTERUP, () => teardown(setup));
+                setup.release();
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                await expectReleasedOnce(setup);
+            });
+
+            it.each(pathsAndTeardowns)("%s: when the pointer was already released and then %s, no second release follows", async (path, _, teardown) => {
+                const setup = await setUpInput(path, path === "screen touch" ? { disablePointerUpOnTouchOut: true } : undefined);
+                setup.press();
+                // A screen touch with disablePointerUpOnTouchOut is released right after its down.
+                if (path !== "screen touch") {
+                    setup.release();
+                }
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                teardown(setup);
+                await expectReleasedOnce(setup);
+            });
+
+            const sessionEndOrders: Array<[string, (setup: Setup) => Promise<void>]> = [
+                [
+                    "the session ends and its end observers remove the input source and detach the feature",
+                    async (setup) => {
+                        // As WebXRInput and the features manager do.
+                        sessionManager.onXRSessionEnded.add(() => {
+                            setup.removeInput();
+                            setup.feature.detach();
+                        });
+                        setup.fireEnd();
+                    },
+                ],
+                [
+                    "the feature is detached, then the session ends",
+                    async (setup) => {
+                        setup.feature.detach();
+                        setup.fireEnd();
+                    },
+                ],
+                [
+                    "the feature is detached, then XR is disposed",
+                    async (setup) => {
+                        setup.feature.detach();
+                        sessionManager.dispose();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                ],
+                [
+                    "XR is disposed while the feature is attached",
+                    async () => {
+                        // dispose() clears onXRSessionEnded, so neither WebXRInput nor the features manager detach anything.
+                        sessionManager.dispose();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                ],
+                [
+                    "the session ends, then the feature is disposed",
+                    async (setup) => {
+                        setup.fireEnd();
+                        setup.feature.dispose();
+                    },
+                ],
+            ];
+
+            it.each(inputPaths.flatMap((path) => sessionEndOrders.map(([name, end]) => [path, name, end] as const)))(
+                "%s: a held pointer is released once when %s, without another frame",
+                async (path, _, end) => {
+                    const setup = await setUpInput(path);
+                    setup.press();
+                    if (path === "select events") {
+                        // The selectend is waiting for a frame when the exit begins.
+                        setup.select("selectend");
+                    }
+                    await end(setup);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                    setup.frame();
+                    setup.frame();
+                    expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                }
+            );
+
+            it.each(inputPaths.flatMap((path) => [[path, "between frames", false] as const, [path, "from a pointer-down observer", true] as const]))(
+                "%s: a feature detached and attached again %s keeps selecting with the input source",
+                async (path, _, fromObserver) => {
+                    const setup = await setUpInput(path);
+                    const reattach = () => {
+                        setup.feature.detach();
+                        setup.feature.attach();
+                    };
+                    if (fromObserver) {
+                        setup.onNext(PointerEventTypes.POINTERDOWN, reattach);
+                        setup.press();
+                    } else {
+                        reattach();
+                    }
+                    const controllerData = (setup.feature as any)._controllers["input-0"];
+                    expect(controllerData.detached).toBeFalsy();
+                    expect(controllerData.id).not.toBe(setup.pointerId);
+
+                    // The old pair's teardown runs on the next frame and leaves the new one alone.
+                    scene.onBeforeRenderObservable.notifyObservers(scene);
+                    expect((setup.feature as any)._controllers["input-0"]).toBe(controllerData);
+                    expect(controllerData.laserPointer.isDisposed()).toBe(false);
+                    expect(controllerData.selectionMesh.isDisposed()).toBe(false);
+
+                    if (path !== "screen touch") {
+                        // A computed pick for the new controller, then a new press. A screen touch is down from its first frame.
+                        setup.frame();
+                        setup.release();
+                    }
+                    setup.press();
+                    const downs = setup.delivered.filter((event) => event.type === PointerEventTypes.POINTERDOWN && event.pointerId === controllerData.id);
+                    expect(downs.length).toBe(1);
+                }
+            );
+
+            it("does not send the release to a scene an application's end observer disposed", async () => {
+                const setup = await setUpInput("select events");
+                setup.press();
+                setup.feature.detach();
+                const pointerUp = vi.spyOn(scene, "simulatePointerUp");
+                sessionManager.onXRSessionEnded.add(() => scene.dispose());
+                setup.fireEnd();
+                expect(pointerUp).not.toHaveBeenCalled();
+            });
         });
     });
 });

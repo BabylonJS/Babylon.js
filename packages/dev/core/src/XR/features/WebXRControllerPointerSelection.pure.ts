@@ -17,6 +17,7 @@ import { CreateCylinder } from "../../Meshes/Builders/cylinderBuilder.pure";
 import { CreateTorus } from "../../Meshes/Builders/torusBuilder.pure";
 import { Ray, RegisterRay } from "../../Culling/ray.pure";
 import { PickingInfo } from "../../Collisions/pickingInfo";
+import { PointerEventTypes } from "../../Events/pointerEvents";
 import { WebXRAbstractFeature } from "./WebXRAbstractFeature";
 import { UtilityLayerRenderer } from "../../Rendering/utilityLayerRenderer";
 import { type WebXRAbstractMotionController } from "../motionController/webXRAbstractMotionController";
@@ -142,8 +143,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     private static _IdCounter = 200;
 
     private _attachController = (xrController: WebXRInputSource) => {
-        if (this._controllers[xrController.uniqueId]) {
-            // already attached
+        const existingControllerData = this._controllers[xrController.uniqueId];
+        if (existingControllerData && !existingControllerData.detached) {
+            // already attached. A detached record whose meshes are waiting for the next frame is replaced: its teardown only
+            // removes the record it was scheduled for.
             return;
         }
 
@@ -203,6 +206,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // event support
             eventListeners?: { [event in XREventType]?: (event: XRInputSourceEvent) => void };
             screenCoordinates?: { x: number; y: number };
+            // set from the moment a pointer down is delivered until a pointer up is, so that a teardown releases a held pointer once
             pointerDownTriggered?: boolean;
             finalPointerUpTriggered?: boolean;
             // teardown support: set when the controller is detached, so a second detach does not tear it down again
@@ -216,6 +220,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     } = {};
     private _scene: Scene;
     private _tmpVectorForPickCompare = new Vector3();
+    // the number of pointer events this feature is delivering, and the releases waiting for the outermost one to finish
+    private _pointerDispatchDepth = 0;
+    private _releasesAfterDispatch: Array<(typeof this._controllers)[string]> = [];
 
     private _attachedController: string;
 
@@ -317,6 +324,14 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             },
             true
         );
+
+        // A pointer is never held past its session. The controllers are normally detached, and their pointers released, when
+        // the session ends; this covers XR being disposed, which clears onXRSessionEnded before the session ends.
+        this._addNewAttachObserver(this._xrSessionManager._onSessionCleanupObservable, () => {
+            for (const controllerId of Object.keys(this._controllers)) {
+                this._scheduleRelease(this._controllers[controllerId]);
+            }
+        });
 
         this._scene.constantlyUpdateMeshUnderPointer = true;
 
@@ -446,9 +461,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pointerType: "xr",
             };
             this._augmentPointerInit(pointerEventInit, prevControllerData.id, prevControllerData.screenCoordinates);
-            this._scene.simulatePointerUp(prevControllerData.pick || new PickingInfo(), pointerEventInit);
-            prevControllerData.pointerDownTriggered = false;
             prevControllerData.finalPointerUpTriggered = true;
+            this._pointerUp(prevControllerData, prevControllerData.pick || new PickingInfo(), pointerEventInit);
         }
 
         this._attachedController = targetUniqueId;
@@ -670,12 +684,13 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
                     timer += this._scene.getEngine().getDeltaTime();
                     if (timer >= timeToSelect) {
-                        this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                        const pick = controllerData.pick;
                         // this pointerdown event is not setting the controllerData.pointerDownTriggered to avoid a pointerUp event when this feature is detached
                         downTriggered = true;
+                        this._dispatchPointerEvent(PointerEventTypes.POINTERDOWN, pick, pointerEventInit);
                         // pointer up right after down, if disable on touch out
                         if (this._options.disablePointerUpOnTouchOut) {
-                            this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit);
                         }
                         discMesh.isVisible = false;
                     } else {
@@ -684,11 +699,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     }
                 } else {
                     if (downTriggered) {
+                        downTriggered = false;
                         if (!this._options.disablePointerUpOnTouchOut) {
-                            this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit);
                         }
                     }
-                    downTriggered = false;
                     timer = 0;
                 }
             } else {
@@ -696,9 +711,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 timer = 0;
             }
 
-            this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+            const pick = controllerData.pick;
+            this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
 
-            oldPick = controllerData.pick;
+            oldPick = pick;
         });
 
         if (this._options.renderingGroupId !== undefined) {
@@ -707,8 +723,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         if (xrController) {
             xrController.onDisposeObservable.addOnce(() => {
                 if (controllerData.pick && !this._options.disablePointerUpOnTouchOut && downTriggered) {
-                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                    downTriggered = false;
                     controllerData.finalPointerUpTriggered = true;
+                    this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit);
                 }
                 discMesh.dispose();
             });
@@ -728,24 +745,19 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 return;
             }
             if (!downTriggered) {
-                this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
-                controllerData.pointerDownTriggered = true;
+                const pick = controllerData.pick;
                 downTriggered = true;
-                if (this._options.disablePointerUpOnTouchOut) {
-                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                this._pointerDown(controllerData, pick, pointerEventInit);
+                // A teardown during the down has released the pointer already.
+                if (this._options.disablePointerUpOnTouchOut && controllerData.pointerDownTriggered) {
+                    this._pointerUp(controllerData, pick, pointerEventInit);
                 }
             } else {
-                this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+                this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, controllerData.pick, pointerEventInit);
             }
         });
         xrController.onDisposeObservable.addOnce(() => {
-            this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-            this._releaseOnNextFrame(() => {
-                if (controllerData.pick && !controllerData.finalPointerUpTriggered && downTriggered && !this._options.disablePointerUpOnTouchOut) {
-                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
-                    controllerData.finalPointerUpTriggered = true;
-                }
-            });
+            this._scheduleRelease(controllerData);
         });
     }
 
@@ -764,7 +776,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
             if (controllerData.pick) {
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+                this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, controllerData.pick, pointerEventInit);
             }
         });
         if (xrController.inputSource.gamepad) {
@@ -783,15 +795,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                             if (this._options.enablePointerSelectionOnAllControllers || xrController.uniqueId === this._attachedController) {
                                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                                 if (pressed) {
-                                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
-                                    controllerData.pointerDownTriggered = true;
-                                    (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshPickedColor;
-                                    (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerPickedColor;
+                                    this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
                                 } else {
-                                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
-                                    (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshDefaultColor;
-                                    (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerDefaultColor;
+                                    this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
                                 }
+                                this._setSelectionColors(controllerData, pressed);
                             }
                         } else {
                             if (pressed && !this._options.enablePointerSelectionOnAllControllers && !this._options.disableSwitchOnClick) {
@@ -800,11 +808,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                                 const prevController = this._controllers[this._attachedController];
                                 if (prevController && prevController.pointerDownTriggered && !prevController.finalPointerUpTriggered) {
                                     this._augmentPointerInit(pointerEventInit, prevController.id, prevController.screenCoordinates);
-                                    this._scene.simulatePointerUp(new PickingInfo(), {
+                                    prevController.finalPointerUpTriggered = true;
+                                    this._pointerUp(prevController, new PickingInfo(), {
                                         pointerId: prevController.id,
                                         pointerType: "xr",
                                     });
-                                    prevController.finalPointerUpTriggered = true;
                                 }
                                 this._attachedController = xrController.uniqueId;
                             }
@@ -828,25 +836,30 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 });
                 pendingSelectObservers.add(observer);
             };
+            // Every controller's listeners hear every input source's select events; only this controller's wait for a frame.
+            // The pick is read in that frame, so the event applies to what the pointer points at then.
             const selectStartListener = (event: XRInputSourceEvent) => {
+                if (event.inputSource !== xrController.inputSource) {
+                    return;
+                }
                 onNextFrame(() => {
-                    this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                    if (controllerData.xrController && event.inputSource === controllerData.xrController.inputSource && controllerData.pick) {
-                        this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
-                        controllerData.pointerDownTriggered = true;
-                        (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshPickedColor;
-                        (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerPickedColor;
+                    if (controllerData.pick) {
+                        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                        this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
+                        this._setSelectionColors(controllerData, true);
                     }
                 });
             };
 
             const selectEndListener = (event: XRInputSourceEvent) => {
+                if (event.inputSource !== xrController.inputSource) {
+                    return;
+                }
                 onNextFrame(() => {
-                    this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                    if (controllerData.xrController && event.inputSource === controllerData.xrController.inputSource && controllerData.pick) {
-                        this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
-                        (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshDefaultColor;
-                        (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerDefaultColor;
+                    if (controllerData.pick) {
+                        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                        this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
+                        this._setSelectionColors(controllerData, false);
                     }
                 });
             };
@@ -906,25 +919,16 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         }
         if (controllerData.pendingSelectObservers) {
             // A select received just before the detach would otherwise reach a later frame, possibly of a later session,
-            // with this controller's stale pick. The final pointer up below is the one release a detached controller sends.
+            // with this controller's stale pick. The release below is the one pointer up a detached controller sends.
             for (const observer of controllerData.pendingSelectObservers) {
                 this._xrSessionManager.onXRFrameObservable.remove(observer);
             }
             controllerData.pendingSelectObservers.clear();
         }
 
-        if (!controllerData.finalPointerUpTriggered && controllerData.pointerDownTriggered) {
-            // Stay safe and fire a pointerup, in case it wasn't already triggered
-            const pointerEventInit: PointerEventInit = {
-                pointerId: controllerData.id,
-                pointerType: "xr",
-            };
-            this._releaseOnNextFrame(() => {
-                this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
-                controllerData.finalPointerUpTriggered = true;
-            });
-        }
+        // Stay safe and release the pointer if it is still down. This covers a press whose down is being delivered right now
+        // (an application observer of that pointer down detached the feature) and a release dropped from the queue above.
+        this._scheduleRelease(controllerData);
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.
             // If the session ends first, no further frame is guaranteed (see below), so the session end runs the teardown.
@@ -941,29 +945,119 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Applies a controller's final pointer release on the next XR frame, or when the session ends if that comes first. The
-     * frame observable outlives the session, so a release left there would otherwise reach the first frame of a later session.
-     * Outside a session the release is skipped, as runInXRFrame does.
-     * @param release the release to apply
+     * Delivers a pointer event to the scene. An application observer of the event can detach or dispose this feature, remove
+     * the input source or dispose XR from inside it; a release that teardown asks for waits until the outermost event this
+     * feature is delivering has finished, so that it never arrives nested inside another pointer event.
+     * @param type the pointer event type (down, up or move)
+     * @param pick the pick to deliver the event with
+     * @param pointerEventInit the event's init
      */
-    private _releaseOnNextFrame(release: () => void): void {
-        const sessionManager = this._xrSessionManager;
-        if (sessionManager.inXRFrameLoop) {
-            release();
+    private _dispatchPointerEvent(type: number, pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+        this._pointerDispatchDepth++;
+        try {
+            if (type === PointerEventTypes.POINTERDOWN) {
+                this._scene.simulatePointerDown(pick, pointerEventInit);
+            } else if (type === PointerEventTypes.POINTERUP) {
+                this._scene.simulatePointerUp(pick, pointerEventInit);
+            } else {
+                this._scene.simulatePointerMove(pick, pointerEventInit);
+            }
+        } finally {
+            this._pointerDispatchDepth--;
+            if (this._pointerDispatchDepth === 0 && this._releasesAfterDispatch.length) {
+                const releases = this._releasesAfterDispatch;
+                this._releasesAfterDispatch = [];
+                for (const controllerData of releases) {
+                    this._releaseHeldPointer(controllerData);
+                }
+            }
+        }
+    }
+
+    /**
+     * Delivers a controller's pointer down. The pointer is held from here on, so a teardown during the down releases it.
+     * @param controllerData the controller
+     * @param pick the pick to deliver the event with
+     * @param pointerEventInit the event's init
+     */
+    private _pointerDown(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+        controllerData.pointerDownTriggered = true;
+        controllerData.finalPointerUpTriggered = false;
+        this._dispatchPointerEvent(PointerEventTypes.POINTERDOWN, pick, pointerEventInit);
+    }
+
+    /**
+     * Delivers a controller's pointer up. The pointer is released from here on, so a teardown during the up does not release
+     * it again.
+     * @param controllerData the controller
+     * @param pick the pick to deliver the event with
+     * @param pointerEventInit the event's init
+     */
+    private _pointerUp(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+        controllerData.pointerDownTriggered = false;
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit);
+    }
+
+    private _setSelectionColors(controllerData: (typeof this._controllers)[string], selected: boolean): void {
+        if (controllerData.detached) {
+            // An observer of the pointer event tore the controller down; its meshes are waiting to be disposed.
             return;
         }
-        if (!sessionManager.inXRSession) {
+        (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = selected ? this.selectionMeshPickedColor : this.selectionMeshDefaultColor;
+        (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = selected ? this.laserPointerPickedColor : this.laserPointerDefaultColor;
+    }
+
+    /**
+     * Releases the pointer a controller holds down, if it still holds it.
+     * @param controllerData the controller
+     */
+    private _releaseHeldPointer(controllerData: (typeof this._controllers)[string]): void {
+        if (!controllerData.pointerDownTriggered) {
+            return;
+        }
+        controllerData.finalPointerUpTriggered = true;
+        if (this._scene.isDisposed) {
+            // An application observer of the session end disposed the scene; there is nothing left to release the pointer in.
+            controllerData.pointerDownTriggered = false;
+            return;
+        }
+        const pointerEventInit: PointerEventInit = {
+            pointerId: controllerData.id,
+            pointerType: "xr",
+        };
+        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+        this._pointerUp(controllerData, controllerData.pick || new PickingInfo(), pointerEventInit);
+    }
+
+    /**
+     * Releases the pointer a controller holds down, once, as soon as that is safe: after the pointer event this feature is
+     * delivering, if any; otherwise right away inside an XR frame or once the session is over (no further frame is guaranteed
+     * then); otherwise on the next XR frame, or at the session's cleanup if that comes first. The frame observable outlives
+     * the session, so a release left there would otherwise reach the first frame of a later session.
+     * @param controllerData the controller
+     */
+    private _scheduleRelease(controllerData: (typeof this._controllers)[string]): void {
+        if (!controllerData.pointerDownTriggered) {
+            return;
+        }
+        if (this._pointerDispatchDepth > 0) {
+            this._releasesAfterDispatch.push(controllerData);
+            return;
+        }
+        const sessionManager = this._xrSessionManager;
+        if (sessionManager.inXRFrameLoop || !sessionManager.inXRSession) {
+            this._releaseHeldPointer(controllerData);
             return;
         }
         let frameObserver: Nullable<Observer<XRFrame>> = null;
         let cleanupObserver: Nullable<Observer<void>> = null;
-        const run = () => {
+        const release = () => {
             sessionManager.onXRFrameObservable.remove(frameObserver);
             sessionManager._onSessionCleanupObservable.remove(cleanupObserver);
-            release();
+            this._releaseHeldPointer(controllerData);
         };
-        frameObserver = sessionManager.onXRFrameObservable.addOnce(run);
-        cleanupObserver = sessionManager._onSessionCleanupObservable.addOnce(run);
+        frameObserver = sessionManager.onXRFrameObservable.addOnce(release);
+        cleanupObserver = sessionManager._onSessionCleanupObservable.addOnce(release);
     }
 
     /**
@@ -995,8 +1089,13 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
         }
         try {
-            controllerData.selectionMesh.dispose();
-            controllerData.laserPointer.dispose();
+            // An application observer of the session end may have disposed the scene, and the meshes with it, already.
+            if (!controllerData.selectionMesh.isDisposed()) {
+                controllerData.selectionMesh.dispose();
+            }
+            if (!controllerData.laserPointer.isDisposed()) {
+                controllerData.laserPointer.dispose();
+            }
         } catch (e) {
             Logger.Warn("controller already detached.");
         }
