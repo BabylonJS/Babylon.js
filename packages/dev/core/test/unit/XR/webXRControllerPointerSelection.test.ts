@@ -3,10 +3,12 @@
  */
 
 import { NullEngine } from "core/Engines";
+import { PickingInfo } from "core/Collisions/pickingInfo";
 import { type Material } from "core/Materials/material";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
+import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
 
@@ -102,6 +104,56 @@ describe("WebXRControllerPointerSelection", () => {
         }
         (feature as any)._attachedController = attachedId;
     }
+
+    describe("utility scene picking", () => {
+        function createPick(distance: number) {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.distance = distance;
+            return pick;
+        }
+
+        function prepareFrame(customUtilityLayerScene?: Scene) {
+            const feature = createFeature({ customUtilityLayerScene });
+            injectControllers(feature, [{ uniqueId: "right", handedness: "right" }], "right");
+            const data = (feature as any)._controllers.right;
+            data.xrController.getWorldPointerRayToRef = vi.fn();
+            data.laserPointer.scaling = {};
+            data.laserPointer.position = {};
+            return () => {
+                (feature as any)._onXRFrame({});
+                return data.pick;
+            };
+        }
+
+        it("picks the scene without creating a utility layer, and includes one created between frames", () => {
+            const frame = prepareFrame();
+            const main = createPick(2);
+            vi.spyOn(scene, "pickWithRay").mockReturnValue(main);
+            expect(frame()).toBe(main);
+            expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+
+            const utility = createPick(1);
+            vi.spyOn(UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene, "pickWithRay").mockReturnValue(utility);
+            expect(frame()).toBe(utility);
+            utility.distance = 3;
+            expect(frame()).toBe(main);
+        });
+
+        it("picks the custom utility scene instead of the default", () => {
+            const defaultPick = vi.spyOn(UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene, "pickWithRay");
+            const customScene = new Scene(engine);
+            try {
+                const custom = createPick(1);
+                vi.spyOn(customScene, "pickWithRay").mockReturnValue(custom);
+                vi.spyOn(scene, "pickWithRay").mockReturnValue(null);
+                expect(prepareFrame(customScene)()).toBe(custom);
+                expect(defaultPick).not.toHaveBeenCalled();
+            } finally {
+                customScene.dispose();
+            }
+        });
+    });
 
     describe("setAttachedController", () => {
         it("switches active controller by handedness", () => {

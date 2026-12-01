@@ -565,8 +565,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
 
             let utilityScenePick = null;
-            if (this._utilityLayerScene) {
-                utilityScenePick = this._utilityLayerScene.pickWithRay(controllerData.tmpRay, this._utilityLayerScene.pointerMovePredicate || this.raySelectionPredicate);
+            // Picking should discover utility content, not create a scene to render every frame.
+            const utilityScene = this._options.customUtilityLayerScene || UtilityLayerRenderer._DefaultUtilityLayer?.utilityLayerScene;
+            if (utilityScene) {
+                utilityScenePick = utilityScene.pickWithRay(controllerData.tmpRay, utilityScene.pointerMovePredicate || this.raySelectionPredicate);
             }
 
             const originalScenePick = this._scene.pickWithRay(controllerData.tmpRay, this._scene.pointerMovePredicate || this.raySelectionPredicate);
