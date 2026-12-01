@@ -6,7 +6,15 @@ import { Textarea } from "shared-ui-components/fluent/primitives/textarea";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
-import { type DocumentOrigin, type IDocumentMetadata, type IPlaygroundDocument, type RuntimeProfile, DocumentFormatVersion, ExecutionContractVersion } from "../contracts/document";
+import {
+    type DocumentOrigin,
+    type EffectiveBackend,
+    type IDocumentMetadata,
+    type IPlaygroundDocument,
+    type RuntimeProfile,
+    DocumentFormatVersion,
+    ExecutionContractVersion,
+} from "../contracts/document";
 import { type IExecutionSnapshot, type IRunError, type RunState } from "../contracts/runner";
 import {
     type IConsoleEntry,
@@ -28,7 +36,19 @@ import {
  * replaces the matching mock in `main.tsx`. Mocks never touch the network or the snippet server.
  */
 
-const MockBabylonTemplate = `import { ArcRotateCamera, HemisphericLight, MeshBuilder, Scene, Vector3 } from "@babylonjs/core";
+/* eslint-disable @typescript-eslint/naming-convention */
+const MockTemplates: Record<RuntimeProfile, string> = {
+    classic: `var createScene = function () {
+    var scene = new BABYLON.Scene(engine);
+    var camera = new BABYLON.ArcRotateCamera("camera", -Math.PI / 2, Math.PI / 2.5, 6, BABYLON.Vector3.Zero(), scene);
+    camera.attachControl(canvas, true);
+    new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
+    BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
+    return scene;
+};
+/* eslint-enable @typescript-eslint/naming-convention */
+`,
+    "babylon-esm": `import { ArcRotateCamera, HemisphericLight, MeshBuilder, Scene, Vector3 } from "@babylonjs/core";
 
 export const createScene = (engine, canvas) => {
     const scene = new Scene(engine);
@@ -39,7 +59,17 @@ export const createScene = (engine, canvas) => {
     MeshBuilder.CreateGround("ground", { width: 6, height: 6 }, scene);
     return scene;
 };
-`;
+`,
+    "esm-module": `export default function run({ canvas }) {
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#3a94fc";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    return () => context.clearRect(0, 0, canvas.width, canvas.height);
+}
+`,
+};
+
+const EmptyMetadata: IDocumentMetadata = { name: "", description: "", tags: "" };
 
 function CreateMockDocument(runtime: RuntimeProfile): IPlaygroundDocument {
     return {
@@ -49,7 +79,7 @@ function CreateMockDocument(runtime: RuntimeProfile): IPlaygroundDocument {
         language: "JS",
         entry: "index.js",
         // eslint-disable-next-line @typescript-eslint/naming-convention
-        files: { "index.js": MockBabylonTemplate },
+        files: { "index.js": MockTemplates[runtime] },
         backend: "auto",
         framework: { channel: "stable", version: "0.0.0-mock" },
         imports: {},
@@ -62,7 +92,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
     factory: () => {
         const onChanged = new Observable<void>();
         let document = CreateMockDocument("babylon-esm");
-        let metadata: IDocumentMetadata = { name: "", description: "", tags: "" };
+        let metadata: IDocumentMetadata = { ...EmptyMetadata };
         let origin: DocumentOrigin = { kind: "new" };
         let isDirty = false;
         let nextId = 1;
@@ -92,6 +122,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             onChanged,
             newDocument: (runtime) => {
                 document = CreateMockDocument(runtime);
+                metadata = { ...EmptyMetadata };
                 origin = { kind: "new" };
                 isDirty = false;
                 onChanged.notifyObservers();
@@ -99,6 +130,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             loadSnippetAsync: async (id) => {
                 const [snippetId, revision = "0"] = id.split("#");
                 document = CreateMockDocument("babylon-esm");
+                metadata = { ...EmptyMetadata, name: `Mock snippet ${snippetId}` };
                 origin = { kind: "snippet", id: snippetId, revision, legacyFormat: false };
                 isDirty = false;
                 onChanged.notifyObservers();
@@ -133,9 +165,18 @@ export const MockEditorServiceDefinition: ServiceDefinition<[IEditorService], [I
         let activeFile: string | undefined = documentService.document.entry;
         const diagnostics: IEditorDiagnostic[] = [];
 
+        // When the document is replaced, fall back to its entry if the active file no longer exists.
+        const documentObserver = documentService.onChanged.add(() => {
+            const files = documentService.document.files;
+            if (activeFile === undefined || !(activeFile in files)) {
+                activeFile = documentService.document.entry;
+                onActiveFileChanged.notifyObservers();
+            }
+        });
+
         // eslint-disable-next-line @typescript-eslint/naming-convention
         const MockEditor: FunctionComponent = () => {
-            const file = useObservableState(() => activeFile ?? documentService.document.entry, onActiveFileChanged, documentService.onChanged);
+            const file = useObservableState(() => activeFile ?? documentService.document.entry, onActiveFileChanged);
             const content = useObservableState(() => documentService.document.files[file] ?? "", documentService.onChanged);
             return <Textarea title={`Mock editor: ${file}`} value={content} onChange={(value) => documentService.setFileContent(file, value)} />;
         };
@@ -156,6 +197,7 @@ export const MockEditorServiceDefinition: ServiceDefinition<[IEditorService], [I
             },
             formatAsync: async () => {},
             dispose: () => {
+                documentObserver.remove(true);
                 onDiagnosticsChanged.clear();
                 onActiveFileChanged.clear();
             },
@@ -193,11 +235,13 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
         let errors: IRunError[] = [];
         let console: IConsoleEntry[] = [];
         let fps: number | undefined;
+        let backend: EffectiveBackend | undefined;
         let nextConsoleId = 0;
 
-        const setState = (next: RunState) => {
+        const setState = (next: RunState, effectiveBackend?: EffectiveBackend) => {
             state = next;
             fps = next === "running" ? 60 : undefined;
+            backend = next === "running" ? effectiveBackend : undefined;
             onChanged.notifyObservers();
         };
 
@@ -214,6 +258,9 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             get fps() {
                 return fps;
             },
+            get backend() {
+                return backend;
+            },
             onChanged,
             attach: (container) => {
                 const placeholder = container.ownerDocument.createElement("div");
@@ -223,9 +270,11 @@ export const MockRunServiceDefinition: ServiceDefinition<[IRunService], []> = {
             },
             runAsync: async (snapshot) => {
                 errors = [];
+                // Console history covers the latest run only.
+                console = [{ id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
                 setState("preparing");
-                console = [...console, { id: nextConsoleId++, level: "info", text: `Mock run of ${snapshot.entry}`, timestamp: Date.now() }];
-                setState("running");
+                // Generic ESM entries own rendering, so no backend is reported for them.
+                setState("running", snapshot.runtime === "esm-module" ? undefined : snapshot.backend === "auto" ? "webgl2" : snapshot.backend);
             },
             stopAsync: async () => setState("stopped"),
             clearConsole: () => {

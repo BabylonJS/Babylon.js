@@ -19,13 +19,17 @@ const useStyles = makeStyles({
     },
 });
 
+// Deployed builds sit beside the legacy Playground. The standalone preview dev server does not serve
+// the legacy bootstrap, so in development link to the legacy dev server instead.
+const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:1338/` : "../index.html";
+
 const Welcome: FunctionComponent = () => {
     const classes = useStyles();
     return (
         <div className={classes.welcome} data-testid="playground-next-welcome">
             <Title3>Babylon.js Playground preview</Title3>
             <Body1>The next Playground is under construction. Existing playgrounds keep working in the current Playground.</Body1>
-            <Link url="../index.html" target="current" value="Open the current Playground" />
+            <Link url={CurrentPlaygroundUrl} target="current" value="Open the current Playground" />
         </div>
     );
 };
