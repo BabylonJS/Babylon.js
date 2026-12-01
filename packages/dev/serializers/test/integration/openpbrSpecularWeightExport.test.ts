@@ -504,7 +504,45 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
-    // How the export fails: another extension rejects after the specular textures are baked, or while they are.
+    // A nonblocking texture created without a URL and disposed before the export, in the slot the map is assigned to.
+    for (const slot of ["color", "red", "alpha"] as const) {
+        test(`fails to export a specular map disposed before the export (${slot})`, async () => {
+            const result = await page.evaluate(async (slot) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const placeholder = new BABYLON.Texture(null, scene);
+                placeholder.name = "placeholder";
+                placeholder.isBlocking = false;
+                const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
+                if (slot === "color") {
+                    mat.specularColorTexture = placeholder;
+                } else if (slot === "red") {
+                    mat.specularWeightTexture = placeholder;
+                } else {
+                    new gltf.OpenPBRMaterialLoadingAdapter(mat).specularWeightTexture = placeholder;
+                }
+                placeholder.dispose();
+                const exportAsync = async () => {
+                    try {
+                        await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                        return { error: null };
+                    } catch (e) {
+                        return { error: String(e) };
+                    }
+                };
+                return await Promise.race([exportAsync(), new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+            }, slot);
+
+            // The disposed texture never loads, so the export fails rather than waits for it.
+            expect(result).toMatchObject({ error: expect.stringContaining("placeholder") });
+            expect(result).toMatchObject({ error: expect.stringContaining("disposed") });
+        });
+    }
+
+    // How the export fails: another extension rejects after the specular textures are baked, or once the color bake
+    // has started.
     for (const failure of ["afterBaking", "whileBaking"] as const) {
         test(`releases the baked specular textures when the export fails (${failure})`, async () => {
             const result = await page.evaluate(
@@ -524,16 +562,38 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     mat.specularColorTexture = createTexture("color", colorTexels);
                     mat.specularColorTexture.gammaSpace = false;
                     mat.specularWeightTexture = createTexture("weight", weightTexels);
-                    // Make another extension reject once the material textures are exported, or right away.
-                    const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter
-                        .Extensions;
-                    const hook = failure === "afterBaking" ? "postExportMaterialAsync" : "postExportMaterialAdditionalTexturesAsync";
-                    extensions.KHR_materials_sheen.prototype[hook] = async () => {
-                        throw new Error("Forced export failure");
-                    };
 
                     // The scene makes textures of its own once its materials are ready, before the export starts.
                     await scene.whenReadyAsync();
+                    // Note each bake as it is created, which the texture is named after, and when it is disposed.
+                    const bakesDisposed: Promise<void>[] = [];
+                    let onColorBakeCreated = () => {};
+                    const colorBakeCreated = new Promise<void>((resolve) => (onColorBakeCreated = resolve));
+                    scene.onNewTextureAddedObservable.add((texture) => {
+                        queueMicrotask(() => {
+                            if (texture.name === "SpecularColorTexture" || texture.name === "SpecularWeightTexture") {
+                                bakesDisposed.push(new Promise<void>((resolve) => texture.onDisposeObservable.addOnce(() => resolve())));
+                                if (texture.name === "SpecularColorTexture") {
+                                    onColorBakeCreated();
+                                }
+                            }
+                        });
+                    });
+                    // Make another extension reject once the material textures are exported, or once the color bake has
+                    // started.
+                    const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter
+                        .Extensions;
+                    if (failure === "afterBaking") {
+                        extensions.KHR_materials_sheen.prototype.postExportMaterialAsync = async () => {
+                            throw new Error("Forced export failure");
+                        };
+                    } else {
+                        extensions.KHR_materials_sheen.prototype.postExportMaterialAdditionalTexturesAsync = async () => {
+                            await colorBakeCreated;
+                            throw new Error("Forced export failure");
+                        };
+                    }
+
                     const textureCount = engine.getLoadedTexturesCache().length;
                     let error: string | null = null;
                     try {
@@ -541,18 +601,19 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     } catch (e) {
                         error = String(e);
                     }
-                    // Let a bake that was in flight when the export failed finish.
-                    const start = performance.now();
-                    while (engine.getLoadedTexturesCache().length !== textureCount && performance.now() - start < 3000) {
-                        await new Promise((resolve) => setTimeout(resolve, 50));
-                    }
-                    await new Promise((resolve) => setTimeout(resolve, 500));
-                    return { error, textureCount, textureCountAfter: engine.getLoadedTexturesCache().length };
+                    // Wait for the bakes to be disposed, including one that was still in flight when the export failed.
+                    const allDisposed = await Promise.race([
+                        Promise.all(bakesDisposed).then(() => true),
+                        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000)),
+                    ]);
+                    return { error, bakeCount: bakesDisposed.length, allDisposed, textureCount, textureCountAfter: engine.getLoadedTexturesCache().length };
                 },
                 { failure, weightTexels: WeightTexels, colorTexels: ColorTexels }
             );
 
-            expect(result.error, "the export fails").not.toBeNull();
+            expect(result.error, "the export fails as forced").toContain("Forced export failure");
+            expect(result.bakeCount, "the specular textures were being baked").toBeGreaterThan(0);
+            expect(result.allDisposed, "every bake is disposed").toBe(true);
             expect(result.textureCountAfter, "no texture made for the export is left behind").toBe(result.textureCount);
         });
     }

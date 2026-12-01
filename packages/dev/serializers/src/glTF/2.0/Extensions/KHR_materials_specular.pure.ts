@@ -276,13 +276,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * Waits for a specular texture of an OpenPBR material to load. A texture without an image or a URL is waited for
      * too, as it can still be given one, but with a warning: the export waits until it loads, and fails if it is
      * disposed first. The wait ends when the extension is disposed.
+     * A disposed texture never gets ready, so it fails the export rather than being waited for: one disposed since the
+     * export read it is noted then, and one disposed before has no scene any more, as disposing a texture detaches it
+     * from its scene, while a texture that can still load keeps the scene it was created in.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
      */
     private async _whenTextureReadyAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight"): Promise<void> {
-        if (this._disposedSources.has(texture)) {
-            throw new Error(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} was disposed during the export.`);
+        if (this._disposedSources.has(texture) || (!texture.isReady() && !texture.getScene())) {
+            throw new Error(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} was disposed, so it cannot be exported.`);
         }
         if (!HasTextureSource(texture)) {
             Logger.Warn(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} has nothing to load yet; the export waits until it loads or is disposed.`);
