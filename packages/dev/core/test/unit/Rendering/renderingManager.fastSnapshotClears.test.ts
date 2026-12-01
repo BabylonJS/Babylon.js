@@ -72,7 +72,8 @@ describe("Rendering group clears in fast snapshot rendering", () => {
             _snapshotRendering: snapshot,
             _bundleList: bundleList,
             _currentRenderPass: null,
-            _scissorCached: { x: 0, y: 0, z: 0, w: 0 },
+            _scissorCached: { x: 0, y: 0, z: -1, w: 0 },
+            _scissorsCurrent: { x: 0, y: 0, w: -1, h: 0 },
 
             // the code under test
             clear: prototype.clear,
@@ -83,7 +84,7 @@ describe("Rendering group clears in fast snapshot rendering", () => {
             _scissorIsActive: prototype._scissorIsActive,
             _applyScissor: prototype._applyScissor,
             enableScissor: prototype.enableScissor,
-            disableScissor: () => engine.enableScissor(0, 0, 0, 0),
+            disableScissor: prototype.disableScissor,
             _endCurrentRenderPass: ThinWebGPUEngine.prototype._endCurrentRenderPass,
 
             // the render passes

@@ -98,6 +98,9 @@ import {
 import { type TextureSampler } from "../Materials/Textures/textureSampler";
 import { type StorageBuffer } from "../Buffers/storageBuffer";
 
+// Width zero is a valid, empty scissor.
+const DisabledScissorWidth = -1;
+
 const ViewDescriptorSwapChainAntialiasing: GPUTextureViewDescriptor = {
     label: `TextureView_SwapChain_ResolveTarget`,
     dimension: WebGPUConstants.TextureDimension.E2d,
@@ -1693,8 +1696,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._viewportCached.w = height;
     }
 
-    private _scissorsCurrent: { x: number; y: number; w: number; h: number } = { x: 0, y: 0, w: 0, h: 0 };
-    protected _scissorCached = { x: 0, y: 0, z: 0, w: 0 };
+    private _scissorsCurrent: { x: number; y: number; w: number; h: number } = { x: 0, y: 0, w: DisabledScissorWidth, h: 0 };
+    protected _scissorCached = { x: 0, y: 0, z: DisabledScissorWidth, w: 0 };
 
     private _mustUpdateScissor(): boolean {
         const x = this._scissorCached.x,
@@ -1702,31 +1705,37 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             w = this._scissorCached.z,
             h = this._scissorCached.w;
 
-        const update = this._scissorsCurrent.x !== x || this._scissorsCurrent.y !== y || this._scissorsCurrent.w !== w || this._scissorsCurrent.h !== h;
-
-        if (update) {
-            this._scissorsCurrent.x = this._scissorCached.x;
-            this._scissorsCurrent.y = this._scissorCached.y;
-            this._scissorsCurrent.w = this._scissorCached.z;
-            this._scissorsCurrent.h = this._scissorCached.w;
-        }
-
-        return update;
+        return this._scissorsCurrent.x !== x || this._scissorsCurrent.y !== y || this._scissorsCurrent.w !== w || this._scissorsCurrent.h !== h;
     }
 
     private _applyScissor(bundleList: Nullable<WebGPUBundleList>): void {
-        const y = this._currentRenderTarget ? this._scissorCached.y : this.getRenderHeight() - this._scissorCached.w - this._scissorCached.y;
+        const cached = this._scissorCached;
+        let width = cached.z,
+            height = cached.w,
+            y = cached.y;
+        if (width === DisabledScissorWidth) {
+            // WebGPU has no disable command. Restore the full attachment, not the viewport.
+            const mip = this._currentRenderTarget ? (this._rttRenderPassWrapper.colorAttachmentViewDescriptor?.baseMipLevel ?? 0) : 0;
+            width = Math.max(1, this.getRenderWidth() >> mip);
+            height = Math.max(1, this.getRenderHeight() >> mip);
+        } else if (!this._currentRenderTarget) {
+            y = this.getRenderHeight() - height - y;
+        }
 
         if (bundleList) {
-            bundleList.addItem(new WebGPURenderItemScissor(this._scissorCached.x, y, this._scissorCached.z, this._scissorCached.w));
+            bundleList.addItem(new WebGPURenderItemScissor(cached.x, y, width, height));
         } else {
             this._flushRenderPassCommands();
-            this._getCurrentRenderPass().setScissorRect(this._scissorCached.x, y, this._scissorCached.z, this._scissorCached.w);
+            this._getCurrentRenderPass().setScissorRect(cached.x, y, width, height);
         }
+        this._scissorsCurrent.x = cached.x;
+        this._scissorsCurrent.y = cached.y;
+        this._scissorsCurrent.w = cached.z;
+        this._scissorsCurrent.h = cached.w;
     }
 
     private _scissorIsActive() {
-        return this._scissorCached.x !== 0 || this._scissorCached.y !== 0 || this._scissorCached.z !== 0 || this._scissorCached.w !== 0;
+        return this._scissorCached.z !== DisabledScissorWidth;
     }
 
     /**
@@ -1747,8 +1756,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Disable previously set scissor test rectangle
      */
     public override disableScissor() {
-        this._scissorCached.x = this._scissorCached.y = this._scissorCached.z = this._scissorCached.w = 0;
-        this._scissorsCurrent.x = this._scissorsCurrent.y = this._scissorsCurrent.w = this._scissorsCurrent.h = 0;
+        this._scissorCached.x = this._scissorCached.y = this._scissorCached.w = 0;
+        this._scissorCached.z = DisabledScissorWidth;
     }
 
     private _stencilRefsCurrent = -1;
@@ -1802,7 +1811,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _resetRenderPassStates() {
         this._viewportsCurrent.x = this._viewportsCurrent.y = this._viewportsCurrent.w = this._viewportsCurrent.h = 0;
-        this._scissorsCurrent.x = this._scissorsCurrent.y = this._scissorsCurrent.w = this._scissorsCurrent.h = 0;
+        this._scissorsCurrent.x = this._scissorsCurrent.y = this._scissorsCurrent.h = 0;
+        this._scissorsCurrent.w = DisabledScissorWidth;
         this._stencilRefsCurrent = -1;
         this._blendColorsCurrent[0] = this._blendColorsCurrent[1] = this._blendColorsCurrent[2] = this._blendColorsCurrent[3] = null;
     }
