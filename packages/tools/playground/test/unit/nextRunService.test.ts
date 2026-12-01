@@ -11,7 +11,7 @@ const Snapshot: IExecutionSnapshot = {
     backend: "auto",
     framework: { channel: "stable" },
     entry: "index.js",
-    modules: {},
+    modules: { "index.js": "" },
     importMap: {},
     resolution: { policyVersion: 1, dependencies: {} },
 };
@@ -61,8 +61,8 @@ describe("Playground next run service", () => {
         await Promise.resolve();
         const old = GetFrame(container);
 
-        const skipped = service.runAsync({ ...Snapshot, entry: "skipped.js" });
-        const snapshot = { ...Snapshot, entry: "latest.js" };
+        const skipped = service.runAsync({ ...Snapshot, entry: "skipped.js", modules: { "skipped.js": "" } });
+        const snapshot = { ...Snapshot, entry: "latest.js", modules: { "latest.js": "" } };
         const latest = service.runAsync(snapshot);
         await Promise.all([first, skipped]);
 
