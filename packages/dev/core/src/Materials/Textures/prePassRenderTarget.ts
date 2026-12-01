@@ -76,8 +76,10 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      * @internal
      */
     public _checkSize() {
-        const requiredWidth = this._engine.getRenderWidth(true);
-        const requiredHeight = this._engine.getRenderHeight(true);
+        const camera = this._scene.activeCamera;
+        const output = (this.renderTargetTexture ?? camera?._multiviewTexture ?? camera?.outputRenderTarget)?.renderTarget;
+        const requiredWidth = output?.width ?? this._engine.getRenderWidth(true);
+        const requiredHeight = output?.height ?? this._engine.getRenderHeight(true);
 
         const width = this.getRenderWidth();
         const height = this.getRenderHeight();
