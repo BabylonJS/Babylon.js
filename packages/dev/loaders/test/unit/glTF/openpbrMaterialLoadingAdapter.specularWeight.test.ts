@@ -227,6 +227,32 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
     });
 
+    it("reads the weight from the shared texture's alpha when a setter wrapper clears the weight texture twice while packing", () => {
+        const shared = new Texture(null, scene);
+        adapter.specularWeightTexture = shared;
+        expect(prepareDefines(shared)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+        const property = Object.getOwnPropertyDescriptor(OpenPBRMaterial.prototype, "specularWeightTexture")!;
+        // Forwards a cleared texture twice, as a setter wrapper can.
+        Object.defineProperty(material, "specularWeightTexture", {
+            configurable: true,
+            get: property.get,
+            set(value) {
+                property.set!.call(this, value);
+                if (!value) {
+                    property.set!.call(this, null);
+                }
+            },
+        });
+
+        adapter.specularColorTexture = shared;
+
+        expect(material.specularWeightTexture).toBeNull();
+        const defines = prepareDefines();
+        expect(defines["SPECULAR_WEIGHT"]).toBe(false);
+        expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+    });
+
     it("reads the weight from a restored shared texture's alpha when an observer prepares the material during the restore", () => {
         const shared = new Texture(null, scene);
         const replacement = new Texture(null, scene);
