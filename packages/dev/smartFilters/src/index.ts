@@ -1,4 +1,3 @@
-/* eslint-disable import/no-internal-modules */
 export * from "./command/index.js";
 export * from "./connection/index.js";
 export * from "./blockFoundation/index.js";

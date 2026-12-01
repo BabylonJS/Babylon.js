@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { type AnimationGroup, type EngineContext, type SceneContext, type SurfaceContext } from "@babylonjs/lite";
 import { readFile } from "fs/promises";
-import sharp from "sharp";
+import { DecodePng, RemoveAlpha } from "./png";
 
 type LiteTestWindow = Window &
     typeof globalThis & {
@@ -44,10 +44,7 @@ async function UndockTools(page: Page): Promise<Page> {
 }
 
 async function GetCanvasPixelsAsync(page: Page): Promise<Buffer> {
-    return await sharp(await page.locator("#canvas").screenshot())
-        .removeAlpha()
-        .raw()
-        .toBuffer();
+    return RemoveAlpha(DecodePng(await page.locator("#canvas").screenshot()).data);
 }
 
 function CountYellowPixels(pixels: Buffer): number {
@@ -84,8 +81,13 @@ test("Lite Inspector screenshots capture the primary and auxiliary surfaces at t
         expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
         expect(png.readUInt32BE(16)).toBe(dimensions.width);
         expect(png.readUInt32BE(20)).toBe(dimensions.height);
-        const stats = await sharp(png).stats();
-        expect(stats.channels[0].max - stats.channels[0].min).toBeGreaterThan(20);
+        const { data } = DecodePng(png);
+        let [minRed, maxRed] = [255, 0];
+        for (let index = 0; index < data.length; index += 4) {
+            minRed = Math.min(minRed, data[index]);
+            maxRed = Math.max(maxRed, data[index]);
+        }
+        expect(maxRed - minRed).toBeGreaterThan(20);
         await expect(page.getByRole("button", { name: "Capture Screenshot", exact: true })).toBeEnabled();
     }
     expect(errors).toEqual([]);

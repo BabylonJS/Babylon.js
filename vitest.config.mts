@@ -52,6 +52,8 @@ const createProjectConfig = (type: string) => {
         exclude: ["**/node_modules/**", "**/packages/*/src/**"],
         globals: true,
         environment: "node",
+        // Several tests use iframes to simulate popup windows and auxiliary documents.
+        environmentOptions: { happyDOM: { settings: { enableIframePageLoading: true } } },
         // Use child processes (like Jest) instead of worker threads.
         // Babylon.js has deep side-effect import chains (shaders, scene
         // components) that resolve asynchronously. With the default 'threads'

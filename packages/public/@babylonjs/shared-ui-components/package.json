@@ -47,6 +47,9 @@
         "precompile": "build-tools -c process-assets --path-prefix ../../../dev/sharedUiComponents/ --output-dir ./",
         "postcompile": "build-tools -c add-js-to-es6"
     },
+    "dependencies": {
+        "fflate": "^0.8.3"
+    },
     "devDependencies": {
         "@babylonjs/lite": "1.40.2",
         "@dev/build-tools": "^1.0.0",
