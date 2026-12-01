@@ -107,6 +107,9 @@ export class PrePassRenderer {
 
     public set samples(n: number) {
         this.defaultRT.samples = n;
+        for (let i = 0; i < this._sceneTargets.length; i++) {
+            this._sceneTargets[i].samples = n;
+        }
     }
 
     private _useSpecificClearForDepthTexture = false;
@@ -215,9 +218,22 @@ export class PrePassRenderer {
     private _isDirty: boolean = true;
 
     /**
-     * The render target where the scene is directly rendered
+     * The render target where the scene is directly rendered.
+     * When cameras render the scene to outputs of different sizes (the canvas, their outputRenderTarget), the scene has one such
+     * target per output size and this is one of them: getRenderTarget() returns the one of the camera being rendered.
      */
     public defaultRT: PrePassRenderTarget;
+
+    /**
+     * The number of renders of the scene during which a target of the scene that no camera renders through is kept, before it is
+     * released. Like the texture cache of a post-process, it lets a camera that is not rendered in every frame find its target again.
+     */
+    private static readonly _UnusedSceneTargetRenders = 100;
+
+    // The targets of the scene besides the default one: one per size of camera output that no other target of the scene has.
+    // Empty unless cameras render the scene to outputs of different sizes.
+    private readonly _sceneTargets: PrePassRenderTarget[] = [];
+    private _sceneRenderId = 0;
 
     /**
      * Configuration for prepass effects
@@ -227,7 +243,8 @@ export class PrePassRenderer {
     /**
      * @returns the prepass render target for the rendering pass.
      * If we are currently rendering a render target, it returns the PrePassRenderTarget
-     * associated with that render target. Otherwise, it returns the scene default PrePassRenderTarget
+     * associated with that render target. Otherwise, it returns the PrePassRenderTarget of the scene
+     * for the camera being rendered (the default one, unless the output of the camera has another size)
      */
     public getRenderTarget(): PrePassRenderTarget {
         return this._currentTarget;
@@ -236,12 +253,24 @@ export class PrePassRenderer {
     /**
      * @internal
      * Managed by the scene component
-     * @param prePassRenderTarget
+     * @param prePassRenderTarget the prepass target of the render target texture about to be rendered, or null for the scene
+     * @param camera the camera about to render the scene (none when the scene starts a new render)
      */
-    public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>): void {
+    public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>, camera?: Camera): void {
         if (prePassRenderTarget) {
             this._currentTarget = prePassRenderTarget;
+        } else if (camera) {
+            this._engine.currentRenderPassId = camera.renderPassId;
+            // The target is selected for the up to date state of the prepass (_beforeDraw would only update it afterwards)
+            if (this._isDirty) {
+                this._update();
+            }
+            this._currentTarget = this._enabled && this.defaultRT.enabled ? this._getSceneTarget(camera) : this.defaultRT;
         } else {
+            this._sceneRenderId++;
+            if (this._sceneTargets.length) {
+                this._releaseUnusedSceneTargets();
+            }
             this._currentTarget = this.defaultRT;
             this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
         }
@@ -252,7 +281,15 @@ export class PrePassRenderer {
      * associated with the scene.
      */
     public get currentRTisSceneRT(): boolean {
-        return this._currentTarget === this.defaultRT;
+        return !this._currentTarget.renderTargetTexture;
+    }
+
+    /**
+     * @internal
+     * The target of the scene for the camera being rendered (the default target while a render target texture is rendered)
+     */
+    public get _sceneRT(): PrePassRenderTarget {
+        return this._currentTarget.renderTargetTexture ? this.defaultRT : this._currentTarget;
     }
 
     private _geometryBuffer: Nullable<GeometryBufferRenderer>;
@@ -360,7 +397,18 @@ export class PrePassRenderer {
      * @internal
      */
     public _createRenderTarget(name: string, renderTargetTexture: Nullable<RenderTargetTexture>): PrePassRenderTarget {
-        const rt = new PrePassRenderTarget(name, renderTargetTexture, { width: this._engine.getRenderWidth(), height: this._engine.getRenderHeight() }, 0, this._scene, {
+        const rt = this._newRenderTarget(name, renderTargetTexture, this._engine.getRenderWidth(), this._engine.getRenderHeight());
+
+        if (this._enabled) {
+            // The pre-pass renderer is already enabled, so make sure we create the render target with the correct number of textures
+            this._update();
+        }
+
+        return rt;
+    }
+
+    private _newRenderTarget(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, width: number, height: number): PrePassRenderTarget {
+        const rt = new PrePassRenderTarget(name, renderTargetTexture, { width, height }, 0, this._scene, {
             generateMipMaps: false,
             generateStencilBuffer: this._engine.isStencilEnable,
             defaultType: Constants.TEXTURETYPE_UNSIGNED_BYTE,
@@ -370,12 +418,134 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
-        if (this._enabled) {
-            // The pre-pass renderer is already enabled, so make sure we create the render target with the correct number of textures
-            this._update();
+        return rt;
+    }
+
+    /**
+     * Gets the target of the scene for a camera: the one that has the size of the camera's output. Cameras whose outputs have
+     * different sizes each keep their target from frame to frame, instead of resizing (reallocating) a shared one at each camera.
+     * @param camera the camera about to render the scene
+     * @returns the target the scene renders this camera in
+     */
+    private _getSceneTarget(camera: Camera): PrePassRenderTarget {
+        let target = this.defaultRT;
+        let output = camera.outputRenderTarget;
+        if (camera._multiviewTexture || (output && output.getViewCount() !== 1)) {
+            // Both eyes at once: not a draw that a target of the scene (single view) receives, whatever its size
+            return target;
         }
+        if (this._geometryBuffer || (this._scene.useOrderIndependentTransparency && this._scene._depthPeelingRenderer)) {
+            // The geometry buffer and depth peeling renderers share textures of the default target with buffers they create once, at the
+            // size of the canvas: with them the scene keeps that single target for every camera, as it always did
+            output = null;
+        } else {
+            const wrapper = output ? output.renderTarget : null;
+            const width = wrapper ? wrapper.width : this._engine.getRenderWidth(true);
+            const height = wrapper ? wrapper.height : this._engine.getRenderHeight(true);
+            if (target.getRenderWidth() !== width || target.getRenderHeight() !== height) {
+                target = this._findSceneTarget(output, width, height);
+            }
+        }
+        target._output = output;
+        target._sceneRenderId = this._sceneRenderId;
+        return target;
+    }
+
+    private _findSceneTarget(output: Nullable<RenderTargetTexture>, width: number, height: number): PrePassRenderTarget {
+        const targets = this._sceneTargets;
+        for (let i = 0; i < targets.length; i++) {
+            if (targets[i].getRenderWidth() === width && targets[i].getRenderHeight() === height) {
+                return targets[i];
+            }
+        }
+        // No target has this size. The target that renders for this output follows it when it is resized, as the default target follows
+        // the canvas (_checkSize resizes it when it is bound), and the default target takes the size of the first output of the scene.
+        const defaultRT = this.defaultRT;
+        if (defaultRT._output === output || defaultRT._sceneRenderId < 0) {
+            return defaultRT;
+        }
+        for (let i = 0; i < targets.length; i++) {
+            if (targets[i]._output === output) {
+                return targets[i];
+            }
+        }
+        return this._createSceneTarget(width, height);
+    }
+
+    private _createSceneTarget(width: number, height: number): PrePassRenderTarget {
+        const defaultRT = this.defaultRT;
+        const rt = this._newRenderTarget(defaultRT.name, null, width, height);
+        this._sceneTargets.push(rt);
+
+        // The textures, samples, post-processes and state that _enable gave the default target
+        rt.updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
+        if (rt.samples !== defaultRT.samples) {
+            rt.samples = defaultRT.samples;
+        }
+        for (let i = 0; i < defaultRT._beforeCompositionPostProcesses.length; i++) {
+            rt._beforeCompositionPostProcesses.push(defaultRT._beforeCompositionPostProcesses[i]);
+        }
+        rt.enabled = defaultRT.enabled;
+        // Only the default target is linked with the geometry buffer renderer
+        rt._internalTextureDirty = false;
 
         return rt;
+    }
+
+    /**
+     * Releases the targets of the scene that no camera rendered through for _UnusedSceneTargetRenders renders of the scene: the output
+     * they had the size of was resized or disposed, or its camera is no longer rendered (it was disposed, deactivated, its XR session ended).
+     */
+    private _releaseUnusedSceneTargets(): void {
+        const targets = this._sceneTargets;
+        const oldest = this._sceneRenderId - PrePassRenderer._UnusedSceneTargetRenders;
+        for (let i = targets.length - 1; i >= 0; i--) {
+            if (targets[i]._sceneRenderId < oldest) {
+                // removes itself from the list
+                targets[i].dispose();
+            }
+        }
+
+        const defaultRT = this.defaultRT;
+        if (targets.length && defaultRT._sceneRenderId < oldest) {
+            // No camera renders at the size of the default target anymore. It replaces the target that cameras last rendered through
+            // (released first, to hold less memory), to remain where the scene is rendered instead of holding textures that nothing renders into.
+            let target = targets[0];
+            for (let i = 1; i < targets.length; i++) {
+                if (targets[i]._sceneRenderId > target._sceneRenderId) {
+                    target = targets[i];
+                }
+            }
+            const width = target.getRenderWidth();
+            const height = target.getRenderHeight();
+            defaultRT._output = target._output;
+            defaultRT._sceneRenderId = target._sceneRenderId;
+            target.dispose();
+            defaultRT.resize({ width, height });
+            defaultRT._internalTextureDirty = true;
+        }
+    }
+
+    private _releaseSceneTargets(): void {
+        const targets = this._sceneTargets;
+        for (let i = targets.length - 1; i >= 0; i--) {
+            targets[i].dispose();
+        }
+    }
+
+    /**
+     * @internal
+     * Called by a PrePassRenderTarget of this renderer when it is disposed
+     * @param renderTarget the disposed target
+     */
+    public _onRenderTargetDisposed(renderTarget: PrePassRenderTarget): void {
+        const index = this._sceneTargets.indexOf(renderTarget);
+        if (index !== -1) {
+            this._sceneTargets.splice(index, 1);
+        }
+        if (this._currentTarget === renderTarget) {
+            this._currentTarget = this.defaultRT;
+        }
     }
 
     /**
@@ -839,7 +1009,10 @@ export class PrePassRenderer {
         }
 
         if (prePassRenderTarget._internalTextureDirty) {
-            this._updateGeometryBufferLayout();
+            // The geometry buffer renderer is linked with the default target: the other targets of the scene do not refresh the link
+            if (prePassRenderTarget === this.defaultRT || prePassRenderTarget.renderTargetTexture) {
+                this._updateGeometryBufferLayout();
+            }
             prePassRenderTarget._internalTextureDirty = false;
         }
     }
@@ -951,6 +1124,9 @@ export class PrePassRenderer {
 
         if (enablePrePass) {
             this._setRenderTargetEnabled(this.defaultRT, true);
+            for (let i = 0; i < this._sceneTargets.length; i++) {
+                this._setRenderTargetEnabled(this._sceneTargets[i], true);
+            }
         }
 
         let postProcesses;
@@ -996,6 +1172,11 @@ export class PrePassRenderer {
                     this._scene.imageProcessingConfiguration.applyByPostProcess = true;
                 }
             }
+        }
+
+        if (this._sceneTargets.length && !this.defaultRT.enabled) {
+            // The scene no longer renders a prepass (a render target texture still can)
+            this._releaseSceneTargets();
         }
 
         this._markAllMaterialsAsPrePassDirty();

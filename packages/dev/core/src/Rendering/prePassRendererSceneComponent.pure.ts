@@ -77,7 +77,7 @@ export class PrePassRendererSceneComponent implements ISceneComponent {
 
     private _beforeCameraDraw(camera: Camera) {
         if (this.scene.prePassRenderer) {
-            this.scene.prePassRenderer._setRenderTarget(null);
+            this.scene.prePassRenderer._setRenderTarget(null, camera);
             this.scene.prePassRenderer._beforeDraw(camera);
         }
     }

@@ -56,6 +56,19 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      */
     public renderTargetTexture: Nullable<RenderTargetTexture> = null;
 
+    /**
+     * The output of the camera that last rendered the scene through this target (null: the canvas). The target has its size.
+     * Set by the prepass renderer on the targets of the scene, which have no `renderTargetTexture`.
+     * @internal
+     */
+    public _output: Nullable<RenderTargetTexture> = null;
+
+    /**
+     * The render of the scene (counted by the prepass renderer) in which a camera last rendered through this target (-1: none did yet)
+     * @internal
+     */
+    public _sceneRenderId = -1;
+
     public constructor(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, size: any, count: number, scene?: Scene, options?: IMultiRenderTargetOptions) {
         super(name, size, count, scene, options);
 
@@ -76,8 +89,9 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      * @internal
      */
     public _checkSize() {
-        const camera = this._scene.activeCamera;
-        const output = (this.renderTargetTexture ?? camera?._multiviewTexture ?? camera?.outputRenderTarget)?.renderTarget;
+        // An independent render target sizes its prepass. A target of the scene has the size of the output it renders for: the prepass
+        // renderer selects it by that size, so this only resizes it when that output itself (or the canvas) was resized.
+        const output = (this.renderTargetTexture ?? this._output)?.renderTarget;
         const requiredWidth = output?.width ?? this._engine.getRenderWidth(true);
         const requiredHeight = output?.height ?? this._engine.getRenderHeight(true);
 
@@ -125,7 +139,11 @@ export class PrePassRenderTarget extends MultiRenderTarget {
             if (index !== -1) {
                 scene.prePassRenderer.renderTargets.splice(index, 1);
             }
+
+            scene.prePassRenderer._onRenderTargetDisposed(this);
         }
+
+        this._output = null;
 
         if (this.imageProcessingPostProcess) {
             this.imageProcessingPostProcess.dispose();

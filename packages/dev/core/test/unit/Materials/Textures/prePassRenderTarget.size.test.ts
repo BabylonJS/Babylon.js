@@ -23,10 +23,12 @@ describe("PrePassRenderTarget size", () => {
         engine.dispose();
     });
 
-    it("sizes the scene pre-pass for the current camera output and returns to the canvas", () => {
+    // The prepass renderer selects the target of the scene for a camera by the size of the camera's output, and records that output on
+    // the target (see prePassRendererSceneTargets.test.ts): the target then follows the output, or the canvas, when it is resized.
+    it("sizes a scene pre-pass for the output it renders for and returns to the canvas", () => {
         const prePass = new PrePassRenderTarget("scene pre-pass", null, { width: 640, height: 360 }, 0, scene);
         const eye = new RenderTargetTexture("camera output", { width: 96, height: 128 }, scene);
-        camera.outputRenderTarget = eye;
+        prePass._output = eye;
         prePass._checkSize();
         expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([96, 128]);
         expect(prePass._internalTextureDirty).toBe(true);
@@ -38,20 +40,17 @@ describe("PrePassRenderTarget size", () => {
         prePass._checkSize();
         expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([160, 128]);
 
-        camera.outputRenderTarget = null;
+        prePass._output = null;
         prePass._checkSize();
         expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([640, 360]);
     });
 
-    it("follows the same multiview output priority as the scene framebuffer", () => {
-        const prePass = new PrePassRenderTarget("scene pre-pass", null, 32, 0, scene);
+    it("does not follow the output of the active camera by itself", () => {
+        const prePass = new PrePassRenderTarget("scene pre-pass", null, { width: 640, height: 360 }, 0, scene);
         camera.outputRenderTarget = new RenderTargetTexture("camera output", 128, scene);
-        camera._multiviewTexture = new RenderTargetTexture("multiview output", { width: 96, height: 120 }, scene);
         prePass._checkSize();
-        expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([96, 120]);
-        camera._multiviewTexture = null;
-        prePass._checkSize();
-        expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([128, 128]);
+        expect([prePass.getRenderWidth(), prePass.getRenderHeight()]).toEqual([640, 360]);
+        expect(prePass._internalTextureDirty).toBe(false);
     });
 
     it("falls back to canvas dimensions when the destination has no framebuffer", () => {
