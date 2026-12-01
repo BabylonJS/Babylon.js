@@ -258,6 +258,48 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(matrices["prevViewProjection"][3].asArray().every((v, i) => Math.abs(v - rightViewProjection.m[i]) < 1e-4)).toBe(true);
     });
 
+    it.each(["a camera rendering a single view", "an eye rendering its own texture"])(
+        "blurs the motion of the camera given to the task with its matrices, not the active camera's: %s",
+        async (kind) => {
+            const active = new FreeCamera("active", new Vector3(3, 2, -8), scene);
+            scene.activeCamera = active;
+            scene.updateTransformMatrix();
+            const given = kind === "an eye rendering its own texture" ? CreateOffAxisStereoCamera(scene).right : new FreeCamera("given", new Vector3(-1, 1, -5), scene);
+            if (kind === "an eye rendering its own texture") {
+                // (its own layer of a WebXR projection layer: the whole texture)
+                given.viewport = new Viewport(0, 0, 1, 1);
+            }
+            const task = new FrameGraphMotionBlurTask("motionBlur", frameGraph);
+            task.postProcess.isObjectBased = false;
+            task.sourceTexture = createTexture("source");
+            task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+            task.camera = given;
+
+            const matrices = await executeWithEffect(task);
+
+            expect(scissors).toEqual([]);
+            expect(matrices["inverseViewProjection"]).toHaveLength(1);
+            const expected = Matrix.Invert(given.getViewMatrix().multiply(given.getProjectionMatrix()));
+            expect(matrices["inverseViewProjection"][0].asArray().every((v, i) => Math.abs(v - expected.m[i]) < 1e-5)).toBe(true);
+            expect(matrices["projection"][0].equals(given.getProjectionMatrix())).toBe(true);
+        }
+    );
+
+    it("blurs the motion of the active camera when the task is given no camera, as before", async () => {
+        const active = new FreeCamera("active", new Vector3(3, 2, -8), scene);
+        scene.activeCamera = active;
+        scene.updateTransformMatrix();
+        const task = new FrameGraphMotionBlurTask("motionBlur", frameGraph);
+        task.postProcess.isObjectBased = false;
+        task.sourceTexture = createTexture("source");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+
+        const matrices = await executeWithEffect(task);
+
+        const expected = Matrix.Invert(scene.getTransformMatrix());
+        expect(matrices["inverseViewProjection"][0].asArray().every((v, i) => Math.abs(v - expected.m[i]) < 1e-5)).toBe(true);
+    });
+
     it("computes the extinction of the volumetric lighting of each eye with its projection", async () => {
         const { camera, left, right } = CreateSideBySideStereoCamera(scene);
         const task = new FrameGraphVolumetricLightingBlendVolumeTask("blend", frameGraph, true);

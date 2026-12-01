@@ -20,8 +20,8 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
     public depthTexture?: FrameGraphTextureHandle;
 
     /**
-     * The camera rendering the scene (optional, defaults to the active camera of the scene).
-     * When it is a stereo or XR camera whose eyes render side by side, the screen based motion blur blurs each eye with its own matrices.
+     * The camera rendering the scene (optional, defaults to the active camera of the scene). The screen based motion blur blurs with its
+     * matrices; when it is a stereo or XR camera whose eyes render side by side, it blurs each eye with the matrices of the eye.
      */
     public camera?: Camera;
 
@@ -52,7 +52,9 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
         }
 
         const pass = super.record(skipCreationOfDisabledPasses, undefined, (context) => {
-            this.postProcess._eye = this._currentEye;
+            // the eye being blurred, else the camera given to the task (a camera rendering a single view, or one eye), whose matrices may
+            // not be the active ones of the scene
+            this.postProcess._eye = this._currentEye ?? this.camera ?? null;
             this.postProcess._clipToTarget = this._currentEye ? this._currentEyeClipToTarget : null;
 
             if (this.velocityTexture) {

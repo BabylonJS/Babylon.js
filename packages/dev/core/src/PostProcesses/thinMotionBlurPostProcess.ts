@@ -122,8 +122,8 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
     public textureHeight: number = 0;
 
     /**
-     * The eye (rig camera) to blur, with its matrices, when the eyes of a stereo or XR camera render side by side in the textures (null to
-     * blur the view of the active camera of the scene)
+     * The camera to blur the view of, with its matrices: an eye (rig camera) when the eyes of a stereo or XR camera render side by side in
+     * the textures, or the camera a frame graph task is given (null to blur the view of the active camera of the scene)
      * @internal
      */
     public _eye: Nullable<Camera> = null;
