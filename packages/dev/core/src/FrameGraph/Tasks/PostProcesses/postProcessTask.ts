@@ -148,6 +148,9 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
     public readonly _currentEyeClipToTarget = Matrix.Identity();
 
     private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+    // what the pass being executed binds (see record): no closure is created when the pass executes, nor for each eye
+    private _executeContext: Nullable<FrameGraphRenderContext> = null;
+    private _additionalBindings: ((context: FrameGraphRenderContext) => void) | undefined = undefined;
 
     /**
      * Gets the eyes (rig cameras) to apply the post process for, one at a time, each one in its viewport of the output texture (the eyes of a
@@ -223,6 +226,7 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
 
         pass.setRenderTarget(this.outputTexture);
         pass.setRenderTargetDepth(this.depthAttachmentTexture);
+        this._additionalBindings = additionalBindings;
         pass.setExecuteFunc((context) => {
             context.pushDebugGroup(`Apply post-process (${this.name})`);
             if (this.sourceTexture !== undefined) {
@@ -232,22 +236,7 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
             if (this.viewport) {
                 context.setViewport(this.viewport);
             }
-            const apply = () =>
-                context.applyFullScreenEffect(
-                    this._postProcessDrawWrapper,
-                    () => {
-                        if (this.sourceTexture !== undefined) {
-                            context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
-                        }
-                        additionalBindings?.(context);
-                        this.postProcess.bind();
-                    },
-                    this.stencilState,
-                    this.disableColorWrite,
-                    this.drawBackFace,
-                    this.depthTest,
-                    this.viewport !== undefined
-                );
+            this._executeContext = context;
             const eyes = this._getEyes();
             if (eyes) {
                 // one draw per eye, with the matrices of the eye, restricted to its viewport: the texture coordinates still address the
@@ -256,14 +245,15 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
                     this._currentEye = eye;
                     ComputeViewportClipToTargetClipToRef(eye.viewport, this._outputWidth, this._outputHeight, this._currentEyeClipToTarget);
                     context._setScissor(GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._eyeRect));
-                    apply();
+                    this._applyPostProcess(context);
                 }
                 context._setScissor(null);
                 this._currentEye = null;
                 Matrix.IdentityToRef(this._currentEyeClipToTarget);
             } else {
-                apply();
+                this._applyPostProcess(context);
             }
+            this._executeContext = null;
             context.restoreDefaultFramebuffer();
             context.popDebugGroup();
         });
@@ -290,6 +280,27 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
 
         return pass;
     }
+
+    private _applyPostProcess(context: FrameGraphRenderContext): void {
+        context.applyFullScreenEffect(
+            this._postProcessDrawWrapper,
+            this._bindPostProcess,
+            this.stencilState,
+            this.disableColorWrite,
+            this.drawBackFace,
+            this.depthTest,
+            this.viewport !== undefined
+        );
+    }
+
+    private readonly _bindPostProcess = (): void => {
+        const context = this._executeContext!;
+        if (this.sourceTexture !== undefined) {
+            context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
+        }
+        this._additionalBindings?.(context);
+        this.postProcess.bind();
+    };
 
     public override dispose(): void {
         this.postProcess.dispose();

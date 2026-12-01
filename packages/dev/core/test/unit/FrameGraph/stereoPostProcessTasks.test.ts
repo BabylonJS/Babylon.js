@@ -558,4 +558,42 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         taaTask.dispose();
         expect(jittered()).toBe(false);
     });
+
+    // the binding callbacks the passes give applyFullScreenEffect over two frames
+    function recordBindingCallbacks(): Set<unknown> {
+        const callbacks = new Set<unknown>();
+        vi.mocked(FrameGraphRenderContext.prototype.applyFullScreenEffect).mockImplementation((_drawWrapper, customBindings) => {
+            callbacks.add(customBindings);
+            customBindings?.();
+            return true;
+        });
+        return callbacks;
+    }
+
+    it.each([
+        ["a stereo camera", true],
+        ["a camera without rig", false],
+    ])("creates no closure when a post-process task or the IBL shadows tracing executes, for %s", async (_name, stereo) => {
+        const camera = stereo ? CreateSideBySideStereoCamera(scene).camera : new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        const ssr = createSSRTask(camera);
+        const trace = new FrameGraphIblShadowsTracingTask("trace", frameGraph);
+        trace.camera = camera;
+        trace.voxelGridTexture = createTexture("voxels");
+        trace.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        trace.normalTexture = createTexture("normal");
+        trace.icdfTexture = createTexture("icdf");
+        trace.blueNoiseTexture = createTexture("noise");
+        frameGraph.addTask(ssr);
+        frameGraph.addTask(trace);
+        await frameGraph.buildAsync(false);
+        ssr.drawWrapper.effect = recordingEffect().effect as never;
+        trace.postProcess.drawWrapper.effect = recordingEffect().effect as never;
+        const callbacks = recordBindingCallbacks();
+
+        frameGraph.execute();
+        frameGraph.execute();
+
+        // one binding callback per task, the same in every frame and for every eye
+        expect(callbacks.size).toBe(2);
+    });
 });
