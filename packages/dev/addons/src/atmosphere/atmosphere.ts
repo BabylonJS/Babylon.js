@@ -1348,19 +1348,14 @@ export class Atmosphere implements IDisposable {
      * Binds the framebuffer and the viewport of a camera about to render again, as the scene bound them: the per-camera LUTs render to
      * their own render targets, then restore the default framebuffer with a full viewport. A camera rendering to its output render target
      * (the layers of a WebXR session, a multiview target), or in a viewport (the eyes of a stereo or XR camera rendering side by side in one
-     * framebuffer), would render to the default framebuffer, or over the whole framebuffer.
+     * framebuffer), would render to the default framebuffer, or over the whole framebuffer. The scene selects the framebuffer of the camera
+     * pass: the output of the camera is not always it (a camera rendering both eyes at once draws them into the target its eyes
+     * post-process, for e.g.).
      * @param camera - The camera about to render.
      */
     private _bindCameraFramebuffer(camera: Camera): void {
-        const engine = this._engine;
-        if (camera._multiviewTexture) {
-            camera._multiviewTexture._bindFrameBuffer();
-        } else if (camera.outputRenderTarget) {
-            camera.outputRenderTarget._bindFrameBuffer();
-        } else {
-            engine.restoreDefaultFramebuffer();
-        }
-        engine.setViewport(camera.viewport);
+        this.scene._bindFrameBuffer(camera, false);
+        this._engine.setViewport(camera.viewport);
     }
 
     /**

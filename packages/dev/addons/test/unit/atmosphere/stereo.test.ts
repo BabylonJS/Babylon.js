@@ -9,11 +9,17 @@ import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
+import { TargetCamera } from "core/Cameras/targetCamera";
+import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Atmosphere } from "../../../src/atmosphere/atmosphere";
 import { AtmospherePerCameraVariables } from "../../../src/atmosphere/atmospherePerCameraVariables";
 
 import "core/Cameras/RigModes/stereoscopicRigMode";
 import "core/Culling/ray";
+import "core/Engines/Extensions/engine.multiview";
+import "core/Shaders/pass.fragment";
+import "core/Shaders/vrMultiviewToSingleview.fragment";
 
 // The atmosphere refuses WebGL 1, which is what NullEngine reports.
 class WebGL2NullEngine extends NullEngine {
@@ -264,5 +270,89 @@ describe("AtmospherePerCameraVariables", () => {
 
         scene.dispose();
         engine.dispose();
+    });
+});
+
+describe("Atmosphere with a camera rendering both eyes at once (multiview) and post-processes", () => {
+    let engine: WebGL2NullEngine;
+    let scene: Scene;
+    let atmosphere: Atmosphere;
+
+    beforeEach(() => {
+        engine = new WebGL2NullEngine({ renderWidth: Width, renderHeight: Height, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1, enableMultiview: true });
+        scene = new Scene(engine);
+        const light = new DirectionalLight("light", new Vector3(0.2, -1, 0.3), scene);
+        atmosphere = new Atmosphere("atmosphere", scene, [light]);
+    });
+
+    afterEach(async () => {
+        await vi.dynamicImportSettled();
+        vi.restoreAllMocks();
+        atmosphere.dispose();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // The head of an XR session with multiview layers: it renders both eyes at once into the two layers of its output, and its eyes run
+    // its post-processes for each eye
+    function CreateMultiviewHead(): Camera {
+        const head = new FreeCamera("head", new Vector3(0, 1.6, -5), scene);
+        head.cameraRigMode = Camera.RIG_MODE_CUSTOM;
+        scene.activeCamera = head;
+        const eyes = [-0.032, 0.032].map((x, index) => {
+            const eye = new TargetCamera(`eye${index}`, new Vector3(x, 1.6, -5), scene);
+            eye.isRigCamera = true;
+            eye.rigParent = head;
+            return eye;
+        });
+        head._rigCameras.push(...eyes);
+        head.outputRenderTarget = new MultiviewRenderTarget(scene, { width: Width, height: Height });
+        head._renderingMultiview = true;
+        return head;
+    }
+
+    // renders frames until the eyes can run their post-processes (their shaders are imported and compiled asynchronously); the atmosphere
+    // itself does not get ready here (its LUTs are not rendered by the null engine), which does not change how it binds the frame buffers
+    async function RenderUntilEyesPostProcess(head: Camera) {
+        for (let frame = 0; frame < 50 && !head._multiviewPostProcessing?.isRenderingScene; frame++) {
+            await vi.dynamicImportSettled();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            scene.render();
+        }
+    }
+
+    // a single-view post-process (not a prepass effect): nothing rebinds the target of the scene after the atmosphere renders its LUTs
+    it("draws the scene into the target the eyes post-process, not into the output", async () => {
+        const head = CreateMultiviewHead();
+        new PassPostProcess("pass", 1, head);
+        head._cascadePostProcessesToRigCams();
+        const draws: unknown[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => draws.push(engine._currentRenderTarget));
+
+        await RenderUntilEyesPostProcess(head);
+        draws.length = 0;
+        scene.render();
+
+        const postProcessing = head._multiviewPostProcessing as unknown as { _sceneTarget: unknown };
+        expect(postProcessing).toBeTruthy();
+        expect(draws.length).toBe(1);
+        expect(draws[0]).toBe(postProcessing._sceneTarget);
+        expect(draws[0]).not.toBe(head.outputRenderTarget!.renderTarget);
+    });
+
+    it("draws a camera without post-processes into its output, and a camera without output into the default framebuffer", async () => {
+        const head = CreateMultiviewHead();
+        const draws: unknown[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => draws.push(engine._currentRenderTarget));
+        scene.render();
+        expect(draws).toEqual([head.outputRenderTarget!.renderTarget]);
+
+        head.outputRenderTarget = null;
+        head._renderingMultiview = false;
+        head.cameraRigMode = Camera.RIG_MODE_NONE;
+        head._rigCameras.length = 0;
+        draws.length = 0;
+        scene.render();
+        expect(draws).toEqual([null]);
     });
 });
