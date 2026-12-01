@@ -67,8 +67,8 @@ function GetEffectiveSamplingMode(texture: BaseTexture): number {
 }
 
 /**
- * Gets whether a texture has a source to load or has loaded, rather than being a placeholder that nothing loads,
- * such as a texture created without a URL, whose readiness cannot be waited for.
+ * Gets whether a texture has an image or a URL to load one from. A texture without either, such as a texture created
+ * without a URL, may still be given one later, as the glTF loader does once it has the image, or never be.
  * @param texture The texture
  * @returns Whether the texture has a source
  */
@@ -177,11 +177,11 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      */
     private async _exportedOpenPBRSpecularColorTextureAsync(material: OpenPBRMaterial): Promise<Nullable<BaseTexture>> {
         const texture = material.specularColorTexture;
-        if (!texture || !this._hasSource(texture, material, "color")) {
+        if (!texture) {
             return null;
         }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
-        await WhenTextureReadyAsync(texture);
+        await this._whenTextureReadyAsync(texture, material, "color");
         if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
             return texture;
         }
@@ -217,14 +217,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (weightSource.inAlpha && weightSource.texture === material.specularColorTexture) {
             return colorTexture;
         }
-        if (!this._hasSource(weightSource.texture, material, "weight")) {
-            return null;
-        }
+        // The repacked texture takes its size and texels from the source, and the exporter reads the image of a
+        // texture exported as is, so wait for it to load.
+        await this._whenTextureReadyAsync(weightSource.texture, material, "weight");
         if (weightSource.inAlpha) {
             return weightSource.texture;
         }
-        // The repacked texture takes its size and texels from the source, so wait for it to load.
-        await WhenTextureReadyAsync(weightSource.texture);
         // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
         const key = GetBakedTextureKey(weightSource.texture);
         const repacked = this._repackedSpecularWeightTextures.get(key);
@@ -242,19 +240,18 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     /**
-     * Gets whether a specular texture of an OpenPBR material has a source to export, and warns that it is not
-     * exported when it does not.
+     * Waits for a specular texture of an OpenPBR material to load. A texture without an image or a URL is waited for
+     * too, as it can still be given one, but with a warning: the export waits until it loads, and fails if it is
+     * disposed first.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
-     * @returns Whether the texture has a source
      */
-    private _hasSource(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight"): boolean {
-        if (HasTextureSource(texture)) {
-            return true;
+    private async _whenTextureReadyAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight"): Promise<void> {
+        if (!HasTextureSource(texture)) {
+            Logger.Warn(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} has nothing to load yet; the export waits until it loads or is disposed.`);
         }
-        Logger.Warn(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} has nothing to load, so it is not exported.`);
-        return false;
+        await WhenTextureReadyAsync(texture);
     }
 
     /**
