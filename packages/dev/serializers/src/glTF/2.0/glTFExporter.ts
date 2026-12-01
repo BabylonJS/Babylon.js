@@ -466,14 +466,27 @@ export class GLTFExporter {
      * another fails to, and a failure is logged rather than thrown, so that it cannot hide why an export failed.
      */
     public dispose() {
+        for (const failure of this._disposeExtensions()) {
+            Logger.Error(failure.message);
+        }
+    }
+
+    /**
+     * Disposes every extension, even when another fails to.
+     * @returns The errors of the extensions that failed to dispose
+     * @internal
+     */
+    public _disposeExtensions(): Error[] {
+        const failures: Error[] = [];
         for (const key in this._extensions) {
             const extension = this._extensions[key];
             try {
                 extension.dispose();
             } catch (error) {
-                Logger.Error(`glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`);
+                failures.push(new Error(`glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`));
             }
         }
+        return failures;
     }
 
     public get options() {

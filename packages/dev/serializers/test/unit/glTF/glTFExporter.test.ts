@@ -347,6 +347,22 @@ describe("glTF exporter", () => {
                 expect(loggedErrors).toEqual([expect.stringContaining("Forced cleanup failure")]);
             });
         }
+
+        for (const format of ["gltf", "glb"] as const) {
+            it(`rejects with the cleanup failure once every extension is disposed when only cleanup fails (${format})`, async () => {
+                GLTFExporter.UnregisterExtension("test_failing");
+                GLTFExporter.RegisterExtension("test_failing", () => ({ ...createExtension("test_failing", true), preGenerateBinaryAsync: undefined }), 0);
+                CreateBox("box", {}, testScene.scene);
+                const loggedErrors: unknown[] = [];
+                vi.spyOn(Logger, "Error").mockImplementation((message) => loggedErrors.push(message));
+
+                const exportAsync = format === "gltf" ? GLTF2Export.GLTFAsync : GLTF2Export.GLBAsync;
+                await expect(exportAsync(testScene.scene, "model", { exportWithoutWaitingForScene: true })).rejects.toThrow("Forced cleanup failure");
+
+                expect(disposed).toEqual(["test_failing", "test_disposed"]);
+                expect(loggedErrors).toEqual([]);
+            });
+        }
     });
 
     describe("OpenPBR specular textures on primitives without their UV set", () => {

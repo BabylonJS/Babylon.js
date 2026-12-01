@@ -7,6 +7,7 @@ import { type Material } from "core/Materials/material";
 import { type IKHRInteractivity } from "babylonjs-gltf2interface";
 import { type GLTFData } from "./glTFData";
 import { GLTFExporter } from "./glTFExporter";
+import { Logger } from "core/Misc/logger";
 
 /**
  * Indexed glTF root collections that KHR_interactivity references can target.
@@ -151,6 +152,32 @@ export interface IExportOptions {
 }
 
 /**
+ * Generates an export, then disposes the exporter, which releases what the extensions made for it, also when the
+ * export fails. When the export fails, its error is kept and a failure to dispose is logged; when it succeeds, a
+ * failure to dispose fails it, once every extension is disposed.
+ * @param exporter The exporter
+ * @param generateAsync Generates the export
+ * @returns The exported data
+ */
+async function GenerateAndDisposeAsync(exporter: GLTFExporter, generateAsync: () => Promise<GLTFData>): Promise<GLTFData> {
+    let data: GLTFData;
+    try {
+        data = await generateAsync();
+    } catch (error) {
+        exporter.dispose();
+        throw error;
+    }
+    const [failure, ...otherFailures] = exporter._disposeExtensions();
+    for (const otherFailure of otherFailures) {
+        Logger.Error(otherFailure.message);
+    }
+    if (failure) {
+        throw failure;
+    }
+    return data;
+}
+
+/**
  * Class for generating glTF data from a Babylon scene.
  */
 export class GLTF2Export {
@@ -167,12 +194,7 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        try {
-            return await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
-        } finally {
-            // Release what the extensions made for the export, also when it fails.
-            exporter.dispose();
-        }
+        return await GenerateAndDisposeAsync(exporter, async () => await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, "")));
     }
 
     /**
@@ -188,11 +210,6 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        try {
-            return await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
-        } finally {
-            // Release what the extensions made for the export, also when it fails.
-            exporter.dispose();
-        }
+        return await GenerateAndDisposeAsync(exporter, async () => await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, "")));
     }
 }
