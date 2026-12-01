@@ -1698,6 +1698,16 @@ export abstract class AbstractEngine {
         return description;
     }
 
+    /**
+     * Checks whether a texture buffer holds decoded pixels that this engine uploads as it does an already decoded image.
+     * @param _buffer the buffer given to create a texture
+     * @returns false: only engines that upload decoded pixels, such as WebGPU, take them in place of an image
+     * @internal
+     */
+    protected _isUploadableDecodedPixels(_buffer: unknown): boolean {
+        return false;
+    }
+
     protected _createTextureBase(
         url: Nullable<string>,
         noMipmap: boolean,
@@ -1772,7 +1782,15 @@ export abstract class AbstractEngine {
             this._internalTexturesCache.push(texture);
         }
 
+        // set once an image load is reported, through onLoad or as a failed upload of decoded pixels, as below
+        let imageLoadReported = false;
+        // the buffer a fallback load is given: decoded pixels, or the source of pixels the upload rejected, would be uploaded again in place of the fallback image
+        let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
         const onInternalError = (message?: string, exception?: any) => {
+            // an image loader, such as the built-in one, can pass on the exception of a callback of that report as a failed load: let it through instead
+            if (imageLoadReported) {
+                throw exception;
+            }
             if (scene) {
                 scene.removePendingData(texture);
             }
@@ -1793,7 +1811,7 @@ export abstract class AbstractEngine {
                         onError,
                         prepareTexture,
                         prepareTextureProcess,
-                        buffer,
+                        fallbackBuffer,
                         texture
                     );
                 }
@@ -1905,12 +1923,47 @@ export abstract class AbstractEngine {
                     texture._buffer = img;
                 }
 
-                prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                // the first observer to run when the texture reports itself loaded, which tells an upload error from a load callback's
+                let loadNotified = false;
+                const notificationObserver = texture.onLoadedObservable.add(
+                    (loaded) => {
+                        loadNotified = true;
+                        // the next observer gets this as the event state's last return value, as it would without this observer
+                        return loaded;
+                    },
+                    undefined,
+                    true
+                );
+                try {
+                    prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+                } catch (e) {
+                    if (loadNotified) {
+                        // the load didn't fail, but a load callback threw: release the callbacks, as a load that completes does
+                        texture.onLoadedObservable.clear();
+                        imageLoadReported = true;
+                        throw e;
+                    }
+                    // A host's image loader can call this with the pixels it decoded, and not expect it to throw.
+                    if (!this._isUploadableDecodedPixels(img)) {
+                        throw e;
+                    }
+                    // the upload rejects decoded pixels it can't convert: report it as a failed load, and load the fallback from its URL
+                    fallbackBuffer = null;
+                    try {
+                        onInternalError("Unable to upload the decoded pixels", e);
+                    } finally {
+                        imageLoadReported = true;
+                    }
+                } finally {
+                    texture.onLoadedObservable.remove(notificationObserver);
+                }
             };
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
-            if (!fromData || isBase64) {
+            if (this._isUploadableDecodedPixels(buffer)) {
+                onload(<ImageBitmap>buffer);
+            } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {

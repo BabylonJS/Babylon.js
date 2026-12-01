@@ -196,6 +196,8 @@ export class TransmissionHelper {
     }
 
     /**
+     * When the camera renders both eyes at once (WebXR multiview), the target renders the view of each eye in a layer of a texture array
+     * that the transmissive materials sample, and keeps the image it rendered last.
      * @returns the opaque render target texture or null if not available.
      */
     public getOpaqueTarget(): Nullable<Texture> {
@@ -413,6 +415,9 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.renderSprites = true;
         this._opaqueRenderTarget.renderParticles = true;
         this._opaqueRenderTarget.disableImageProcessing = true;
+        // The materials sample the background per eye: when the camera renders both eyes at once (multiview), the target renders the
+        // view of each eye in a layer (of its eye layers texture) rather than the left eye's view in itself
+        this._opaqueRenderTarget._renderEyeLayersInMultiview = true;
 
         let saveSceneEnvIntensity: number;
         const onBeforeBindObserver = this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
