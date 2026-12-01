@@ -415,7 +415,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
     // A nonblocking texture created without a URL, in the slot the map is assigned to, that gets its image only once
     // the export is waiting for it, as the glTF loader gives a texture its image once it has loaded it, while the
-    // scene loader keeps the scene loading.
+    // scene loader keeps the scene loading. The scene is still loading other data when the texture loads.
     for (const slot of ["color", "red", "alpha"] as const) {
         test(`waits for a specular map that gets its image during the export (${slot})`, async () => {
             const result = await page.evaluate(
@@ -463,9 +463,9 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     }
                     const waitedWithWarning = warnings.some((warning) => warning.includes("pending")) && !settled;
                     pending.updateURL("data:pending", png);
-                    // The texture keeps the scene loading until its image loads.
-                    scene.removePendingData(loading);
+                    // The export finishes once the texture loads, while the scene is still loading.
                     const exported = await Promise.race([exportPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000))]);
+                    scene.removePendingData(loading);
                     BABYLON.Logger.Warn = warn;
                     if (!exported) {
                         return { waitedWithWarning, timedOut: true };
@@ -650,6 +650,40 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             }
         });
     }
+
+    // A video texture without a poster, which makes its internal texture only once its video can play, and so has no
+    // image when the export starts though nothing is loading into the scene. The export waits for it, until it is
+    // disposed.
+    test("waits for a specular map that makes its image itself", async () => {
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+            box.material = mat;
+            const video = new BABYLON.VideoTexture("video", document.createElement("video"), scene, false, false, BABYLON.Texture.BILINEAR_SAMPLINGMODE, {
+                autoPlay: false,
+                autoUpdateTexture: false,
+            });
+            mat.specularColorTexture = video;
+            let settled = false;
+            // The material is not ready while its map has no image, so export without waiting for the scene.
+            const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                () => ({ error: null }),
+                (e) => ({ error: String(e) })
+            );
+            void outcome.finally(() => (settled = true));
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            const settledBeforeDisposal = settled;
+            const hadImage = !!video.getInternalTexture();
+            video.dispose();
+            const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+            return { ...result, hadImage, settledBeforeDisposal };
+        });
+
+        expect(result.hadImage, "the video texture has no image yet").toBe(false);
+        expect(result.settledBeforeDisposal, "the export waits for the video texture").toBe(false);
+        expect(result).toMatchObject({ error: expect.stringContaining("disposed") });
+    });
 
     // A nonblocking texture created without a URL and disposed before the export, in the slot the map is assigned to.
     for (const slot of ["color", "red", "alpha"] as const) {

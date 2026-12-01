@@ -4,7 +4,7 @@ import { GLTFExporter } from "../glTFExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { type Texture } from "core/Materials/Textures/texture";
+import { Texture } from "core/Materials/Textures/texture.pure";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput } from "core/Materials/Textures/textureMerger";
@@ -95,6 +95,18 @@ function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode
             baked.updateSamplingMode(samplingMode);
         },
     };
+}
+
+/**
+ * Gets whether a texture is known to have no image and nothing to load one from: a plain texture created without a URL
+ * that has not been given one, which only loads once it is given a URL, as the glTF loader does with updateURL. Other
+ * textures without an internal texture yet, such as a video texture that creates it once the video can play, load on
+ * their own.
+ * @param texture The texture
+ * @returns Whether the texture has no source
+ */
+function HasNoSource(texture: BaseTexture): texture is Texture {
+    return texture.getClassName() === "Texture" && !(texture as Texture).url && !texture.getInternalTexture();
 }
 
 /**
@@ -306,16 +318,18 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     /**
      * Waits for a specular texture of an OpenPBR material to load, or fails the export when it cannot load.
      * A texture keeps its internal texture while it loads and once it has loaded, until it is disposed, whether it
-     * belongs to a scene or only to an engine, so the export waits for a texture that has one. A texture without one
-     * has nothing to load:
-     * - Without a scene, nothing can give it an image, as a texture loads an image it is given into its scene, so the
-     *   export fails. Disposing a texture releases its internal texture and detaches it from its scene, so this is
-     *   also how a texture disposed before the export fails it.
-     * - In a scene, it can still be given an image while something loads into the scene, as the glTF loader does once
-     *   it has the image of a texture it created without one: the scene loader keeps the scene loading until the
-     *   glTF loader has given its textures their images and they have loaded. So the export waits, with a warning, for
-     *   the scene to finish loading, and then for the texture to load, and fails if the scene is not loading or
-     *   finishes loading with the texture still without an image.
+     * belongs to a scene or only to an engine, so the export waits for a texture that has one. A texture without one:
+     * - Without a scene, cannot load, as a texture loads an image it is given into its scene, so the export fails.
+     *   Disposing a texture releases its internal texture and detaches it from its scene, so this is also how a
+     *   texture disposed before the export fails it.
+     * - With a scene, and known to have nothing to load (see HasNoSource), can still be given an image while
+     *   something loads into the scene, as the glTF loader does once it has the image of a texture it created without
+     *   one: the scene loader keeps the scene loading until the glTF loader has given its textures their images and
+     *   they have loaded. So the export waits, with a warning, until the texture loads or fails to, or the scene
+     *   finishes loading, and fails if the scene is not loading or finishes loading with the texture still without an
+     *   image.
+     * - With a scene, otherwise, makes its internal texture itself, as a video texture does, so the export waits for
+     *   it to load.
      * A texture disposed since the export read it fails the export too. Every wait ends when the extension is disposed.
      * @param texture The texture
      * @param material The OpenPBR material
@@ -332,33 +346,39 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             if (!scene) {
                 throw new Error(`${NAME}: ${description} was disposed, or has no image and no scene to load one into, so it cannot be exported.`);
             }
-            await this._whenSceneLoadsTextureAsync(texture, scene, description);
-            // The texture can be disposed as the scene finishes loading.
-            if (this._disposedSources.has(texture)) {
-                throw DisposedTextureError(description);
+            if (HasNoSource(texture)) {
+                await this._whenGivenImageAsync(texture, scene, description);
+                // The texture can be disposed as the scene finishes loading.
+                if (this._disposedSources.has(texture)) {
+                    throw DisposedTextureError(description);
+                }
             }
         }
         await WhenTextureReadyAsync(texture, this._disposal.signal);
     }
 
     /**
-     * Waits for a scene to finish loading, for a texture in it that has nothing to load yet, and fails unless the
-     * texture has been given an image by then. A texture given an image keeps the scene loading until the image loads.
-     * @param texture The texture, which has no internal texture
+     * Waits for a texture that has nothing to load to be given an image and load it, or fail to, while its scene is
+     * loading, and fails if the scene finishes loading first with the texture still without an image. A texture given
+     * an image keeps the scene loading until the image loads, but unrelated data can keep it loading longer.
+     * @param texture The texture, which has no source
      * @param scene The scene of the texture
      * @param description The description of the texture in errors and warnings
      */
-    private async _whenSceneLoadsTextureAsync(texture: BaseTexture, scene: Scene, description: string): Promise<void> {
+    private async _whenGivenImageAsync(texture: Texture, scene: Scene, description: string): Promise<void> {
         const noImage = () => new Error(`${NAME}: ${description} has no image, and nothing loading into the scene gave it one, so it cannot be exported.`);
         if (!scene.isLoading) {
             throw noImage();
         }
         const signal = this._disposal.signal;
         signal.throwIfAborted();
-        Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for the scene to finish loading, and fails if the texture has no image by then.`);
+        Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if the scene finishes loading first.`);
+        // Once the texture loads or fails to, the caller reads the outcome from it.
         await new Promise<void>((resolve, reject) => {
             const settle = (error: Nullable<Error>) => {
                 scene.onDataLoadedObservable.remove(onDataLoaded);
+                texture.onLoadObservable.remove(onLoad);
+                Texture.OnTextureLoadErrorObservable.remove(onError);
                 texture.onDisposeObservable.remove(onDispose);
                 signal.removeEventListener("abort", onAbort);
                 if (error) {
@@ -368,6 +388,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 }
             };
             const onDataLoaded = scene.onDataLoadedObservable.add(() => settle(texture.getInternalTexture() ? null : noImage()));
+            const onLoad = texture.onLoadObservable.add(() => settle(null));
+            const onError = Texture.OnTextureLoadErrorObservable.add((failed) => {
+                if (failed === texture) {
+                    settle(null);
+                }
+            });
             const onDispose = texture.onDisposeObservable.add(() => settle(DisposedTextureError(description)));
             const onAbort = () => settle(signal.reason);
             signal.addEventListener("abort", onAbort, { once: true });
