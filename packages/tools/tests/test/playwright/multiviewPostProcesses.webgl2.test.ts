@@ -318,3 +318,159 @@ for (const pipelineName of Cases) {
         expect(result.released).toBe(true);
     });
 }
+
+// The views of both eyes with a prepass effect: what a camera observer draws into them before the draw stays in both layers, the head
+// renders into its output whether it is first or second of the active cameras (while the path of its eyes compiles too), and a camera
+// rendering to the canvas after the head starts its prepass anew (not on the prepass of the right eye the head leaves)
+test("keeps the writes of the camera observers and the cameras after the head apart, with multiview and a prepass", async ({ page }) => {
+    await page.goto(`${getGlobalConfig().baseUrl}/empty.html`, { waitUntil: "commit" });
+    await page.waitForFunction(() => window.BABYLON?.Engine !== undefined);
+
+    const result = await page.evaluate(async () => {
+        const BABYLON = window.BABYLON;
+        const size = 64;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const engine = new BABYLON.Engine(canvas, false, { preserveDrawingBuffer: true });
+        try {
+            if (!engine.getCaps().multiview) {
+                return { skipped: "Requires WebGL2 with OVR_multiview2 and uniform buffers." };
+            }
+            const scene = new BABYLON.Scene(engine);
+            scene.clearColor = new BABYLON.Color4(0.2, 0.3, 0.5, 1);
+            new BABYLON.HemisphericLight("sky", new BABYLON.Vector3(0, 1, 0), scene);
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            box.position.z = 3;
+            const material = new BABYLON.StandardMaterial("box", scene);
+            material.disableLighting = true;
+            material.emissiveColor = new BABYLON.Color3(1, 1, 0);
+            box.material = material;
+
+            const head = new BABYLON.FreeCamera("head", BABYLON.Vector3.Zero(), scene);
+            head.cameraRigMode = BABYLON.Camera.RIG_MODE_CUSTOM;
+            const eyes = [-0.03, 0.03].map((x, index) => {
+                const eye = new BABYLON.TargetCamera(`eye${index}`, new BABYLON.Vector3(x, 0, 0), scene);
+                eye.isRigCamera = true;
+                eye.rigParent = head;
+                return eye;
+            });
+            head._rigCameras.push(...eyes);
+            const multiviewHead = head as any;
+            multiviewHead._resizeOrCreateMultiviewTexture(size, size);
+            const output = multiviewHead._multiviewTexture;
+            multiviewHead._multiviewTexture = null;
+            head.outputRenderTarget = output;
+            head._renderingMultiview = true;
+
+            // an effect reading the depth of the prepass
+            scene.enablePrePassRenderer();
+            const pass = new BABYLON.PassPostProcess("pass", 1, head) as any;
+            pass._prePassEffectConfiguration = { name: "depth", texturesRequired: [BABYLON.Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+
+            // a camera rendering to the canvas, looking away from the box (it sees the clear color only), with an effect on the prepass too:
+            // its post-process presents its prepass
+            const spectator = new BABYLON.FreeCamera("spectator", new BABYLON.Vector3(0, 0, -5), scene);
+            spectator.rotation.y = Math.PI;
+            const spectatorPass = new BABYLON.PassPostProcess("spectatorPass", 1, spectator) as any;
+            spectatorPass._prePassEffectConfiguration = { name: "depth", texturesRequired: [BABYLON.Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+
+            // the observer of the head draws a distinguishable color in a corner of its views
+            const drawn = new BABYLON.Color4(1, 0, 1, 1);
+            scene.onBeforeCameraRenderObservable.add((camera: any) => {
+                if (camera === head) {
+                    engine.enableScissor(0, 0, 8, 8);
+                    engine.clear(drawn, true, false, false);
+                    engine.disableScissor();
+                }
+            });
+
+            const gl = (engine as any)._gl as WebGL2RenderingContext;
+            // (the materials compile in parallel: their draws wait for them, so the frames leave time for them)
+            const renderFrames = async (count: number) => {
+                for (let frame = 0; frame < count; frame++) {
+                    engine.beginFrame();
+                    scene.render();
+                    engine.endFrame();
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+            };
+            const readLayer = (layer: number) => {
+                const pixels = new Uint8Array(size * size * 4);
+                const framebuffer = gl.createFramebuffer();
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer);
+                gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, output.renderTarget._colorTextureArray, 0, layer);
+                gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+                gl.deleteFramebuffer(framebuffer);
+                return pixels;
+            };
+            const readCanvas = () => {
+                const pixels = new Uint8Array(size * size * 4);
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+                gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                return pixels;
+            };
+            const pixel = (pixels: Uint8Array, x: number, y: number) => Array.from(pixels.subarray((y * size + x) * 4, (y * size + x) * 4 + 3));
+            // the corner the observer draws, and the center (the box, for the eyes)
+            const sample = (pixels: Uint8Array) => ({ corner: pixel(pixels, 2, 2), center: pixel(pixels, size / 2, size / 2) });
+
+            const results: Record<string, unknown> = {};
+            scene.activeCameras = [head, spectator];
+            await scene.whenReadyAsync();
+            await renderFrames(3);
+            for (const order of ["head first", "head second"]) {
+                scene.activeCameras = order === "head first" ? [head, spectator] : [spectator, head];
+                // the first frames, while the shaders of the path of the eyes compile (held pending here): the head renders as without its
+                // post-processes, into its output
+                gl.getError();
+                const isReady = BABYLON.PostProcess.prototype.isReady;
+                BABYLON.PostProcess.prototype.isReady = function (this: any) {
+                    return this.name === "multiviewLayer" ? false : isReady.call(this);
+                };
+                try {
+                    await renderFrames(10);
+                } finally {
+                    BABYLON.PostProcess.prototype.isReady = isReady;
+                }
+                const pending = { error: gl.getError(), layers: [sample(readLayer(0)), sample(readLayer(1))] };
+
+                await scene.whenReadyAsync();
+                await renderFrames(10);
+                const ready = {
+                    error: gl.getError(),
+                    renderingPrePass: !!multiviewHead._multiviewPostProcessing?.renderingPrePass,
+                    layers: [sample(readLayer(0)), sample(readLayer(1))],
+                    canvas: sample(readCanvas()),
+                };
+                results[order] = { pending, ready };
+            }
+            return results;
+        } finally {
+            engine.dispose();
+        }
+    });
+
+    test.skip("skipped" in result, "skipped" in result ? (result.skipped as string) : "");
+    if ("skipped" in result) {
+        return;
+    }
+    const near = (color: number[], expected: number[]) => color.every((value, index) => Math.abs(value - expected[index]) <= 8);
+    const clearColor = [51, 77, 128];
+    for (const order of ["head first", "head second"]) {
+        const { pending, ready } = result[order] as any;
+        // the head draws both eyes into its output, wherever it is in the active cameras
+        expect([order, pending.error]).toEqual([order, 0]);
+        for (const layer of pending.layers) {
+            expect([order, "pending", near(layer.center, [255, 255, 0])]).toEqual([order, "pending", true]);
+        }
+        expect([order, ready.error, ready.renderingPrePass]).toEqual([order, 0, true]);
+        for (const layer of ready.layers) {
+            // what the observer drew stays in both layers, and the box is drawn
+            expect([order, "corner", near(layer.corner, [255, 0, 255])]).toEqual([order, "corner", true]);
+            expect([order, "center", near(layer.center, [255, 255, 0])]).toEqual([order, "center", true]);
+        }
+        // the spectator, looking away from the box, sees the clear color: not the prepass of the right eye
+        expect([order, "spectator", near(ready.canvas.center, clearColor)]).toEqual([order, "spectator", true]);
+    }
+});

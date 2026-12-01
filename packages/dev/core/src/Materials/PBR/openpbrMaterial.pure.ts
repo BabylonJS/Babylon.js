@@ -2235,6 +2235,17 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * @internal
+     * The textures of the material are sampled in 2D, its radiance texture included: its own, or the environment texture of the scene
+     * without one
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        return this._getRadianceTexture() !== texture && !this.hasTexture(texture);
+    }
+
+    /**
      * @returns the name of the material class.
      */
     public override getClassName(): string {

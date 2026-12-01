@@ -81,8 +81,12 @@ export class MultiviewPostProcessing {
     private _sceneTarget: Nullable<RenderTargetWrapper> = null;
     // what the targets were created for: the size, the type and format of each attachment, and whether they own a depth/stencil array
     private _sceneTargetKey = "";
-    // the scene target holds its own depth/stencil array, or the one of the output of the camera
-    private _sceneTargetOwnsDepthStencil = false;
+    // The texture arrays the multiview framebuffer of the scene target attaches without owning them: the color of the first attachment
+    // (the scene colors own it) and the depth/stencil of the output of the camera, if it attaches it. The framebuffer deletes the others,
+    // the arrays it owns: its depth/stencil array when it has its own, and both arrays the engine gives it when it rebuilds it after a
+    // context loss.
+    private _borrowedColorArray: Nullable<WebGLTexture> = null;
+    private _borrowedDepthStencilArray: Nullable<WebGLTexture> = null;
     // the textures of the prepass the layers of the eyes are copied to, when the scene renders the prepass
     private readonly _prePassTextures: InternalTexture[] = [];
     // the views of the eyes after their post-processes, the target of the last pass of each eye: they are drawn into the output of the camera
@@ -121,6 +125,20 @@ export class MultiviewPostProcessing {
             .onContextRestoredObservable.add(() => this._releaseTargets());
     }
 
+    /**
+     * @internal
+     * Gets the first post-process of the eyes: the eyes run their post-processes if either eye has one (an eye with none presents the
+     * color the scene rendered for it). It also gives the type and format of the color the scene renders for the eyes.
+     * @returns the first post-process of the left eye, else of the right eye, or null if neither eye has one
+     */
+    public _getFirstEyePostProcess(): Nullable<PostProcess> {
+        const eyes = this._camera._rigCameras;
+        if (eyes.length !== 2) {
+            return null;
+        }
+        return eyes[0]._getFirstPostProcess() ?? eyes[1]._getFirstPostProcess();
+    }
+
     private _getEyePostProcesses(eye: Camera): PostProcess[] {
         const postProcesses = this._eyePostProcesses;
         postProcesses.length = 0;
@@ -143,9 +161,8 @@ export class MultiviewPostProcessing {
         const camera = this._camera;
         const scene = camera.getScene();
         const output = camera.outputRenderTarget?.renderTarget as Nullable<WebGLRenderTargetWrapper>;
-        const eyes = camera._rigCameras;
-        const postProcesses = eyes.length === 2 ? this._getEyePostProcesses(eyes[0]) : null;
-        if (!postProcesses?.length || !scene.postProcessesEnabled || !output || camera.outputRenderTarget!.getViewCount() !== 2) {
+        const firstPostProcess = this._getFirstEyePostProcess();
+        if (!firstPostProcess || !scene.postProcessesEnabled || !output || camera.outputRenderTarget!.getViewCount() !== 2) {
             // nothing to run: the textures are not kept
             this._releaseTargets();
             return false;
@@ -179,7 +196,7 @@ export class MultiviewPostProcessing {
                 key += `${texture.type},${texture.format},${texture._useSRGBBuffer};`;
             }
         } else {
-            key = `${postProcesses[0]._textureType},${postProcesses[0]._textureFormat},false;`;
+            key = `${firstPostProcess._textureType},${firstPostProcess._textureFormat},false;`;
         }
         // The multisampling of the output, which the views would have without post-processes, or more when the prepass asks for it. The
         // textures of the prepass get the output's too: on Quest (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture
@@ -201,8 +218,8 @@ export class MultiviewPostProcessing {
                     engine.createRenderTargetTexture(
                         { width, height, layers: 2 },
                         {
-                            type: prePassTexture ? prePassTexture.type : postProcesses[0]._textureType,
-                            format: prePassTexture ? prePassTexture.format : postProcesses[0]._textureFormat,
+                            type: prePassTexture ? prePassTexture.type : firstPostProcess._textureType,
+                            format: prePassTexture ? prePassTexture.format : firstPostProcess._textureFormat,
                             useSRGBBuffer: prePassTexture ? prePassTexture._useSRGBBuffer : false,
                             generateMipMaps: false,
                             generateDepthBuffer: false,
@@ -219,10 +236,12 @@ export class MultiviewPostProcessing {
                 sceneTarget._colorTextureArrays = colorArrays;
             }
             this._sceneTarget = sceneTarget;
-            this._sceneTargetOwnsDepthStencil = !outputDepthStencil;
+            this._borrowedColorArray = colorArrays[0] ?? null;
+            this._borrowedDepthStencilArray = outputDepthStencil;
         } else if (outputDepthStencil) {
             // the output of a WebXR session can change in every frame (a swap chain)
             (this._sceneTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray = outputDepthStencil;
+            this._borrowedDepthStencilArray = outputDepthStencil;
         }
         this._sceneTarget!._samples = samples;
 
@@ -384,14 +403,19 @@ export class MultiviewPostProcessing {
     private _releaseTargets(): void {
         if (this._sceneTarget) {
             const sceneTarget = this._sceneTarget as WebGLRenderTargetWrapper;
-            // the color arrays are the scene colors', the depth/stencil array can be the output's
-            sceneTarget._colorTextureArray = null;
-            sceneTarget._colorTextureArrays = null;
-            if (!this._sceneTargetOwnsDepthStencil) {
+            // the framebuffer deletes the arrays it owns, not the ones it borrows (see _borrowedColorArray): after a context loss, it was
+            // rebuilt with arrays of its own
+            if (sceneTarget._colorTextureArray === this._borrowedColorArray) {
+                sceneTarget._colorTextureArray = null;
+            }
+            if (this._borrowedDepthStencilArray && sceneTarget._depthStencilTextureArray === this._borrowedDepthStencilArray) {
                 sceneTarget._depthStencilTextureArray = null;
             }
+            // (the color arrays of the other attachments are the scene colors', which the framebuffer never deletes)
+            sceneTarget._colorTextureArrays = null;
             sceneTarget.dispose();
             this._sceneTarget = null;
+            this._borrowedColorArray = this._borrowedDepthStencilArray = null;
         }
         for (const sceneColor of this._sceneColors) {
             sceneColor.dispose();

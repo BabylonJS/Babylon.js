@@ -1819,12 +1819,13 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * Whether every use of a texture by this material, in its current configuration, samples the eye layers of the texture when the camera
      * renders both eyes at once (see RenderTargetTexture.renderEyeLayersInMultiview): a texture rendering its eye layers instead of itself
      * keeps the image it rendered last, which any other use (another slot, another coordinates mode, another shader language) would sample.
-     * A material that does not use the texture does not sample it.
+     * A material that does not use the texture does not sample it. The environment texture of the scene is the texture a material without
+     * one of its own samples (the radiance of PBR, OpenPBR and node materials): a material class that does not tell otherwise may sample it.
      * @param texture defines the texture
      * @returns true if the material does not sample the texture itself
      */
     public _samplesEyeLayersOf(texture: BaseTexture): boolean {
-        return !this.hasTexture(texture);
+        return !this.hasTexture(texture) && texture !== this._scene.environmentTexture;
     }
 
     /**

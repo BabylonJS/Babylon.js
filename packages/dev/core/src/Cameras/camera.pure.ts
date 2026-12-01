@@ -840,8 +840,9 @@ export class Camera extends Node {
             if (rigPostProcess) {
                 const isPass = rigPostProcess.getEffectName() === "pass";
                 if (isPass) {
-                    // any rig which has a PassPostProcess for rig[0], cannot be isIntermediate when there are also user postProcesses
-                    cam.isIntermediate = this._postProcesses.length === 0;
+                    // any rig which has a PassPostProcess for rig[0], cannot be isIntermediate when there are also user postProcesses: the ones
+                    // of this camera, or the ones attached to the rig camera itself, which run before its pass (the other eye samples its output)
+                    cam.isIntermediate = this._postProcesses.length === 0 && !ownPostProcesses;
                 }
                 cam._postProcesses = ownPostProcesses ? this._postProcesses.concat(ownPostProcesses, rigPostProcess) : this._postProcesses.slice(0).concat(rigPostProcess);
                 rigPostProcess.markTextureDirty();
@@ -889,7 +890,7 @@ export class Camera extends Node {
         } else {
             this._postProcesses.splice(insertAt, 0, postProcess);
         }
-        this._cascadePostProcessesToRigCams(); // also ensures framebuffer invalidated
+        this._cascadePostProcesses(); // also ensures framebuffer invalidated
 
         // Update prePass
         if (this._scene.prePassRenderer) {
@@ -916,6 +917,20 @@ export class Camera extends Node {
         }
 
         this._cascadePostProcessesToRigCams(); // also ensures framebuffer invalidated
+    }
+
+    /**
+     * Gives the post-processes of this camera to its rig cameras. The post-processes of a rig camera are the ones of its rig parent, then the
+     * ones attached to it, then the post-process of its rig: its rig parent gives them again, in that order, when one is attached to it (a
+     * detached one leaves a hole, as for any camera).
+     */
+    private _cascadePostProcesses(): void {
+        const rigParent = this.isRigCamera ? this.rigParent : undefined;
+        if (rigParent && rigParent._rigCameras.indexOf(this) !== -1) {
+            rigParent._cascadePostProcessesToRigCams();
+        } else {
+            this._cascadePostProcessesToRigCams();
+        }
     }
 
     /**

@@ -315,8 +315,8 @@ export class PrePassRenderer {
      */
     public _sceneTargetSuspended = false;
 
-    // the render passes (of the cameras) whose materials prepared their defines without the prepass of the scene
-    private readonly _suspendedRenderPassIds = new Set<number>();
+    // the cameras whose materials prepared their defines without the prepass of the scene (weak: an entry goes with its camera)
+    private readonly _suspendedCameras = new WeakSet<Camera>();
 
     /**
      * @internal
@@ -326,15 +326,15 @@ export class PrePassRenderer {
      * post-processes), the camera renders as without the prepass, in one mode: the scene binds the output of the camera, its materials
      * draw without prepass outputs, and the prepass is neither bound, nor cleared, nor composed. Every other camera resumes it.
      * @param suspended whether the prepass of the scene is suspended for the camera
-     * @param renderPassId the render pass of the camera, in which its materials prepare their defines
+     * @param camera the camera starting to render, whose materials prepare their defines in its render pass
      */
-    public _setSceneTargetSuspended(suspended: boolean, renderPassId: number): void {
+    public _setSceneTargetSuspended(suspended: boolean, camera: Camera): void {
         this._sceneTargetSuspended = suspended;
-        if (suspended !== this._suspendedRenderPassIds.has(renderPassId)) {
+        if (suspended !== this._suspendedCameras.has(camera)) {
             if (suspended) {
-                this._suspendedRenderPassIds.add(renderPassId);
+                this._suspendedCameras.add(camera);
             } else {
-                this._suspendedRenderPassIds.delete(renderPassId);
+                this._suspendedCameras.delete(camera);
             }
             // the materials of the pass prepare their prepass defines again, in the mode of the pass
             this._markAllMaterialsAsPrePassDirty();
@@ -576,7 +576,12 @@ export class PrePassRenderer {
         }
 
         this._bindFrameBuffer();
-        if (camera) {
+        if (camera && this._getMultiviewPostProcessing()) {
+            // The prepass of both eyes of a camera rendering them at once: the scene cleared it before notifying the camera observers (see
+            // Scene._renderForCamera), and what they drew into it stays. Its eyes then leave the prepass of the right eye in the textures of
+            // the prepass: the next camera does not accumulate on them.
+            this._lastCameraFrame = -1;
+        } else if (camera) {
             const output = GetCameraOutput(camera);
             const frame = this._scene.getFrameId();
             const outputId = output?.uniqueId ?? -1;

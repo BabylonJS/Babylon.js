@@ -730,6 +730,67 @@ describe("Stereo rendering", () => {
             }
         );
 
+        // The mirror is also the environment texture of the scene, which a material without a texture of its own samples (in 2D)
+        const EnvironmentUses = [
+            ["StandardMaterial, which never samples it", (s: Scene) => new StandardMaterial("material", s), true],
+            ["BackgroundMaterial, which never samples it", (s: Scene) => new BackgroundMaterial("material", s), true],
+            ["OpenPBRMaterial without radiance texture", (s: Scene) => new OpenPBRMaterial("material", s), false],
+            [
+                "OpenPBRMaterial with a radiance texture of its own",
+                (s: Scene) => {
+                    const material = new OpenPBRMaterial("material", s);
+                    material._radianceTexture = new RenderTargetTexture("radiance", 16, s);
+                    return material;
+                },
+                true,
+            ],
+            ["PBRMaterial reflecting it (in projection mode, with eye layers)", (s: Scene) => new PBRMaterial("material", s), true],
+            [
+                "PBRMaterial refracting it through the sub-surface",
+                (s: Scene) => {
+                    const material = new PBRMaterial("material", s);
+                    material.reflectionTexture = new RenderTargetTexture("reflection", 16, s);
+                    material.subSurface.isRefractionEnabled = true;
+                    return material;
+                },
+                false,
+            ],
+            [
+                "PBRMaterial with a reflection texture of its own",
+                (s: Scene) => {
+                    const material = new PBRMaterial("material", s);
+                    material.reflectionTexture = new RenderTargetTexture("reflection", 16, s);
+                    return material;
+                },
+                true,
+            ],
+            ["a material class that does not tell (a shader material)", (s: Scene) => new ShaderMaterial("material", s, { vertexSource: "", fragmentSource: "" }), false],
+        ] as const;
+
+        it.each(EnvironmentUses)("samples the eye layers of a mirror that is the environment texture of the scene too, for %s", (_name, create, sampled) => {
+            const rig = CreateRig(scene, true);
+            const mirror = CreateMirror();
+            const floor = new StandardMaterial("floor", scene);
+            floor.reflectionTexture = mirror;
+            const mesh = CreateMesh(scene, floor);
+            const material = create(scene);
+            expect(material.hasTexture(mirror)).toBe(false);
+            expect(material._samplesEyeLayersOf(mirror)).toBe(true);
+            scene.environmentTexture = mirror;
+            scene.updateTransformMatrix();
+
+            expect(material._samplesEyeLayersOf(mirror)).toBe(sampled);
+            // the mirror renders the view of each eye only when every material samples them
+            const passes = RenderAndRecordPasses(mirror).map((pass) => pass.camera);
+            expect(passes).toEqual(sampled ? [rig.left, rig.right] : [rig.left]);
+            expect(CompiledDefines(mesh).indexOf("#define REFLECTIONMAP_EYE_LAYERS") !== -1).toBe(sampled);
+
+            // and both again once it is not the environment texture anymore
+            scene.environmentTexture = null;
+            expect(material._samplesEyeLayersOf(mirror)).toBe(true);
+            expect(RenderAndRecordPasses(mirror).map((pass) => pass.camera)).toEqual([rig.left, rig.right]);
+        });
+
         it("reflects the view of the left eye in a mirror that another material of the same class samples in 2D", () => {
             const rig = CreateRig(scene, true);
             const mirror = CreateMirror();

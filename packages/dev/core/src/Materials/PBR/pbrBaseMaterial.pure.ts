@@ -977,11 +977,16 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     /**
      * @internal
      * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
-     * other slot, mode or plugin (the refraction of the sub-surface included) samples the texture itself
+     * other slot, mode or plugin (the refraction of the sub-surface included) samples the texture itself. The reflection and the refraction
+     * of the sub-surface sample the environment texture of the scene when they have no texture of their own.
      * @param texture defines the texture
      * @returns true if the material does not sample the texture itself
      */
     public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        const subSurface = this.subSurface;
+        if (subSurface?.isRefractionEnabled && !subSurface.refractionTexture && texture === this.getScene().environmentTexture) {
+            return false;
+        }
         if (this._getReflectionTexture() !== texture) {
             return !this.hasTexture(texture);
         }

@@ -5256,7 +5256,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const prePassRenderer = this.prePassRenderer;
         if (prePassRenderer) {
             // (the camera draws in its own render pass with the prepass renderer: see PrePassRenderer._setRenderTarget)
-            prePassRenderer._setSceneTargetSuspended(camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera.renderPassId);
+            prePassRenderer._setSceneTargetSuspended(camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera);
         }
         // The post-processes of the camera render single views: with both eyes in one target, they run for each eye (above), or not at all
         // until they can (a single view drawn into a target of two views is an error)
@@ -5268,7 +5268,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._clear();
         }
 
-        if (!this.prePass && (bindFrameBuffer || multiviewPostProcessing)) {
+        // A camera rendering both eyes at once binds its views itself, wherever it is in the active cameras: nothing before it binds them (its
+        // output, a multiview framebuffer, or the target of its eyes), and a multiview draw into another framebuffer is an error
+        if (!this.prePass && (bindFrameBuffer || camera._renderingMultiview)) {
             let skipInitialClear = true;
             if (camera._renderingMultiview && camera.outputRenderTarget) {
                 skipInitialClear = camera.outputRenderTarget.skipInitialClear;
