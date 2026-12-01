@@ -37,6 +37,11 @@ export class GeometryBufferRendererSceneComponent implements ISceneComponent {
      */
     public register(): void {
         this.scene._gatherRenderTargetsStage.registerStep(SceneComponentConstants.STEP_GATHERRENDERTARGETS_GEOMETRYBUFFERRENDERER, this, this._gatherRenderTargets);
+        this.scene._gatherActiveCameraRenderTargetsStage.registerStep(
+            SceneComponentConstants.STEP_GATHERACTIVECAMERARENDERTARGETS_GEOMETRYBUFFERRENDERER,
+            this,
+            this._gatherActiveCameraRenderTargets
+        );
     }
 
     /**
@@ -57,6 +62,14 @@ export class GeometryBufferRendererSceneComponent implements ISceneComponent {
     private _gatherRenderTargets(renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>): void {
         if (this.scene._geometryBufferRenderer) {
             renderTargets.push(this.scene._geometryBufferRenderer.getGBuffer());
+        }
+    }
+
+    // The eyes of a rig rendering one at a time (side by side, or each in its own target) each render the view the geometry buffer holds:
+    // the geometry buffer renders the view of each eye before the eye renders (the first eye renders it with the render targets of the frame)
+    private _gatherActiveCameraRenderTargets(renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>): void {
+        if (this.scene._geometryBufferRenderer && this.scene.activeCamera?.rigParent) {
+            renderTargets.pushNoDuplicate(this.scene._geometryBufferRenderer.getGBuffer());
         }
     }
 }

@@ -1,9 +1,18 @@
+// with multiview, in the view of the eye the vertex is for
 #ifdef PREPASS_DEPTH
-    vViewPos = (view * worldPos).rgb;
+    #ifdef MULTIVIEW
+        vViewPos = ((gl_ViewID_OVR == 0u ? view : viewR) * worldPos).rgb;
+    #else
+        vViewPos = (view * worldPos).rgb;
+    #endif
 #endif
 
 #ifdef PREPASS_NORMALIZED_VIEW_DEPTH
-    vNormViewDepth = ((view * worldPos).z - cameraInfo.x) / (cameraInfo.y - cameraInfo.x);
+    #ifdef MULTIVIEW
+        vNormViewDepth = (((gl_ViewID_OVR == 0u ? view : viewR) * worldPos).z - cameraInfo.x) / (cameraInfo.y - cameraInfo.x);
+    #else
+        vNormViewDepth = ((view * worldPos).z - cameraInfo.x) / (cameraInfo.y - cameraInfo.x);
+    #endif
 #endif
 
 #ifdef PREPASS_LOCAL_POSITION

@@ -231,6 +231,8 @@ export class DepthRenderer {
         this._depthMap.activeCamera = this._camera;
         this._depthMap.ignoreCameraViewport = true;
         this._depthMap.useCameraPostProcesses = false;
+        // with multiview, it holds the view of each eye, for the post-processes of each eye
+        this._depthMap._renderEyeTargetsInMultiview = true;
 
         // set default depth value to 1.0 (far away)
         this._depthMap.onClearObservable.add((engine) => {

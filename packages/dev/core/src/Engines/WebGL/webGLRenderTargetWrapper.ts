@@ -38,6 +38,12 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
     public _depthStencilTextureArray: Nullable<WebGLTexture> = null;
     /**
      * @internal
+     * The color texture arrays of all the attachments of a multiview render target with several attachments (the first one is
+     * _colorTextureArray). They belong to their creator: the wrapper does not delete them.
+     */
+    public _colorTextureArrays: Nullable<WebGLTexture[]> = null;
+    /**
+     * @internal
      */
     public _disposeOnlyFramebuffers = false;
     /**

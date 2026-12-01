@@ -116,9 +116,16 @@ fn samples_scale(x: f32, d: f32) -> f32
     return 1.0f - exp(-x / (3.0f * d));
 }
 
-fn sss_get_position(depth_texture: texture_2d<f32>, tex_coord: vec2f, render_resolution: vec2f, inv_proj: mat4x4f) -> vec3f
+// The texel of the textures of the convolution at coordinates in the view of the eye: the view of the eye covers the viewport of the
+// textures (normalized), which is the whole texture when the textures hold the view of the eye alone
+fn sss_texel(tex_coord: vec2f, texture_size: vec2f, texture_viewport: vec4f) -> vec2i
 {
-    var P: vec4f = vec4f(tex_coord, textureLoad(depth_texture, vec2i(tex_coord * render_resolution), 0).x, 1.0f);
+    return vec2i((texture_viewport.xy + tex_coord * texture_viewport.zw) * texture_size);
+}
+
+fn sss_get_position(depth_texture: texture_2d<f32>, tex_coord: vec2f, texture_size: vec2f, texture_viewport: vec4f, inv_proj: mat4x4f) -> vec3f
+{
+    var P: vec4f = vec4f(tex_coord, textureLoad(depth_texture, sss_texel(tex_coord, texture_size, texture_viewport), 0).x, 1.0f);
     P.x = 2.0f * P.x - 1.0f;
     P.y = 2.0f * P.y - 1.0f;
     P = inv_proj * P;
@@ -141,11 +148,16 @@ fn pixels_to_projective(pixel_dist: f32, proj: mat4x4f, resolution: vec2f) -> f3
     return pixel_dist / (proj[1][1] * resolution.y);
 }
 
-fn sss_convolve(sss_irradiance_texture: texture_2d<f32>, depth_texture: texture_2d<f32>, render_resolution: vec2f, d: vec3f, proj: mat4x4f, inv_proj: mat4x4f, sample_count: i32, noise: vec2f) -> vec3f
+// fragment_viewport: the viewport the fragment is drawn in (its eye's, in pixels); texture_viewport: where the view of the eye is in the
+// textures of size texture_size (normalized)
+fn sss_convolve(sss_irradiance_texture: texture_2d<f32>, depth_texture: texture_2d<f32>, texture_size: vec2f, fragment_viewport: vec4f, texture_viewport: vec4f, d: vec3f, proj: mat4x4f, inv_proj: mat4x4f, sample_count: i32, noise: vec2f) -> vec3f
 {
-    let tex_coord: vec2f = fragmentInputs.position.xy / render_resolution;
-    let unconvolved_irradiance: vec3f = textureLoad(sss_irradiance_texture, vec2i(fragmentInputs.position.xy), 0).rgb;
-    let curr_pos: vec3f = sss_get_position(depth_texture, tex_coord, render_resolution, inv_proj);
+    // the coordinates of the fragment in the view of its eye, the size of the view in the textures, and the texels of the view
+    let tex_coord: vec2f = (fragmentInputs.position.xy - fragment_viewport.xy) / fragment_viewport.zw;
+    let render_resolution: vec2f = texture_size * texture_viewport.zw;
+    let view_texels: vec4i = vec4i(vec4f(texture_viewport.xy, texture_viewport.xy + texture_viewport.zw) * texture_size.xyxy + 0.5);
+    let unconvolved_irradiance: vec3f = textureLoad(sss_irradiance_texture, sss_texel(tex_coord, texture_size, texture_viewport), 0).rgb;
+    let curr_pos: vec3f = sss_get_position(depth_texture, tex_coord, texture_size, texture_viewport, inv_proj);
 
     // Importance sample along the largest RGB component
     var dmax: f32 = max3(d);
@@ -193,10 +205,16 @@ fn sss_convolve(sss_irradiance_texture: texture_2d<f32>, depth_texture: texture_
         r.y *= filter_samples_scale;
         let icdf: f32 = sss_samples_icdf(1.0 - r.y, dz);
         let sample_uv: vec2f = tex_coord + icdf * projMat2d * vec2f(cos(r.x), sin(r.x));
-        let sss_irradiance: vec4f = textureLoad(sss_irradiance_texture, vec2i(sample_uv * render_resolution), 0);
+        let sample_texel: vec2i = sss_texel(sample_uv, texture_size, texture_viewport);
+        // a sample out of the view adds nothing (it can be in the view of the other eye)
+        if (any(sample_texel < view_texels.xy) || any(sample_texel >= view_texels.zw))
+        {
+            continue;
+        }
+        let sss_irradiance: vec4f = textureLoad(sss_irradiance_texture, sample_texel, 0);
         // Re-weight samples with the scene 3D distance and SSS profile instead of 2D importance sampling weights
         // SSS mask in alpha
-        let dist: f32 = distance(curr_pos, sss_get_position(depth_texture, sample_uv, render_resolution, inv_proj));
+        let dist: f32 = distance(curr_pos, sss_get_position(depth_texture, sample_uv, texture_size, texture_viewport, inv_proj));
         if (dist > 0.0f)
         {
             let weights: vec3f = sss_irradiance.a / sss_samples_pdf(icdf, dz) * sss_pdf(dist, d_adjusted);

@@ -8,7 +8,9 @@ import { type Scene } from "../../scene.pure";
 import { Color3, Color4 } from "../../Maths/math.color.pure";
 import { ImageProcessingConfiguration, RegisterImageProcessingConfiguration } from "../imageProcessingConfiguration.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture.pure";
-import { type ThinTexture } from "../../Materials/Textures/thinTexture";
+import { ThinTexture } from "../../Materials/Textures/thinTexture";
+import { type MultiRenderTarget } from "../Textures/multiRenderTarget.pure";
+import { type IViewportLike } from "../../Maths/math.like";
 import { Texture } from "../Textures/texture.pure";
 import { Material } from "../material.pure";
 import { SerializationHelper } from "../../Misc/decorators.serialization";
@@ -373,6 +375,11 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
      * We use this to handle direct lights which don't render in the legacy GBuffer irradiance.
      */
     public USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = false;
+
+    /**
+     * Indicates that the irradiance texture is from a geometry buffer holding the view of each eye (multiview): each eye convolves its own
+     */
+    public USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = false;
 
     /**
      * Enables transmission slab
@@ -1293,6 +1300,64 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         this._sssDepthTexture = value;
         this._markAllSubMeshesAsTexturesDirty();
     }
+
+    // the textures of the right eye of the subsurface scattering in multiview (see _bindScatteringViewports)
+    private _sssIrradianceTextureR: Nullable<ThinTexture> = null;
+    private _sssDepthTextureR: Nullable<ThinTexture> = null;
+
+    /**
+     * Gets the geometry buffer of the scene when the textures of the subsurface scattering are its textures
+     * @returns the multi render target of the geometry buffer, or null
+     */
+    private _getScatteringGeometryBuffer(): Nullable<MultiRenderTarget> {
+        const gBuffer = this.getScene().geometryBufferRenderer?.getGBuffer();
+        if (!gBuffer?.textures) {
+            return null;
+        }
+        const textures = gBuffer.textures as ThinTexture[];
+        return textures.indexOf(this._sssIrradianceTexture!) !== -1 && textures.indexOf(this._sssDepthTexture!) !== -1 ? gBuffer : null;
+    }
+
+    /**
+     * Binds where the fragments are drawn and where the view of their eye is in the textures of the subsurface scattering, and with
+     * multiview, the textures of the right eye.
+     * @param ubo defines the uniform buffer of the material
+     * @param eyeTargets defines whether each eye convolves its own view (multiview)
+     */
+    private _bindScatteringViewports(ubo: UniformBuffer, eyeTargets: boolean): void {
+        const scene = this.getScene();
+        const engine = scene.getEngine();
+        const camera = scene.activeCamera;
+        const width = engine.getRenderWidth();
+        const height = engine.getRenderHeight();
+        // the viewport the fragments are drawn in: the viewport of the eye in a side-by-side framebuffer, the whole layer of the eye with
+        // multiview (which draws both eyes in the whole of their layers)
+        const fragmentViewport: IViewportLike = (!camera?._renderingMultiview && engine.currentViewport) || OpenPBRMaterial._FullViewport;
+        // (WebGPU flips the viewports in the framebuffer of the canvas, whose fragments go down)
+        const fragmentViewportY = engine.isWebGPU && !engine._currentRenderTarget ? 1 - fragmentViewport.y - fragmentViewport.height : fragmentViewport.y;
+        ubo.updateFloat4("sssFragmentViewport", fragmentViewport.x * width, fragmentViewportY * height, fragmentViewport.width * width, fragmentViewport.height * height);
+        // where the view of the eye is in the textures: the geometry buffer renders the view of each eye on its own, in the viewport of the
+        // camera of the rig (see ObjectRenderer.initRender); other textures are laid out as the framebuffer, like the prepass
+        const geometryBuffer = this._getScatteringGeometryBuffer();
+        const textureViewport = geometryBuffer && camera ? (camera.rigParent ?? camera).viewport : fragmentViewport;
+        ubo.updateFloat4("sssTextureViewport", textureViewport.x, textureViewport.y, textureViewport.width, textureViewport.height);
+
+        if (eyeTargets) {
+            // the geometry buffer of the right eye, or of the left eye until it renders the right eye
+            const eyeTarget = geometryBuffer?._getEyeTarget(1);
+            const textures = geometryBuffer?.textures as Nullable<ThinTexture[]>;
+            this._sssIrradianceTextureR ??= new ThinTexture(null);
+            this._sssDepthTextureR ??= new ThinTexture(null);
+            this._sssIrradianceTextureR._texture =
+                (eyeTarget && textures && eyeTarget.textures![textures.indexOf(this._sssIrradianceTexture!)]) || this._sssIrradianceTexture!.getInternalTexture();
+            this._sssDepthTextureR._texture =
+                (eyeTarget && textures && eyeTarget.textures![textures.indexOf(this._sssDepthTexture!)]) || this._sssDepthTexture!.getInternalTexture();
+            ubo.setTexture("sceneIrradianceSamplerR", this._sssIrradianceTextureR);
+            ubo.setTexture("sceneDepthSamplerR", this._sssDepthTextureR);
+        }
+    }
+
+    private static readonly _FullViewport: IViewportLike = { x: 0, y: 0, width: 1, height: 1 };
 
     private _propertyList: { [name: string]: Property<any> };
     private _uniformsList: { [name: string]: Uniform } = {};
@@ -2513,6 +2578,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         ubo.addUniform("vDebugMode", 2);
         ubo.addUniform("renderTargetSize", 2);
+        ubo.addUniform("sssFragmentViewport", 4);
+        ubo.addUniform("sssTextureViewport", 4);
         ubo.addUniform("cameraInfo", 4);
         ubo.addUniform("vTextureRepetitionHexTilingParams", 4);
         ubo.addUniform("backgroundRefractionMatrix", 16);
@@ -2727,6 +2794,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         ubo.setTexture("sceneIrradianceSampler", this.sssIrradianceTexture);
                         ubo.setTexture("sceneDepthSampler", this.sssDepthTexture);
                         ubo.updateFloat2("renderTargetSize", renderTargetWidth, renderTargetHeight);
+                        this._bindScatteringViewports(ubo, defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS);
                     }
                 }
             }
@@ -3033,6 +3101,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             "viewportInfo",
             "inverseProjection",
             "renderTargetSize",
+            "sssFragmentViewport",
+            "sssTextureViewport",
             "vLightsType",
             "visibility",
             "vFogInfos",
@@ -3074,6 +3144,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) {
             samplers.push("sceneIrradianceSampler");
             samplers.push("sceneDepthSampler");
+            if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS) {
+                samplers.push("sceneIrradianceSamplerR");
+                samplers.push("sceneDepthSamplerR");
+            }
         }
 
         for (const key in this._samplersList) {
@@ -3379,25 +3453,32 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         defines.SUBSURFACE_SLAB = this.subsurfaceWeight > 0;
         // Determine whether we should use the prepass irradiance texture for scattering.
         // If this IS a prepass, we don't want to use the irradiance texture as it won't be available yet.
+        let scatteringEyeTargets = false;
         if (!defines.PREPASS && (defines.SUBSURFACE_SLAB || defines.TRANSMISSION_SLAB_VOLUME)) {
-            let usingGBuffer = false;
             if (!this.sssIrradianceTexture && scene.geometryBufferRenderer) {
                 const irradianceTextureIndex = scene.geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.IRRADIANCE_TEXTURE_TYPE);
                 this.sssIrradianceTexture = scene.geometryBufferRenderer.getGBuffer().textures[irradianceTextureIndex];
-                usingGBuffer = true;
             }
 
             if (!this.sssDepthTexture && scene.geometryBufferRenderer) {
                 const depthIndex = scene.geometryBufferRenderer.getTextureIndex(GeometryBufferRenderer.SCREENSPACE_DEPTH_TEXTURE_TYPE);
                 this.sssDepthTexture = scene.geometryBufferRenderer.getGBuffer().textures[depthIndex];
-                usingGBuffer = true;
             }
             if (this.sssIrradianceTexture && this.sssDepthTexture) {
                 defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING = true;
-                if (usingGBuffer) {
+                // the textures of the geometry buffer, whichever pass (camera, eye, render target) first took them from it
+                const geometryBuffer = this._getScatteringGeometryBuffer();
+                if (geometryBuffer) {
                     defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_GBUFFER = true;
                 }
+                // with multiview, both eyes convolve their own view when the geometry buffer holds the view of each eye
+                // (see RenderTargetTexture._renderEyeTargetsInMultiview)
+                scatteringEyeTargets = !!defines.MULTIVIEW && !!geometryBuffer?._renderEyeTargetsInMultiview;
             }
+        }
+        if (defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS !== scatteringEyeTargets) {
+            defines.USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS = scatteringEyeTargets;
+            defines.markAsUnprocessed();
         }
         defines.FUZZ = this.fuzzWeight > 0 && MaterialFlags.ReflectionTextureEnabled;
         defines.GEOMETRY_THIN_WALLED = this.geometryThinWalled != 0;

@@ -14,6 +14,12 @@ import { PostProcessRenderPipeline } from "core/PostProcesses/RenderPipeline/pos
 import { PostProcessRenderEffect } from "core/PostProcesses/RenderPipeline/postProcessRenderEffect";
 import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
+import { MultiviewPostProcessing } from "core/PostProcesses/multiviewPostProcessing";
+import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import "core/Engines/Extensions/engine.multiview";
+import "core/Shaders/pass.fragment";
+import "core/Shaders/vrMultiviewToSingleview.fragment";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 
 describe("WebXRCamera", () => {
@@ -214,6 +220,17 @@ describe("WebXRCamera", () => {
             }
         });
 
+        it("releases the targets in which the eyes rendered at once ran their post-processes when the session ends", () => {
+            const postProcessing = new MultiviewPostProcessing(xrCamera);
+            xrCamera._multiviewPostProcessing = postProcessing;
+            const dispose = vi.spyOn(postProcessing, "dispose");
+
+            sessionManager.onXRSessionEnded.notifyObservers(null);
+
+            expect(dispose).toHaveBeenCalledTimes(1);
+            expect(xrCamera._multiviewPostProcessing).toBeNull();
+        });
+
         it("keeps the post-processes of the camera when the session removes a view", () => {
             xrFrameWithViews(2);
             const postProcess = new PassPostProcess("pass", 1, xrCamera);
@@ -230,6 +247,41 @@ describe("WebXRCamera", () => {
             // and a view added again gets them back
             xrFrameWithViews(2);
             expect(xrCamera.rigCameras[1]._postProcesses).toEqual([postProcess]);
+        });
+
+        it("runs the post-processes of each eye from a multiview layer, and releases their targets when the session renders the eyes one at a time", async () => {
+            engine.getCaps().multiview = { framebufferTextureMultiviewOVR: () => {} } as any;
+            // the session's layer: multiview, then one texture per view
+            const multiviewLayer = new MultiviewRenderTarget(scene, { width: 64, height: 64 });
+            const viewTextures = [new RenderTargetTexture("left", 64, scene), new RenderTargetTexture("right", 64, scene)];
+            let multiview = true;
+            vi.spyOn(sessionManager, "getRenderTargetTextureForView").mockImplementation((view: XRView) =>
+                multiview ? multiviewLayer : viewTextures[view.eye === "right" ? 1 : 0]
+            );
+            vi.spyOn(sessionManager, "trySetViewportForView").mockReturnValue(true);
+            new PassPostProcess("pass", 1, xrCamera);
+            scene.activeCamera = xrCamera;
+            const finalizeFrame = vi.spyOn(scene.postProcessManager, "_finalizeFrame");
+
+            // one view (the first frames of a session), then both
+            xrFrameWithViews(1);
+            xrFrameWithViews(2);
+            expect(xrCamera._renderingMultiview).toBe(true);
+            await scene.whenReadyAsync();
+            finalizeFrame.mockClear();
+            scene.render(false);
+
+            const postProcessing = xrCamera._multiviewPostProcessing as any;
+            expect(postProcessing._sceneColors.length).toBe(1);
+            expect(finalizeFrame.mock.calls.map((call) => call[5])).toEqual([0, 1]);
+
+            // the session renders the eyes one at a time
+            multiview = false;
+            xrFrameWithViews(2);
+            scene.render(false);
+            expect(xrCamera._renderingMultiview).toBe(false);
+            expect(xrCamera._multiviewPostProcessing).toBeNull();
+            expect(postProcessing._sceneColors.length).toBe(0);
         });
 
         it("gives the post-processes of the camera to the rig cameras of the dual eye debugging", () => {

@@ -18,6 +18,7 @@ export class WebXRCamera extends FreeCamera {
 
     private _firstFrame = false;
     private _xrSessionInitObserver: Nullable<Observer<XRSession>> = null;
+    private _xrSessionEndedObserver: Nullable<Observer<any>> = null;
     private _xrFrameObserver: Nullable<Observer<XRFrame>> = null;
     private _referenceQuaternion: Quaternion = Quaternion.Identity();
     private _referencedPosition: Vector3 = new Vector3();
@@ -101,6 +102,9 @@ export class WebXRCamera extends FreeCamera {
             // first frame - camera's y position should be 0 for the correct offset
             this._firstFrame = this.compensateOnFirstFrame;
         });
+
+        // the targets in which the eyes rendered at once (multiview) run their post-processes are not kept after the session
+        this._xrSessionEndedObserver = this._xrSessionManager.onXRSessionEnded.add(() => this._multiviewPostProcessing?.dispose());
 
         this._xrSessionManager.onWorldScaleFactorChangedObservable.add(this._onWorldScaleFactorChanged);
 
@@ -218,6 +222,8 @@ export class WebXRCamera extends FreeCamera {
         this._xrSessionManager.onWorldScaleFactorChangedObservable.removeCallback(this._onWorldScaleFactorChanged);
         this._xrSessionManager.onXRSessionInit.remove(this._xrSessionInitObserver);
         this._xrSessionInitObserver = null;
+        this._xrSessionManager.onXRSessionEnded.remove(this._xrSessionEndedObserver);
+        this._xrSessionEndedObserver = null;
         this._xrSessionManager.onXRFrameObservable.remove(this._xrFrameObserver);
         this._xrFrameObserver = null;
         super.dispose();

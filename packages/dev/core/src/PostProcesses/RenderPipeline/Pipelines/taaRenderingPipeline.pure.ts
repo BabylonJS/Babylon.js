@@ -192,6 +192,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     // is attached to
     private _histories = new Map<Nullable<Camera>, ITAAHistory>();
     private _currentHistory: Nullable<ITAAHistory> = null;
+    private _beforeCameraRenderObserver: Nullable<Observer<Camera>> = null;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -230,6 +231,26 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             scene.postProcessRenderPipelineManager.addPipeline(this);
 
             this._buildPipeline();
+
+            // A camera rendering both eyes at once (multiview) draws them before the post-processes of each eye run: the eyes are jittered
+            // before the draw, as a camera rendering a single view is jittered when its post-processes start (the post-processes of each
+            // eye then keep the jitter of the frame)
+            this._beforeCameraRenderObserver = scene.onBeforeCameraRenderObservable.add((camera) => this._jitterEyesOfMultiviewCamera(camera));
+        }
+    }
+
+    private _jitterEyesOfMultiviewCamera(camera: Camera): void {
+        const taaPostProcess = this._taaPostProcess;
+        if (!camera._renderingMultiview || !taaPostProcess || !this._scene.postProcessesEnabled || camera._postProcesses.indexOf(taaPostProcess) === -1) {
+            return;
+        }
+        for (const eye of camera._rigCameras) {
+            this._taaThinPostProcess.camera = eye;
+            this._taaThinPostProcess._updateJitter();
+        }
+        if (!this.reprojectHistory) {
+            // the matrices of the eyes, with the jitter
+            this._scene.updateTransformMatrix();
         }
     }
 
@@ -268,6 +289,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      * Removes the internal pipeline assets and detaches the pipeline from the scene cameras
      */
     public override dispose(): void {
+        this._scene.onBeforeCameraRenderObservable.remove(this._beforeCameraRenderObserver);
+        this._beforeCameraRenderObserver = null;
         this._disposePostProcesses();
 
         this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);

@@ -37,6 +37,8 @@ uniform float vGeometryThinWalled;
 uniform vec4 vLightingIntensity;
 uniform float visibility;
 uniform vec2 renderTargetSize;
+uniform vec4 sssFragmentViewport;
+uniform vec4 sssTextureViewport;
 
 // Samplers
 #ifdef BASE_COLOR

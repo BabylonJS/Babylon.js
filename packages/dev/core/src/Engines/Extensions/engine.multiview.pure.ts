@@ -12,6 +12,9 @@ import { Camera } from "../../Cameras/camera.pure";
 import { Engine } from "../../Engines/engine.pure";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
 import { AddSceneUboUniforms } from "../../Materials/sceneUniformBuffer.functions";
+import { WebGLHardwareTexture } from "../WebGL/webGLHardwareTexture";
+import { MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
+import { type Nullable } from "../../types";
 
 let _Registered = false;
 /**
@@ -85,6 +88,25 @@ export function RegisterEngineMultiview(): void {
         this.bindFramebuffer(multiviewTexture, undefined, undefined, undefined, true);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, multiviewTexture._framebuffer);
         if (multiviewTexture._colorTextureArray && multiviewTexture._depthStencilTextureArray) {
+            // the attachments after the first one, of a multiview render target with several attachments
+            const colorTextureArrays = multiviewTexture._colorTextureArrays;
+            if (colorTextureArrays) {
+                for (let index = 1; index < colorTextureArrays.length; index++) {
+                    if (this.getCaps().oculusMultiview) {
+                        ext.framebufferTextureMultisampleMultiviewOVR(
+                            gl.DRAW_FRAMEBUFFER,
+                            gl.COLOR_ATTACHMENT0 + index,
+                            colorTextureArrays[index],
+                            0,
+                            multiviewTexture.samples,
+                            0,
+                            2
+                        );
+                    } else {
+                        ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + index, colorTextureArrays[index], 0, 0, 2);
+                    }
+                }
+            }
             if (this.getCaps().oculusMultiview) {
                 ext.framebufferTextureMultisampleMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, multiviewTexture._colorTextureArray, 0, multiviewTexture.samples, 0, 2);
                 ext.framebufferTextureMultisampleMultiviewOVR(
@@ -106,6 +128,65 @@ export function RegisterEngineMultiview(): void {
         }
     };
 
+    Engine.prototype._wrapMultiviewColorLayers = function (_multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper {
+        const multiviewTarget = _multiviewTarget as WebGLRenderTargetWrapper;
+        const colorTextureArray = multiviewTarget._colorTextureArray;
+        if (!colorTextureArray) {
+            throw new Error("Invalid multiview render target");
+        }
+
+        const layers = wrapper as Nullable<WebGLRenderTargetWrapper>;
+        if (layers && layers.width === multiviewTarget.width && layers.height === multiviewTarget.height) {
+            // the texture array of a WebXR layer can change in every frame (a swap chain): bindFramebuffer attaches the layer it binds
+            (layers.texture!._hardwareTexture as WebGLHardwareTexture).set(colorTextureArray);
+            return layers;
+        }
+        layers?.dispose();
+
+        const width = multiviewTarget.width;
+        const height = multiviewTarget.height;
+        const rtWrapper = this._createHardwareRenderTargetWrapper(false, false, { width, height, layers: 2 }) as WebGLRenderTargetWrapper;
+        rtWrapper._framebuffer = this._gl.createFramebuffer();
+        // the texture array is the multiview target's
+        rtWrapper._disposeOnlyFramebuffers = true;
+
+        const texture = new InternalTexture(this, InternalTextureSource.Unknown, true);
+        texture.width = texture.baseWidth = width;
+        texture.height = texture.baseHeight = height;
+        texture.depth = texture.baseDepth = 2;
+        texture.is2DArray = true;
+        texture.isReady = true;
+        texture._hardwareTexture = new WebGLHardwareTexture(colorTextureArray, this._gl);
+        rtWrapper.setTextures(texture);
+
+        return rtWrapper;
+    };
+
+    Engine.prototype._copyMultiviewLayer = function (layers: RenderTargetWrapper[], layer: number, targets: InternalTexture[]): void {
+        const gl = this._gl;
+        // framebuffers of the copies, bound only here
+        let framebuffers = this._multiviewLayerCopyFramebuffers;
+        if (!framebuffers) {
+            framebuffers = this._multiviewLayerCopyFramebuffers = [gl.createFramebuffer()!, gl.createFramebuffer()!];
+            // created again in the new context
+            this.onContextLostObservable.addOnce(() => (this._multiviewLayerCopyFramebuffers = undefined));
+        }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffers[0]);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffers[1]);
+        for (let index = 0; index < layers.length; index++) {
+            const source = layers[index].texture!;
+            const target = targets[index];
+            gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, source._hardwareTexture!.underlyingResource, 0, layer);
+            gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target._hardwareTexture!.underlyingResource, 0);
+            gl.blitFramebuffer(0, 0, source.width, source.height, 0, 0, target.width, target.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
+        // the framebuffers do not keep the textures
+        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0);
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+        // the framebuffer bound for the engine
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._currentFramebuffer);
+    };
+
     Engine.prototype.bindSpaceWarpFramebuffer = function (_spaceWarpTexture: RenderTargetWrapper) {
         const spaceWarpTexture = _spaceWarpTexture as WebGLRenderTargetWrapper;
 
@@ -125,6 +206,8 @@ export function RegisterEngineMultiview(): void {
     Camera.prototype._useMultiviewToSingleView = false;
 
     Camera.prototype._multiviewTexture = null;
+
+    Camera.prototype._multiviewPostProcessing = null;
 
     Camera.prototype._resizeOrCreateMultiviewTexture = function (width: number, height: number) {
         if (!this._multiviewTexture) {
@@ -198,6 +281,30 @@ export function RegisterEngineMultiview(): void {
                 this._multiviewSceneUbo.updateMatrix("inverseProjectionR", this._inverseProjectionMatrixR);
             }
         }
+    };
+
+    // the post-processes of the eyes run from texture arrays rendered with OVR_multiview (WebGL)
+    const canRunEyePostProcesses = (scene: Scene, camera: Camera) =>
+        scene.postProcessesEnabled && !!scene.getEngine().getCaps().multiview && !!camera._rigCameras.length && !!camera._rigCameras[0]._getFirstPostProcess();
+
+    Scene.prototype._prepareMultiviewPostProcessing = function (camera: Camera): Nullable<MultiviewPostProcessing> {
+        if (!camera._multiviewPostProcessing) {
+            if (!canRunEyePostProcesses(this, camera)) {
+                return null;
+            }
+            camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
+        }
+        return camera._multiviewPostProcessing.prepare() ? camera._multiviewPostProcessing : null;
+    };
+
+    Scene.prototype._isMultiviewPostProcessingReady = function (camera: Camera): boolean {
+        if (!camera._multiviewPostProcessing) {
+            if (!canRunEyePostProcesses(this, camera)) {
+                return true;
+            }
+            camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
+        }
+        return camera._multiviewPostProcessing.isReady();
     };
 
     Scene.prototype._renderMultiviewToSingleView = function (camera: Camera) {
