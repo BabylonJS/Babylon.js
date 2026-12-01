@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/shared-ui-components",
-    "version": "9.37.1",
+    "version": "9.38.0",
     "exports": {
         "./lite": {
             "types": "./lite/index.d.ts",
@@ -48,7 +48,7 @@
         "postcompile": "build-tools -c add-js-to-es6"
     },
     "devDependencies": {
-        "@babylonjs/lite": "1.39.3",
+        "@babylonjs/lite": "1.40.2",
         "@dev/build-tools": "^1.0.0",
         "@dev/shared-ui-components": "^1.0.0"
     },

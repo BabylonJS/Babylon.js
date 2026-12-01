@@ -1,0 +1,74 @@
+# Playground next: architecture and working rules
+
+## Layout
+
+The preview is a second Vite entry in `packages/tools/playground`, built beside the legacy app.
+
+| Path                            | Purpose                                                                                                                                              |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `next/index.html`               | Preview HTML, deployed at `next/index.html`.                                                                                                         |
+| `vite.next.config.ts`           | Preview build. Bundles `core` utilities and `shared-ui-components`; never uses the `BABYLON` global. Writes only `dist/next` and `dist/next-assets`. |
+| `src/next/main.tsx`             | Bootstraps `MakeModularTool` and registers services.                                                                                                 |
+| `src/next/contracts/`           | Shared contracts: document, runner bridge, runtime adapters, host services.                                                                          |
+| `src/next/mocks/`               | In-memory mock services so each stream works independently.                                                                                          |
+| `test/next.playground.test.ts`  | Preview browser tests (Playwright `playground` project).                                                                                             |
+| `test/compatibilityCorpus.json` | Legacy snippets that must keep working.                                                                                                              |
+
+Commands, from `packages/tools/playground`:
+
+- `npm run serve:next` serves the preview at `http://localhost:1339/next/`.
+- `npm run build:next` builds the preview only. `npm run build` and `npm run build:deployment` build legacy first, then the preview.
+- Run browser tests against a build with `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` from the repo root while `npx vite preview --port 1338` serves `dist`. That runs the legacy and preview tests together, as CI does against the deployed snapshot.
+- Preview tests are opt-in: without `PLAYGROUND_BASE_URL` or `PLAYGROUND_NEXT_URL` (for example `http://localhost:1339/next/` with `serve:next`) they are skipped, so legacy-only runs need no preview server. Every preview test file must follow this pattern and wait for `#root[data-playground-next-ready="true"]`, which `src/next/readyService.ts` sets once the shell and all core services exist.
+
+## Components
+
+```mermaid
+flowchart TB
+    Shell["Fluent shell"] --> Doc["Document service"]
+    Shell --> Editor["Editor service"]
+    Doc --> Resolve["Resolver service"]
+    Editor --> Resolve
+    Resolve --> Run["Run service + bridge"]
+    Run --> Runner["Isolated runner frame (separate origin)"]
+    Runner --> BJS["Babylon.js ESM adapter"]
+    Runner --> Generic["Generic ESM module adapter"]
+    Runner --> Classic["Classic compatibility adapter"]
+    Doc <--> Store["Snippet service via @tools/snippet-loader"]
+```
+
+- **Document service** owns the current document, its origin, dirty state, local drafts, and snippet load/save/fork through `@tools/snippet-loader`.
+- **Editor service** owns Monaco models, per-profile type environments, diagnostics, and navigation.
+- **Resolver service** compiles local files and resolves imports into a serializable `IExecutionSnapshot`, pinned to the document's framework build, with a single Babylon core identity per run.
+- **Run service** owns the runner frame, the run lifecycle, console capture, and errors. The runner is a fresh frame per run on an uncredentialed origin; messages are validated by origin, source, channel, protocol, run ID, and nonce.
+- **Runtime adapters** run inside the frame and implement a lifecycle contract only: capabilities, run, resize, Inspector, dispose.
+
+## Document format
+
+Modern documents use format version 3 (see `src/next/contracts/document.ts`), carried inside the existing snippet envelope. Readers (snippet-loader, babylonServer, helper scripts, CLI and MCP consumers) must understand V3 before any writer emits it. Documents without explicit runtime metadata keep their historical meaning. Loading never rewrites or republishes a snippet.
+
+## Streams and file ownership
+
+Each stream works in its own branch and lands one small PR at a time (about 600 non-generated lines or fewer). File ownership is exclusive. To change files outside your area, ask the coordinator.
+
+| Stream                  | Owns                                                                                                                            | Responsibility                                                                               |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| A. Document and sharing | `packages/tools/snippetLoader/**`, `.github/scripts/visual-testing/**`, `src/next/document/**`, `test/compatibilityCorpus.json` | V3 codec and readers, legacy and Lite payload recognition, document service, drafts, corpus. |
+| B. Runner and lifecycle | `src/next/runtime/**`, runner HTML and Vite input                                                                               | Runner frame, typed bridge, run service, console and errors, cleanup.                        |
+| C. Fluent shell and UX  | `src/next/shell/**`, `src/next/components/**`                                                                                   | Layout, toolbar, status, console and problems panels, narrow layout, themes, keyboard.       |
+| D. Editor service       | `src/next/editor/**`; coordinated edits to `src/tools/monaco/**`                                                                | Monaco host, workers in dev and production, type profiles, diagnostics, source maps.         |
+| E. ESM delivery         | `src/next/resolve/**`, spike scripts                                                                                            | Measure self-hosted versioned bundles vs. exact-pinned ESM CDN, decide, build the resolver.  |
+
+The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `src/next/readyService.ts`, `vite.next.config.ts`, `test/next.playground.test.ts`, `package.json`, and `package-lock.json`. Each stream owns its own browser test file, `test/next.<stream>.playground.test.ts` (for example `next.shell.playground.test.ts`), which the `playground` Playwright project picks up. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
+
+Later streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compatibility), J (generic ESM module and `@babylonjs/lite-gl`).
+
+## Per-PR checklist
+
+0. Open a PR only when every PR it depends on has merged to master. Until then, keep committing to your branch, keep it rebased on its base branch, and report "ready to open" to the coordinator. When dependencies merge, rebase onto master, re-run the checklist, and open the PR ready for review. Independent work may open a PR right away.
+1. Legacy impact stated in the PR description. If any legacy file, shared package, or build script changes, prove no behavior change (tests, artifact diff).
+2. Targeted unit tests for new behavior, plus existing Playground and snippet-loader unit tests: `npx vitest run --project=unit packages/tools/playground packages/tools/snippetLoader`.
+3. `npm run typecheck -w @tools/playground` and `npm run build:deployment -w @tools/playground`.
+4. Playground browser tests (legacy and preview) against the production build.
+5. `npm run format:check` and `npm run lint:check`.
+6. Contracts change only through coordinator-reviewed PRs.

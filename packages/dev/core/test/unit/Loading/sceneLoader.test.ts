@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runInNewContext } from "node:vm";
 
 import { NullEngine } from "core/Engines/nullEngine";
 import { AbstractEngine } from "core/Engines/abstractEngine";
@@ -973,17 +974,26 @@ describe("SceneLoader", () => {
         it("instantiates a plugin from a synchronous factory", async () => {
             const { name, extension } = nextPluginIdentity("factorysync");
             const importMeshAsync = vi.fn(() => Promise.resolve(createEmptyAsyncResult()));
-            const createPlugin = vi.fn((): ISceneLoaderPluginAsync => ({
+            const plugin: ISceneLoaderPluginAsync = {
                 name,
                 extensions: extension,
                 importMeshAsync,
                 loadAsync: () => Promise.resolve(),
                 loadAssetContainerAsync: (s) => Promise.resolve(new AssetContainer(s)),
-            }));
+            };
+            const createPlugin = vi.fn(() => plugin);
             const factory: ISceneLoaderPluginFactory = { name, extensions: extension, createPlugin };
             RegisterSceneLoaderPlugin(factory);
 
-            await ImportMeshAsync("data:dummy", scene, { pluginExtension: extension });
+            const observer = vi.fn();
+            const registration = SceneLoader.OnPluginActivatedObservable.add(observer);
+            try {
+                const loading = ImportMeshAsync("data:dummy", scene, { pluginExtension: extension });
+                expect(observer).toHaveBeenCalledWith(plugin, expect.anything());
+                await loading;
+            } finally {
+                SceneLoader.OnPluginActivatedObservable.remove(registration);
+            }
 
             expect(createPlugin).toHaveBeenCalledTimes(1);
             expect(importMeshAsync).toHaveBeenCalledTimes(1);
@@ -1008,6 +1018,58 @@ describe("SceneLoader", () => {
 
             expect(createPlugin).toHaveBeenCalledTimes(1);
             expect(importMeshAsync).toHaveBeenCalledTimes(1);
+        });
+
+        it.each(["replaced global Promise", "cross-realm Promise"])("awaits an async factory with a %s", async (mode) => {
+            const { name, extension } = nextPluginIdentity("factorypromise");
+            const result = createEmptyAsyncResult();
+            const plugin: ISceneLoaderPluginAsync = {
+                name,
+                extensions: extension,
+                importMeshAsync: async () => result,
+                loadAsync: async () => {},
+                loadAssetContainerAsync: async (s) => new AssetContainer(s),
+            };
+            const factory: ISceneLoaderPluginFactory = {
+                name,
+                extensions: extension,
+                createPlugin:
+                    mode === "cross-realm Promise" ? () => runInNewContext("Promise.resolve(plugin)", { plugin }) as Promise<ISceneLoaderPluginAsync> : async () => plugin,
+            };
+            RegisterSceneLoaderPlugin(factory);
+
+            const observer = vi.fn();
+            const registration = SceneLoader.OnPluginActivatedObservable.add(observer);
+            try {
+                if (mode === "replaced global Promise") {
+                    class ReplacementPromise<T> extends Promise<T> {}
+                    vi.stubGlobal("Promise", ReplacementPromise);
+                }
+
+                const loading = ImportMeshAsync("data:dummy", scene, { pluginExtension: extension });
+                expect(observer).not.toHaveBeenCalled();
+                expect(await loading).toBe(result);
+                expect(observer).toHaveBeenCalledWith(plugin, expect.anything());
+            } finally {
+                vi.unstubAllGlobals();
+                SceneLoader.OnPluginActivatedObservable.remove(registration);
+            }
+        });
+
+        it("wraps a cross-realm factory rejection and clears pending data", async () => {
+            const { name, extension } = nextPluginIdentity("factoryreject");
+            const error = new Error("factory failed");
+            RegisterSceneLoaderPlugin({
+                name,
+                extensions: extension,
+                createPlugin: () => runInNewContext("Promise.reject(error)", { error }) as Promise<ISceneLoaderPluginAsync>,
+            });
+
+            await expect(ImportMeshAsync("data:dummy", scene, { pluginExtension: extension })).rejects.toMatchObject({
+                message: expect.stringContaining("Error instantiating plugin."),
+                innerError: error,
+            });
+            expect(scene.getWaitingItemsCount()).toBe(0);
         });
     });
 
