@@ -127,6 +127,7 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
     private _progressCycleLength = 0;
     private _streamingWarned = false;
     private _sourceWarned = false;
+    private _opacityWarned = false;
     private _workloadWarned = false;
     private _invalidProjectionWarned = false;
     private _renderer: Nullable<GaussianPointSplattingRenderer> = null;
@@ -213,7 +214,13 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
 
     /** True while either point-splatting mode is on, i.e. while the shared compute must run. */
     private get _computeActive(): boolean {
-        return (this._colorMode || this._depthMode) && !_DependenciesFailed && !this._mesh._pointStreamingUnsupported && !this._hasUnsupportedSource;
+        return (
+            (this._colorMode || this._depthMode) &&
+            !_DependenciesFailed &&
+            !this._mesh._pointStreamingUnsupported &&
+            !this._hasUnsupportedSource &&
+            !this._mesh._pointOpacityUnsupported
+        );
     }
 
     /** GPU-only SOG and standalone streams have no retained splats for the compute decoder. */
@@ -602,7 +609,7 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
             this._mesh._syncPartProxyWorldMatrices();
         }
         // The classic material multiplies every splat's opacity by material.alpha.
-        const alpha = this._mesh.material?.alpha ?? 1;
+        const alpha = (this._mesh.material?.alpha ?? 1) * this._mesh.opacityScale;
 
         const plugin = this._mesh.material?.pluginManager?.getPlugin("GaussianSplattingDebug");
         const pluginType = plugin?.constructor;
@@ -620,7 +627,7 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
             const vis = compound ? this._mesh.getPartVisibility(i) : this._mesh.visibility;
             const o = i * 40;
             scratch.set(worldM, o);
-            scratch[o + 16] = vis * alpha;
+            scratch[o + 16] = vis * alpha * (compound ? this._mesh.getPartOpacityScale(i) : 1);
             scratch[o + 17] = 0;
             scratch[o + 18] = 0;
             scratch[o + 19] = 0;
@@ -939,6 +946,10 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
             Logger.Warn(
                 "GaussianSplattingMesh: point splatting does not support streamed parts (their splats are GPU-decoded and never reach the retained CPU splat data); falling back to the classic renderer."
             );
+        }
+        if ((this._colorMode || this._depthMode) && this._mesh._pointOpacityUnsupported && !this._opacityWarned) {
+            this._opacityWarned = true;
+            Logger.Warn("GaussianSplattingMesh: point splatting does not support opacity above 1 (SOG v3); falling back to the classic renderer.");
         }
         if ((this._colorMode || this._depthMode) && this._hasUnsupportedSource && !this._sourceWarned) {
             this._sourceWarned = true;

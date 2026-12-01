@@ -34,6 +34,19 @@ import { type ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 declare const fflate: any;
 
 /**
+ * Applies antialiased-training settings to a material, ignoring a null or non-Gaussian-splatting one
+ * (e.g. a caller-supplied mesh with a custom material).
+ * @param material material of the target mesh
+ */
+function EnableAntialiasing(material: Nullable<object>): void {
+    if (material && "kernelSize" in material && "compensation" in material) {
+        const gsMaterial = material as GaussianSplattingMaterial;
+        gsMaterial.kernelSize = 0.1;
+        gsMaterial.compensation = true;
+    }
+}
+
+/**
  * @experimental
  * SPLAT file type loader.
  * This is a babylon scene loader plugin.
@@ -272,15 +285,14 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                 gaussianSplatting._parentContainer = this._assetContainer;
                 babylonMeshesArray.push(gaussianSplatting);
                 if (parsedSOG.trainedWithAntialiasing) {
-                    const gsMaterial = gaussianSplatting.material as GaussianSplattingMaterial;
-                    gsMaterial.kernelSize = 0.1;
-                    gsMaterial.compensation = true;
+                    EnableAntialiasing(gaussianSplatting.material);
                 }
                 if (parsedSOG.sogTextures) {
                     gaussianSplatting.setSogTextureData(parsedSOG.sogTextures);
                 } else {
-                    gaussianSplatting.updateData(parsedSOG.data, parsedSOG.sh, { flipY: false }, undefined, parsedSOG.shDegree);
+                    gaussianSplatting.updateData(parsedSOG.data, parsedSOG.sh, { flipY: false, opacityScale: parsedSOG.opacityScale }, undefined, parsedSOG.shDegree);
                 }
+                gaussianSplatting.opacityScale = parsedSOG.opacityScale ?? 1;
                 gaussianSplatting.scaling.y *= -1;
                 gaussianSplatting.computeWorldMatrix(true);
                 // Expose any parsed safe-orbit limits (SOG does not auto-apply them to the camera).
@@ -406,9 +418,7 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                     this._loadingOptions.gaussianSplattingMesh ??
                     new GaussianSplattingMesh("GaussianSplatting", null, scene, this._loadingOptions.keepInRam, this._loadingOptions.needsRotationScaleTextures);
                 if (parsedSPZ.trainedWithAntialiasing) {
-                    const gsMaterial = gaussianSplatting.material as GaussianSplattingMaterial;
-                    gsMaterial.kernelSize = 0.1;
-                    gsMaterial.compensation = true;
+                    EnableAntialiasing(gaussianSplatting.material);
                 }
                 gaussianSplatting._parentContainer = this._assetContainer;
                 babylonMeshesArray.push(gaussianSplatting);

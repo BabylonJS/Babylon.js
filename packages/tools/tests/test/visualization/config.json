@@ -457,6 +457,14 @@
             "excludeFromPerformance": true
         },
         {
+            "title": "SOG v3 LOD work buffer",
+            "playgroundId": "#APTLT7#0",
+            "referenceImage": "gsplat-sog-v3-lod-work-buffer.png",
+            "renderCount": 5,
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
             "title": "Gaussian Splatting Part Test",
             "playgroundId": "#BTS11N#0",
             "errorRatio": 5,

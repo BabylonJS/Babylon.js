@@ -73,6 +73,7 @@ export class GaussianSplattingWorkBuffer {
     // GPU-decoded data survives the compound recreating its atlas on a grow (adding a part / a second stream).
     private _backupMrt: Nullable<MultiRenderTarget> = null;
     private _disposed = false;
+    private _colorsSupportOverUnity = true;
     // Reused WebGL framebuffer for the async centers readback (created lazily, freed in dispose).
     private _readFbo: Nullable<WebGLFramebuffer> = null;
 
@@ -379,11 +380,12 @@ export class GaussianSplattingWorkBuffer {
     }
 
     /**
-     * Creates a 4-attachment MRT (centers F32 / covA / covB / colors U8) sized to the work buffer. covA/covB
+     * Creates a 4-attachment MRT (centers F32 / covA / covB / colors) sized to the work buffer. covA/covB
      * use HALF_FLOAT when the engine can render to it, matching the precision the non-streamed
      * GaussianSplattingMesh path already uses for these same two textures (see
      * `gaussianSplattingMeshBase.pure.ts`'s `createTextureFromDataF16` covA/covB textures); centers stays F32
-     * and colors stays U8 in both paths.
+     * and colors is HALF_FLOAT, else FLOAT (U8 only when neither is renderable, which cannot hold opacity above 1) so SOG v3 opacity above 1 survives
+     * until the final blend alpha is clamped.
      * @param name MRT and attachment base name
      * @param disableClear when true, clearing is suppressed so renders accumulate (the decode buffer); when
      *   false the MRT clears to zero on each render (the temporary relayout buffer, so gaps stay zeroed)
@@ -393,13 +395,21 @@ export class GaussianSplattingWorkBuffer {
      */
     private _createMrt(name: string, disableClear: boolean, width: number = this._textureSize, height: number = this._textureSize): MultiRenderTarget {
         const covType = this._scene.getEngine()._caps.textureHalfFloatRender ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_FLOAT;
+        const caps = this._scene.getEngine()._caps;
+        // Prefer half float, then float; 8-bit is a last resort that cannot hold SOG v3 opacity above 1 (decodeAsync rejects v3 then)
+        const colorType = caps.textureHalfFloatRender
+            ? Constants.TEXTURETYPE_HALF_FLOAT
+            : caps.textureFloatRender
+              ? Constants.TEXTURETYPE_FLOAT
+              : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        this._colorsSupportOverUnity = colorType !== Constants.TEXTURETYPE_UNSIGNED_BYTE;
         const mrt = new MultiRenderTarget(
             name,
             { width, height },
             4,
             this._scene,
             {
-                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, Constants.TEXTURETYPE_UNSIGNED_BYTE],
+                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, colorType],
                 samplingModes: [
                     Constants.TEXTURE_NEAREST_SAMPLINGMODE,
                     Constants.TEXTURE_NEAREST_SAMPLINGMODE,
@@ -490,6 +500,12 @@ export class GaussianSplattingWorkBuffer {
         return mrt;
     }
 
+    // Inspects the actual (possibly externally hosted) color attachment: an atlas created elsewhere may be U8 on devices without float rendering.
+    private _colorTargetSupportsOverUnity(): boolean {
+        const type = this._mrt.textures[3]?.getInternalTexture()?.type;
+        return type === undefined ? this._colorsSupportOverUnity : type === Constants.TEXTURETYPE_HALF_FLOAT || type === Constants.TEXTURETYPE_FLOAT;
+    }
+
     /**
      * Decodes one SOG file into the work buffer at the given splat offset (accumulating; previously
      * decoded files are preserved). Resolves once the GPU decode has been issued. The caller may
@@ -502,6 +518,9 @@ export class GaussianSplattingWorkBuffer {
     public async decodeAsync(pack: ISogTexturePack, offset: number, sourceOffset?: number, count?: number): Promise<void> {
         if (this._disposed) {
             return;
+        }
+        if (pack.version >= 3 && !this._colorTargetSupportsOverUnity()) {
+            throw new Error("SOG version 3 requires a half-float or float renderable color target, which this device does not support.");
         }
         const first = sourceOffset ?? 0;
         const n = count ?? pack.splatCount - first;

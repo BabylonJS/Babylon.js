@@ -1,5 +1,8 @@
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
+import { Observable } from "core/Misc/observable";
+import { Matrix } from "core/Maths/math.vector";
+import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { Logger } from "core/Misc/logger";
 import { GaussianSplattingStream, type IGaussianSplattingStreamOptions, type ISOGLODMetadata } from "loaders/SPLAT/gaussianSplattingStream";
 import { GaussianSplattingResidencyController } from "loaders/SPLAT/gaussianSplattingResidencyController";
@@ -199,6 +202,14 @@ describe("GaussianSplattingStream coarse-first startup", () => {
             stream._fileMeta.set(1, { sogData: { count: 10, model }, subRootUrl: "" });
             vi.spyOn(Sog, "ParseSogMetaAsTextures").mockResolvedValue({ sogTextures: makePack() } as any);
             vi.spyOn(stream, "_applyDecodedPositionsAsync").mockResolvedValue(true);
+            // Activate the finest level of every node whose file is decoded, as the LOD selection would.
+            vi.spyOn(stream, "_applyDesiredLods").mockImplementation(() => {
+                for (const node of stream._leafNodes) {
+                    const level = node.availableLevels.find((l: number) => stream._decodedFiles.has(node.lods[String(l)].file));
+                    node.activeLod = level;
+                }
+                return true;
+            });
         };
 
         it("applies kernel size and compensation to the stream material, and restores them on dispose", async () => {
@@ -344,6 +355,395 @@ describe("GaussianSplattingStream coarse-first startup", () => {
             expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
             b.dispose();
             expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+        });
+        it("moves antialiasing to the current material when the stream's material is swapped, and cleans up on dispose", async () => {
+            const stream = makeDormantStream();
+            const first = stream.material;
+            const { kernelSize, compensation } = first;
+            setupDecode(stream, "antialiased");
+            await stream._decodeFileAsync(1);
+            expect(first.kernelSize).toBe(0.1);
+
+            const second = new GaussianSplattingMaterial("second", scene);
+            const secondKernel = second.kernelSize;
+            stream.material = second;
+
+            expect(first.kernelSize).toBe(kernelSize);
+            expect(first.compensation).toBe(compensation);
+            expect(second.kernelSize).toBe(0.1);
+            expect(second.compensation).toBe(true);
+
+            stream.dispose();
+            expect(second.kernelSize).toBe(secondKernel);
+            expect(stream.onMaterialChangedObservable.hasObservers()).toBe(false);
+        });
+
+        it("tolerates a swap to a null or incompatible material and re-acquires a later compatible one", async () => {
+            const stream = makeDormantStream();
+            const first = stream.material;
+            setupDecode(stream, "antialiased");
+            await stream._decodeFileAsync(1);
+
+            expect(() => (stream.material = null)).not.toThrow();
+            const replacement = new GaussianSplattingMaterial("replacement", scene);
+            stream.material = replacement;
+            expect(replacement.kernelSize).toBe(0.1);
+            expect(first.kernelSize).not.toBe(0.1);
+        });
+
+        it("swaps the host's shared material and removes its observer", async () => {
+            const onMaterialChangedObservable = new Observable<any>();
+            const host: any = { material: { kernelSize: 0.3, compensation: false }, isDisposed: () => true, onMaterialChangedObservable };
+            const original = host.material;
+            const stream = makeDormantStream();
+            stream._partReadySettled = true;
+            stream._hostCompound = host;
+            setupDecode(stream, "antialiased");
+            await stream._decodeFileAsync(1);
+            expect(original.kernelSize).toBe(0.1);
+
+            const swapped = { kernelSize: 0.7, compensation: false };
+            host.material = swapped;
+            onMaterialChangedObservable.notifyObservers(host);
+            expect(original).toEqual({ kernelSize: 0.3, compensation: false });
+            expect(swapped).toEqual({ kernelSize: 0.1, compensation: true });
+
+            stream.dispose();
+            expect(swapped).toEqual({ kernelSize: 0.7, compensation: false });
+            expect(onMaterialChangedObservable.hasObservers()).toBe(false);
+        });
+
+        it("follows the active draw, not residency: an inactive resident antialiased page does not alter the plain coarse draw", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize, compensation } = material;
+            setupDecode(stream, "2dgs");
+            stream._residency = new GaussianSplattingResidencyController(300, 0, vi.fn());
+            stream._fileCounts.set(0, 80);
+            stream._fileMeta.set(0, { sogData: { count: 80, model: "antialiased" }, subRootUrl: "" });
+            await stream._decodeFileAsync(1);
+            expect(material.kernelSize).toBe(kernelSize);
+
+            await stream._decodeFileAsync(0);
+            expect(material.kernelSize).toBe(0.1);
+            expect(material.compensation).toBe(true);
+
+            const node = stream._leafNodes[0];
+            node.activeLod = 1;
+            stream._refreshActiveRanges();
+            expect(stream._residency.has(0)).toBe(true);
+            expect(material.kernelSize).toBe(kernelSize);
+            expect(material.compensation).toBe(compensation);
+
+            node.activeLod = 0;
+            stream._refreshActiveRanges();
+            expect(material.kernelSize).toBe(0.1);
+        });
+
+        describe("mixed active draws", () => {
+            const setupMixed = async (options?: IGaussianSplattingStreamOptions) => {
+                const stream = makeDormantStream(makeMetadata(2), options);
+                setupDecode(stream, "2dgs");
+                stream._residency = new GaussianSplattingResidencyController(300, 0, vi.fn());
+                stream._fileCounts.set(0, 80);
+                stream._fileMeta.set(0, { sogData: { count: 80, model: "antialiased" }, subRootUrl: "" });
+                stream._fileCounts.set(2, 10);
+                stream._fileMeta.set(2, { sogData: { count: 10 }, subRootUrl: "" });
+                await stream._decodeFileAsync(0);
+                await stream._decodeFileAsync(2);
+                // Decoding activated nodes through the spy; deactivate so the tests start from an untouched material.
+                stream._leafNodes[0].activeLod = undefined;
+                stream._leafNodes[1].activeLod = undefined;
+                stream._refreshActiveRanges();
+                stream._leafNodes[0].activeLod = 0;
+                stream._leafNodes[1].activeLod = 1;
+                return stream;
+            };
+
+            it("keeps antialiasing off by default when active files are mixed, and follows the draw as it becomes uniform", async () => {
+                const stream = await setupMixed();
+                const material = stream.material;
+                const { kernelSize } = material;
+                stream._refreshActiveRanges();
+                expect(material.kernelSize).toBe(kernelSize);
+
+                stream._leafNodes[1].activeLod = 0;
+                stream._fileCounts.set(1, 80);
+                stream._fileMeta.set(1, { sogData: { count: 80, model: "antialiased" }, subRootUrl: "" });
+                await stream._decodeFileAsync(1);
+                stream._leafNodes[0].activeLod = 0;
+                stream._leafNodes[1].activeLod = 0;
+                stream._refreshActiveRanges();
+                expect(material.kernelSize).toBe(0.1);
+            });
+
+            it("enables antialiasing for the whole mixed draw with mixedAntialiasing: 'antialiased'", async () => {
+                const stream = await setupMixed({ mixedAntialiasing: "antialiased" });
+                const material = stream.material;
+                const { kernelSize, compensation } = material;
+                stream._refreshActiveRanges();
+                expect(material.kernelSize).toBe(0.1);
+                expect(material.compensation).toBe(true);
+
+                stream._leafNodes[0].activeLod = 1;
+                stream._refreshActiveRanges();
+                expect(material.kernelSize).toBe(kernelSize);
+                expect(material.compensation).toBe(compensation);
+            });
+
+            it("pools the active files of streams sharing a host material", async () => {
+                const hostMaterial = { kernelSize: 0.3, compensation: false };
+                const host: any = { material: hostMaterial, isDisposed: () => true };
+                const aa = await setupMixed();
+                aa._partReadySettled = true;
+                aa._hostCompound = host;
+                aa._leafNodes[1].activeLod = undefined;
+                aa._refreshActiveRanges();
+                expect(hostMaterial.kernelSize).toBe(0.1);
+
+                startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                const plain = makeDormantStream();
+                plain._partReadySettled = true;
+                plain._hostCompound = host;
+                setupDecode(plain, "2dgs");
+                await plain._decodeFileAsync(1);
+                expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                plain.dispose();
+                expect(hostMaterial.kernelSize).toBe(0.1);
+                aa.dispose();
+                expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+            });
+
+            describe("hosted compound with ordinary parts", () => {
+                const makeHost = (material: object, visibilities: number[], antialiasedParts: boolean[] = []) => {
+                    const onPartCountChangedObservable = new Observable<number>();
+                    const host: any = {
+                        material,
+                        isDisposed: () => true,
+                        onPartCountChangedObservable,
+                        partVisibility: visibilities,
+                        get partCount() {
+                            return visibilities.length;
+                        },
+                        getPartVisibility: (i: number) => visibilities[i],
+                        getPartAntialiased: (i: number) => antialiasedParts[i] === true,
+                        setPartVisibility: (i: number, value: number) => {
+                            visibilities[i] = Math.max(0, Math.min(1, value));
+                        },
+                    };
+                    return host;
+                };
+                const hostStream = async (host: any, partIndex: number, options?: IGaussianSplattingStreamOptions) => {
+                    const stream = await setupMixed(options);
+                    stream._partReadySettled = true;
+                    stream._hostCompound = host;
+                    stream._host = { partIndex, setActiveRanges: vi.fn() };
+                    stream._registerHostedPart();
+                    stream._leafNodes[1].activeLod = undefined;
+                    stream._refreshActiveRanges();
+                    return stream;
+                };
+
+                it("does not auto-enable antialiasing while a visible plain ordinary part shares the material", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: false };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    const stream = await hostStream(host, 1);
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    // Hiding the ordinary part through the public setter raises no event: the next LOD frame must pick it up.
+                    host.setPartVisibility(0, 0);
+                    stream._baseLayerReady = true;
+                    stream._onLodFrame();
+                    expect(hostMaterial.kernelSize).toBe(0.1);
+
+                    host.setPartVisibility(0, 0.5);
+                    stream._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    host.setPartVisibility(0, 0);
+                    stream._onLodFrame();
+                    expect(hostMaterial.kernelSize).toBe(0.1);
+
+                    // An ordinary part is added again: back to plain without any LOD change.
+                    host.partVisibility.push(1);
+                    host.onPartCountChangedObservable.notifyObservers(3);
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+                });
+
+                it("keeps antialiasing for an all-antialiased host, and reverts when a plain ordinary part appears", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: false };
+                    const antialiasedParts = [true, false];
+                    const host = makeHost(hostMaterial, [1, 1], antialiasedParts);
+                    const stream = await hostStream(host, 1);
+                    expect(hostMaterial.kernelSize).toBe(0.1);
+                    expect(hostMaterial.compensation).toBe(true);
+
+                    host.setPartVisibility(0, 0);
+                    stream._baseLayerReady = true;
+                    stream._onLodFrame();
+                    expect(hostMaterial.kernelSize).toBe(0.1);
+
+                    host.setPartVisibility(0, 1);
+                    host.partVisibility.push(1);
+                    host.onPartCountChangedObservable.notifyObservers(3);
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+                });
+
+                it("resolves mixed ordinary parts through mixedAntialiasing and follows the visible set", async () => {
+                    const plainMaterial = { kernelSize: 0.3, compensation: false };
+                    const plainHost = makeHost(plainMaterial, [1, 1, 1], [true, false, false]);
+                    const plainStream = await hostStream(plainHost, 2);
+                    expect(plainMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    // Hiding the plain ordinary part makes the draw uniformly antialiased.
+                    plainHost.setPartVisibility(1, 0);
+                    plainStream._baseLayerReady = true;
+                    plainStream._onLodFrame();
+                    expect(plainMaterial.kernelSize).toBe(0.1);
+
+                    const aaMaterial = { kernelSize: 0.3, compensation: false };
+                    const aaHost = makeHost(aaMaterial, [1, 1, 1], [true, false, false]);
+                    const stream = await hostStream(aaHost, 2, { mixedAntialiasing: "antialiased" });
+                    expect(aaMaterial.kernelSize).toBe(0.1);
+
+                    // Hiding the antialiased part leaves only plain draws.
+                    aaHost.setPartVisibility(0, 0);
+                    stream._baseLayerReady = true;
+                    stream._onLodFrame();
+                    expect(aaMaterial.kernelSize).toBe(0.1);
+                });
+
+                it("does not transiently drop antialiasing while a second hosted stream reserves its part", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: false };
+                    const visibilities = [1, 1];
+                    const host = makeHost(hostMaterial, visibilities, [true, false]);
+                    await hostStream(host, 1);
+                    expect(hostMaterial.compensation).toBe(true);
+
+                    const seen: boolean[] = [];
+                    host.reserveStreamingPart = () => {
+                        visibilities.push(1);
+                        host.onPartCountChangedObservable.notifyObservers(visibilities.length);
+                        seen.push(hostMaterial.compensation);
+                        return { partIndex: visibilities.length - 1, base: 0 };
+                    };
+                    const second = makeDormantStream();
+                    second._hostCompound = host;
+                    const reserved = second._reserveHostedPart(1, Matrix.Identity());
+                    second._host = reserved;
+                    second._registerHostedPart();
+
+                    expect(seen).toEqual([true]);
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+                });
+
+                it("follows mixedAntialiasing for ordinary parts", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: false };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    await hostStream(host, 1, { mixedAntialiasing: "antialiased" });
+                    expect(hostMaterial.kernelSize).toBe(0.1);
+                    expect(hostMaterial.compensation).toBe(true);
+                });
+            });
+        });
+    });
+
+    describe("SOG version admission", () => {
+        const loadMetadata = (stream: any, metas: Record<string, unknown>) => {
+            vi.spyOn(stream._downloadManager, "loadFileAsync").mockImplementation(async (url: string) => {
+                const key = Object.keys(metas).find((name) => url.endsWith(name))!;
+                return new TextEncoder().encode(JSON.stringify(metas[key])).buffer;
+            });
+        };
+        const codebook = new Array(256).fill(0.5);
+        const sog = (count: number, version?: number, codebooks = true) => ({
+            version,
+            count,
+            means: { shape: [count, 3] },
+            ...(codebooks && version !== undefined && version >= 2 ? { scales: { codebook }, sh0: { codebook } } : {}),
+        });
+
+        it.each([undefined, 1, 2, 3])("admits version %s (legacy omitted version is 1)", async (version) => {
+            const stream = makeDormantStream();
+            loadMetadata(stream, { "fine-0/meta.json": sog(80, version), "base/meta.json": sog(10, version) });
+
+            await stream._gatherCountsAsync([0, 1]);
+
+            expect(stream._fileCounts.get(1)).toBe(10);
+            expect(stream._fileMeta.has(1)).toBe(true);
+        });
+
+        it.each([4, 0, 1.5, "3"])("rejects unsupported version %j before recording counts", async (version) => {
+            const stream = makeDormantStream();
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            loadMetadata(stream, { "fine-0/meta.json": sog(80, version as number), "base/meta.json": sog(10) });
+
+            await stream._gatherCountsAsync([0, 1]);
+
+            expect(stream._fileCounts.has(0)).toBe(false);
+            expect(stream._fileMeta.has(0)).toBe(false);
+            expect(stream._fileCounts.get(1)).toBe(10);
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("Unsupported SOG version"));
+        });
+
+        it.each([
+            ["missing", undefined],
+            ["short", { codebook: new Array(10).fill(0) }],
+            ["non-finite", { codebook: new Array(256).fill(Number.NaN) }],
+        ])("rejects v3 metadata with a %s codebook before recording counts", async (_name, scales) => {
+            const stream = makeDormantStream();
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const bad = { ...sog(80, 3), scales };
+            loadMetadata(stream, { "fine-0/meta.json": bad, "base/meta.json": sog(10, 3) });
+
+            await stream._gatherCountsAsync([0, 1]);
+
+            expect(stream._fileCounts.has(0)).toBe(false);
+            expect(stream._fileMeta.has(0)).toBe(false);
+            expect(stream._fileCounts.get(1)).toBe(10);
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/codebook/));
+        });
+
+        it("fails startup for a required coarse v3 source with bad codebooks before sizing", async () => {
+            const stream = makeDormantStream();
+            vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            loadMetadata(stream, { "fine-0/meta.json": sog(80), "base/meta.json": sog(10, 3, false) });
+            const sizing = vi.spyOn(stream, "_resolveMinimumResidentSplats");
+
+            await expect(GaussianSplattingStream.prototype["_streamAllAsync" as keyof GaussianSplattingStream].call(stream)).rejects.toThrow(/required coarse metadata/);
+            expect(sizing).not.toHaveBeenCalled();
+        });
+
+        it("rejects a v3 split pack with bad codebooks and falls back to the source interval", () => {
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const rangePack = vi.fn().mockReturnValue({ sogData: sog(10, 3, false), subRootUrl: "" });
+            const stream = makeDormantStream(makeMetadata(), { rangePack, rangeResidency: true });
+
+            expect(stream._resolveSplitPack(5, { file: 1, offset: 0, count: 10 }, sog(100))).toBeNull();
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unusable.*codebook/));
+        });
+
+        it("fails startup for an unsupported required coarse source before sizing", async () => {
+            const stream = makeDormantStream();
+            vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            loadMetadata(stream, { "fine-0/meta.json": sog(80), "base/meta.json": sog(10, 99) });
+            const sizing = vi.spyOn(stream, "_resolveMinimumResidentSplats");
+
+            await expect(GaussianSplattingStream.prototype["_streamAllAsync" as keyof GaussianSplattingStream].call(stream)).rejects.toThrow(/required coarse metadata/);
+            expect(sizing).not.toHaveBeenCalled();
+        });
+
+        it("rejects a split pack with an unsupported version and falls back to the source interval", () => {
+            const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+            const rangePack = vi.fn().mockReturnValue({ sogData: sog(10, 99), subRootUrl: "" });
+            const stream = makeDormantStream(makeMetadata(), { rangePack, rangeResidency: true });
+
+            expect(stream._resolveSplitPack(5, { file: 1, offset: 0, count: 10 }, sog(100))).toBeNull();
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("Unsupported SOG version"));
+
+            rangePack.mockReturnValue({ sogData: sog(10), subRootUrl: "" });
+            expect(stream._resolveSplitPack(5, { file: 1, offset: 0, count: 10 }, sog(100))).not.toBeNull();
         });
     });
 

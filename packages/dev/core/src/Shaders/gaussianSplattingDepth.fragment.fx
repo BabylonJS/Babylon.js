@@ -11,7 +11,7 @@ void main(void) {
   float A = -dot(vPosition, vPosition);
 #if (defined(SM_SOFTTRANSPARENTSHADOW) && SM_SOFTTRANSPARENTSHADOW == 1) ||    \
     (defined(DEPTH_RENDER) && defined(ALPHA_BLENDED_DEPTH))
-  float alpha = exp(A) * vColor.a;
+  float alpha = min(1.0, exp(A) * vColor.a);
   if (A < -4.)
     discard;
 #else

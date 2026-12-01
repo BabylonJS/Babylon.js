@@ -104,6 +104,11 @@ interface IUpdateOptions {
     flipY?: boolean;
     /** @internal When set, skips reprocessing splats [0, previousVertexCount) and copies from cached arrays instead. */
     previousVertexCount?: number;
+    /**
+     * Opacity range of the supplied data, applied after Gaussian falloff (1 for regular splats, 1.5625 for SOG v3).
+     * Defaults to 1: a mesh reused for a new file never keeps the previous file's scale.
+     */
+    opacityScale?: number;
 }
 
 /**
@@ -634,6 +639,8 @@ export class GaussianSplattingMeshBase extends Mesh {
     private _nativeTextureData = new WeakMap<InternalTexture, Uint8Array>();
     protected _useRGBACovariants = false;
     protected _useSog = false;
+    // Type of the MRT atlas colors attachment: half float or float hold full-range opacity, 8-bit cannot
+    protected _colorsRenderType: number = Constants.TEXTURETYPE_UNSIGNED_BYTE;
     protected _sogParams: Nullable<ISogPackInternal> = null;
     private _material: Nullable<Material> = null;
 
@@ -1117,7 +1124,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._needsRotationScaleTextures = value;
         if (value && this._covariancesATexture) {
             if (this._splatsData) {
-                this.updateData(this._splatsData, this._shData ?? undefined, { flipY: false }, undefined, this._shDegree);
+                this.updateData(this._splatsData, this._shData ?? undefined, { flipY: false, opacityScale: this.opacityScale }, undefined, this._shDegree);
             } else {
                 Logger.Error(
                     "GaussianSplattingMeshBase: needsRotationScaleTextures was enabled after the mesh was already loaded, but the splat data is not kept in RAM. " +
@@ -1144,6 +1151,13 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     /**
+     * Multiplier applied to the material alpha when rendering. The 8-bit color alpha of the CPU data path is stored relative to this
+     * value, which lets formats whose opacity exceeds 1 (SOG v3, up to 1.5625) keep their full range. The final blended alpha is
+     * still clamped to 1. Defaults to 1.
+     */
+    public opacityScale = 1;
+
+    /**
      * SOG dequantization parameters paired with the raw textures.
      * Set by the splat loader when `useSogTextures: true`. Null otherwise.
      */
@@ -1157,6 +1171,7 @@ export class GaussianSplattingMeshBase extends Mesh {
      * @internal
      */
     public setSogTextureData(pack: ISogPackInternal): void {
+        this.opacityScale = 1;
         this._useSog = true;
         this._sogParams?.codebookTexture?.dispose();
         this._sogParams = pack;
@@ -3186,6 +3201,7 @@ export class GaussianSplattingMeshBase extends Mesh {
     protected _copyTextures(source: GaussianSplattingMeshBase): void {
         // The texture dimensions are not copied with the underscore-prefixed fields: the sort source and incremental updates read them.
         this._textureSize.copyFrom(source._textureSize);
+        this.opacityScale = source.opacityScale;
         this._covariancesATexture = source.covariancesATexture?.clone()!;
         this._covariancesBTexture = source.covariancesBTexture?.clone()!;
         this._centersTexture = source.centersTexture?.clone()!;
@@ -3425,7 +3441,7 @@ export class GaussianSplattingMeshBase extends Mesh {
     /**
      * Creates (or recreates) the MRT-backed data atlas at the given size and points the four core data
      * textures at its attachments. The attachments use the same decoded GS layout as {@link GaussianSplattingWorkBuffer}
-     * — [centers F32, covA HALF_FLOAT, covB HALF_FLOAT, colors U8], all RGBA — so a streaming engine can render
+     * — [centers F32, covA HALF_FLOAT, covB HALF_FLOAT, colors HALF_FLOAT (U8 without half-float render)], all RGBA — so a streaming engine can render
      * (decode/relayout) directly into the same textures the GS material samples, while static parts CPU-upload
      * into them via {@link _updateSubTextures}. Covariance B is RGBA here (its extra channels unused), so the
      * atlas forces {@link _useRGBACovariants}.
@@ -3441,13 +3457,19 @@ export class GaussianSplattingMeshBase extends Mesh {
             return;
         }
         const covType = engine.getCaps().textureHalfFloatRender ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_FLOAT;
+        const caps = engine.getCaps();
+        this._colorsRenderType = caps.textureHalfFloatRender
+            ? Constants.TEXTURETYPE_HALF_FLOAT
+            : caps.textureFloatRender
+              ? Constants.TEXTURETYPE_FLOAT
+              : Constants.TEXTURETYPE_UNSIGNED_BYTE;
         const mrt = new MultiRenderTarget(
             this.name + "_gsAtlas",
             { width: textureSize.x, height: textureSize.y },
             4,
             this._scene,
             {
-                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, Constants.TEXTURETYPE_UNSIGNED_BYTE],
+                types: [Constants.TEXTURETYPE_FLOAT, covType, covType, this._colorsRenderType],
                 formats: [Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTUREFORMAT_RGBA],
                 samplingModes: [
                     Constants.TEXTURE_NEAREST_SAMPLINGMODE,
@@ -4042,6 +4064,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         const covBUpdates: ITextureDataRect[] = [];
         const centerUpdates: ITextureDataRect[] = [];
         const colorUpdates: ITextureDataRect[] = [];
+        const colorData = this._convertColorsForTexture(colorArray);
         let gi = globalOffset;
         while (gi < end) {
             const row = Math.floor(gi / width);
@@ -4059,7 +4082,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                 height: 1,
             });
             centerUpdates.push({ data: new Float32Array(positions.buffer, gi * 4 * 4, runLen * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
-            colorUpdates.push({ data: new Uint8Array(colorArray.buffer, li * 4, runLen * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
+            colorUpdates.push({ data: colorData.subarray(li * 4, (li + runLen) * 4), xOffset: col, yOffset: row, width: runLen, height: 1 });
             gi = runEnd;
         }
         this._updateTextureDataRects(this._covariancesATexture!, covAUpdates);
@@ -4075,11 +4098,14 @@ export class GaussianSplattingMeshBase extends Mesh {
         isAsync: boolean,
         sh?: Uint8Array[],
         partIndices?: Uint8Array,
-        { flipY = false, previousVertexCount = 0 }: IUpdateOptions = {},
+        { flipY = false, previousVertexCount = 0, opacityScale }: IUpdateOptions = {},
         shDegree?: number
     ): Coroutine<void> {
         if (!this._covariancesATexture) {
             this._readyToDisplay = false;
+        }
+        if (opacityScale !== undefined || previousVertexCount <= 0) {
+            this.opacityScale = opacityScale ?? 1;
         }
         this._flipY = flipY;
         this._splatDataRevision++;
@@ -4482,6 +4508,30 @@ export class GaussianSplattingMeshBase extends Mesh {
         this._updateTextureDataRects(texture, updates);
     }
 
+    /**
+     * Converts normalized RGBA bytes to the pixel type of the colors texture. A hosted MRT atlas uses a half-float or float
+     * attachment holding full-range values (the per-part opacity scale is applied in the shader), so bytes must not be uploaded raw.
+     * @param colors RGBA bytes
+     * @returns data matching the colors texture type
+     */
+    protected _convertColorsForTexture(colors: Uint8Array): Uint8Array | Uint16Array | Float32Array {
+        if (!this._mrtAtlas || this._colorsRenderType === Constants.TEXTURETYPE_UNSIGNED_BYTE) {
+            return colors;
+        }
+        if (this._colorsRenderType === Constants.TEXTURETYPE_HALF_FLOAT) {
+            const halfColors = new Uint16Array(colors.length);
+            for (let i = 0; i < colors.length; i++) {
+                halfColors[i] = ToHalfFloat(colors[i] / 255);
+            }
+            return halfColors;
+        }
+        const floatColors = new Float32Array(colors.length);
+        for (let i = 0; i < colors.length; i++) {
+            floatColors[i] = colors[i] / 255;
+        }
+        return floatColors;
+    }
+
     protected _updateSubTextures(centers: Float32Array, covA: Uint16Array, covB: Uint16Array, colors: Uint8Array, lineStart: number, lineCount: number, sh?: Uint8Array[]): void {
         const textureSize = this._getTextureSize(this._vertexCount);
         const covBSItemSize = this._useRGBACovariants ? 4 : 2;
@@ -4489,7 +4539,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         const texelCount = lineCount * textureSize.x;
         const covAView = new Uint16Array(covA.buffer, texelStart * 4 * Uint16Array.BYTES_PER_ELEMENT, texelCount * 4);
         const covBView = new Uint16Array(covB.buffer, texelStart * covBSItemSize * Uint16Array.BYTES_PER_ELEMENT, texelCount * covBSItemSize);
-        const colorsView = new Uint8Array(colors.buffer, texelStart * 4, texelCount * 4);
+        const colorsView = this._convertColorsForTexture(new Uint8Array(colors.buffer, texelStart * 4, texelCount * 4));
         const centersView = new Float32Array(centers.buffer, texelStart * 4 * Float32Array.BYTES_PER_ELEMENT, texelCount * 4);
         this._updateTextureFromData(this._covariancesATexture!, covAView, textureSize.x, lineStart, lineCount);
         this._updateTextureFromData(this._covariancesBTexture!, covBView, textureSize.x, lineStart, lineCount);
@@ -4808,7 +4858,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             uBuffer[32 * index + 28 + 3] = Math.round(quaternion.z * 127.5 + 127.5);
         }
 
-        this.updateData(arrayBuffer, this.shData ?? undefined, { flipY: false });
+        this.updateData(arrayBuffer, this.shData ?? undefined, { flipY: false, opacityScale: this.opacityScale });
 
         return this;
     }

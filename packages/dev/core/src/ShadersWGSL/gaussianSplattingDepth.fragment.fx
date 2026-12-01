@@ -9,7 +9,7 @@ varying vDepthMetric: f32;
 // move discard logic to a function to avoid early return issues and parsing/compilation errors with last '}
 fn checkDiscard(inPosition: vec2f, inColor: vec4f) -> vec4f {
     var A : f32 = -dot(inPosition, inPosition);
-    var alpha : f32 = exp(A) * inColor.a;
+    var alpha : f32 = min(1.0, exp(A) * inColor.a);
 #if (defined(SM_SOFTTRANSPARENTSHADOW) && SM_SOFTTRANSPARENTSHADOW == 1) ||    \
     (defined(DEPTH_RENDER) && defined(ALPHA_BLENDED_DEPTH))
     if (A < -4.) {

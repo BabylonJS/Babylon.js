@@ -1,0 +1,179 @@
+import { expect, test } from "@playwright/test";
+import { getGlobalConfig } from "@tools/test-tools";
+import { evaluateInitEngineForVisualization } from "../playwright/visualizationPlaywright.utils";
+
+// Real SOG v3 asset (4 splats, 1x4 lossless webp textures) whose sh0 alpha bytes are 102 / 153 / 204 / 255.
+// v3 opacity is A = (byte / 204)^2: 0.25 / 0.5625 / 1 / 1.5625. The splats sit at x = -1.5, -0.5, 0.5, 1.5.
+// A byte 255 splat must stay brighter than a byte 204 splat after Gaussian falloff, i.e. the over-unity
+// coefficient survives until the final blend alpha is clamped. Byte 102 never clamps, so its radial profile is the
+// reference: byte 153 / 204 / 255 must equal min(1, 2.25 / 4 / 6.25 * profile).
+const ROOT = "https://sog-v3-opacity.invalid/";
+const ramp = (from: number, to: number) => Array.from({ length: 256 }, (_, i) => Number((from + ((to - from) * i) / 255).toFixed(4)));
+const FILES: Record<string, any> = {
+    "lod-meta.json": {
+        lodLevels: 1,
+        filenames: ["fine/meta.json"],
+        tree: {
+            bound: { min: [-4, -1, -1], max: [4, 1, 1] },
+            children: [{ bound: { min: [-4, -1, -1], max: [4, 1, 1] }, lods: { "0": { file: 0, offset: 0, count: 4 } } }],
+        },
+    },
+    "fine/meta.json": {
+        version: 3,
+        asset: { generator: "sog v3 opacity regression" },
+        count: 4,
+        means: { mins: [-1.5, -0.1, -0.1], maxs: [1.5, 0.1, 0.1], files: ["means_l.webp", "means_u.webp"] },
+        scales: { codebook: ramp(-3.912, -0.5108), files: ["scales.webp"] },
+        quats: { files: ["quats.webp"] },
+        sh0: { codebook: ramp(0, 1.7725), files: ["sh0.webp"] },
+    },
+    "fine/means_l.webp": "UklGRiIAAABXRUJQVlA4TBYAAAAvAwAAAB8QAoEU05zbMf9RBuoU0f8A",
+    "fine/means_u.webp": "UklGRiYAAABXRUJQVlA4TBoAAAAvAwAAAB8wgGLB5I5pYOkP4PzHBgMoeUT/Aw==",
+    "fine/scales.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvAwAAAAfQ3va2t/+BiOh/AAA=",
+    "fine/quats.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvAwAAAAdQwAIWsP+BiOh/AAA=",
+    "fine/sh0.webp": "UklGRiIAAABXRUJQVlA4TBUAAAAvAwAAEB8w//M//58xiwcAlDyi/wEA",
+};
+
+const FACTORS = [1, 2.25, 4, 6.25];
+
+for (const engineName of ["webgl2", "webgpu"] as const) {
+    for (const variant of ["cpu", "raw", "stream"] as const) {
+        test(`${engineName} ${variant} SOG v3 opacity keeps over-unity alpha through Gaussian falloff`, async ({ page }) => {
+            test.setTimeout(90000);
+            const config = getGlobalConfig();
+            const errors: string[] = [];
+            page.on("pageerror", (error) => errors.push(error.message));
+            await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
+            await page.route(ROOT + "**", (route) => {
+                const entry = FILES[route.request().url().substring(ROOT.length)];
+                if (entry === undefined) {
+                    return route.fulfill({ status: 404 });
+                }
+                return typeof entry === "string"
+                    ? route.fulfill({ status: 200, contentType: "image/webp", body: Buffer.from(entry, "base64") })
+                    : route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(entry) });
+            });
+            await page.goto(config.baseUrl + "/empty.html");
+            await page.waitForFunction(() => window.BABYLON?.Tools);
+            if (engineName === "webgpu") {
+                const supported = await page.evaluate(async () => !!navigator.gpu && !!(await navigator.gpu.requestAdapter()));
+                test.skip(!supported, "WebGPU is not available");
+            }
+            await page.evaluate(evaluateInitEngineForVisualization, {
+                engineName,
+                useLargeWorldRendering: false,
+                useReverseDepthBuffer: "false",
+                useNonCompatibilityMode: "false",
+                baseUrl: config.baseUrl,
+            });
+
+            const result = await page.evaluate(
+                async (args: { variant: string; root: string; lodMeta: any }) => {
+                    const B = window.BABYLON as any;
+                    const engine = window.engine!;
+                    const width = 800;
+                    const height = 200;
+                    engine.setSize(width, height);
+                    const scene = new B.Scene(engine);
+                    scene.clearColor = new B.Color4(0, 0, 0, 1);
+                    // 100 px per world unit at z = 0, so the splats land near pixels 100 / 300 / 500 / 700.
+                    const camera = new B.FreeCamera("camera", new B.Vector3(0, 0, -5), scene);
+                    camera.setTarget(B.Vector3.Zero());
+                    camera.fovMode = B.Camera.FOVMODE_VERTICAL_FIXED;
+                    camera.fov = 2 * Math.atan(0.2);
+                    camera.minZ = 0.1;
+                    camera.maxZ = 100;
+
+                    let sourceSplats = 0;
+                    if (args.variant === "stream") {
+                        const stream = new B.GaussianSplattingStream("stream", args.lodMeta, args.root, scene, {});
+                        // Streams are flipped by default; reset so the splats face the camera like the single meshes.
+                        stream.rotation.x = 0;
+                        await stream.whenSettledAsync();
+                    } else {
+                        const result = await B.ImportMeshAsync(args.root + "fine/meta.json", scene, {
+                            pluginOptions: { splat: { useSogTextures: args.variant === "raw" } },
+                        });
+                        const mesh = result.meshes[0];
+                        mesh.disableDepthSort = true;
+                        sourceSplats = mesh.splatCount ?? 0;
+                    }
+                    await scene.whenReadyAsync();
+
+                    // Streamed decode and GPU uploads complete asynchronously (slower under load), so render until all four
+                    // splats are visible and the middle row is unchanged between two reads instead of using a fixed frame count.
+                    const renderAndRead = async () => {
+                        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+                        engine.beginFrame();
+                        scene.render();
+                        engine.endFrame();
+                        // Read in the same task as the render: the WebGL drawing buffer is cleared once the frame is presented.
+                        return (await engine.readPixels(0, 0, width, height)) as Uint8Array;
+                    };
+                    const middleRow = (data: Uint8Array) => data.slice((height >> 1) * width * 4, ((height >> 1) + 1) * width * 4);
+                    let pixels = await renderAndRead();
+                    let previous: Uint8Array | undefined;
+                    for (let frame = 0; frame < 600; frame++) {
+                        const row = middleRow(pixels);
+                        const allVisible = [100, 300, 500, 700].every((x) => row[x * 4 + 1] > 0);
+                        if (allVisible && previous && row.every((v, i) => v === previous![i]) && frame >= 20) {
+                            break;
+                        }
+                        previous = row;
+                        pixels = await renderAndRead();
+                    }
+
+                    // Splats are 200 px apart around pixels 100 / 300 / 500 / 700 on the middle row. Locate each splat horizontally from
+                    // the centroid of its row values (symmetric even when clamped), then sample the vertical profile through it.
+                    const row = height >> 1;
+                    const value = (x: number, y: number) => pixels[(y * width + x) * 4 + 1];
+                    const profiles: number[][] = [];
+                    for (let i = 0; i < 4; i++) {
+                        const approx = 100 + 200 * i;
+                        let sum = 0;
+                        let weighted = 0;
+                        for (let x = approx - 70; x <= approx + 70; x++) {
+                            sum += value(x, row);
+                            weighted += value(x, row) * x;
+                        }
+                        const center = Math.round(weighted / sum);
+                        const profile: number[] = [];
+                        for (let d = 0; d < 60; d++) {
+                            profile.push((value(center, row - d) + value(center, row + d)) / 2);
+                        }
+                        profiles.push(profile);
+                    }
+                    return { profiles, sourceSplats };
+                },
+                { variant, root: ROOT, lodMeta: FILES["lod-meta.json"] }
+            );
+
+            expect(errors).toEqual([]);
+            const [p0, p1, p2, p3] = result.profiles;
+            // Peaks: byte 102 -> 0.25, byte 153 -> 0.5625, bytes 204 / 255 clamp to 1.
+            expect(p0[0] / 255).toBeCloseTo(0.25, 1);
+            expect(p1[0] / 255).toBeCloseTo(0.5625, 1);
+            expect(p2[0]).toBeGreaterThanOrEqual(250);
+            expect(p3[0]).toBeGreaterThanOrEqual(250);
+
+            // Falloff: scale the unclamped byte 102 profile by each v3 factor and compare where it is above the 8-bit noise.
+            const profileValues = [p1, p2, p3];
+            let compared = 0;
+            for (let d = 0; d < p0.length; d++) {
+                if (p0[d] < 10) {
+                    continue;
+                }
+                for (let k = 0; k < 3; k++) {
+                    const expected = Math.min(255, p0[d] * FACTORS[k + 1]);
+                    expect(Math.abs(profileValues[k][d] - expected), `splat ${k + 1} radius ${d}: ${profileValues[k][d]} vs ${expected}`).toBeLessThanOrEqual(8 + expected * 0.06);
+                }
+                compared++;
+            }
+            expect(compared).toBeGreaterThan(5);
+
+            // A clamped-at-decode regression makes byte 255 identical to byte 204; it must instead stay saturated further out.
+            const saturatedRadius = (profile: number[]) => profile.findIndex((v) => v < 250);
+            expect(saturatedRadius(p3)).toBeGreaterThan(saturatedRadius(p2) + 8);
+        });
+    }
+}

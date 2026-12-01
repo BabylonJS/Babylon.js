@@ -130,9 +130,9 @@ void main() {
         c3.z = texelFetch(sogCodebookTex, ivec2(256 + int(c0.z * 255.0 + 0.5), 0), 0).r;
         colRgb = vec3(0.5) + c3 * SH_C0;
         if (uVersion >= 3) {
-            // v3 opacity is (a / 204)^2, clamped to 1 as over-unity opacity is not supported
+            // v3 opacity is (a / 204)^2 and can reach 1.5625: kept unclamped (half-float color target), the final blend alpha is clamped when drawing
             float a3 = c0.w * 255.0 / 204.0;
-            colA = min(1.0, a3 * a3);
+            colA = a3 * a3;
         } else {
             colA = c0.w;
         }
@@ -145,7 +145,7 @@ void main() {
     glFragData[0] = vec4(center, 1.0);
     glFragData[1] = vec4(Sigma[0][0], Sigma[0][1], Sigma[0][2], Sigma[1][1]);
     glFragData[2] = vec4(Sigma[1][2], Sigma[2][2], 0.0, 0.0);
-    glFragData[3] = vec4(colRgb, colA);
+    glFragData[3] = vec4(clamp(colRgb, 0.0, 1.0), colA);
 }
 `;
 
@@ -272,9 +272,9 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         c3.z = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
         colRgb = vec3<f32>(0.5) + c3 * SH_C0;
         if (uniforms.uVersion >= 3) {
-            // v3 opacity is (a / 204)^2, clamped to 1 as over-unity opacity is not supported
+            // v3 opacity is (a / 204)^2 and can reach 1.5625: kept unclamped (half-float color target), the final blend alpha is clamped when drawing
             let a3 : f32 = c0.w * 255.0 / 204.0;
-            colA = min(1.0, a3 * a3);
+            colA = a3 * a3;
         } else {
             colA = c0.w;
         }
@@ -287,7 +287,7 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     fragmentOutputs.fragData0 = vec4<f32>(center, 1.0);
     fragmentOutputs.fragData1 = vec4<f32>(Sigma[0][0], Sigma[0][1], Sigma[0][2], Sigma[1][1]);
     fragmentOutputs.fragData2 = vec4<f32>(Sigma[1][2], Sigma[2][2], 0.0, 0.0);
-    fragmentOutputs.fragData3 = vec4<f32>(colRgb, colA);
+    fragmentOutputs.fragData3 = vec4<f32>(clamp(colRgb, vec3<f32>(0.0), vec3<f32>(1.0)), colA);
 }
 `;
 

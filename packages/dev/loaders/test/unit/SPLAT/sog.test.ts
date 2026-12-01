@@ -1,7 +1,7 @@
 import { NullEngine } from "core/Engines/nullEngine";
 import { Scene } from "core/scene";
 import { type ICanvas } from "core/Engines/ICanvas";
-import { ParseSogMeta, type SOGDataFile, type SOGRootData } from "loaders/SPLAT/sog.pure";
+import { GetSogVersion, ParseSogMeta, ParseSogMetaAsTextures, ValidateSogCodebooks, type SOGDataFile, type SOGRootData } from "loaders/SPLAT/sog.pure";
 import { describe, expect, it, vi } from "vitest";
 
 // Each image is 1 pixel wide with one RGBA texel per splat (row).
@@ -74,21 +74,87 @@ describe("SOG format versions", () => {
 
         expect(Array.from(bytes.slice(28, 32))).toEqual([255, 128, 128, 128]);
         expect(Array.from(bytes.slice(32 + 28, 32 + 32))).toEqual([128, 255, 128, 128]);
-        expect(bytes[24 + 3]).toBe(255);
-        expect(bytes[32 + 24 + 3]).toBe(64);
+        // opacity bytes are stored relative to the maximum opacity: 1 -> 163/255 * 1.5625, 0.25 -> 41/255 * 1.5625
+        expect(result.opacityScale).toBeCloseTo(1.5625, 6);
+        expect(bytes[24 + 3]).toBe(163);
+        expect(bytes[32 + 24 + 3]).toBe(41);
     });
 
-    it("clamps version 3 opacity above one", async () => {
+    it("preserves version 3 opacity above one", async () => {
         const images = {
             "means_l.webp": [0, 0, 0, 255, 0, 0, 0, 255],
             "means_u.webp": [0, 0, 0, 255, 0, 0, 0, 255],
             "scales.webp": [0, 0, 0, 255, 0, 0, 0, 255],
             "quats.webp": [128, 128, 128, 255, 128, 128, 128, 255],
-            "sh0.webp": [0, 0, 0, 255, 0, 0, 0, 0],
+            // opacity 255 -> 1.5625 (full range), opacity 204 -> 1
+            "sh0.webp": [0, 0, 0, 255, 0, 0, 0, 204],
         };
         const result = await ParseSogMeta(CreateMeta(3), "", CreateScene(images));
         const bytes = new Uint8Array(result.data);
+        const scale = result.opacityScale!;
         expect(bytes[24 + 3]).toBe(255);
-        expect(bytes[32 + 24 + 3]).toBe(0);
+        expect(bytes[32 + 24 + 3]).toBeLessThan(bytes[24 + 3]);
+        expect((bytes[24 + 3] / 255) * scale).toBeCloseTo(1.5625, 6);
+        expect((bytes[32 + 24 + 3] / 255) * scale).toBeCloseTo(1, 2);
+        // Gaussian falloff at r = 0.5 is exp(-0.25 * ...) = 0.7788: only the unclamped 1.5625 coefficient exceeds 1 after falloff
+        const falloff = Math.exp(-0.25);
+        expect(Math.min(1, 1.5625 * falloff)).toBeCloseTo(1, 6);
+        expect(Math.min(1, 1.0 * falloff)).toBeCloseTo(0.7788, 4);
+    });
+
+    it("does not set an opacity scale for versions 1 and 2", async () => {
+        const images = {
+            "means_l.webp": [0, 0, 0, 255, 0, 0, 0, 255],
+            "means_u.webp": [0, 0, 0, 255, 0, 0, 0, 255],
+            "scales.webp": [0, 0, 0, 255, 0, 0, 0, 255],
+            "quats.webp": [255, 128, 128, 252, 255, 128, 128, 252],
+            "sh0.webp": [0, 0, 0, 200, 0, 0, 0, 100],
+        };
+        const result = await ParseSogMeta(CreateMeta(2), "", CreateScene(images));
+        expect(result.opacityScale).toBeUndefined();
+        expect(new Uint8Array(result.data)[24 + 3]).toBe(200);
+    });
+});
+
+describe("SOG metadata validation", () => {
+    it("normalizes the version", () => {
+        expect(GetSogVersion({ ...CreateMeta(1), version: undefined })).toBe(1);
+        expect(GetSogVersion(CreateMeta(3))).toBe(3);
+        for (const bad of [1.5, -1, 0, 4, "2", Number.NaN]) {
+            expect(() => GetSogVersion({ ...CreateMeta(1), version: bad as unknown as number })).toThrow(/Unsupported SOG version/);
+        }
+    });
+
+    it("rejects invalid versions before loading any image", async () => {
+        const meta = { ...CreateMeta(1), version: 1.5 };
+        await expect(ParseSogMeta(meta, "", CreateScene({}))).rejects.toThrow(/Unsupported SOG version/);
+        await expect(ParseSogMetaAsTextures(meta, "", CreateScene({}))).rejects.toThrow(/Unsupported SOG version/);
+    });
+
+    it("requires 256 finite codebook entries for version 3 and a codebook for version 2 and above", async () => {
+        const meta = CreateMeta(3);
+        meta.sh0.codebook = new Array<number>(255).fill(0);
+        expect(() => ValidateSogCodebooks(meta)).toThrow(/sh0 codebook/);
+        meta.sh0.codebook = new Array<number>(256).fill(0);
+        meta.scales.codebook = undefined;
+        expect(() => ValidateSogCodebooks(meta)).toThrow(/Missing codebook/);
+        meta.scales.codebook = new Array<number>(256).fill(0);
+        meta.shN = CreateDataFile([2, 3], ["shN.webp"], { codebook: new Array<number>(10).fill(0) });
+        await expect(ParseSogMetaAsTextures(meta, "", CreateScene({}))).rejects.toThrow(/shN codebook/);
+        expect(() => ValidateSogCodebooks(CreateMeta(1))).not.toThrow();
+    });
+
+    it("rejects an shN entry without a codebook", () => {
+        for (const version of [2, 3]) {
+            const meta = CreateMeta(version);
+            meta.shN = CreateDataFile([2, 3], ["shN.webp"], {});
+            expect(() => ValidateSogCodebooks(meta)).toThrow(/Missing codebook in SOG version \d shN/);
+        }
+    });
+
+    it("keeps the historical lenient codebook length for version 2", () => {
+        const meta = CreateMeta(2);
+        meta.scales.codebook = new Array<number>(10).fill(0);
+        expect(() => ValidateSogCodebooks(meta)).not.toThrow();
     });
 });

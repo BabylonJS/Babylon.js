@@ -13,6 +13,7 @@ import { type Vector3 } from "../../Maths/math.vector";
 import { Logger } from "../../Misc/logger";
 import { type GaussianSplattingMaterial, GetGaussianSplattingMaxPartCount, GetPartIndexVaryingDeclaration } from "./gaussianSplattingMaterial.pure";
 import { RawTexture } from "../Textures/rawTexture";
+import { type GaussianSplattingMesh } from "../../Meshes/GaussianSplatting/gaussianSplattingMesh.pure";
 import { Constants } from "../../Engines/constants";
 
 /** @internal */
@@ -112,6 +113,7 @@ export class GaussianSplattingDebugMaterialPlugin extends MaterialPluginBase {
 
     // Per-part debug LUT: MAX_PART_COUNT × 5 RGBA float texture (dbgPartData)
     private _dbgPartDataTexture: Nullable<RawTexture> = null;
+    private _partOpacityRangeScales: number[] = [];
     private _textureDirty: boolean = false;
     private _maxPartCount: number = 0;
     private _resolvedPartData: Nullable<{ partCount: number; data: Float32Array; maxPartCount: number }> = null;
@@ -553,6 +555,7 @@ uniform vec3 dbgClipMax;
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_OPACITY == 1 && !defined(IS_COMPOUND)
 uniform float dbgMinOpacity;
 uniform float dbgMaxOpacity;
+ uniform float dbgSplatOpacityScale;
 #endif
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_SIZE == 1 && !defined(IS_COMPOUND)
 uniform float dbgMinSize;
@@ -563,6 +566,7 @@ uniform float dbgOpacityScale;
 #endif
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
 uniform sampler2D dbgPartData;
+uniform float dbgPartOpacityScale[MAX_PART_COUNT];
 ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
 #endif
 `,
@@ -575,7 +579,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
     }
 #endif
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_OPACITY == 1 && !defined(IS_COMPOUND)
-    if (splat.color.w < dbgMinOpacity || splat.color.w > dbgMaxOpacity) {
+    if (splat.color.w * dbgSplatOpacityScale < dbgMinOpacity || splat.color.w * dbgSplatOpacityScale > dbgMaxOpacity) {
         scale = vec2(0.0);
     }
 #endif
@@ -615,7 +619,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
         }
         #endif
         #if GS_DBG_CULL_OPACITY == 1
-        if (splat.color.w < _minOp || splat.color.w > _maxOp) {
+        if (splat.color.w * dbgPartOpacityScale[splat.partIndex] < _minOp || splat.color.w * dbgPartOpacityScale[splat.partIndex] > _maxOp) {
             scale = vec2(0.0);
         }
         #endif
@@ -647,9 +651,9 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
 `,
                 CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: `
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
-    if (texelFetch(dbgPartData, ivec2(int(vPartIndex + 0.5), 2), 0).w > 0.5) { finalColor.a = vColor.a; }
+    if (texelFetch(dbgPartData, ivec2(int(vPartIndex + 0.5), 2), 0).w > 0.5) { finalColor.a = min(vColor.a, 1.0); }
 #elif defined(GS_DBG_ENABLED) && GS_DBG_OPACITY_SATURATE == 1
-    finalColor.a = vColor.a;
+    finalColor.a = min(vColor.a, 1.0);
 #endif
 `,
             };
@@ -668,6 +672,7 @@ uniform dbgClipMax: vec3f;
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_OPACITY == 1 && !defined(IS_COMPOUND)
 uniform dbgMinOpacity: f32;
 uniform dbgMaxOpacity: f32;
+ uniform dbgSplatOpacityScale: f32;
 #endif
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_SIZE == 1 && !defined(IS_COMPOUND)
 uniform dbgMinSize: f32;
@@ -678,6 +683,7 @@ uniform dbgOpacityScale: f32;
 #endif
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
 var dbgPartData: texture_2d<f32>;
+uniform dbgPartOpacityScale: array<f32, MAX_PART_COUNT>;
 ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
 #endif
 `,
@@ -690,7 +696,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
     }
 #endif
 #if defined(GS_DBG_ENABLED) && GS_DBG_CULL_OPACITY == 1 && !defined(IS_COMPOUND)
-    if (splat.color.w < uniforms.dbgMinOpacity || splat.color.w > uniforms.dbgMaxOpacity) {
+    if (splat.color.w * uniforms.dbgSplatOpacityScale < uniforms.dbgMinOpacity || splat.color.w * uniforms.dbgSplatOpacityScale > uniforms.dbgMaxOpacity) {
         scale = vec2f(0.0);
     }
 #endif
@@ -730,7 +736,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
         }
         #endif
         #if GS_DBG_CULL_OPACITY == 1
-        if (splat.color.w < _minOp || splat.color.w > _maxOp) {
+        if (splat.color.w * uniforms.dbgPartOpacityScale[splat.partIndex] < _minOp || splat.color.w * uniforms.dbgPartOpacityScale[splat.partIndex] > _maxOp) {
             scale = vec2f(0.0);
         }
         #endif
@@ -764,13 +770,13 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
     if (textureLoad(dbgPartData, vec2i(i32(fragmentInputs.vPartIndex + 0.5), 2), 0).w > 0.5) {
         let _gsdbgA: f32 = -dot(fragmentInputs.vPosition, fragmentInputs.vPosition);
-        if (_gsdbgA > -4.0) { finalColor.a = fragmentInputs.vColor.a; }
+        if (_gsdbgA > -4.0) { finalColor.a = min(fragmentInputs.vColor.a, 1.0); }
     }
 #elif defined(GS_DBG_ENABLED) && GS_DBG_OPACITY_SATURATE == 1
     {
         let _gsdbgA: f32 = -dot(fragmentInputs.vPosition, fragmentInputs.vPosition);
         if (_gsdbgA > -4.0) {
-            finalColor.a = fragmentInputs.vColor.a;
+            finalColor.a = min(fragmentInputs.vColor.a, 1.0);
         }
     }
 #endif
@@ -792,7 +798,17 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
         externalUniforms?: string[];
     } {
         return {
-            externalUniforms: ["dbgClipMin", "dbgClipMax", "dbgMinOpacity", "dbgMaxOpacity", "dbgMinSize", "dbgMaxSize", "dbgOpacityScale"],
+            externalUniforms: [
+                "dbgClipMin",
+                "dbgClipMax",
+                "dbgMinOpacity",
+                "dbgMaxOpacity",
+                "dbgMinSize",
+                "dbgMaxSize",
+                "dbgOpacityScale",
+                "dbgSplatOpacityScale",
+                "dbgPartOpacityScale",
+            ],
         };
     }
 
@@ -883,7 +899,21 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
             return;
         }
 
+        const mesh = subMesh.getMesh();
+        const gsMesh =
+            (mesh.material as { _sourceMesh?: GaussianSplattingMesh } | null)?._sourceMesh ??
+            (mesh.reservedDataStore?._gaussianSplattingSourceMesh as GaussianSplattingMesh | undefined);
+
         if (this._partCount > 0 && this._isAnyFeatureActive()) {
+            if (this._opacityCulling || this._partOpacityCullings.some((c) => c !== null)) {
+                // Opacity ranges are expressed in final opacity units: apply each part's range (e.g. 1.5625 for SOG v3) before comparing.
+                const scales = this._partOpacityRangeScales;
+                scales.length = this._maxPartCount || this._partCount;
+                for (let i = 0; i < scales.length; i++) {
+                    scales[i] = gsMesh?.getPartOpacityScale(i) ?? 1;
+                }
+                effect.setArray("dbgPartOpacityScale", scales);
+            }
             // Compound mode: pack per-part data into a texture (only when the debug path is active)
             if (this._textureDirty || !this._dbgPartDataTexture) {
                 this._updateOrCreateTexture(_scene);
@@ -898,6 +928,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
                 effect.setVector3("dbgClipMax", this._clippingBox.max);
             }
             if (this._opacityCulling) {
+                effect.setFloat("dbgSplatOpacityScale", gsMesh?.opacityScale ?? 1);
                 effect.setFloat("dbgMinOpacity", this._opacityCulling.min);
                 effect.setFloat("dbgMaxOpacity", this._opacityCulling.max);
             }

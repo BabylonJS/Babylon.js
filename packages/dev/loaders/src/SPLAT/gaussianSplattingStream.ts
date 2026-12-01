@@ -2,6 +2,7 @@ import { GaussianSplattingMesh, type IGaussianSplattingStreamingPart, type IGaus
 import { type GaussianSplattingPartProxyMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingPartProxyMesh";
 import { type IGaussianSplattingSplatRange } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase";
 import { type Scene } from "core/scene";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Nullable } from "core/types";
 import { Logger } from "core/Misc/logger";
 import { Tools } from "core/Misc/tools";
@@ -15,7 +16,7 @@ import { BoundingInfo } from "core/Culling/boundingInfo";
 import { CreateLineSystem } from "core/Meshes/Builders/linesBuilder";
 import { type LinesMesh } from "core/Meshes/linesMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
-import { ParseSogMetaAsTextures, type SOGRootData } from "./sog.pure";
+import { GetSogVersion, ParseSogMetaAsTextures, ValidateSogCodebooks, type SOGRootData } from "./sog.pure";
 import { GaussianSplattingWorkBuffer } from "./gaussianSplattingWorkBuffer";
 import { GaussianSplattingDownloadManager } from "./gaussianSplattingDownloadManager";
 import { GaussianSplattingResidencyController } from "./gaussianSplattingResidencyController";
@@ -258,11 +259,29 @@ export interface IGaussianSplattingStreamOptions {
      * @experimental
      */
     rangePack?: (source: Readonly<IGaussianSplattingStreamSourceRange>, sourceData: SOGRootData) => Nullable<IGaussianSplattingStreamRangePack>;
+    /**
+     * How the shared material is configured while the active draw (across every stream sharing the material) mixes
+     * antialiased-trained and plain files. "plain" (default) keeps antialiasing disabled, so plain splats are never
+     * opacity-compensated; "antialiased" enables it for the whole draw. Uniform draws follow their files either way.
+     * Streams sharing a material should use the same value; if any of them requests "antialiased", it applies.
+     */
+    mixedAntialiasing?: "plain" | "antialiased";
 }
 
 // Antialiasing settings applied by streams to a (possibly shared) material: the original values are restored once the last stream using them is disposed.
 const AntialiasedKernelSize = 0.1;
-const AntialiasedMaterialStates = new WeakMap<object, { users: number; kernelSize: number; compensation: boolean }>();
+interface IAntialiasingState {
+    votes: Map<object, { antialiased: boolean; plain: boolean; mixedAsAntialiased: boolean }>;
+    applied: boolean;
+    kernelSize: number;
+    compensation: boolean;
+}
+const AntialiasedMaterialStates = new WeakMap<object, IAntialiasingState>();
+
+/** Streams currently owning a part of a compound; every other visible part is an ordinary (non-stream) splat part. */
+const HostedStreams = new WeakMap<object, GaussianSplattingStream[]>();
+/** Compound currently inside reserveStreamingPart, whose last part is a streaming part not yet registered. */
+let ReservingCompound: object | null = null;
 
 // tan(22.5deg): reference half-FOV for a 45-degree vertical FOV, used for FOV compensation (matches PlayCanvas).
 const RefTanHalfFov = Math.tan((22.5 * Math.PI) / 180);
@@ -454,6 +473,15 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
     // Unzipped environment bundle contents, retained between count-gathering and decode.
     private _environmentFiles: Nullable<Map<string, Uint8Array>> = null;
     private _antialiasingMaterial: Nullable<GaussianSplattingMaterial> = null;
+    // Published, resident files (or the environment) of antialiased models; the material stays antialiased while non-empty.
+    private readonly _antialiasedFiles = new Set<number>();
+    // Files (or the environment) behind the currently active draw ranges, refreshed with them.
+    private _activeFileIds = new Set<number>();
+    private _materialObserver: Nullable<Observer<AbstractMesh>> = null;
+    private _materialObserverTarget: Nullable<AbstractMesh> = null;
+    private _partCountObserver: Nullable<Observer<number>> = null;
+    private _staticPartState = 0;
+    private _partCountUnsub: Nullable<() => void> = null;
 
     // Per-frame LOD streaming loop; installed once the base layer is ready.
     private _lodObserver: Nullable<Observer<Scene>> = null;
@@ -1193,43 +1221,188 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
     /**
      * Applies the antialiased-training kernel size and opacity compensation (as SPLATFileLoader does) to the material that
      * renders this stream: its own material, or the host compound's shared material when hosted. Splats are drawn with a
-     * single material, so one antialiased file (once successfully published) enables it for every splat sharing that material,
-     * including non-antialiased ones; this cannot be avoided without per-splat material state. It is reverted when the last
-     * stream that enabled it is disposed, unless the user changed the values in the meantime.
+     * single material, so the setting is derived from the files of the currently active draw ranges (not from every resident
+     * file), pooled over all streams sharing the material:
+     * - only antialiased files active: enabled; only plain files active: untouched;
+     * - genuinely mixed active files: decided by {@link IGaussianSplattingStreamOptions.mixedAntialiasing} (default "plain":
+     *   disabled, so plain splats never receive opacity compensation).
+     * It reverts when no longer wanted, unless the user changed the values in the meantime. A material swap releases the
+     * previous material and re-evaluates the new current one.
      */
-    private _applyAntialiasing(): void {
-        if (this._antialiasingMaterial || this._disposed) {
+    private _updateAntialiasing(): void {
+        if (this._disposed) {
             return;
         }
-        const material = (this._hostCompound ?? this).material as Nullable<GaussianSplattingMaterial>;
-        if (!material || !("kernelSize" in material)) {
+        const target = this._hostCompound ?? this;
+        if (!this._materialObserver && target.onMaterialChangedObservable) {
+            this._materialObserverTarget = target;
+            this._materialObserver = target.onMaterialChangedObservable.add(() => {
+                this._releaseAntialiasingVote();
+                this._updateAntialiasing();
+            });
+        }
+        if (this._hostCompound && !this._partCountObserver && this._hostCompound.onPartCountChangedObservable) {
+            const compound = this._hostCompound;
+            const observer = compound.onPartCountChangedObservable.add(() => this._updateAntialiasing());
+            this._partCountObserver = observer;
+            this._partCountUnsub = () => compound.onPartCountChangedObservable.remove(observer);
+        }
+        this._staticPartState = this._scanVisibleStaticParts();
+        let plain = (this._staticPartState & 1) !== 0;
+        let antialiased = (this._staticPartState & 2) !== 0;
+        for (const file of this._activeFileIds) {
+            if (this._antialiasedFiles.has(file)) {
+                antialiased = true;
+            } else {
+                plain = true;
+            }
+        }
+        const material = target.material as Nullable<GaussianSplattingMaterial>;
+        // A caller-supplied material may be null or not a Gaussian splatting material: nothing to configure then.
+        if (!material || !("kernelSize" in material) || !("compensation" in material) || (!antialiased && !plain)) {
+            this._releaseAntialiasingVote();
             return;
+        }
+        if (this._antialiasingMaterial && this._antialiasingMaterial !== material) {
+            this._releaseAntialiasingVote();
         }
         let state = AntialiasedMaterialStates.get(material);
         if (!state) {
-            state = { users: 0, kernelSize: material.kernelSize, compensation: material.compensation };
+            state = { votes: new Map(), applied: false, kernelSize: 0, compensation: false };
             AntialiasedMaterialStates.set(material, state);
-            material.kernelSize = AntialiasedKernelSize;
-            material.compensation = true;
         }
-        state.users++;
+        state.votes.set(this, { antialiased, plain, mixedAsAntialiased: this._streamOptions.mixedAntialiasing === "antialiased" });
         this._antialiasingMaterial = material;
+        GaussianSplattingStream._EvaluateAntialiasing(material, state);
+    }
+
+    private _reserveHostedPart(capacity: number, sogWorld: Matrix) {
+        const compound = this._hostCompound!;
+        // reserveStreamingPart notifies part-count observers before returning: flag the reservation so other hosted
+        // streams don't classify the new (last) streaming part as a static plain part in the meantime.
+        ReservingCompound = compound;
+        try {
+            return compound.reserveStreamingPart(capacity, sogWorld, this.name + "_part", this._shTextureCount, this._streamShDegree, this._needsRotationScale);
+        } finally {
+            ReservingCompound = null;
+        }
+    }
+
+    private _registerHostedPart(): void {
+        if (!this._hostCompound) {
+            return;
+        }
+        let hostedStreams = HostedStreams.get(this._hostCompound);
+        if (!hostedStreams) {
+            hostedStreams = [];
+            HostedStreams.set(this._hostCompound, hostedStreams);
+        }
+        if (hostedStreams.indexOf(this) === -1) {
+            hostedStreams.push(this);
+        }
+    }
+
+    /**
+     * Classifies the visible ordinary (non-stream) parts of the host compound, which share the material with the stream.
+     * Runs per LOD frame, so it iterates by index and allocates nothing.
+     * @returns a bit mask: 1 when a visible plain part exists, 2 when a visible antialiased-trained part exists
+     */
+    private _scanVisibleStaticParts(): number {
+        const compound = this._hostCompound;
+        if (!compound || typeof compound.getPartVisibility !== "function") {
+            return 0;
+        }
+        const hostedStreams = HostedStreams.get(compound);
+        const partCount = ReservingCompound === compound ? compound.partCount - 1 : compound.partCount;
+        let mask = 0;
+        for (let i = 0; i < partCount; i++) {
+            let streamed = false;
+            if (hostedStreams) {
+                for (let s = 0; s < hostedStreams.length; s++) {
+                    if (hostedStreams[s]._host?.partIndex === i) {
+                        streamed = true;
+                        break;
+                    }
+                }
+            }
+            if (!streamed && compound.getPartVisibility(i) > 0) {
+                mask |= compound.getPartAntialiased(i) ? 2 : 1;
+            }
+        }
+        return mask;
+    }
+
+    private _markAntialiased(fileId: number): void {
+        this._antialiasedFiles.add(fileId);
+        this._updateAntialiasing();
+    }
+
+    private _unmarkAntialiased(fileId: number): void {
+        if (this._antialiasedFiles.delete(fileId)) {
+            this._updateAntialiasing();
+        }
     }
 
     private _releaseAntialiasing(): void {
+        if (this._materialObserver) {
+            this._materialObserverTarget?.onMaterialChangedObservable.remove(this._materialObserver);
+        }
+        this._materialObserver = null;
+        this._materialObserverTarget = null;
+        this._partCountUnsub?.();
+        this._partCountUnsub = null;
+        this._partCountObserver = null;
+        if (this._hostCompound) {
+            const hostedStreams = HostedStreams.get(this._hostCompound);
+            const index = hostedStreams ? hostedStreams.indexOf(this) : -1;
+            if (hostedStreams && index !== -1) {
+                hostedStreams.splice(index, 1);
+            }
+        }
+        this._antialiasedFiles.clear();
+        this._releaseAntialiasingVote();
+    }
+
+    private _releaseAntialiasingVote(): void {
         const material = this._antialiasingMaterial;
         this._antialiasingMaterial = null;
         const state = material && AntialiasedMaterialStates.get(material);
-        if (!material || !state || --state.users > 0) {
+        if (!material || !state) {
             return;
         }
-        AntialiasedMaterialStates.delete(material);
-        // Only revert what is still our value: a user change made while the stream lived must not be overwritten.
-        if (material.kernelSize === AntialiasedKernelSize) {
-            material.kernelSize = state.kernelSize;
+        state.votes.delete(this);
+        GaussianSplattingStream._EvaluateAntialiasing(material, state);
+        if (state.votes.size === 0) {
+            AntialiasedMaterialStates.delete(material);
         }
-        if (material.compensation) {
-            material.compensation = state.compensation;
+    }
+
+    private static _EvaluateAntialiasing(material: GaussianSplattingMaterial, state: IAntialiasingState): void {
+        let antialiased = false;
+        let plain = false;
+        let mixedAsAntialiased = false;
+        for (const vote of state.votes.values()) {
+            antialiased ||= vote.antialiased;
+            plain ||= vote.plain;
+            mixedAsAntialiased ||= vote.mixedAsAntialiased;
+        }
+        const wanted = antialiased && (!plain || mixedAsAntialiased);
+        if (wanted && !state.applied) {
+            // Originals are captured at application time so user edits made before it are preserved.
+            state.kernelSize = material.kernelSize;
+            state.compensation = material.compensation;
+            material.kernelSize = AntialiasedKernelSize;
+            material.compensation = true;
+            state.applied = true;
+        } else if (!wanted && state.applied) {
+            // Only revert what is still our value: a user change made in the meantime must not be overwritten.
+            if (material.kernelSize === AntialiasedKernelSize) {
+                material.kernelSize = state.kernelSize;
+            }
+            if (material.compensation) {
+                material.compensation = state.compensation;
+            }
+            state.applied = false;
         }
     }
 
@@ -1732,8 +1905,9 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
             const sogWorld = Matrix.Compose(new Vector3(1, -1, 1), Quaternion.RotationYawPitchRoll(0, -Math.PI / 2, 0), Vector3.ZeroReadOnly);
             // Reserve with SH so the compound converts its SH textures to shared render-targetable integer MRTs and
             // sets its SH degree; the hosted work buffer bakes into those shared targets at the region base offset.
-            const host = this._hostCompound.reserveStreamingPart(capacity, sogWorld, this.name + "_part", this._shTextureCount, this._streamShDegree, this._needsRotationScale);
+            const host = this._reserveHostedPart(capacity, sogWorld);
             this._host = host;
+            this._registerHostedPart();
             this._positionBase = host.base;
             // Join the compound's shared splat budget (if any): the compound apportions its cap across all hosted
             // streams. Harmless when the compound has no budget set (registration just tracks the participant).
@@ -2076,6 +2250,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                 const metaBytes = files.get("meta.json");
                 if (metaBytes) {
                     const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as SOGRootData;
+                    ValidateSogCodebooks(meta, GetSogVersion(meta));
                     envCount = GaussianSplattingStream._GetSplatCount(meta);
                     foldSh(meta);
                     this._environmentFiles = files;
@@ -2098,6 +2273,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                     const subRootUrl = metaUrl.substring(0, metaUrl.lastIndexOf("/") + 1);
                     const metaBuffer = await this._downloadManager.loadFileAsync(metaUrl);
                     const sogData = JSON.parse(new TextDecoder().decode(new Uint8Array(metaBuffer))) as SOGRootData;
+                    ValidateSogCodebooks(sogData, GetSogVersion(sogData));
                     this._fileCounts.set(fileId, GaussianSplattingStream._GetSplatCount(sogData));
                     this._fileMeta.set(fileId, { sogData, subRootUrl });
                 } catch (e: any) {
@@ -2181,6 +2357,12 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         try {
             const split = resolve(source, sourceData);
             if (!split) {
+                return null;
+            }
+            try {
+                ValidateSogCodebooks(split.sogData, GetSogVersion(split.sogData));
+            } catch (e: any) {
+                Logger.Warn(`GaussianSplattingStream: split pack for page ${pageId} is unusable (${e?.message ?? e}); using the source pack.`);
                 return null;
             }
             if (GaussianSplattingStream._GetSplatCount(split.sogData) !== source.count) {
@@ -2501,7 +2683,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                 }
                 decoded = true;
                 if (parsed.trainedWithAntialiasing) {
-                    this._applyAntialiasing();
+                    this._markAntialiased(EnvironmentFileId);
                 }
                 this._refreshActiveRanges();
             } finally {
@@ -2628,7 +2810,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                 this._decodedFiles.add(fileId);
                 // Use the metadata of the pack actually decoded: a split page carries its own, which may differ from its source's.
                 if ((split?.sogData ?? meta.sogData).model === "antialiased") {
-                    this._applyAntialiasing();
+                    this._markAntialiased(fileId);
                 }
                 // Promote any nodes that can now reach their desired LOD via this newly decoded file.
                 if (this._applyDesiredLods()) {
@@ -2784,6 +2966,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
      */
     private _onFileEvicted(fileId: number): void {
         this._decodedFiles.delete(fileId);
+        this._unmarkAntialiased(fileId);
     }
 
     /**
@@ -3152,6 +3335,10 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         if (this._disposed || !this._baseLayerReady) {
             return;
         }
+        // setPartVisibility() has no observable: poll the (cheap) ordinary-part state so the shared-material policy can't go stale.
+        if (this._hostCompound && this._scanVisibleStaticParts() !== this._staticPartState) {
+            this._updateAntialiasing();
+        }
         if (this._rangeSourcePack) {
             const sourceFile = this._rangeSourcePack.file;
             let needed = this._activeRangeSource === sourceFile;
@@ -3446,9 +3633,11 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
      */
     private _refreshActiveRanges(): void {
         const ranges: IGaussianSplattingSplatRange[] = [];
+        const activeFiles = new Set<number>();
 
         if (this._environmentRange) {
             ranges.push({ offset: this._environmentRange.offset, count: this._environmentRange.count });
+            activeFiles.add(EnvironmentFileId);
         }
 
         for (const node of this._leafNodes) {
@@ -3464,10 +3653,13 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                 continue;
             }
             ranges.push({ offset: base + entry.offset, count: entry.count });
+            activeFiles.add(entry.file);
         }
 
         // Ranges are local to the stream's buffer; the sink (compound handle) offsets them by the region base.
         this._sinkSetActiveRanges(GaussianSplattingStream._CoalesceRanges(ranges));
+        this._activeFileIds = activeFiles;
+        this._updateAntialiasing();
     }
 
     /**

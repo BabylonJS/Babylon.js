@@ -195,8 +195,8 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     c3.z = textureLoad(sogCodebookTexture, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
     let colRgb = vec3f(0.5) + c3 * SH_C0_SOG;
 #ifdef USE_SOG_V3
-    // v3 opacity is (a/204)^2, which can exceed 1: clamp since over-unity opacity is not supported
-    let colA = min(1.0, (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0));
+    // v3 opacity is (a/204)^2 and can reach 1.5625: keep it unclamped, the final blend alpha is clamped in the fragment shader
+    let colA = (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0);
 #else
     let colA = c0.w;
 #endif

@@ -101,12 +101,53 @@ interface IWebPImage {
 const SH_C0 = 0.28209479177387814;
 const MaxSupportedSogVersion = 3;
 
-function CheckSogVersion(data: SOGRootData): void {
-    if (data.version !== undefined && data.version > MaxSupportedSogVersion) {
-        throw new Error(`Unsupported SOG version ${data.version}. The maximum supported version is ${MaxSupportedSogVersion}.`);
+/** Largest opacity coefficient a SOG v3 byte decodes to: (255/204)^2. */
+const SogV3MaxOpacity = (255 / 204) * (255 / 204);
+
+/**
+ * Normalizes the version of SOG metadata. An omitted version is the legacy version 1.
+ * @param data the SOG metadata
+ * @returns the validated version (1, 2 or 3)
+ */
+export function GetSogVersion(data: SOGRootData): 1 | 2 | 3 {
+    const version: unknown = data.version ?? 1;
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > MaxSupportedSogVersion) {
+        throw new Error(`Unsupported SOG version ${String(version)}. Supported versions are integers from 1 to ${MaxSupportedSogVersion}.`);
+    }
+    return version as 1 | 2 | 3;
+}
+
+function ValidateCodebook(name: string, file: SOGDataFile | undefined, version: number, required: boolean): void {
+    if (!file?.codebook) {
+        // An optional entry that is present (e.g. shN) must still provide its codebook
+        if (required || file) {
+            throw new Error(`Missing codebook in SOG version ${version} ${name} data.`);
+        }
+        return;
+    }
+    const codebook: unknown = file.codebook;
+    // Strict 256-entry validation only applies to v3; v2 keeps its historical lenient contract
+    if (version < 3) {
+        return;
+    }
+    if (!Array.isArray(codebook) || codebook.length < 256 || !codebook.slice(0, 256).every((v) => typeof v === "number" && Number.isFinite(v))) {
+        throw new Error(`Invalid SOG ${name} codebook: 256 finite entries are required.`);
     }
 }
 
+/**
+ * Validates that the codebooks required by SOG version 2 and above have 256 addressable finite entries.
+ * @param data the SOG metadata
+ * @param version the normalized version, see {@link GetSogVersion}
+ */
+export function ValidateSogCodebooks(data: SOGRootData, version: number = GetSogVersion(data)): void {
+    if (version < 2) {
+        return;
+    }
+    ValidateCodebook("scales", data.scales, version, true);
+    ValidateCodebook("sh0", data.sh0, version, true);
+    ValidateCodebook("shN", data.shN, version, false);
+}
 /**
  * Decodes a SOG v3 quaternion (24-bit exponential map stored in R,G,B bytes) into (w,x,y,z) components.
  * @param r red byte (x)
@@ -178,9 +219,10 @@ async function LoadWebpImageData(rootUrlOrData: string | Uint8Array, filename: s
 }
 
 async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], scene: Scene): Promise<IParsedSplat> {
-    CheckSogVersion(data);
-    const version = data.version ?? 1;
+    const version = GetSogVersion(data);
+    ValidateSogCodebooks(data, version);
     const splatCount = data.count ? data.count : data.means.shape[0];
+    const opacityScale = version >= 3 ? SogV3MaxOpacity : undefined;
     const rowOutputLength = 3 * 4 + 3 * 4 + 4 + 4; // 32
     const buffer = new ArrayBuffer(rowOutputLength * splatCount);
 
@@ -256,9 +298,9 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
                 rgba[i * 32 + 24 + j] = Math.max(0, Math.min(255, Math.round(255 * component)));
             }
             if (version >= 3) {
-                // Opacity is stored as (a/204)^2 and can exceed 1: clamp it as over-unity opacity is not supported
+                // Opacity is (a/204)^2 and can reach SogV3MaxOpacity: store it relative to that range, the mesh opacityScale restores it
                 const opacity = colors[index + 3] / 204;
-                rgba[i * 32 + 24 + 3] = Math.min(255, Math.round(255 * opacity * opacity));
+                rgba[i * 32 + 24 + 3] = Math.round((255 * opacity * opacity) / SogV3MaxOpacity);
             } else {
                 rgba[i * 32 + 24 + 3] = colors[index + 3];
             }
@@ -414,12 +456,12 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
             }
         }
         return await new Promise((resolve) => {
-            resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, sh: sh, shDegree: shDegree, trainedWithAntialiasing: data.model === "antialiased" });
+            resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, sh: sh, shDegree: shDegree, trainedWithAntialiasing: data.model === "antialiased", opacityScale });
         });
     }
 
     return await new Promise((resolve) => {
-        resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, trainedWithAntialiasing: data.model === "antialiased" });
+        resolve({ mode: Mode.Splat, data: buffer, hasVertexColors: false, trainedWithAntialiasing: data.model === "antialiased", opacityScale });
     });
 }
 
@@ -446,7 +488,7 @@ export async function ParseSogMeta(dataOrFiles: SOGRootData | Map<string, Uint8A
     } else {
         data = dataOrFiles;
     }
-    CheckSogVersion(data);
+    ValidateSogCodebooks(data, GetSogVersion(data));
 
     // Collect all file names
     const urls = [...data.means.files, ...data.scales.files, ...data.quats.files, ...data.sh0.files];
@@ -608,8 +650,8 @@ export async function ParseSogMetaAsTextures(
     } else {
         data = dataOrFiles;
     }
-    CheckSogVersion(data);
-    const version = data.version ?? 1;
+    const version = GetSogVersion(data);
+    ValidateSogCodebooks(data, version);
 
     // Attribute textures (scales/quats/sh0/shN) are only sampled on the GPU, so they always upload straight
     // from a decoded ImageBitmap (no getImageData readback). means_l/means_u additionally need their CPU bytes

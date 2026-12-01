@@ -75,4 +75,6 @@ export interface IParsedSplat {
     chirality?: "LeftHanded" | "RightHanded";
     /** When set, the splats are to be uploaded as raw SOG textures and dequantized in the shader. */
     sogTextures?: ISogTexturePack;
+    /** When set, the stored alpha bytes are relative to this maximum opacity (SOG v3 CPU path): the mesh multiplies its alpha by it. */
+    opacityScale?: number;
 }

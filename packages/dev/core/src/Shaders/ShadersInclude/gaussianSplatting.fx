@@ -155,8 +155,8 @@ Splat readSplat(float splatIndex)
     c3.z = texelFetch(sogCodebookTexture, ivec2(256 + int(c0.z * 255.0 + 0.5), 0), 0).r;
     vec3 colRgb = vec3(0.5) + c3 * SH_C0;
 #ifdef USE_SOG_V3
-    // v3 opacity is (a/204)^2, which can exceed 1: clamp since over-unity opacity is not supported
-    float colA = min(1.0, (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0));
+    // v3 opacity is (a/204)^2 and can reach 1.5625: keep it unclamped, the final blend alpha is clamped in the fragment shader
+    float colA = (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0);
 #else
     float colA = c0.w; // already 0..1
 #endif
