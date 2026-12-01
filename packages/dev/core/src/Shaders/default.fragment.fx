@@ -54,6 +54,14 @@ varying float vViewDepth;
 
 #ifdef REFRACTIONMAP_3D
 uniform samplerCube refractionCubeSampler;
+#elif defined(MULTIVIEW) && defined(REFRACTIONMAP_EYE_LAYERS)
+// the view of each eye in a layer, rendered with the view-projection of that eye (see eyeLayerProjectionCoords)
+#ifdef REFRACTIONMAP_EYE_LAYERS_HIGHP
+#define refraction2DSamplerType highp sampler2DArray
+#else
+#define refraction2DSamplerType mediump sampler2DArray
+#endif
+uniform refraction2DSamplerType refraction2DSampler;
 #else
 uniform sampler2D refraction2DSampler;
 #endif
@@ -71,6 +79,14 @@ uniform sampler2D refraction2DSampler;
 #ifdef REFLECTION
 #ifdef REFLECTIONMAP_3D
 uniform samplerCube reflectionCubeSampler;
+#elif defined(MULTIVIEW) && defined(REFLECTIONMAP_EYE_LAYERS)
+// the view of each eye in a layer (a mirror), rendered with the view-projection of that eye (see computeReflectionCoords)
+#ifdef REFLECTIONMAP_EYE_LAYERS_HIGHP
+#define reflection2DSamplerType highp sampler2DArray
+#else
+#define reflection2DSamplerType mediump sampler2DArray
+#endif
+uniform reflection2DSamplerType reflection2DSampler;
 #else
 uniform sampler2D reflection2DSampler;
 #endif
@@ -238,13 +254,21 @@ void main(void) {
 			refractionColor = refractionLookup;
 		}
 	#else
-		vec3 vRefractionUVW = vec3(refractionMatrix * (view * vec4(vPositionW + refractionVector * vRefractionInfos.z, 1.0)));
+		#if defined(MULTIVIEW) && defined(REFRACTIONMAP_EYE_LAYERS)
+			vec3 vRefractionUVW = eyeLayerProjectionCoords(vPositionW + refractionVector * vRefractionInfos.z);
+		#else
+			vec3 vRefractionUVW = vec3(refractionMatrix * (view * vec4(vPositionW + refractionVector * vRefractionInfos.z, 1.0)));
+		#endif
 
 		vec2 refractionCoords = vRefractionUVW.xy / vRefractionUVW.z;
 
 		refractionCoords.y = 1.0 - refractionCoords.y;
 
-		refractionColor = texture2D(refraction2DSampler, refractionCoords);
+		#if defined(MULTIVIEW) && defined(REFRACTIONMAP_EYE_LAYERS)
+			refractionColor = texture(refraction2DSampler, vec3(refractionCoords, vEyeLayer));
+		#else
+			refractionColor = texture2D(refraction2DSampler, refractionCoords);
+		#endif
 	#endif
     #ifdef RGBDREFRACTION
         refractionColor.rgb = fromRGBD(refractionColor);
@@ -288,7 +312,11 @@ vec4 reflectionColor = vec4(0., 0., 0., 1.);
 		#endif
 
 		coords.y = 1.0 - coords.y;
-		reflectionColor = texture2D(reflection2DSampler, coords);
+		#if defined(MULTIVIEW) && defined(REFLECTIONMAP_EYE_LAYERS)
+			reflectionColor = texture(reflection2DSampler, vec3(coords, vEyeLayer));
+		#else
+			reflectionColor = texture2D(reflection2DSampler, coords);
+		#endif
 	#endif
     #ifdef RGBDREFLECTION
         reflectionColor.rgb = fromRGBD(reflectionColor);

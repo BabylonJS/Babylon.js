@@ -56,6 +56,7 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForReflectionEyeLayers,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -220,6 +221,8 @@ export class PBRMaterialDefines extends ImageProcessingDefinesMixin(PBRMaterialD
     public MORPHTARGETS_TEXTURE = false;
 
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
 
@@ -964,6 +967,15 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     /**
      * @returns the name of the material class.
      */
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
     public override getClassName(): string {
         return "PBRBaseMaterial";
     }
@@ -1853,6 +1865,9 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
 
+        // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
+        PrepareDefinesForReflectionEyeLayers(this._getReflectionTexture(), defines, this._samplesEyeLayers() && defines.LODBASEDMICROSFURACE);
+
         // External config
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
@@ -2195,7 +2210,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                     ubo.setTexture("opacitySampler", this._opacityTexture);
                 }
 
-                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering);
+                BindIBLSamplers(scene, defines, ubo, reflectionTexture, this.realTimeFiltering, effect);
 
                 if (defines.ENVIRONMENTBRDF) {
                     ubo.setTexture("environmentBrdfSampler", this._environmentBRDFTexture);
@@ -2576,6 +2591,7 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
 
 // #region GENERATED_SIDE_EFFECT_STUBS — do not edit, regenerate with `npm run generate:side-effect-stubs`
 import { _MissingSideEffectProperty } from "../../Misc/devTools";
+import { ShaderLanguage } from "../shaderLanguage";
 
 if (!Object.getOwnPropertyDescriptor(PBRBaseMaterial.prototype, "decalMap")) {
     Object.defineProperty(PBRBaseMaterial.prototype, "decalMap", _MissingSideEffectProperty("PBRBaseMaterial", "decalMap"));

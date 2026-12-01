@@ -6,4 +6,13 @@
 
     #define sceneEyeData(left, right) (vEyeLayer < 0.5 ? (left) : (right))
     #define vEyePosition sceneEyeData(vEyePosition, vEyePositionR)
+    #define sceneEyeView sceneEyeData(view, viewR)
+    #define SCENE_EYE_DATA
+
+    // The coordinates of a world position in the view of the current eye, as given by the texture matrix of a render target texture
+    // in projection mode: the view of each eye, in a layer of the texture, is rendered with the view-projection of that eye
+    vec3 eyeLayerProjectionCoords(vec3 positionW) {
+        vec4 clip = (vEyeLayer < 0.5 ? viewProjection : viewProjectionR) * vec4(positionW, 1.0);
+        return vec3(0.5 * (clip.x + clip.w), 0.5 * (clip.w - clip.y), clip.w);
+    }
 #endif

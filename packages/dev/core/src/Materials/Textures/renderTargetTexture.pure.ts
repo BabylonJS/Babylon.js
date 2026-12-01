@@ -449,6 +449,28 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     public _renderEyeLayersInMultiview = false;
 
     /**
+     * Whether this texture, when it has no camera of its own and the scene's camera renders both eyes at once (multiview), renders the view of
+     * each eye in a layer of a texture array, which the materials sampling it in projection mode (refraction, mirror reflection) sample
+     * for each eye. Otherwise both eyes see the view of the left eye. The texture then no longer renders itself (it keeps the image it
+     * rendered last): only set it when the texture is sampled by such materials only (standard, PBR, OpenPBR and background materials).
+     * Mirror textures and the transmission of glTF materials set it.
+     */
+    public get renderEyeLayersInMultiview(): boolean {
+        return this._renderEyeLayersInMultiview;
+    }
+
+    public set renderEyeLayersInMultiview(value: boolean) {
+        this._renderEyeLayersInMultiview = value;
+    }
+
+    /**
+     * @internal
+     * Tells whether everything sampling this texture samples its eye layers, when its owner cannot guarantee it (a mirror can be the
+     * reflection of any material): it renders them only then, else it renders itself (the view of the left eye)
+     */
+    public _eyeLayersAreSampled: Nullable<() => boolean> = null;
+
+    /**
      * @internal
      * The views of the eyes of the multiview camera that rendered this texture last, one per layer, if it rendered them (see
      * _renderEyeLayersInMultiview): null once it renders without them. Each eye's view is rendered with the matrices of that eye.
@@ -1228,7 +1250,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             !this.isMulti &&
             !this._postProcessManager &&
             !useCameraPostProcess &&
-            !this.getScene()!.getEngine().isWebGPU
+            !this.getScene()!.getEngine().isWebGPU &&
+            (!this._eyeLayersAreSampled || this._eyeLayersAreSampled())
         );
     }
 

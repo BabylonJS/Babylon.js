@@ -38,6 +38,7 @@ import {
     PrepareAttributesForInstances,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForReflectionEyeLayers,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -52,6 +53,7 @@ import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { ImageProcessingMixin } from "../imageProcessing";
 import { RegisterClass } from "../../Misc/typeStore";
+import { ShaderLanguage } from "../shaderLanguage";
 
 class BackgroundMaterialDefinesBase extends MaterialDefines {}
 
@@ -215,6 +217,8 @@ class BackgroundMaterialDefines extends ImageProcessingDefinesMixin(BackgroundMa
     public LOGARITHMICDEPTH = false;
     /** Defines whether both eyes are rendered at once (multiview) */
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
     /** Defines whether non-uniform scaling is applied */
     public NONUNIFORMSCALING = false;
     /** Defines whether alpha testing is enabled */
@@ -719,6 +723,9 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
+        // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
+        PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, this._samplesEyeLayers() && defines.TEXTURELODSUPPORT);
+
         // Attribs
         if (PrepareDefinesForAttributes(mesh, defines, false, true, false)) {
             if (mesh) {
@@ -1023,7 +1030,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 }
 
                 if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
-                    BindIBLSamplers(scene, defines, this._uniformBuffer, reflectionTexture);
+                    BindIBLSamplers(scene, defines, this._uniformBuffer, reflectionTexture, false, effect);
                 }
 
                 if (defines.PROJECTED_GROUND) {
@@ -1135,6 +1142,15 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
      * Gets the class name of the material
      * @returns "BackgroundMaterial"
      */
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
     public override getClassName(): string {
         return "BackgroundMaterial";
     }

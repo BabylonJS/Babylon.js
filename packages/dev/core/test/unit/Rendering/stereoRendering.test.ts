@@ -41,6 +41,9 @@ import "core/Shaders/shadowMap.vertex";
 import "core/Shaders/depthBoxBlur.fragment";
 import "core/Shaders/ShadersInclude/shadowMapFragmentSoftTransparentShadow";
 import "core/Shaders/pass.fragment";
+import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
+import { ShaderMaterial } from "core/Materials/shaderMaterial";
+import { Plane } from "core/Maths/math.plane";
 
 // A stereo rig built the way WebXRCamera builds it: rig cameras with frozen, asymmetric per-eye projections (the outer half of each
 // eye's field of view is wider), and the parent at the head with the left eye's projection. With multiview, the parent renders both
@@ -518,6 +521,90 @@ describe("Stereo rendering", () => {
             expect(RenderAndRecordPasses(target)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
             expect(target._eyeLayersTexture).toBeNull();
             expect(CompiledDefines(mesh)).not.toContain(`#define ${define}`);
+        });
+
+        // A mirror on the floor, facing up, reflecting a wall
+        function CreateMirror(): MirrorTexture {
+            const mirror = new MirrorTexture("mirror", 64, scene);
+            mirror.mirrorPlane = new Plane(0, -1, 0, 0);
+            mirror.renderList = [CreateBox("wall", { size: 1 }, scene)];
+            return mirror;
+        }
+
+        const Mirrors = [
+            ["StandardMaterial", (s: Scene) => new StandardMaterial("floor", s)],
+            ["PBRMaterial", (s: Scene) => new PBRMaterial("floor", s)],
+            ["BackgroundMaterial", (s: Scene) => new BackgroundMaterial("floor", s)],
+        ] as const;
+
+        it.each(Mirrors)("reflects each eye's view of a mirror in multiview for %s, each eye mirrored from its own position", (_name, create) => {
+            const rig = CreateRig(scene, true);
+            const mirror = CreateMirror();
+            const material = create(scene) as StandardMaterial;
+            material.reflectionTexture = mirror;
+            const mesh = CreateMesh(scene, material);
+            scene.updateTransformMatrix();
+            const eyes: Array<{ camera: Camera | null; mirroredEye: number[] }> = [];
+            mirror.onBeforeRenderObservable.add(() => {
+                eyes.push({ camera: scene.activeCamera, mirroredEye: scene._forcedViewPosition!.asArray().map((v) => +v.toFixed(4)) });
+            });
+
+            mirror.render();
+
+            // each eye, mirrored by the floor (y = 0)
+            const mirrored = (eye: TargetCamera) => [eye.globalPosition.x, -eye.globalPosition.y, eye.globalPosition.z].map((v) => +v.toFixed(4) + 0);
+            expect(eyes.map((pass) => pass.camera)).toEqual([rig.left, rig.right]);
+            expect(eyes.map((pass) => pass.mirroredEye.map((v) => v + 0))).toEqual([mirrored(rig.left), mirrored(rig.right)]);
+            expect(GetMultiviewEyeLayers(mirror, true)).toBe(mirror._eyeLayersTexture);
+            expect(CompiledDefines(mesh)).toContain("#define REFLECTIONMAP_EYE_LAYERS");
+        });
+
+        it("reflects the view of the left eye in a mirror that a material without eye layers also reflects", () => {
+            const rig = CreateRig(scene, true);
+            const mirror = CreateMirror();
+            const floor = new StandardMaterial("floor", scene);
+            floor.reflectionTexture = mirror;
+            const mesh = CreateMesh(scene, floor);
+            // a material that samples the mirror itself (a node or shader material)
+            const custom = new ShaderMaterial("custom", scene, { vertexSource: "", fragmentSource: "" }, { samplers: ["mirrorSampler"] });
+            custom.setTexture("mirrorSampler", mirror);
+            scene.updateTransformMatrix();
+
+            expect(RenderAndRecordPasses(mirror)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
+            expect(mirror._eyeLayersTexture).toBeNull();
+            expect(CompiledDefines(mesh)).not.toContain("#define REFLECTIONMAP_EYE_LAYERS");
+
+            // once nothing else samples the mirror itself
+            custom.dispose();
+            expect(RenderAndRecordPasses(mirror).map((pass) => pass.camera)).toEqual([rig.left, rig.right]);
+            expect(CompiledDefines(mesh)).toContain("#define REFLECTIONMAP_EYE_LAYERS");
+        });
+
+        it("refracts each eye's view of a capture its owner renders per eye, for StandardMaterial", () => {
+            CreateRig(scene, true);
+            const capture = CreateTarget({ eyeLayers: false });
+            capture.renderEyeLayersInMultiview = true;
+            const glass = new StandardMaterial("glass", scene);
+            glass.refractionTexture = capture;
+            const mesh = CreateMesh(scene, glass);
+            scene.updateTransformMatrix();
+
+            capture.render();
+
+            expect(CompiledDefines(mesh)).toContain("#define REFRACTIONMAP_EYE_LAYERS");
+        });
+
+        it("reflects a mirror as before when the camera renders one eye at a time", () => {
+            const rig = CreateRig(scene, false);
+            const mirror = CreateMirror();
+            const floor = new StandardMaterial("floor", scene);
+            floor.reflectionTexture = mirror;
+            const mesh = CreateMesh(scene, floor);
+            scene.activeCamera = rig.left;
+            scene.updateTransformMatrix();
+
+            expect(RenderAndRecordPasses(mirror).map((pass) => pass.camera)).toEqual([rig.left]);
+            expect(CompiledDefines(mesh)).not.toContain("#define REFLECTIONMAP_EYE_LAYERS");
         });
 
         it.each(Glasses)("renders itself with the view of the left eye in multiview otherwise, even when %s samples it", (kind, define) => {

@@ -46,6 +46,9 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForEyeLayers,
+    PrepareDefinesForReflectionEyeLayers,
+    GetEyeLayersSamplerTexture,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -174,6 +177,10 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public RGBDREFLECTION = false;
     public RGBDREFRACTION = false;
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
+    public REFRACTIONMAP_EYE_LAYERS = false;
+    public REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
     public CAMERA_ORTHOGRAPHIC = false;
@@ -665,6 +672,15 @@ export class StandardMaterial extends StandardMaterialBase {
      * Mainly use in serialization.
      * @returns the class name
      */
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
     public override getClassName(): string {
         return "StandardMaterial";
     }
@@ -1010,6 +1026,11 @@ export class StandardMaterial extends StandardMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
+
+        // In multiview, a mirror or a refraction (2D textures sampled in projection mode) can hold the view of each eye in a layer
+        const samplesEyeLayers = this._samplesEyeLayers();
+        PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, samplesEyeLayers);
+        PrepareDefinesForEyeLayers(this._refractionTexture, defines, "REFRACTIONMAP_EYE_LAYERS", samplesEyeLayers && defines.REFRACTION && !defines.REFRACTIONMAP_3D);
 
         // External config
         this._eventInfo.defines = defines;
@@ -1578,7 +1599,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._reflectionTexture.isCube) {
                         effect.setTexture("reflectionCubeSampler", this._reflectionTexture);
                     } else {
-                        effect.setTexture("reflection2DSampler", this._reflectionTexture);
+                        effect.setTexture("reflection2DSampler", GetEyeLayersSamplerTexture(this._reflectionTexture, defines, effect, "REFLECTIONMAP_EYE_LAYERS"));
                     }
                 }
 
@@ -1602,7 +1623,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._refractionTexture.isCube) {
                         effect.setTexture("refractionCubeSampler", this._refractionTexture);
                     } else {
-                        effect.setTexture("refraction2DSampler", this._refractionTexture);
+                        effect.setTexture("refraction2DSampler", GetEyeLayersSamplerTexture(this._refractionTexture, defines, effect, "REFRACTIONMAP_EYE_LAYERS"));
                     }
                 }
             }
@@ -2019,6 +2040,7 @@ export function RegisterStandardMaterial(): void {
 
 // #region GENERATED_SIDE_EFFECT_STUBS — do not edit, regenerate with `npm run generate:side-effect-stubs`
 import { _MissingSideEffectProperty } from "../Misc/devTools";
+import { ShaderLanguage } from "./shaderLanguage";
 
 if (!Object.getOwnPropertyDescriptor(StandardMaterial.prototype, "decalMap")) {
     Object.defineProperty(StandardMaterial.prototype, "decalMap", _MissingSideEffectProperty("StandardMaterial", "decalMap"));

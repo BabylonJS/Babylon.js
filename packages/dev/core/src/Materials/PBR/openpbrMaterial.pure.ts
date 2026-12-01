@@ -75,6 +75,7 @@ import { Tools } from "../../Misc/tools.pure";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer.pure";
 import { RegisterClass } from "../../Misc/typeStore";
+import { ShaderLanguage } from "../shaderLanguage";
 
 function _GetComponentCount(value: PropertyType): number {
     if (typeof value === "number") {
@@ -2161,6 +2162,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * @returns the name of the material class.
      */
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of the background they refract (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
     public override getClassName(): string {
         return "OpenPBRMaterial";
     }

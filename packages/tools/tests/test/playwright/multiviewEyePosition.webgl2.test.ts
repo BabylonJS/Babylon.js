@@ -15,6 +15,13 @@ const Cases = [
 
 for (const [materialName, reflection] of Cases) {
     test(`shades each eye from its own position with multiview: ${materialName}, ${reflection}`, async ({ page }) => {
+        // a shader that fails to compile falls back to a variant without multiview: no error may be logged
+        const errors: string[] = [];
+        page.on("console", (message) => {
+            if (message.type() === "error") {
+                errors.push(message.text());
+            }
+        });
         await page.goto(`${getGlobalConfig().baseUrl}/empty.html`, { waitUntil: "commit" });
         await page.waitForFunction(() => window.BABYLON?.Engine !== undefined);
 
@@ -179,6 +186,7 @@ for (const [materialName, reflection] of Cases) {
         if ("skipped" in result) {
             return;
         }
+        expect(errors).toEqual([]);
         expect(result.error).toBe(0);
         // the scene tells the eyes apart from the head
         expect(Math.min(...result.shadedFromHeadVsAlone)).toBeGreaterThan(0.02);

@@ -82,6 +82,8 @@ struct clearcoatOutParams
         , in vec4 vLightingIntensity
         #ifdef REFLECTIONMAP_3D
             , in samplerCube reflectionSampler
+        #elif defined(MULTIVIEW) && defined(REFLECTIONMAP_EYE_LAYERS)
+            , in reflectionSamplerType reflectionSampler
         #else
             , in sampler2D reflectionSampler
         #endif

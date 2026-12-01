@@ -118,7 +118,11 @@ vec3 computeReflectionCoords(vec4 worldPos, vec3 worldNormal)
 #endif
 
 #ifdef REFLECTIONMAP_SPHERICAL
+	#ifdef SCENE_EYE_DATA
+	return computeSphericalCoords(worldPos, worldNormal, sceneEyeView, reflectionMatrix);
+	#else
 	return computeSphericalCoords(worldPos, worldNormal, view, reflectionMatrix);
+	#endif
 #endif
 
 #ifdef REFLECTIONMAP_PLANAR
@@ -134,7 +138,12 @@ vec3 computeReflectionCoords(vec4 worldPos, vec3 worldNormal)
 #endif
 
 #ifdef REFLECTIONMAP_PROJECTION
+	#if defined(MULTIVIEW) && defined(REFLECTIONMAP_EYE_LAYERS)
+	// the view of each eye in a layer of the texture (a mirror), rendered with the view-projection of that eye
+	return eyeLayerProjectionCoords(worldPos.xyz);
+	#else
 	return computeProjectionCoords(worldPos, view, reflectionMatrix);
+	#endif
 #endif
 
 #ifdef REFLECTIONMAP_SKYBOX
