@@ -884,8 +884,9 @@ export class ShadowGenerator implements IShadowGenerator {
     protected _sceneUBOs: UniformBuffer[];
     protected _currentSceneUBO: UniformBuffer;
     protected _opacityTexture: Nullable<BaseTexture>;
-    // Whether the shadow map multiplies the alpha of _opacityTexture by the material's alpha test factor before its cutoff
-    private _usesAlphaTestFactor = false;
+    // Whether the shadow map alpha tests _opacityTexture as the material's own alpha test: in its channel, times the
+    // material's alpha test factor (see Material._alphaTestsAllPassesAlike())
+    private _usesMaterialAlphaTest = false;
 
     /**
      * @internal
@@ -1519,8 +1520,8 @@ export class ShadowGenerator implements IShadowGenerator {
             effect.setFloat2("depthValuesSM", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera));
 
             if (isTransparent && this.enableSoftTransparentShadow) {
-                // A material that alpha tests all passes alike keeps the channel of its alpha test, rather than the luminance
-                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !material._alphaTestsAllPassesAlike();
+                // A material's own alpha test keeps its channel, rather than the luminance
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest;
                 effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
@@ -1537,7 +1538,7 @@ export class ShadowGenerator implements IShadowGenerator {
                 if (this._opacityTexture) {
                     effect.setTexture("diffuseSampler", this._opacityTexture);
                     effect.setMatrix("diffuseMatrix", this._opacityTexture.getTextureMatrix() || this._defaultTextureMatrix);
-                    if (this._usesAlphaTestFactor) {
+                    if (this._usesMaterialAlphaTest) {
                         effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
                     }
                 }
@@ -1752,7 +1753,7 @@ export class ShadowGenerator implements IShadowGenerator {
             shadowDepthWrapper = material?.shadowDepthWrapper;
 
         this._opacityTexture = null;
-        this._usesAlphaTestFactor = false;
+        this._usesMaterialAlphaTest = false;
 
         if (!material) {
             return false;
@@ -1796,20 +1797,23 @@ export class ShadowGenerator implements IShadowGenerator {
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
                 let alphaFromRed = false;
-                if (material._alphaTestsAllPassesAlike()) {
-                    // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow. The
-                    // stock shadow map only reads it to alpha test or to dither a soft transparent shadow: a hard transparent shadow is
-                    // solid, and does not wait for the texture. A custom shadow map shader can read it in any case.
-                    if (needAlphaTesting || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
-                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
-                        alphaFromRed = !!redChannelTexture;
-                        this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
-                        this._usesAlphaTestFactor = needAlphaTesting;
+                const alphaTestsAllPassesAlike = material._alphaTestsAllPassesAlike();
+                if (needAlphaTesting && alphaTestsAllPassesAlike) {
+                    // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow
+                    const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                    alphaFromRed = !!redChannelTexture;
+                    this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
+                    this._usesMaterialAlphaTest = true;
+                } else if (!alphaTestsAllPassesAlike || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
+                    // The texture that the transparent shadow options select. For a material that alpha tests all passes alike, the
+                    // stock shadow map only reads it to dither the soft transparent shadow of a caster that blends without alpha
+                    // testing: a hard transparent shadow is solid, and does not wait for the texture. A custom shadow map shader can
+                    // read it in any case.
+                    if (this.useOpacityTextureForTransparentShadow) {
+                        this._opacityTexture = (material as any).opacityTexture;
+                    } else {
+                        this._opacityTexture = material.getAlphaTestTexture();
                     }
-                } else if (this.useOpacityTextureForTransparentShadow) {
-                    this._opacityTexture = (material as any).opacityTexture;
-                } else {
-                    this._opacityTexture = material.getAlphaTestTexture();
                 }
                 if (this._opacityTexture) {
                     if (!this._opacityTexture.isReady()) {
@@ -1825,7 +1829,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     if (needAlphaTesting) {
                         defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                     }
-                    if (this._usesAlphaTestFactor) {
+                    if (this._usesMaterialAlphaTest) {
                         defines.push("#define ALPHATESTFACTOR");
                     }
                     // Only the first two UV sets are available: a texture on a later set is sampled with the first one, as for every material.

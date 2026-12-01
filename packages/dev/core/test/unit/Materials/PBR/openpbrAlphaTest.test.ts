@@ -330,29 +330,58 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(await shadowDefinesAsync()).not.toContain("#define ALPHATEXTURE");
         });
 
-        it.each([
-            ["base color alpha", () => withBaseColorAlpha(material)],
-            ["a geometry opacity texture", () => (material.geometryOpacityTexture = createTexture(false))],
-        ])("give %s to a custom shader for the hard shadow of a blended caster", async (_name, configure) => {
+        // A caster that blends without alpha testing gets the texture that the transparent shadow options select, as for any
+        // material: getAlphaTestTexture(), which is null with a geometry opacity texture, or else the opacity texture, which
+        // OpenPBR does not have.
+        it("give base color alpha to a custom shader for the hard shadow of a blended caster", async () => {
             material.transparencyMode = Material.MATERIAL_ALPHABLEND;
-            const texture = configure();
+            const texture = withBaseColorAlpha(material);
 
             // The stock shader under another name: a custom shader may read the texture whatever the stock shader does with it.
             expect(await shadowDefinesAsync({ customShaderOptions: { shaderName: "shadowMap" } })).toContain("#define ALPHATEXTURE");
             expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(texture);
         });
 
-        it.each([
-            ["base color alpha", () => withBaseColorAlpha(material)],
-            ["a geometry opacity texture", () => (material.geometryOpacityTexture = createTexture(false))],
-        ])("dither the soft shadow of a blended caster with %s, without alpha testing it", async (_name, configure) => {
+        it("dither the soft shadow of a blended caster with base color alpha, without alpha testing it", async () => {
             material.transparencyMode = Material.MATERIAL_ALPHABLEND;
-            configure();
+            withBaseColorAlpha(material);
 
             const shadowDefines = await shadowDefinesAsync({ enableSoftTransparentShadow: true });
             expect(shadowDefines).toContain("#define ALPHATEXTURE");
+            expect(shadowDefines).not.toContain("#define ALPHAFROMRED");
             expect(shadowDefines).not.toContain("#define ALPHATESTVALUE");
             expect(shadowDefines).not.toContain("#define ALPHATESTFACTOR");
+        });
+
+        it.each([
+            ["a geometry opacity texture, which getAlphaTestTexture() does not return", {}, () => (material.geometryOpacityTexture = createTexture(false, false))],
+            ["base color alpha when the shadow generator uses the opacity texture", { useOpacityTextureForTransparentShadow: true }, () => withBaseColorAlpha(material, false)],
+        ])("dither the soft shadow of a blended caster without sampling, or waiting for, %s", async (_name, options, configure) => {
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            configure();
+
+            expect(await shadowDefinesAsync({ ...options, enableSoftTransparentShadow: true })).not.toContain("#define ALPHATEXTURE");
+        });
+
+        it("dither the soft shadow of a blended caster with the luminance of a texture that gets its alpha from RGB", async () => {
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            withBaseColorAlpha(material).getAlphaFromRGB = true;
+            // Look at the ground, so that the shadow generator draws it.
+            (scene.activeCamera as FreeCamera).setTarget(Vector3.Zero());
+            const generator = new ShadowGenerator(64, new DirectionalLight("light", new Vector3(0, -1, 0), scene));
+            generator.transparencyShadow = true;
+            generator.enableSoftTransparentShadow = true;
+            generator.addShadowCaster(mesh);
+            const setFloat2 = vi.spyOn(Effect.prototype, "setFloat2");
+            const alphaFromRGBValues = () =>
+                setFloat2.mock.calls
+                    .filter(([uniform], call) => uniform === "softTransparentShadowSM" && (setFloat2.mock.contexts[call] as Effect).name === "shadowMap")
+                    .map(([, , y]) => y);
+            await vi.waitFor(() => {
+                scene.render();
+                expect(alphaFromRGBValues()).not.toEqual([]);
+            });
+            expect(new Set(alphaFromRGBValues())).toEqual(new Set([1]));
         });
 
         it("bind the geometry opacity as the depth renderer's alpha test factor", async () => {
