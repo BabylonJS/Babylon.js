@@ -116,6 +116,14 @@ describe("TAA of the eyes of a stereo camera", () => {
             return factor;
         };
 
+        // the jitter of the projection of the camera, applied by the TAA in this frame, from the projection of the camera without jitter
+        const jitterIn = (taa: ThinTAAPostProcess, camera: Camera, unjittered: { m8: number; m9: number }) => {
+            taa.camera = camera;
+            taa._updateJitter();
+            const m = camera.getProjectionMatrix().m;
+            return [m[8] - unjittered.m8, m[9] - unjittered.m9];
+        };
+
         const createTAA = () => {
             const taa = new ThinTAAPostProcess("taa", scene);
             taa.textureWidth = 64;
@@ -137,6 +145,93 @@ describe("TAA of the eyes of a stereo camera", () => {
             taa.textureWidth = 128;
             expect(factorFor(taa, left)).toBe(1);
             expect(factorFor(taa, right)).toBe(1);
+
+            taa.dispose();
+        });
+
+        it("adds the jitter to the off-axis projection of each eye, without accumulating it over the frames", () => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+            const unjittered = new Map(
+                [left, right].map((eye) => {
+                    const m = eye.getProjectionMatrix().m;
+                    return [eye, { m8: m[8], m9: m[9] }];
+                })
+            );
+            expect(unjittered.get(left)!.m8).not.toBe(0);
+            const taa = createTAA();
+            // a pixel of the 64x64 textures spans 2 / 64 in normalized device coordinates
+            const halfPixel = 1 / 64;
+
+            for (let frame = 0; frame < 10; frame++) {
+                for (const eye of [left, right]) {
+                    const [x, y] = jitterIn(taa, eye, unjittered.get(eye)!);
+                    expect(Math.abs(x)).toBeLessThanOrEqual(halfPixel + 1e-6);
+                    expect(Math.abs(y)).toBeLessThanOrEqual(halfPixel + 1e-6);
+                }
+                engine.endFrame();
+            }
+
+            taa.dispose();
+        });
+
+        it("jitters the projection of a camera by the samples of the sequence", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            const taa = createTAA();
+            const hs = (taa as unknown as { _hs: { x: number; y: number } })._hs;
+
+            taa.camera = camera;
+            for (let frame = 0; frame < 10; frame++) {
+                // (the projection stores 32 bit floats)
+                const sample = [Math.fround(hs.x), Math.fround(hs.y)];
+                taa._updateJitter();
+                const m = camera.getProjectionMatrix().m;
+                expect([m[8], m[9]]).toEqual(sample);
+                engine.endFrame();
+            }
+
+            taa.dispose();
+        });
+
+        it("gives both eyes the same sample of the sequence in a frame, so that each eye goes through the whole sequence", () => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+            const unjittered = new Map(
+                [left, right].map((eye) => {
+                    const m = eye.getProjectionMatrix().m;
+                    return [eye, { m8: m[8], m9: m[9] }];
+                })
+            );
+            const taa = createTAA();
+            const samples = new Set<string>();
+
+            for (let frame = 0; frame < taa.samples; frame++) {
+                const leftJitter = jitterIn(taa, left, unjittered.get(left)!);
+                const rightJitter = jitterIn(taa, right, unjittered.get(right)!);
+                expect(rightJitter[0]).toBeCloseTo(leftJitter[0], 6);
+                expect(rightJitter[1]).toBeCloseTo(leftJitter[1], 6);
+                samples.add(leftJitter.map((value) => value.toFixed(5)).join());
+                engine.endFrame();
+            }
+
+            expect(samples.size).toBe(taa.samples);
+
+            taa.dispose();
+        });
+
+        it("gives each eye of a reprojecting TAA the same sample of the sequence in a frame", () => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+            const taa = createTAA();
+            taa.reprojectHistory = true;
+            const jitter = (taa as unknown as { _taaMaterialManager: { jitter: { x: number; y: number } } })._taaMaterialManager.jitter;
+
+            for (let frame = 0; frame < 4; frame++) {
+                taa.camera = left;
+                taa._updateJitter();
+                const leftJitter = [jitter.x, jitter.y];
+                taa.camera = right;
+                taa._updateJitter();
+                expect([jitter.x, jitter.y]).toEqual(leftJitter);
+                engine.endFrame();
+            }
 
             taa.dispose();
         });
