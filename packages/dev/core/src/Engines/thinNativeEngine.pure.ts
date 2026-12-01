@@ -716,8 +716,9 @@ export class ThinNativeEngine extends ThinEngine {
      * in order when {@link endCommandScope} is called; outside a scope they are submitted individually.
      * Scopes cannot be nested, including with a Scene render, and beginning an active scope throws.
      * End a successfully started scope even when rendering throws, and do not leave it open across
-     * asynchronous work. If both rendering and submission fail, handle both errors explicitly to
-     * preserve the rendering error.
+     * asynchronous work. If both rendering and submission fail, report the submission error separately
+     * and rethrow the rendering error, as the example shows; ending the scope in a `finally` block would
+     * replace the rendering error.
      *
      * Ordering applies only to encoded commands. Texture readbacks such as `readPixels()`, texture data
      * uploads and dynamic buffer updates reach native immediately, ahead of commands still queued in the
@@ -729,9 +730,15 @@ export class ThinNativeEngine extends ThinEngine {
      * engine.beginCommandScope();
      * try {
      *     render();
-     * } finally {
-     *     engine.endCommandScope();
+     * } catch (renderError) {
+     *     try {
+     *         engine.endCommandScope();
+     *     } catch (submitError) {
+     *         console.error(submitError);
+     *     }
+     *     throw renderError;
      * }
+     * engine.endCommandScope();
      * ```
      */
     public beginCommandScope(): void {
