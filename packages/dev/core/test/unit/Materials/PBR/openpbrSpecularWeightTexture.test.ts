@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { Animation } from "core/Animations/animation";
+import "core/Animations/animatable";
 import { type Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
@@ -238,6 +240,24 @@ describe("OpenPBR specular weight texture", () => {
             expect(defines["SPECULAR_COLOR"]).toBe(false);
             expect(defines["SPECULAR_WEIGHT"]).toBe(false);
             expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
+        });
+
+        it("animates a texture restored as the specular color texture once, although it is also the weight texture", () => {
+            const animation = new Animation("uOffset", "uOffset", 30, Animation.ANIMATIONTYPE_FLOAT);
+            animation.setKeys([
+                { frame: 0, value: 0 },
+                { frame: 30, value: 1 },
+            ]);
+            shared.animations = [animation];
+
+            material.specularColorTexture = null;
+            material.specularColorTexture = shared;
+
+            expect(material.specularColorTexture).toBe(shared);
+            expect(material.specularWeightTexture).toBe(shared);
+            expect(material.getAnimatables()).toEqual([shared]);
+            const animatable = scene.beginAnimation(material, 0, 30, true);
+            expect(animatable.getAnimations().map((runtimeAnimation) => runtimeAnimation.target)).toEqual([shared]);
         });
 
         it("reads no weight from the specular color texture after the weight texture is cleared", () => {

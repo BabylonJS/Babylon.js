@@ -2841,10 +2841,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public override getAnimatables(): IAnimatable[] {
         const results = super.getAnimatables();
 
-        // Loop through samplers and push animated textures to list.
+        // Loop through samplers and push animated textures to list, once each, since samplers can share a texture.
         for (const key in this._samplersList) {
             const sampler = this._samplersList[key];
-            if (sampler.value && sampler.value.animations && sampler.value.animations.length > 0) {
+            if (sampler.value && sampler.value.animations && sampler.value.animations.length > 0 && results.indexOf(sampler.value) === -1) {
                 results.push(sampler.value);
             }
         }
