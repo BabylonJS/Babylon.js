@@ -807,7 +807,11 @@ export class Camera extends Node {
         return null;
     }
 
-    private _cascadePostProcessesToRigCams(): void {
+    /**
+     * Gives the post-processes of this camera to its rig cameras (each one renders a view of this camera, with these post-processes)
+     * @internal
+     */
+    public _cascadePostProcessesToRigCams(): void {
         // invalidate framebuffer
         const firstPostProcess = this._getFirstPostProcess();
         if (firstPostProcess) {
@@ -881,6 +885,17 @@ export class Camera extends Node {
         }
 
         this._cascadePostProcessesToRigCams(); // also ensures framebuffer invalidated
+    }
+
+    /**
+     * Disposes a rig camera of this camera, without disposing the post-processes of this camera: the rig camera only shares them (see _cascadePostProcessesToRigCams),
+     * and this camera still uses them
+     * @param rigCamera defines the rig camera to dispose
+     * @internal
+     */
+    public _disposeRigCamera(rigCamera: Camera): void {
+        rigCamera._postProcesses.length = 0;
+        rigCamera.dispose();
     }
 
     /**
@@ -1332,7 +1347,7 @@ export class Camera extends Node {
             const camera = this._rigCameras.pop();
 
             if (camera) {
-                camera.dispose();
+                this._disposeRigCamera(camera);
             }
         }
         this.cameraRigMode = mode;
