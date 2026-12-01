@@ -11,6 +11,7 @@ import { RandomGUID } from "../Misc/guid";
 import { DrawWrapper } from "./drawWrapper";
 import { EngineStore } from "../Engines/engineStore";
 import { ShaderLanguage } from "./shaderLanguage";
+import { type UniformBuffer } from "./uniformBuffer";
 
 /**
  * Options to be used when creating a shadow depth material
@@ -62,7 +63,8 @@ export class ShadowDepthWrapper {
     private _options?: IIOptionShadowDepthMaterial;
     private _baseMaterial: Material;
     private _onEffectCreatedObserver: Nullable<Observer<{ effect: Effect; subMesh: Nullable<SubMesh> }>>;
-    private _subMeshToEffect: Map<Nullable<SubMesh>, [Effect, number]>;
+    // the effect of the base material for a sub mesh, the render pass it was created for, and the uniform buffer of the material it was created with
+    private _subMeshToEffect: Map<Nullable<SubMesh>, [Effect, number, UniformBuffer]>;
     private _subMeshToDepthWrapper: MapMap<
         Nullable<SubMesh>,
         ShadowGenerator,
@@ -125,8 +127,9 @@ export class ShadowDepthWrapper {
                 );
             }
 
-            if (this._subMeshToEffect.get(params.subMesh)?.[0] !== params.effect) {
-                this._subMeshToEffect.set(params.subMesh, [params.effect, this._scene.getEngine().currentRenderPassId]);
+            const previous = this._subMeshToEffect.get(params.subMesh);
+            if (previous?.[0] !== params.effect || previous[2] !== this._baseMaterial._uniformBuffer) {
+                this._subMeshToEffect.set(params.subMesh, [params.effect, this._scene.getEngine().currentRenderPassId, this._baseMaterial._uniformBuffer]);
                 this._deleteDepthWrapperEffect(params.subMesh);
             }
         });
@@ -226,7 +229,14 @@ export class ShadowDepthWrapper {
             return null;
         }
 
-        const [origEffect, origRenderPassId] = origEffectAndRenderPassId;
+        const [origEffect, origRenderPassId, origUniformBuffer] = origEffectAndRenderPassId;
+
+        // Adding a plugin to the material recreates its uniform buffer, with a layout that can move the uniforms of the effect (a plugin
+        // that sorts ahead of an existing one shifts its uniforms). The effect and its depth effect read the previous layout: wait for
+        // the material to create its effect again with the new uniform buffer (its isReadyForSubMesh builds the layout first)
+        if (origUniformBuffer !== this._baseMaterial._uniformBuffer) {
+            return null;
+        }
 
         if (!origEffect.isReady()) {
             return null;

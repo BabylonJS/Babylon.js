@@ -50,6 +50,58 @@ class TintPlugin extends MaterialPluginBase {
     }
 }
 
+// A plugin whose uniform buffer value moves the vertices, so the shadow map depends on it
+class DisplacePlugin extends MaterialPluginBase {
+    constructor(material: Material) {
+        super(material, "Displace", 300, { DISPLACE: false });
+        this._enable(true);
+    }
+
+    public override prepareDefines(defines: any): void {
+        defines.DISPLACE = true;
+    }
+
+    public override getClassName(): string {
+        return "ShadowDepthWrapperTestDisplacePlugin";
+    }
+
+    public override getUniforms() {
+        return { ubo: [{ name: "displacement", size: 3, type: "vec3" }], vertex: "#ifdef DISPLACE\nuniform vec3 displacement;\n#endif" };
+    }
+
+    public override bindForSubMesh(uniformBuffer: UniformBuffer): void {
+        uniformBuffer.updateFloat3("displacement", 0, 1, 0);
+    }
+
+    public override getCustomCode(shaderType: string) {
+        return shaderType === "vertex" ? { CUSTOM_VERTEX_UPDATE_POSITION: "#ifdef DISPLACE\npositionUpdated += displacement;\n#endif" } : null;
+    }
+}
+
+// A plugin that sorts ahead of DisplacePlugin: adding it shifts the offset of "displacement" in the uniform buffer
+class ShiftPlugin extends MaterialPluginBase {
+    constructor(material: Material) {
+        super(material, "Shift", 100, { SHIFT: false });
+        this._enable(true);
+    }
+
+    public override prepareDefines(defines: any): void {
+        defines.SHIFT = true;
+    }
+
+    public override getClassName(): string {
+        return "ShadowDepthWrapperTestShiftPlugin";
+    }
+
+    public override getUniforms() {
+        return { ubo: [{ name: "shiftColor", size: 4, type: "vec4" }], fragment: "#ifdef SHIFT\nuniform vec4 shiftColor;\n#endif" };
+    }
+
+    public override bindForSubMesh(uniformBuffer: UniformBuffer): void {
+        uniformBuffer.updateFloat4("shiftColor", 1, 1, 1, 1);
+    }
+}
+
 /**
  * Adding a plugin to a material that has already been rendered recreates its uniform buffer, whose layout is rebuilt
  * by the material's next isReadyForSubMesh. With a non-standalone ShadowDepthWrapper, the shadow map (rendered before
@@ -71,6 +123,55 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
     afterEach(() => {
         engine.dispose();
         vi.restoreAllMocks();
+    });
+
+    const uniformOffset = (material: Material, name: string) => (material._uniformBuffer as unknown as { _uniformLocations: Record<string, number> })._uniformLocations[name];
+
+    it.each([false, true])("does not render the shadow map with an effect that reads the previous uniform buffer layout (render once: %s)", async (renderOnce) => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        new DisplacePlugin(material);
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        if (renderOnce) {
+            generator.getShadowMap()!.refreshRate = 0;
+        }
+
+        // the source of the depth effect of each shadow draw of the sphere
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        const offsetBefore = uniformOffset(material, "displacement");
+        expect(drawnSources.every((source) => !source.includes("shiftColor"))).toBe(true);
+
+        drawnSources.length = 0;
+        new ShiftPlugin(material);
+        if (renderOnce) {
+            // the user refreshes the shadow map after changing the material
+            generator.getShadowMap()!.resetRefreshCounter();
+        }
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        // the plugin moved "displacement" in the uniform buffer...
+        expect(uniformOffset(material, "displacement")).toBeGreaterThan(offsetBefore);
+        // ...and no shadow draw used a depth effect compiled for the previous layout
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
     });
 
     it.each([

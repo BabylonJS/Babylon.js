@@ -1525,12 +1525,6 @@ export class ShadowGenerator implements IShadowGenerator {
                 if (shadowDepthWrapper.standalone) {
                     shadowDepthWrapper.baseMaterial.bindForSubMesh(effectiveMesh.getWorldMatrix(), renderingMesh, subMesh);
                 } else {
-                    // Adding a plugin to a material that has already been rendered recreates its uniform buffer, whose layout
-                    // is only rebuilt by the material's isReadyForSubMesh: the shadow map can be rendered before the main pass
-                    // gets the chance to do it, so make sure the layout exists before binding the material
-                    if (!material._uniformBufferLayoutBuilt) {
-                        material.buildUniformLayout();
-                    }
                     material.bindForSubMesh(effectiveMesh.getWorldMatrix(), renderingMesh, subMesh);
                 }
                 subMesh._setMainDrawWrapperOverride(null);
