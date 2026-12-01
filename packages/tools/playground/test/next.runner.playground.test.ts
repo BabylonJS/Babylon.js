@@ -1,18 +1,32 @@
 import { expect, test } from "@playwright/test";
-import { getGlobalConfig } from "@tools/test-tools";
 
 import { RunnerChannel, RunnerProtocolVersion } from "../src/next/contracts/runner";
 
 const snapshot = process.env.SNAPSHOT ? `?snapshot=${process.env.SNAPSHOT}` : "";
-const cdnPort = `:${process.env.CDN_PORT || 1337}`;
-const baseUrl = process.env.PLAYGROUND_BASE_URL
-    ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/")
-    : getGlobalConfig().baseUrl.replace(cdnPort, `:${process.env.PLAYGROUND_NEXT_PORT || 1339}/`);
-const nextUrl = `${baseUrl}next/index.html${snapshot}`;
-const runnerUrl = `${baseUrl}next/runner.html`;
+const nextUrl =
+    process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
 test("Playground runner authenticates its host across an opaque sandbox", async ({ page }) => {
-    await page.goto(nextUrl, { waitUntil: "load" });
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.goto(nextUrl!, { waitUntil: "load" });
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30_000 });
+
+    const runnerUrl = new URL("runner.html", page.url()).href;
+    const runnerResponse = await page.request.get(runnerUrl, { maxRedirects: 0 });
+    expect(runnerResponse.ok()).toBe(true);
+    expect(runnerResponse.headers()["set-cookie"]).toBeUndefined();
+    const scriptOrigins = await page.evaluate(
+        ({ html, url }) => {
+            const runner = new DOMParser().parseFromString(html, "text/html");
+            const base = new URL(runner.querySelector("base[href]")?.getAttribute("href") ?? url, url);
+            return Array.from(runner.scripts, (script) => {
+                const src = script.getAttribute("src");
+                return src ? new URL(src, base).origin : null;
+            });
+        },
+        { html: await runnerResponse.text(), url: runnerResponse.url() }
+    );
+    expect(scriptOrigins).toEqual([new URL(runnerUrl).origin]);
 
     const result = await page.evaluate(
         async ({ channel, protocol, runnerUrl }) => {

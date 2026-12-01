@@ -39,13 +39,25 @@ Relevant browser requirements:
 - Expect runner messages to have `event.origin === "null"` and validate the exact source window, channel, protocol, run ID, and nonce.
 - Never add `allow-same-origin`: a same-origin frame with both scripts and same-origin access can remove its own sandbox.
 
-### Dedicated uncredentialed runner origin (recommended)
+### Dedicated runner subdomain (planned)
 
 - `sandbox="allow-scripts allow-same-origin allow-pointer-lock"`
 - The same explicit `allow` policy.
 - Validate the exact runner origin in addition to source window, channel, protocol, run ID, and nonce.
-- Serve only static runner assets over HTTPS, with no application cookies, credentials, tokens, or authenticated endpoints.
+- Serve only static runner assets from `https://pgrunner.babylonjs.com`. The runner must not set its own cookies, load analytics or third-party scripts, or host authenticated endpoints.
 - Before enabling this mode in production, verify the framing policy keeps editor-origin pages that execute snippets out of the runner frame, including after navigation.
 - Clear `localStorage`, IndexedDB, and Cache Storage during trusted bootstrap and teardown unless persistent storage becomes an explicit capability.
 
-The dedicated-origin mode is recommended because it preserves normal CORS and storage APIs while the cross-origin boundary prevents snippet code from reaching the editor DOM or removing the iframe sandbox. The opaque mode remains the safe fallback until that origin is deployed. No hosting or pipeline change is part of the initial implementation.
+Dedicated-origin mode preserves normal CORS and storage APIs and separates the runner from the editor DOM. It does not isolate cookies on a sibling subdomain. In anonymous Chromium on December 1, 2026, Google Analytics on the website, Playground, docs, Sandbox, forum, and Node Material Editor wrote `_ga` and `_ga_*` cookies scoped to `babylonjs.com`, even though the checked responses did not send `Set-Cookie`. Those analytics cookies will remain unchanged and can be visible to snippets on the runner.
+
+Same-origin-enabled snippets on the runner can also write parent-domain cookies (cookie tossing) and make same-site requests to sibling hosts. Other Babylon.js services must not trust parent-domain cookies as proof of identity or authorization. Only a separate registrable domain removes the shared cookie and same-site boundary.
+
+## Deployment requirements
+
+- Serve only the runner artifact over HTTPS. Do not copy the editor or legacy Playground to `pgrunner.babylonjs.com`. Keep local and PR snapshot builds on the opaque, same-origin default.
+- Set `Content-Security-Policy: frame-ancestors https://playground.babylonjs.com`. Do not add a resource policy that blocks snippet imports or assets from arbitrary hosts. Do not send `X-Frame-Options` or `Set-Cookie`.
+- Do not load analytics or third-party scripts from the runner page. Do not block fullscreen, autoplay, gamepad, or `xr-spatial-tracking` through `Permissions-Policy`.
+- Send `X-Content-Type-Options: nosniff` and serve `.js` with a JavaScript MIME type.
+- Serve `runner.html` with `Cache-Control: no-cache` and hashed assets with immutable caching. The host must refuse incompatible runner protocol versions.
+
+Enable the dedicated origin only after deployment verifies these requirements. No hosting or pipeline change is part of this implementation.

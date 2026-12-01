@@ -8,7 +8,7 @@ import {
     RunnerChannel,
     RunnerProtocolVersion,
 } from "../contracts/runner";
-import { type IFrameworkPin, type IResolutionSnapshot, type IResolvedDependency } from "../contracts/document";
+import { type BackendPreference, type EffectiveBackend, type IFrameworkPin, type IResolutionSnapshot, type IResolvedDependency } from "../contracts/document";
 
 /** Maximum console text accepted by either side of the runner bridge. */
 export const RunnerConsoleTextLimit = 16_384;
@@ -42,7 +42,8 @@ interface IBridgeOptions<IncomingT> extends RunnerBridgeContext {
 }
 
 const RuntimeProfiles = new Set(["babylon-esm", "classic", "esm-module"]);
-const BackendPreferences = new Set(["auto", "webgl1", "webgl2", "webgpu"]);
+const EffectiveBackends = new Set<EffectiveBackend>(["webgl1", "webgl2", "webgpu"]);
+const BackendPreferences = new Set<BackendPreference>(["auto", ...EffectiveBackends]);
 const FrameworkChannels = new Set(["stable", "preview", "snapshot", "local"]);
 const ConsoleLevels = new Set<ConsoleLevel>(["log", "info", "warn", "error", "debug"]);
 const RunStates = new Set(["idle", "preparing", "running", "stopped", "failed"]);
@@ -90,7 +91,7 @@ function HasEnvelope(value: unknown, context: RunnerBridgeContext): value is IRu
 }
 
 function IsExecutionSnapshot(value: unknown): value is IExecutionSnapshot {
-    if (!IsRecord(value) || !RuntimeProfiles.has(value.runtime as string) || !BackendPreferences.has(value.backend as string)) {
+    if (!IsRecord(value) || !RuntimeProfiles.has(value.runtime as string) || !BackendPreferences.has(value.backend as BackendPreference)) {
         return false;
     }
 
@@ -157,7 +158,7 @@ export function IsRunnerToHostMessage(value: unknown, context: RunnerBridgeConte
         case "disposed":
             return true;
         case "state":
-            return RunStates.has(value.state as string);
+            return RunStates.has(value.state as string) && (value.backend === undefined || (value.state === "running" && EffectiveBackends.has(value.backend as EffectiveBackend)));
         case "console":
             return ConsoleLevels.has(value.level as ConsoleLevel) && typeof value.text === "string" && value.text.length <= RunnerConsoleTextLimit;
         case "error":

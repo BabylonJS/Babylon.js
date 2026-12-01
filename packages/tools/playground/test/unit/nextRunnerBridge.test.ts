@@ -56,8 +56,15 @@ describe("next runner bridge validation", () => {
         ).toBe(true);
     });
 
-    it("validates runner payloads and rejects unbounded console messages", () => {
+    it("accepts only effective backends and only after successful startup", () => {
         expect(IsRunnerToHostMessage({ ...Envelope, type: "state", state: "running" }, Context)).toBe(true);
+        expect(IsRunnerToHostMessage({ ...Envelope, type: "state", state: "running", backend: "webgpu" }, Context)).toBe(true);
+        expect(IsRunnerToHostMessage({ ...Envelope, type: "state", state: "running", backend: "auto" }, Context)).toBe(false);
+        expect(IsRunnerToHostMessage({ ...Envelope, type: "state", state: "running", backend: null }, Context)).toBe(false);
+        expect(IsRunnerToHostMessage({ ...Envelope, type: "state", state: "stopped", backend: "webgl2" }, Context)).toBe(false);
+    });
+
+    it("validates runner payloads and rejects unbounded console messages", () => {
         expect(IsRunnerToHostMessage({ ...Envelope, type: "stats", fps: Number.NaN }, Context)).toBe(false);
         expect(IsRunnerToHostMessage({ ...Envelope, type: "console", level: "log", text: "x".repeat(RunnerConsoleTextLimit + 1) }, Context)).toBe(false);
 
