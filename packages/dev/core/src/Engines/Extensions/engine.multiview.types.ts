@@ -31,16 +31,6 @@ declare module "../../Engines/engine.pure" {
 
         /**
          * @internal
-         * Gets a render target wrapper of the color texture array of a multiview render target, whose layers can be bound one at a time
-         * (bindFramebuffer with a layer): a single view of the multiview render target
-         * @param multiviewTarget defines the multiview render target
-         * @param wrapper defines the wrapper returned for the multiview render target before, if any, which is updated if it can be
-         * @returns the render target wrapper of the color texture array
-         */
-        _wrapMultiviewColorLayers(multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper;
-
-        /**
-         * @internal
          * Copies a layer of texture arrays into 2D textures of the same size and format
          * @param layers defines the render target wrappers of the texture arrays
          * @param layer defines the layer to copy

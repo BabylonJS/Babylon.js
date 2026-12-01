@@ -7,7 +7,7 @@ import { type Effect } from "../Materials/effect.pure";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type Observer } from "../Misc/observable";
 import { Constants } from "../Engines/constants";
-import { EffectWrapper } from "../Materials/effectRenderer.pure";
+import { EffectRenderer, EffectWrapper } from "../Materials/effectRenderer.pure";
 import { PostProcess } from "./postProcess.pure";
 
 /**
@@ -38,6 +38,33 @@ class ThinMultiviewLayerPostProcess extends EffectWrapper {
 }
 
 /**
+ * Draws the view of each eye from a layer of a texture array into both views of a multiview framebuffer, in one draw
+ */
+class ThinMultiviewEyesOutput extends EffectWrapper {
+    protected override _gatherImports(useWebGPU: boolean, list: Promise<any>[]) {
+        // multiview is a WebGL feature
+        list.push(Promise.all([import("../Shaders/multiviewEyesOutput.vertex"), import("../Shaders/multiviewEyesOutput.fragment")]));
+        super._gatherImports(useWebGPU, list);
+    }
+
+    /**
+     * Creates the effect
+     * @param engine defines the engine rendering the effect
+     */
+    constructor(engine: Engine) {
+        super({
+            name: "multiviewEyesOutput",
+            engine,
+            useShaderStore: true,
+            vertexShader: "multiviewEyesOutput",
+            fragmentShader: "multiviewEyesOutput",
+            samplers: ["eyesSampler"],
+            defines: "#define MULTIVIEW",
+        });
+    }
+}
+
+/**
  * @internal
  * Runs the post-processes of a camera rendering both eyes at once (multiview, the camera of a WebXR session with multiview layers) for each eye.
  * The post-processes of a camera render single views: the scene renders both eyes at once into the two layers of texture arrays of the
@@ -58,8 +85,11 @@ export class MultiviewPostProcessing {
     private _sceneTargetOwnsDepthStencil = false;
     // the textures of the prepass the layers of the eyes are copied to, when the scene renders the prepass
     private readonly _prePassTextures: InternalTexture[] = [];
-    // the layers of the output of the camera, the target of the last pass of the post-processes of each eye
-    private _outputLayers: Nullable<RenderTargetWrapper> = null;
+    // the views of the eyes after their post-processes, the target of the last pass of each eye: they are drawn into the output of the camera
+    // in one multiview draw (the output, a WebXR layer, can only be rendered to as a multiview framebuffer: OCULUS_multiview multisampling)
+    private _eyeOutputs: Nullable<RenderTargetWrapper> = null;
+    private _eyesOutput: Nullable<ThinMultiviewEyesOutput> = null;
+    private _effectRenderer: Nullable<EffectRenderer> = null;
     // draws the view of an eye from the scene target into the input of its first post-process
     private _layerPostProcess: Nullable<PostProcess> = null;
     private readonly _layerPostProcesses: PostProcess[] = [];
@@ -117,7 +147,7 @@ export class MultiviewPostProcessing {
         const engine = scene.getEngine() as Engine;
         // the prepass is set up for the frame (scene.prePass)
         scene.prePassRenderer?.update();
-        if (!this._getLayerPostProcess(engine).isReady()) {
+        if (!this._getLayerPostProcess(engine).isReady() || !this._getEyesOutput(engine).isReady()) {
             // until it can read the views of the eyes, the eyes render without post-processes
             return false;
         }
@@ -144,8 +174,14 @@ export class MultiviewPostProcessing {
         } else {
             key = `${postProcesses[0]._textureType},${postProcesses[0]._textureFormat},false;`;
         }
-        // the depth of the views goes to the output of the camera, as without post-processes (the compositor of a WebXR session can use it)
-        const outputDepthStencil = output.width === width && output.height === height ? (output._depthStencilTextureArray ?? null) : null;
+        // The multisampling of the output, which the views would have without post-processes, or more when the prepass asks for it. The
+        // textures of the prepass get the output's too: on Quest (Adreno, OCULUS_multiview), drawing the scene into the prepass's texture
+        // arrays without multisampling makes the context lost, with a multisampled output.
+        const samples = prePassTarget ? Math.max(prePassTarget.samples, output.samples) : output.samples;
+        // The depth of the views goes to the output of the camera, as without post-processes (the compositor of a WebXR session can use it),
+        // when it is rendered with the output's multisampling: the depth of a WebXR layer is attached with it (OCULUS_multiview), and a
+        // multiview framebuffer attaching it without it makes the context lost on Quest
+        const outputDepthStencil = output.width === width && output.height === height && samples === output.samples ? (output._depthStencilTextureArray ?? null) : null;
         key = `${width}x${height};${!outputDepthStencil};${key}`;
 
         if (key !== this._sceneTargetKey) {
@@ -181,9 +217,7 @@ export class MultiviewPostProcessing {
             // the output of a WebXR session can change in every frame (a swap chain)
             (this._sceneTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray = outputDepthStencil;
         }
-        // the multisampling of the output, which the views would have without post-processes, or the prepass's (the textures of the prepass,
-        // floating point ones among them, are not multisampled unless the prepass asks for it)
-        this._sceneTarget!._samples = prePassTarget ? prePassTarget.samples : output.samples;
+        this._sceneTarget!._samples = samples;
 
         this.renderingPrePass = !!prePassTarget;
         this.isRenderingScene = true;
@@ -195,7 +229,16 @@ export class MultiviewPostProcessing {
      * @returns true if they can
      */
     public isReady(): boolean {
-        return this._getLayerPostProcess(this._camera.getScene().getEngine() as Engine).isReady();
+        const engine = this._camera.getScene().getEngine() as Engine;
+        return this._getLayerPostProcess(engine).isReady() && this._getEyesOutput(engine).isReady();
+    }
+
+    private _getEyesOutput(engine: Engine): ThinMultiviewEyesOutput {
+        if (!this._eyesOutput) {
+            this._eyesOutput = new ThinMultiviewEyesOutput(engine);
+            this._effectRenderer = new EffectRenderer(engine);
+        }
+        return this._eyesOutput;
     }
 
     /**
@@ -237,7 +280,7 @@ export class MultiviewPostProcessing {
         const engine = scene.getEngine() as Engine;
         const manager = scene.postProcessManager;
         const output = camera.outputRenderTarget!.renderTarget!;
-        this._outputLayers = engine._wrapMultiviewColorLayers(output, this._outputLayers);
+        const eyeOutputs = this._getEyeOutputs(engine, output);
         const eyes = camera._rigCameras;
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
@@ -273,7 +316,7 @@ export class MultiviewPostProcessing {
                     this._layer = eye;
                     manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                 }
-                manager._finalizeFrame(eyeCamera.isIntermediate, this._outputLayers, 0, postProcesses, false, eye);
+                manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
             }
         } finally {
             if (prePassTarget) {
@@ -285,6 +328,41 @@ export class MultiviewPostProcessing {
             scene._activeCamera = camera;
             scene.updateTransformMatrix();
         }
+
+        // both eyes into the output of the camera, in its viewport
+        const effectRenderer = this._effectRenderer!;
+        const eyesOutput = this._eyesOutput!;
+        effectRenderer.saveStates();
+        engine.bindMultiviewFramebuffer(output);
+        engine.setViewport(camera.viewport);
+        effectRenderer.applyEffectWrapper(eyesOutput);
+        eyesOutput.effect._bindTexture("eyesSampler", eyeOutputs.texture);
+        effectRenderer.draw();
+        effectRenderer.restoreStates();
+    }
+
+    // The texture array the post-processes of each eye end in: the size of the output, 8 bits (half float for an sRGB output, which the last
+    // pass would write in linear values)
+    private _getEyeOutputs(engine: Engine, output: RenderTargetWrapper): RenderTargetWrapper {
+        const srgb = !!output.texture?._useSRGBBuffer;
+        const current = this._eyeOutputs;
+        if (current && current.width === output.width && current.height === output.height && (current.texture!.type === Constants.TEXTURETYPE_HALF_FLOAT) === srgb) {
+            return current;
+        }
+        current?.dispose();
+        this._eyeOutputs = engine.createRenderTargetTexture(
+            { width: output.width, height: output.height, layers: 2 },
+            {
+                type: srgb ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                format: Constants.TEXTUREFORMAT_RGBA,
+                generateMipMaps: false,
+                generateDepthBuffer: false,
+                generateStencilBuffer: false,
+                samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                label: `${this._camera.name} (multiview eyes)`,
+            }
+        );
+        return this._eyeOutputs;
     }
 
     private _releaseTargets(): void {
@@ -304,8 +382,8 @@ export class MultiviewPostProcessing {
         }
         this._sceneColors.length = 0;
         this._sceneTargetKey = "";
-        this._outputLayers?.dispose();
-        this._outputLayers = null;
+        this._eyeOutputs?.dispose();
+        this._eyeOutputs = null;
     }
 
     /**
@@ -317,6 +395,10 @@ export class MultiviewPostProcessing {
         this._prePassTextures.length = 0;
         this._layerPostProcess?.dispose();
         this._layerPostProcess = null;
+        this._eyesOutput?.dispose();
+        this._eyesOutput = null;
+        this._effectRenderer?.dispose();
+        this._effectRenderer = null;
         this._layerPostProcesses.length = 0;
         this._camera.onDisposeObservable.remove(this._disposeObserver);
         this._disposeObserver = null;

@@ -5249,6 +5249,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
         // run for each eye
         const multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+        // The post-processes of the camera render single views: with both eyes in one target, they run for each eye (above), or not at all
+        // until they can (a single view drawn into a target of two views is an error)
+        const singleViewPostProcesses = !multiviewPostProcessing && !(camera._renderingMultiview && camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1);
         if (multiviewPostProcessing && this.prePass) {
             // the prepass of both eyes, cleared as the prepass of a single view is before the cameras render
             this.prePassRenderer!._setRenderTarget(null);
@@ -5380,7 +5383,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
         // Prepare Frame
-        if (this.postProcessManager && !camera._multiviewTexture && !this.prePass && !multiviewPostProcessing) {
+        if (this.postProcessManager && !camera._multiviewTexture && !this.prePass && singleViewPostProcesses) {
             this.postProcessManager._prepareFrame();
         }
 
@@ -5412,7 +5415,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (this._afterCameraPostProcessStage.length) {
                 this._bindFrameBuffer(camera, false);
             }
-        } else if (this.postProcessManager && !camera._multiviewTexture) {
+        } else if (this.postProcessManager && !camera._multiviewTexture && singleViewPostProcesses) {
             // if the camera has an output render target, render the post process to the render target
             const texture = camera.outputRenderTarget ? camera.outputRenderTarget.renderTarget! : undefined;
             this.postProcessManager._finalizeFrame(camera.isIntermediate, texture);

@@ -121,6 +121,43 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         expect(eyes[0]._postProcesses[0]).toBe(head._postProcesses[0]);
     });
 
+    it("writes both eyes into the output in one multiview draw, after the post-processes of each eye", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        const output = renderMultiview(head);
+        const finalized = spyOnPostProcessing();
+        const bound: any[] = [];
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+            bound.push(target);
+            bindMultiviewFramebuffer(target);
+        });
+
+        await render();
+
+        // the last pass of each eye writes a texture array of the head's, never the output (a WebXR layer is only a multiview framebuffer)
+        expect(finalized.map(({ target }) => target === output.renderTarget)).toEqual([false, false]);
+        // then the output, both eyes at once
+        expect(bound[bound.length - 1]).toBe(output.renderTarget);
+    });
+
+    it("renders the eyes without post-processes until they can run for each eye, never a single view into both eyes", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        renderMultiview(head);
+        // the shaders of the eyes' path still compile
+        vi.spyOn(scene, "_prepareMultiviewPostProcessing").mockReturnValue(null);
+        const finalized = spyOnPostProcessing();
+        const prepareFrame = vi.spyOn(scene.postProcessManager, "_prepareFrame");
+
+        await render();
+
+        expect(finalized).toEqual([]);
+        expect(prepareFrame).not.toHaveBeenCalled();
+    });
+
     it("gives the post-processes attached before or after the eyes exist to the eyes", async () => {
         // attached before the session (the camera has no eyes yet)
         const head = createHead();
@@ -176,7 +213,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         await render();
         const postProcessing = head._multiviewPostProcessing as any;
         expect(postProcessing._sceneColors[0].width).toBe(64);
-        const outputLayers = postProcessing._outputLayers;
+        const outputLayers = postProcessing._eyeOutputs;
         expect(outputLayers.width).toBe(64);
 
         // the session's layer is resized (a new framebuffer scale factor)
@@ -186,8 +223,8 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         expect(postProcessing._sceneColors[0].width).toBe(96);
         expect(postProcessing._sceneColors[0].height).toBe(96);
         expect(postProcessing._sceneTarget.width).toBe(96);
-        expect(postProcessing._outputLayers.width).toBe(output.getRenderWidth());
-        expect(postProcessing._outputLayers).not.toBe(outputLayers);
+        expect(postProcessing._eyeOutputs.width).toBe(output.getRenderWidth());
+        expect(postProcessing._eyeOutputs).not.toBe(outputLayers);
     });
 
     it("releases its targets when the camera stops rendering both eyes at once, or is disposed", async () => {
@@ -484,6 +521,8 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
 
             const postProcessing = head._multiviewPostProcessing as any;
             expect(postProcessing.renderingPrePass).toBe(true);
+            // with the multisampling of the output at least (a multisampled WebXR layer on Quest loses the context otherwise)
+            expect(postProcessing._sceneTarget.samples).toBe(Math.max(prePassRenderer.samples, head.outputRenderTarget!.samples));
             // one draw of both eyes, into a texture array for each texture of the prepass
             const prePassTextures = prePassRenderer.defaultRT.textures.slice(0, prePassRenderer.defaultRT.count).map((texture) => texture.getInternalTexture());
             expect(prePassTextures.length).toBe(2);

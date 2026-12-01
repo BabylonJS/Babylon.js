@@ -12,7 +12,6 @@ import { Camera } from "../../Cameras/camera.pure";
 import { Engine } from "../../Engines/engine.pure";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
 import { AddSceneUboUniforms } from "../../Materials/sceneUniformBuffer.functions";
-import { WebGLHardwareTexture } from "../WebGL/webGLHardwareTexture";
 import { MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
 import { type Nullable } from "../../types";
 
@@ -126,40 +125,6 @@ export function RegisterEngineMultiview(): void {
             // eslint-disable-next-line no-throw-literal
             throw "Invalid multiview frame buffer";
         }
-    };
-
-    Engine.prototype._wrapMultiviewColorLayers = function (_multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper {
-        const multiviewTarget = _multiviewTarget as WebGLRenderTargetWrapper;
-        const colorTextureArray = multiviewTarget._colorTextureArray;
-        if (!colorTextureArray) {
-            throw new Error("Invalid multiview render target");
-        }
-
-        const layers = wrapper as Nullable<WebGLRenderTargetWrapper>;
-        if (layers && layers.width === multiviewTarget.width && layers.height === multiviewTarget.height) {
-            // the texture array of a WebXR layer can change in every frame (a swap chain): bindFramebuffer attaches the layer it binds
-            (layers.texture!._hardwareTexture as WebGLHardwareTexture).set(colorTextureArray);
-            return layers;
-        }
-        layers?.dispose();
-
-        const width = multiviewTarget.width;
-        const height = multiviewTarget.height;
-        const rtWrapper = this._createHardwareRenderTargetWrapper(false, false, { width, height, layers: 2 }) as WebGLRenderTargetWrapper;
-        rtWrapper._framebuffer = this._gl.createFramebuffer();
-        // the texture array is the multiview target's
-        rtWrapper._disposeOnlyFramebuffers = true;
-
-        const texture = new InternalTexture(this, InternalTextureSource.Unknown, true);
-        texture.width = texture.baseWidth = width;
-        texture.height = texture.baseHeight = height;
-        texture.depth = texture.baseDepth = 2;
-        texture.is2DArray = true;
-        texture.isReady = true;
-        texture._hardwareTexture = new WebGLHardwareTexture(colorTextureArray, this._gl);
-        rtWrapper.setTextures(texture);
-
-        return rtWrapper;
     };
 
     Engine.prototype._copyMultiviewLayer = function (layers: RenderTargetWrapper[], layer: number, targets: InternalTexture[]): void {
