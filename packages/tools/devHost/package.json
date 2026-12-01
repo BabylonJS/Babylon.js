@@ -23,7 +23,7 @@
         "@dev/procedural-textures": "1.0.0",
         "@dev/serializers": "1.0.0",
         "@tools/accessibility": "1.0.0",
-        "vite": "^8.3.5"
+        "vite": "^8.3.8"
     },
     "sideEffects": true
 }

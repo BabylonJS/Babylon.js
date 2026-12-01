@@ -1,7 +1,7 @@
 import { Observable } from "core/Misc/observable";
 import { Vector2 } from "core/Maths/math.vector";
 import { type Scene } from "core/scene";
-import * as React from "react";
+import type * as React from "react";
 import { useEffect, useState } from "react";
 import { ButtonLineComponent } from "shared-ui-components/lines/buttonLineComponent";
 import { FileButtonLine } from "shared-ui-components/lines/fileButtonLineComponent";

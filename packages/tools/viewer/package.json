@@ -20,7 +20,7 @@
         "test": "echo \"Error: no test specified\" && exit 1"
     },
     "dependencies": {
-        "@babylonjs/lite": "^1.23.0",
+        "@babylonjs/lite": "^1.41.0",
         "@dev/core": "1.0.0",
         "@dev/loaders": "1.0.0",
         "lit": "^3.3.3"
@@ -33,8 +33,8 @@
         "@rollup/plugin-typescript": "^12.3.1",
         "@webgpu/types": "^0.1.74",
         "open": "^11.0.4",
-        "rollup": "^4.65.1",
+        "rollup": "^4.68.8",
         "rollup-plugin-minify-template-literals": "^1.1.7",
-        "vite": "8.3.5"
+        "vite": "8.3.8"
     }
 }

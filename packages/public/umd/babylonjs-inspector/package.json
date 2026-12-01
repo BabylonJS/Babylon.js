@@ -29,7 +29,7 @@
         "@dev/build-tools": "1.0.0",
         "@dev/inspector-legacy": "1.0.0",
         "@dev/shared-ui-components": "1.0.0",
-        "@types/react": "^18.3.31",
+        "@types/react": "^18.3.32",
         "@types/react-dom": "^18.3.7",
         "react": "^18.3.1",
         "react-dom": "^18.3.1"

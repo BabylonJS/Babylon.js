@@ -67,7 +67,7 @@
     },
     "devDependencies": {
         "@babylonjs/core": "9.38.0",
-        "@babylonjs/lite": "^1.23.0",
+        "@babylonjs/lite": "^1.41.0",
         "@babylonjs/loaders": "9.38.0",
         "@dev/build-tools": "^1.0.0",
         "@rollup/plugin-alias": "^6.0.1",
@@ -76,11 +76,11 @@
         "@rollup/plugin-terser": "^1.0.2",
         "@rollup/plugin-typescript": "^12.3.1",
         "@webgpu/types": "^0.1.74",
-        "rollup": "^4.65.1",
+        "rollup": "^4.68.8",
         "rollup-plugin-dts": "^6.5.1",
         "rollup-plugin-minify-template-literals": "^1.1.7",
         "sonda": "^0.14.0",
-        "vite": "8.3.5"
+        "vite": "8.3.8"
     },
     "keywords": [
         "3D",
