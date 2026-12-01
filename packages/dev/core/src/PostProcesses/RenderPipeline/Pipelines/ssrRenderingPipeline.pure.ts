@@ -698,6 +698,19 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         super.dispose();
     }
 
+    /**
+     * Gets the camera whose view is being post-processed: the active camera, when it is a camera of the pipeline or a rig camera of one of them
+     * (an eye of a stereo or XR camera, rendered with its own view and projection), else the first camera of the pipeline
+     * @returns the camera whose view is being post-processed
+     */
+    private _getRenderedCamera(): Nullable<Camera> {
+        const activeCamera = this._scene.activeCamera;
+        if (activeCamera && (this._cameras.indexOf(activeCamera) !== -1 || (activeCamera.rigParent && this._cameras.indexOf(activeCamera.rigParent) !== -1))) {
+            return activeCamera;
+        }
+        return this._cameras[0] ?? null;
+    }
+
     private _getTextureSize() {
         const engine = this._scene.getEngine();
         const prePassRenderer = this._prePassRenderer;
@@ -877,6 +890,12 @@ export class SSRRenderingPipeline extends PostProcessRenderPipeline {
         });
 
         this._ssrPostProcess.onApply = (effect: Effect) => {
+            // the matrices of the reflections (and of the fresnel of the blur combiner, which runs next in the same view) are the ones of the rendered view
+            const camera = this._getRenderedCamera();
+            if (camera) {
+                this._thinSSRRenderingPipeline.camera = camera;
+            }
+
             this._resizeDepthRenderer();
 
             const geometryBufferRenderer = this._geometryBufferRenderer;
