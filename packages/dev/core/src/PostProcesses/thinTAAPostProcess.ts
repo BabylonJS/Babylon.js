@@ -170,6 +170,8 @@ export class ThinTAAPostProcess extends EffectWrapper {
     private _firstUpdate = true;
     private _taaMaterialManager: Nullable<TAAMaterialManager>;
     private _viewHistoryResetIds = new WeakMap<Camera, number>();
+    // the cameras whose history was started since the last reset: the first update of each camera drops its history (each camera has its own)
+    private _updatedCameras = new WeakSet<Camera>();
 
     /**
      * Constructs a new TAA post process
@@ -198,6 +200,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
         this._hs.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
         this._hs.next();
         this._firstUpdate = true;
+        this._updatedCameras = new WeakSet<Camera>();
     }
 
     /** @internal */
@@ -264,9 +267,15 @@ export class ThinTAAPostProcess extends EffectWrapper {
             this._viewHistoryResetIds.set(camera, resetId);
         }
 
-        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || this._firstUpdate || viewHistoryReset ? 1 : this.factor);
+        // each camera has its own history (the eyes of a rig, the cameras of a TAA shared by several cameras): its first update drops it
+        const firstUpdate = camera ? !this._updatedCameras.has(camera) : this._firstUpdate;
+
+        effect.setFloat("factor", (camera?.hasMoved && this.disableOnCameraMove) || firstUpdate || viewHistoryReset ? 1 : this.factor);
 
         this._firstUpdate = false;
+        if (camera) {
+            this._updatedCameras.add(camera);
+        }
     }
 
     public override dispose() {
