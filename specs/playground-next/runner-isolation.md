@@ -56,7 +56,7 @@ Same-origin-enabled snippets on the runner can also write parent-domain cookies 
 
 ## Deployment requirements
 
-- Serve only the runner artifact over HTTPS. Do not copy the editor or legacy Playground to `pgrunner.babylonjs.com`. Keep local and PR snapshot builds on the opaque, same-origin default.
+- For a release, run `npm run build:production -w @tools/playground`. The preview and standalone runner share `VITE_PLAYGROUND_RUNNER_URL`, which defaults to `https://pgrunner.babylonjs.com/runner.html` in release builds. Publish only `packages/tools/playground/dist/runner/` to the runner host over HTTPS and exclude that directory from the editor deployment. CI continues to use the unchanged `npm run build:deployment` command, which keeps local and PR snapshot builds on the opaque, same-origin default.
 - Set `Content-Security-Policy: frame-ancestors https://playground.babylonjs.com`. Do not add a resource policy that blocks snippet imports or assets from arbitrary hosts. Do not send `X-Frame-Options` or `Set-Cookie`.
 - Do not load analytics or third-party scripts from the runner page. Do not block fullscreen, autoplay, gamepad, or `xr-spatial-tracking` through `Permissions-Policy`.
 - Send `X-Content-Type-Options: nosniff` and serve `.js` with a JavaScript MIME type.
@@ -64,6 +64,8 @@ Same-origin-enabled snippets on the runner can also write parent-domain cookies 
 
 Enable the dedicated origin only after deployment verifies these requirements. No hosting or pipeline change is part of this implementation.
 
-## Runner browser test
+## Runner browser tests
 
 The runner Playwright test expects one same-origin script by default, even with an explicit `PLAYGROUND_NEXT_URL`. When testing against `npm run serve:next -w @tools/playground`, set `PLAYGROUND_NEXT_DEV=1` alongside the preview URL to allow the known Vite development scripts.
+
+Set `PLAYGROUND_RUNNER_URL` to the served `runner.html` when running the standalone runner Playwright tests. For a local runner, set `VITE_PLAYGROUND_RUNNER_URL` to that same URL at build time and serve the editor on a separate origin (`PLAYGROUND_BASE_URL`, default `http://127.0.0.1:1351/` for the standalone tests).
