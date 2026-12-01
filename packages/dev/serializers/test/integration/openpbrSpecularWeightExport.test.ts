@@ -22,11 +22,8 @@ let page: Page;
 // - redWithColor and alphaWithColor: the red or alpha weight map, next to a separate specular color texture;
 // - color: a specular color texture without a weight map;
 // - redWithLinearColor: the red weight map, next to a specular color texture that stores linear RGB;
-// - linearPacked: a weight packed in the alpha of a specular color texture that stores linear RGB;
-// - packedWrappers: a weight packed in the alpha of the specular color texture, loaded twice from the same image as
-//   the glTF loader does, the color in a hardware sRGB buffer;
-// - packedWrappersOffset: the same, with the weight sampled with a UV offset the color does not have.
-type Variant = "red" | "alpha" | "packed" | "redWithColor" | "alphaWithColor" | "color" | "redWithLinearColor" | "linearPacked" | "packedWrappers" | "packedWrappersOffset";
+// - linearPacked: a weight packed in the alpha of a specular color texture that stores linear RGB.
+type Variant = "red" | "alpha" | "packed" | "redWithColor" | "alphaWithColor" | "color" | "redWithLinearColor" | "linearPacked";
 
 // RGBA texels of a 2x2 weight map. Red and alpha differ in every texel, so reading the wrong channel shows.
 const WeightTexels = [
@@ -134,14 +131,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 };
                 // A weight map as the glTF loader creates it, from the bytes of its image.
                 const weightPng = await createPngAsync(weightTexels);
-                const loadTextureAsync = async (name: string, bytes: Uint8Array, useSRGBBuffer = false) => {
+                const loadTextureAsync = async (name: string, bytes: Uint8Array) => {
                     const texture = new BABYLON.Texture(`data:${name}`, scene, {
                         noMipmap: true,
                         invertY: false,
                         samplingMode: BILINEAR,
                         buffer: bytes,
                         mimeType: "image/png",
-                        useSRGBBuffer,
                     });
                     texture.name = name;
                     await new Promise<void>((resolve) => BABYLON.Texture.WhenAllReady([texture], resolve));
@@ -156,8 +152,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 // The glTF loader assigns KHR_materials_specular textures through this adapter, which reads them from alpha.
                 const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
                 const adapter = new gltf.OpenPBRMaterialLoadingAdapter(mat);
-                const wrappers = variant === "packedWrappers" || variant === "packedWrappersOffset";
-                const fromGltf = variant === "alpha" || variant === "alphaWithColor" || variant === "packed" || wrappers;
+                const fromGltf = variant === "alpha" || variant === "alphaWithColor" || variant === "packed";
                 const weight = fromGltf ? await loadTextureAsync("weight", weightPng) : createTexture("weight", weightTexels);
                 switch (variant) {
                     case "red":
@@ -190,17 +185,6 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                         adapter.specularColorTexture = weight;
                         adapter.specularWeightTexture = weight;
                         break;
-                    case "packedWrappers":
-                    case "packedWrappersOffset": {
-                        // Two textures for one image, as the glTF loader creates for a texture used by both slots.
-                        const color = await loadTextureAsync("weight", weightPng, true);
-                        if (variant === "packedWrappersOffset") {
-                            weight.uOffset = 0.5;
-                        }
-                        adapter.specularColorTexture = color;
-                        adapter.specularWeightTexture = weight;
-                        break;
-                    }
                 }
 
                 const readTexelsAsync = async (texture: BaseTexture) => {
@@ -243,16 +227,12 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     };
                     const magFilter = (info: { index: number } | undefined) =>
                         (info ? ((json.samplers?.[json.textures[info.index].sampler] ?? {}).magFilter ?? null) : null) as number | null;
-                    const uOffset = (info: { extensions?: { KHR_texture_transform?: { offset?: number[] } } } | undefined) =>
-                        info?.extensions?.KHR_texture_transform?.offset?.[0] ?? 0;
                     return {
                         specularFactor: (specular?.specularFactor ?? null) as number | null,
                         specularTexture: (specular?.specularTexture?.index ?? null) as number | null,
                         specularMagFilter: magFilter(specular?.specularTexture),
                         specularColorTexture: (specular?.specularColorTexture?.index ?? null) as number | null,
                         specularColorMagFilter: magFilter(specular?.specularColorTexture),
-                        specularUOffset: uOffset(specular?.specularTexture),
-                        specularColorUOffset: uOffset(specular?.specularColorTexture),
                         specularTextureBytes: await imageBytesAsync(specular?.specularTexture),
                         specularColorTextureBytes: await imageBytesAsync(specular?.specularColorTexture),
                         imageCount: (json.images?.length ?? 0) as number,
@@ -316,8 +296,6 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         { variant: "color", weight: null, color: linearRgb(ColorTexels, true) },
         { variant: "redWithLinearColor", weight: channel(WeightTexels, 0), color: linearRgb(ColorTexels, false) },
         { variant: "linearPacked", weight: channel(WeightTexels, 3), color: linearRgb(WeightTexels, false) },
-        { variant: "packedWrappers", weight: channel(WeightTexels, 3), color: linearRgb(WeightTexels, true) },
-        { variant: "packedWrappersOffset", weight: channel(WeightTexels, 3), color: linearRgb(WeightTexels, true) },
     ];
 
     for (const { variant, weight, color } of cases) {
@@ -353,21 +331,11 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 expect(result.exported.specularColorTexture).toBeNull();
                 expect(result.importedColor).toBeNull();
             }
-            if (variant === "packed" || variant === "linearPacked" || variant === "packedWrappers") {
-                // The weight stays in the alpha of the color texture rather than in a copy of the same image, also when
-                // exporting the material loaded from glTF, which has a texture for each slot.
-                for (const exported of [result.exported, result.reexported]) {
-                    expect(exported.specularTexture).toBe(exported.specularColorTexture);
-                    expect(exported.imageCount).toBe(1);
-                    expect(exported.textureCount).toBe(1);
-                }
-            }
-            if (variant === "packedWrappersOffset") {
-                // A weight sampled differently from the color keeps its own texture reference.
-                for (const exported of [result.exported, result.reexported]) {
-                    expect(exported.specularUOffset).toBeCloseTo(0.5, 5);
-                    expect(exported.specularColorUOffset).toBe(0);
-                }
+            if (variant === "packed" || variant === "linearPacked") {
+                // The weight stays in the alpha of the color texture rather than in a copy of the same image.
+                expect(result.exported.specularTexture).toBe(result.exported.specularColorTexture);
+                expect(result.exported.imageCount).toBe(1);
+                expect(result.exported.textureCount).toBe(1);
             }
         });
     }

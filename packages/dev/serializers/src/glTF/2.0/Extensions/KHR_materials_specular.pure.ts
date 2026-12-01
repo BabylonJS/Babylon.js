@@ -4,7 +4,6 @@ import { GLTFExporter } from "../glTFExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput } from "core/Materials/Textures/textureMerger";
@@ -75,38 +74,6 @@ function GetEffectiveSamplingMode(texture: BaseTexture): number {
  */
 function HasTextureSource(texture: BaseTexture): boolean {
     return !!texture.getInternalTexture() || !!(texture as { url?: Nullable<string> }).url;
-}
-
-/**
- * Gets whether two textures sample the same image the same way, so one glTF texture reference can stand for both:
- * the glTF loader creates a texture for each slot that references a glTF texture, and with hardware sRGB the color
- * one has an internal texture of its own.
- * @param a The first texture
- * @param b The second texture
- * @returns Whether the textures are interchangeable on export
- */
-function IsSameSampledImage(a: BaseTexture, b: BaseTexture): boolean {
-    const imageA = a.getInternalTexture();
-    const imageB = b.getInternalTexture();
-    if (!imageA || !imageB) {
-        return false;
-    }
-    const sameImage =
-        imageA === imageB ||
-        (imageA.source === InternalTextureSource.Url &&
-            imageB.source === InternalTextureSource.Url &&
-            !!imageA.url &&
-            imageA.url === imageB.url &&
-            imageA._buffer === imageB._buffer &&
-            imageA.invertY === imageB.invertY);
-    return (
-        sameImage &&
-        a.coordinatesIndex === b.coordinatesIndex &&
-        a.wrapU === b.wrapU &&
-        a.wrapV === b.wrapV &&
-        a.getTextureMatrix().equals(b.getTextureMatrix()) &&
-        GetEffectiveSamplingMode(a) === GetEffectiveSamplingMode(b)
-    );
 }
 
 /**
@@ -254,8 +221,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return null;
         }
         if (weightSource.inAlpha) {
-            // A weight map loaded from the same glTF texture as the color texture shares its image and reference.
-            return colorTexture && IsSameSampledImage(weightSource.texture, material.specularColorTexture!) ? colorTexture : weightSource.texture;
+            return weightSource.texture;
         }
         // The repacked texture takes its size and texels from the source, so wait for it to load.
         await WhenTextureReadyAsync(weightSource.texture);
