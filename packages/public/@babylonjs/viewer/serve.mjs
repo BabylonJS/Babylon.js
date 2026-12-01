@@ -75,7 +75,9 @@ function resolveFile(url) {
 function negotiateEncoding(header) {
     const qualities = new Map();
     for (const part of header.split(",")) {
-        const [name, ...parameters] = part.trim().toLowerCase().split(";");
+        const [rawName, ...parameters] = part.toLowerCase().split(";");
+        // Optional whitespace is allowed around the coding and before ";" (e.g. "br ;q=0").
+        const name = rawName.trim();
         if (!name) {
             continue;
         }
@@ -161,5 +163,6 @@ const server = createServer((request, response) => {
 });
 
 server.listen(port, host, () => {
-    console.log(`Serving "${root}" at http://${host}:${server.address().port} (Brotli quality ${brotliQuality})`);
+    const urlHost = host.includes(":") ? `[${host}]` : host;
+    console.log(`Serving "${root}" at http://${urlHost}:${server.address().port} (Brotli quality ${brotliQuality})`);
 });

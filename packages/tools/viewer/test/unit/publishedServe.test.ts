@@ -25,7 +25,7 @@ describe("viewer local static server (serve.mjs)", () => {
             // Creating symlinks can require extra privileges (e.g. on Windows).
         }
 
-        server = spawn(process.execPath, [serverScript], { cwd: dir, env: { ...process.env, PORT: "0" } });
+        server = spawn(process.execPath, [serverScript], { cwd: dir, env: { ...process.env, HOST: "127.0.0.1", PORT: "0" } });
         baseUrl = await new Promise<string>((resolve, reject) => {
             server.stdout!.on("data", (chunk: Buffer) => {
                 const match = /http:\/\/[^\s]+/.exec(chunk.toString());
@@ -71,6 +71,8 @@ describe("viewer local static server (serve.mjs)", () => {
         expect(await encodingFor("gzip;q=0.5, br;q=0.4")).toBe("gzip");
         expect(await encodingFor("identity;q=1, *;q=0.5")).toBeNull();
         expect(await encodingFor("*;q=0")).toBeNull();
+        // An explicit rejection overrides the wildcard, even with whitespace before ";".
+        expect(await encodingFor("br ;q=0, gzip;q=0.5, *;q=1")).toBe("gzip");
 
         const response = await fetch(`${baseUrl}/data.json`, { headers: { "Accept-Encoding": "identity" } });
         expect(response.headers.get("vary")).toBe("Accept-Encoding");
