@@ -4,6 +4,7 @@ import { type RenderTargetTexture } from "../../Materials/Textures/renderTargetT
 import { type Matrix } from "../../Maths/math.vector";
 import { type RenderTargetWrapper } from "../renderTargetWrapper";
 import { type UniformBuffer } from "../../Materials/uniformBuffer";
+import { type MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
 declare module "../../Engines/engine.pure" {
     // eslint-disable-next-line @typescript-eslint/naming-convention
     export interface Engine {
@@ -26,6 +27,16 @@ declare module "../../Engines/engine.pure" {
          * @param spaceWarpTexture render target wrapper to bind
          */
         bindSpaceWarpFramebuffer(spaceWarpTexture: RenderTargetWrapper): void;
+
+        /**
+         * @internal
+         * Gets a render target wrapper of the color texture array of a multiview render target, whose layers can be bound one at a time
+         * (bindFramebuffer with a layer): a single view of the multiview render target
+         * @param multiviewTarget defines the multiview render target
+         * @param wrapper defines the wrapper returned for the multiview render target before, if any, which is updated if it can be
+         * @returns the render target wrapper of the color texture array
+         */
+        _wrapMultiviewColorLayers(multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper;
     }
 }
 declare module "../../Cameras/camera.pure" {
@@ -47,6 +58,12 @@ declare module "../../Cameras/camera.pure" {
          * For WebXR cameras that are rendering to multiview texture arrays.
          */
         _renderingMultiview: boolean;
+
+        /**
+         * @internal
+         * Runs the post-processes of a camera rendering multiview for each eye (see MultiviewPostProcessing)
+         */
+        _multiviewPostProcessing: Nullable<MultiviewPostProcessing>;
 
         /**
          * @internal
@@ -78,5 +95,17 @@ declare module "../../scene.pure" {
         _updateMultiviewUbo(viewR?: Matrix, projectionR?: Matrix): void;
         /** @internal */
         _renderMultiviewToSingleView(camera: Camera): void;
+        /**
+         * @internal
+         * Prepares a camera rendering multiview to run its post-processes for each eye
+         * @returns the post-processing of the eyes of the camera, if the eyes have post-processes to run this frame
+         */
+        _prepareMultiviewPostProcessing(camera: Camera): Nullable<MultiviewPostProcessing>;
+        /**
+         * @internal
+         * Gets whether the eyes of a camera rendering multiview can run their post-processes
+         * @returns true if they can, or if they have no post-processes
+         */
+        _isMultiviewPostProcessingReady(camera: Camera): boolean;
     }
 }

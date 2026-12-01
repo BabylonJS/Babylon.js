@@ -918,6 +918,33 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Wraps the color layers of a multiview render target for headless render-state tests.
+     * @param multiviewTarget defines the multiview render target
+     * @param wrapper defines the wrapper returned for the multiview render target before, if any
+     * @returns the render target wrapper of the color layers
+     * @internal
+     */
+    public override _wrapMultiviewColorLayers(multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper {
+        const width = multiviewTarget.width;
+        const height = multiviewTarget.height;
+        if (wrapper && wrapper.width === width && wrapper.height === height) {
+            return wrapper;
+        }
+        wrapper?.dispose();
+
+        const rtWrapper = this._createHardwareRenderTargetWrapper(false, false, { width, height, layers: 2 });
+        const texture = new InternalTexture(this, InternalTextureSource.RenderTarget, true);
+        texture.width = texture.baseWidth = width;
+        texture.height = texture.baseHeight = height;
+        texture.depth = texture.baseDepth = 2;
+        texture.is2DArray = true;
+        texture.isReady = true;
+        rtWrapper.setTextures(texture);
+
+        return rtWrapper;
+    }
+
+    /**
      * Binds a multiview framebuffer for headless render-state tests.
      * @param multiviewTexture render target wrapper to bind
      */

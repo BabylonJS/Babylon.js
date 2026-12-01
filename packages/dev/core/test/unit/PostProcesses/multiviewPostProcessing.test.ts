@@ -1,0 +1,254 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { Camera } from "core/Cameras/camera";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { TargetCamera } from "core/Cameras/targetCamera";
+import { NullEngine } from "core/Engines/nullEngine";
+import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
+import { Vector3 } from "core/Maths/math.vector";
+import { Logger } from "core/Misc/logger";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
+import { type PostProcess } from "core/PostProcesses/postProcess";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Scene } from "core/scene";
+import "core/Materials/standardMaterial";
+
+import "core/Engines/Extensions/engine.multiview";
+import "core/Shaders/default.fragment";
+import "core/Shaders/default.vertex";
+import "core/Shaders/pass.fragment";
+import "core/Shaders/vrMultiviewToSingleview.fragment";
+
+// A rig rendered the way WebXR renders it with multiview layers: the parent camera renders both eyes at once into the two layers of its
+// output, and the post-processes attached to the parent are given to the eyes (its rig cameras), which run them each for its own view.
+describe("Post-processes of a camera rendering both eyes at once (multiview)", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine({ renderWidth: 128, renderHeight: 128, textureSize: 128, deterministicLockstep: false, lockstepMaxSteps: 1, enableMultiview: true });
+        scene = new Scene(engine);
+        CreateBox("box", { size: 1 }, scene).position.z = 3;
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const createHead = () => {
+        const head = new FreeCamera("head", Vector3.Zero(), scene);
+        head.cameraRigMode = Camera.RIG_MODE_CUSTOM;
+        scene.activeCamera = head;
+        return head;
+    };
+
+    // the eyes WebXRCamera creates, and gives the post-processes of the head
+    const addEyes = (head: Camera) => {
+        const eyes = [-0.032, 0.032].map((x, index) => {
+            const eye = new TargetCamera(`eye${index}`, new Vector3(x, 0, 0), scene);
+            eye.isRigCamera = true;
+            eye.rigParent = head;
+            return eye;
+        });
+        head._rigCameras.push(...eyes);
+        head._cascadePostProcessesToRigCams();
+        return eyes;
+    };
+
+    const renderMultiview = (head: Camera, size = 64) => {
+        const output = new MultiviewRenderTarget(scene, { width: size, height: size });
+        head.outputRenderTarget = output;
+        head._renderingMultiview = true;
+        return output;
+    };
+
+    const render = async () => {
+        await scene.whenReadyAsync();
+        scene.render();
+    };
+
+    // the post-processes that ran, with the camera of the scene when they ran, and the layer of the output they wrote
+    const spyOnPostProcessing = () => {
+        const finalized: { camera: string; postProcesses: string[]; target: any; layer: number }[] = [];
+        const finalizeFrame = scene.postProcessManager._finalizeFrame.bind(scene.postProcessManager);
+        vi.spyOn(scene.postProcessManager, "_finalizeFrame").mockImplementation((doNotPresent, target, faceIndex, postProcesses, fullscreen, layer = 0) => {
+            const ran = postProcesses ?? (scene.activeCamera!._postProcesses.filter((postProcess) => !!postProcess) as PostProcess[]);
+            finalized.push({ camera: scene.activeCamera!.name, postProcesses: ran.map((postProcess) => postProcess.name), target, layer });
+            finalizeFrame(doNotPresent, target, faceIndex, postProcesses, fullscreen, layer);
+        });
+        return finalized;
+    };
+
+    it("runs the post-processes of each eye as the eye, into the layer of the eye, after one draw of both eyes", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        const eyes = addEyes(head);
+        const output = renderMultiview(head);
+        const finalized = spyOnPostProcessing();
+        const draws: string[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => draws.push(scene.activeCamera!.name));
+
+        await render();
+
+        // one draw, of both eyes
+        expect(draws).toEqual(["head"]);
+        expect(finalized.map(({ camera, postProcesses, layer }) => ({ camera, postProcesses, layer }))).toEqual([
+            { camera: "eye0", postProcesses: ["pass"], layer: 0 },
+            { camera: "eye1", postProcesses: ["pass"], layer: 1 },
+        ]);
+        // the layers of the output of the head
+        expect(finalized[0].target).toBe(finalized[1].target);
+        expect(finalized[0].target.is2DArray).toBe(true);
+        expect(finalized[0].target.width).toBe(output.getRenderWidth());
+        // the head is the camera of the scene again
+        expect(scene.activeCamera).toBe(head);
+        expect(eyes[0]._postProcesses[0]).toBe(head._postProcesses[0]);
+    });
+
+    it("gives the post-processes attached before or after the eyes exist to the eyes", async () => {
+        // attached before the session (the camera has no eyes yet)
+        const head = createHead();
+        const before = new PassPostProcess("before", 1, head);
+        addEyes(head);
+        renderMultiview(head);
+        // and after
+        new PassPostProcess("after", 1, head);
+        const finalized = spyOnPostProcessing();
+
+        await render();
+
+        expect(finalized.map(({ camera, postProcesses }) => `${camera}: ${postProcesses.join(", ")}`)).toEqual(["eye0: before, after", "eye1: before, after"]);
+
+        // detached: the eyes run the other one only
+        head.detachPostProcess(before);
+        finalized.length = 0;
+        await render();
+        expect(finalized.map(({ camera, postProcesses }) => `${camera}: ${postProcesses.join(", ")}`)).toEqual(["eye0: after", "eye1: after"]);
+    });
+
+    it("renders the eyes into the output without post-processes, and releases its targets, once the post-processes are gone", async () => {
+        const head = createHead();
+        const pass = new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        const output = renderMultiview(head);
+        await render();
+        const postProcessing = head._multiviewPostProcessing as any;
+        expect(postProcessing._sceneColor).not.toBeNull();
+
+        pass.dispose(head);
+        const finalized = spyOnPostProcessing();
+        const bound: any[] = [];
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+            bound.push(target);
+            bindMultiviewFramebuffer(target);
+        });
+        await render();
+
+        expect(postProcessing._sceneColor).toBeNull();
+        expect(postProcessing._sceneTarget).toBeNull();
+        // the head renders into its output, with no post-process
+        expect(bound).toEqual([output.renderTarget]);
+        expect(finalized.every(({ postProcesses }) => postProcesses.length === 0)).toBe(true);
+    });
+
+    it("renders into targets of the size of the output, when the output changes size", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        renderMultiview(head, 64);
+        await render();
+        const postProcessing = head._multiviewPostProcessing as any;
+        expect(postProcessing._sceneColor.width).toBe(64);
+        const outputLayers = postProcessing._outputLayers;
+        expect(outputLayers.width).toBe(64);
+
+        // the session's layer is resized (a new framebuffer scale factor)
+        const output = renderMultiview(head, 96);
+        await render();
+
+        expect(postProcessing._sceneColor.width).toBe(96);
+        expect(postProcessing._sceneColor.height).toBe(96);
+        expect(postProcessing._sceneTarget.width).toBe(96);
+        expect(postProcessing._outputLayers.width).toBe(output.getRenderWidth());
+        expect(postProcessing._outputLayers).not.toBe(outputLayers);
+    });
+
+    it("releases its targets when the camera stops rendering both eyes at once, or is disposed", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        const eyes = addEyes(head);
+        const output = renderMultiview(head);
+        await render();
+        const postProcessing = head._multiviewPostProcessing as any;
+        const release = vi.spyOn(postProcessing, "dispose");
+
+        // the eyes render one at a time (the session has no multiview layer anymore)
+        head._renderingMultiview = false;
+        head.outputRenderTarget = null;
+        eyes.forEach((eye) => (eye.outputRenderTarget = output));
+        await render();
+        expect(release).toHaveBeenCalledTimes(1);
+        expect(head._multiviewPostProcessing).toBeNull();
+
+        // and both at once again, then the camera goes
+        eyes.forEach((eye) => (eye.outputRenderTarget = null));
+        renderMultiview(head);
+        await render();
+        const again = head._multiviewPostProcessing as any;
+        expect(again).not.toBe(postProcessing);
+        expect(again._sceneColor).not.toBeNull();
+        const releaseAgain = vi.spyOn(again, "dispose");
+        head.dispose();
+        expect(releaseAgain).toHaveBeenCalledTimes(1);
+        expect(again._sceneColor).toBeNull();
+        expect(again._layerPostProcess).toBeNull();
+    });
+
+    it("does not change the post-processing of a camera rendering a single view", async () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = camera;
+        new PassPostProcess("pass", 1, camera);
+        const finalized = spyOnPostProcessing();
+
+        await render();
+
+        expect(finalized.map(({ camera, postProcesses, layer, target }) => ({ camera, postProcesses, layer, target }))).toEqual([
+            { camera: "camera", postProcesses: ["pass"], layer: 0, target: undefined },
+        ]);
+        expect(camera._multiviewPostProcessing).toBeFalsy();
+    });
+
+    it("does not warn about post-processes of a camera rendering both eyes at once", async () => {
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        renderMultiview(head);
+
+        await render();
+        scene.render();
+
+        expect(warn.mock.calls.filter(([message]) => `${message}`.includes("multiview"))).toEqual([]);
+    });
+
+    it("renders the eyes without post-processes when post-processes are disabled in the scene", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        const output = renderMultiview(head);
+        scene.postProcessesEnabled = false;
+        const bound: any[] = [];
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
+            bound.push(target);
+            bindMultiviewFramebuffer(target);
+        });
+
+        await render();
+
+        expect(bound).toEqual([output.renderTarget]);
+    });
+});

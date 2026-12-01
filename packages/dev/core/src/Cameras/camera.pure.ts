@@ -629,6 +629,10 @@ export class Camera extends Node {
                     return false;
                 }
             }
+            // rendering both eyes at once, the camera runs the post-processes of each eye from the view of the eye
+            if (this._renderingMultiview && !this._scene._isMultiviewPostProcessingReady?.(this)) {
+                return false;
+            }
         }
         return super.isReady(completeCheck);
     }

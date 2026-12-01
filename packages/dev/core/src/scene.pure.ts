@@ -5154,6 +5154,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (!this._useCurrentFrameBuffer) {
             if (camera && camera._multiviewTexture) {
                 camera._multiviewTexture._bindFrameBuffer();
+            } else if (camera?._multiviewPostProcessing?.isRenderingScene) {
+                // the views of the eyes go to the target the post-processes of each eye read
+                camera._multiviewPostProcessing.bindSceneTarget();
             } else if (camera && camera.outputRenderTarget) {
                 camera.outputRenderTarget._bindFrameBuffer();
             } else {
@@ -5217,7 +5220,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.resetCachedMaterial();
         this._renderId++;
 
-        if (!this.prePass && bindFrameBuffer) {
+        // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
+        // run for each eye
+        const multiviewPostProcessing = camera._renderingMultiview && !this.prePass ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+
+        if (!this.prePass && (bindFrameBuffer || multiviewPostProcessing)) {
             let skipInitialClear = true;
             if (camera._renderingMultiview && camera.outputRenderTarget) {
                 skipInitialClear = camera.outputRenderTarget.skipInitialClear;
@@ -5341,7 +5348,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
         // Prepare Frame
-        if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
+        if (this.postProcessManager && !camera._multiviewTexture && !this.prePass && !multiviewPostProcessing) {
             this.postProcessManager._prepareFrame();
         }
 
@@ -5367,7 +5374,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Finalize frame
-        if (this.postProcessManager && !camera._multiviewTexture) {
+        if (multiviewPostProcessing) {
+            multiviewPostProcessing.isRenderingScene = false;
+            multiviewPostProcessing.renderEyes();
+            // what renders after the post-processes renders both eyes again, in the output of the camera
+            if (this._afterCameraPostProcessStage.length) {
+                this._bindFrameBuffer(camera, false);
+            }
+        } else if (this.postProcessManager && !camera._multiviewTexture) {
             // if the camera has an output render target, render the post process to the render target
             const texture = camera.outputRenderTarget ? camera.outputRenderTarget.renderTarget! : undefined;
             this.postProcessManager._finalizeFrame(camera.isIntermediate, texture);
@@ -5385,6 +5399,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
+        if (camera._multiviewPostProcessing && !camera._renderingMultiview) {
+            // the camera stopped rendering both eyes at once: its eyes render one at a time, and run their post-processes themselves
+            camera._multiviewPostProcessing.dispose();
+        }
+
         if (camera.cameraRigMode === Constants.RIG_MODE_NONE || camera._renderingMultiview) {
             if (camera._renderingMultiview && !this._multiviewSceneUbo) {
                 this._createMultiviewUbo();

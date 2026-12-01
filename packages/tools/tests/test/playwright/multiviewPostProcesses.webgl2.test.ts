@@ -1,0 +1,299 @@
+import { expect, test } from "@playwright/test";
+import { getGlobalConfig } from "@tools/test-tools";
+
+// A rig rendered with multiview (OVR_multiview2) the way WebXR renders it: the parent camera, at the head, renders both eyes at once into
+// the two layers of its output, and the post-processes of the parent run for each eye (its rig camera). Each eye must look as it does when
+// it renders on its own with the same post-processes: the post-processes of an eye read the view of the eye, with the matrices and the
+// histories of the eye, and write the layer of the eye.
+const Cases = ["image processing", "TAA"] as const;
+
+for (const pipelineName of Cases) {
+    test(`runs the post-processes of each eye with multiview: ${pipelineName}`, async ({ page }) => {
+        await page.goto(`${getGlobalConfig().baseUrl}/empty.html`, { waitUntil: "commit" });
+        await page.waitForFunction(() => window.BABYLON?.Engine !== undefined);
+
+        const result = await page.evaluate(
+            async ({ pipelineName }) => {
+                const BABYLON = window.BABYLON;
+                const size = 64;
+                const canvas = document.createElement("canvas");
+                canvas.width = size;
+                canvas.height = size;
+                const engine = new BABYLON.Engine(canvas, false, { preserveDrawingBuffer: true });
+                try {
+                    if (!engine.getCaps().multiview) {
+                        return { skipped: "Requires WebGL2 with OVR_multiview2 and uniform buffers." };
+                    }
+                    const scene = new BABYLON.Scene(engine);
+                    scene.clearColor = new BABYLON.Color4(0.2, 0.3, 0.5, 1);
+
+                    // the same random numbers in every pipeline (SSAO2 samples its hemisphere at random)
+                    const random = Math.random;
+                    const seedRandom = () => {
+                        let seed = 1234567;
+                        Math.random = () => {
+                            seed = (seed * 16807) % 2147483647;
+                            return (seed - 1) / 2147483646;
+                        };
+                    };
+
+                    // a ground and boxes in front of the eyes: occlusion, reflections, and views that differ between the eyes
+                    new BABYLON.HemisphericLight("sky", new BABYLON.Vector3(0.3, 1, -0.2), scene);
+                    const sun = new BABYLON.DirectionalLight("sun", new BABYLON.Vector3(-0.5, -1, 0.8), scene);
+                    sun.intensity = 0.7;
+                    const ground = BABYLON.MeshBuilder.CreateGround("ground", { width: 20, height: 20 }, scene);
+                    ground.position.y = -1;
+                    const groundMaterial = new BABYLON.PBRMaterial("ground", scene);
+                    groundMaterial.albedoColor = new BABYLON.Color3(0.6, 0.6, 0.6);
+                    groundMaterial.metallic = 0.9;
+                    groundMaterial.roughness = 0.1;
+                    ground.material = groundMaterial;
+                    const colors = [
+                        [1, 0.2, 0.2],
+                        [0.2, 1, 0.2],
+                        [0.2, 0.2, 1],
+                        [1, 1, 0.2],
+                    ];
+                    colors.forEach((color, index) => {
+                        const box = BABYLON.MeshBuilder.CreateBox(`box${index}`, { size: 1 }, scene);
+                        box.position.set(-1.6 + index * 1.1, -0.5 + (index % 2) * 0.4, 3 + index * 0.6);
+                        box.rotation.y = 0.4 * index;
+                        const material = new BABYLON.PBRMaterial(`box${index}`, scene);
+                        material.albedoColor = new BABYLON.Color3(color[0], color[1], color[2]);
+                        material.metallic = 0;
+                        material.roughness = 0.6;
+                        box.material = material;
+                    });
+
+                    // eyes 0.4 m apart looking along +z, with off-axis frustums (wider to the outside) like the eyes of a headset
+                    const offAxis = (left: number, right: number, bottom: number, top: number) => {
+                        const near = 0.1;
+                        const far = 100;
+                        return BABYLON.Matrix.FromValues(
+                            2 / (right - left),
+                            0,
+                            0,
+                            0,
+                            0,
+                            2 / (top - bottom),
+                            0,
+                            0,
+                            -(right + left) / (right - left),
+                            -(top + bottom) / (top - bottom),
+                            far / (far - near),
+                            1,
+                            0,
+                            0,
+                            (-far * near) / (far - near),
+                            0
+                        );
+                    };
+                    const projections = [offAxis(-1.1, 0.8, -0.9, 0.9), offAxis(-0.8, 1.1, -0.9, 0.9)];
+                    const eyePositions = [new BABYLON.Vector3(-0.2, 0, 0), new BABYLON.Vector3(0.2, 0, 0)];
+                    const head = new BABYLON.FreeCamera("head", BABYLON.Vector3.Zero(), scene);
+                    head.freezeProjectionMatrix(projections[0].clone());
+                    head.cameraRigMode = BABYLON.Camera.RIG_MODE_CUSTOM;
+                    const eyes = eyePositions.map((position, index) => {
+                        const eye = new BABYLON.TargetCamera(`eye${index}`, position.clone(), scene);
+                        eye.isRigCamera = true;
+                        eye.rigParent = head;
+                        eye.freezeProjectionMatrix(projections[index].clone());
+                        return eye;
+                    });
+                    head._rigCameras.push(...eyes);
+
+                    // the post-processes, for the given cameras
+                    const createPipeline = (cameras: any[]) => {
+                        seedRandom();
+                        try {
+                            switch (pipelineName) {
+                                case "image processing": {
+                                    const postProcesses = cameras.map((camera) => {
+                                        const postProcess = new BABYLON.ImageProcessingPostProcess("ip", 1, camera);
+                                        postProcess.contrast = 1.6;
+                                        postProcess.exposure = 1.3;
+                                        postProcess.vignetteEnabled = true;
+                                        postProcess.vignetteWeight = 4;
+                                        return postProcess;
+                                    });
+                                    return { dispose: () => postProcesses.forEach((postProcess, index) => postProcess.dispose(cameras[index])) };
+                                }
+                                case "TAA": {
+                                    const pipeline = new BABYLON.TAARenderingPipeline("taa", scene, cameras);
+                                    pipeline.samples = 8;
+                                    return pipeline;
+                                }
+                                case "SSAO2 (prepass)":
+                                case "SSAO2 (geometry buffer)": {
+                                    const pipeline = new BABYLON.SSAO2RenderingPipeline(
+                                        "ssao",
+                                        scene,
+                                        { ssaoRatio: 1, blurRatio: 1 },
+                                        cameras,
+                                        pipelineName === "SSAO2 (geometry buffer)"
+                                    );
+                                    pipeline.radius = 1;
+                                    pipeline.totalStrength = 2;
+                                    pipeline.samples = 8;
+                                    pipeline.expensiveBlur = false;
+                                    return pipeline;
+                                }
+                                default: {
+                                    const pipeline = new BABYLON.SSRRenderingPipeline("ssr", scene, cameras, pipelineName === "SSR (geometry buffer)");
+                                    pipeline.strength = 1;
+                                    pipeline.reflectivityThreshold = 0;
+                                    pipeline.step = 0.1;
+                                    pipeline.maxDistance = 20;
+                                    pipeline.blurDispersionStrength = 0;
+                                    return pipeline;
+                                }
+                            }
+                        } finally {
+                            Math.random = random;
+                        }
+                    };
+
+                    const gl = (engine as any)._gl as WebGL2RenderingContext;
+                    const frames = pipelineName === "TAA" ? 6 : 3;
+                    const render = async () => {
+                        await scene.whenReadyAsync();
+                        for (let frame = 0; frame < frames; frame++) {
+                            // (the eyes take the same TAA sample in a frame)
+                            engine.beginFrame();
+                            scene.render();
+                            engine.endFrame();
+                        }
+                    };
+                    const readCanvas = () => {
+                        const pixels = new Uint8Array(size * size * 4);
+                        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+                        gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                        return pixels;
+                    };
+
+                    // each eye on its own into the canvas, with its own pipeline
+                    const single = new BABYLON.FreeCamera("single", BABYLON.Vector3.Zero(), scene);
+                    scene.activeCamera = single;
+                    const renderAlone = async (eye: number, position = eyePositions[eye]) => {
+                        single.position.copyFrom(position);
+                        single.freezeProjectionMatrix(projections[eye].clone());
+                        single.getViewMatrix(true);
+                        const pipeline = createPipeline([single]);
+                        await render();
+                        const pixels = readCanvas();
+                        pipeline.dispose();
+                        return pixels;
+                    };
+                    const alone = [await renderAlone(0), await renderAlone(1)];
+                    // each eye's post-processes run from the head: the scene tells the eyes apart from the head
+                    const fromHead = [await renderAlone(0, BABYLON.Vector3.Zero()), await renderAlone(1, BABYLON.Vector3.Zero())];
+                    // without post-processes: the pipeline changes the image
+                    single.position.copyFrom(eyePositions[0]);
+                    single.freezeProjectionMatrix(projections[0].clone());
+                    single.getViewMatrix(true);
+                    await render();
+                    const withoutPostProcesses = readCanvas();
+
+                    // both eyes at once, as WebXR sets it up: the output of the head is a 2-layer multiview target
+                    const multiviewHead = head as any;
+                    multiviewHead._resizeOrCreateMultiviewTexture(size, size);
+                    const output = multiviewHead._multiviewTexture;
+                    multiviewHead._multiviewTexture = null;
+                    head.outputRenderTarget = output;
+                    head._renderingMultiview = true;
+                    scene.activeCamera = head;
+                    // the eyes are where they were (TAA drops the history of a camera that moved)
+                    eyes.forEach((eye) => eye.getViewMatrix(true));
+                    const pipeline = createPipeline([head]);
+                    await render();
+                    const readLayer = (layer: number) => {
+                        const pixels = new Uint8Array(size * size * 4);
+                        const framebuffer = gl.createFramebuffer();
+                        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer);
+                        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, output.renderTarget._colorTextureArray, 0, layer);
+                        gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+                        gl.deleteFramebuffer(framebuffer);
+                        return pixels;
+                    };
+                    const together = [readLayer(0), readLayer(1)];
+                    const error = gl.getError();
+
+                    // the pipeline goes away: the eyes render without post-processes again, and the targets of the eyes are released
+                    pipeline.dispose();
+                    // (the jitter of TAA stays in the frozen projections of the eyes)
+                    eyes.forEach((eye, index) => eye.freezeProjectionMatrix(projections[index].clone()));
+                    await render();
+                    const afterDispose = readLayer(0);
+                    const released = !multiviewHead._multiviewPostProcessing || !multiviewHead._multiviewPostProcessing._sceneColor;
+
+                    // the share of pixels whose color differs by more than a quantization step
+                    const differing = (a: Uint8Array, b: Uint8Array) => {
+                        let count = 0;
+                        for (let i = 0; i < a.length; i += 4) {
+                            if (Math.abs(a[i] - b[i]) > 3 || Math.abs(a[i + 1] - b[i + 1]) > 3 || Math.abs(a[i + 2] - b[i + 2]) > 3) {
+                                count++;
+                            }
+                        }
+                        return count / (a.length / 4);
+                    };
+
+                    const toDataUrl = (pixels: Uint8Array) => {
+                        const image = document.createElement("canvas");
+                        image.width = size;
+                        image.height = size;
+                        const context = image.getContext("2d")!;
+                        const data = context.createImageData(size, size);
+                        // the rows of readPixels go up
+                        for (let y = 0; y < size; y++) {
+                            data.data.set(pixels.subarray((size - 1 - y) * size * 4, (size - y) * size * 4), y * size * 4);
+                        }
+                        context.putImageData(data, 0, 0);
+                        return image.toDataURL();
+                    };
+
+                    return {
+                        error,
+                        released,
+                        postProcessesVsNone: differing(alone[0], withoutPostProcesses),
+                        fromHeadVsAlone: [differing(fromHead[0], alone[0]), differing(fromHead[1], alone[1])],
+                        multiviewVsAlone: [differing(together[0], alone[0]), differing(together[1], alone[1])],
+                        afterDisposeVsNone: differing(afterDispose, withoutPostProcesses),
+                        images: [alone[0], alone[1], together[0], together[1], withoutPostProcesses].map(toDataUrl),
+                    };
+                } finally {
+                    engine.dispose();
+                }
+            },
+            { pipelineName }
+        );
+
+        test.skip("skipped" in result, "skipped" in result ? result.skipped : "");
+        if ("skipped" in result) {
+            return;
+        }
+        const { images, ...numbers } = result;
+        console.log(pipelineName, JSON.stringify(numbers));
+        await test.info().attach("alone0, alone1, multiview0, multiview1, none", {
+            body: `<html><body style="background:#888">${images.map((url) => `<img src="${url}" width="256" style="image-rendering:pixelated;margin:4px">`).join("")}</body></html>`,
+            contentType: "text/html",
+        });
+        if (process.env.MULTIVIEW_IMAGES_DIR) {
+            const { writeFileSync } = await import("fs");
+            images.forEach((url, index) => {
+                writeFileSync(`${process.env.MULTIVIEW_IMAGES_DIR}/${pipelineName.replace(/[^a-z0-9]+/gi, "-")}-${index}.png`, Buffer.from(url.split(",")[1], "base64"));
+            });
+        }
+        expect(result.error).toBe(0);
+        // the post-processes change the image, and the eyes see from their own positions
+        // (TAA changes the edges)
+        expect(result.postProcessesVsNone).toBeGreaterThan(pipelineName === "TAA" ? 0.01 : 0.05);
+        expect(Math.min(...result.fromHeadVsAlone)).toBeGreaterThan(0.02);
+        // each eye renders both eyes at once as it renders alone
+        expect(result.multiviewVsAlone[0]).toBeLessThan(0.002);
+        expect(result.multiviewVsAlone[1]).toBeLessThan(0.002);
+        // without post-processes, the eyes render into the output again
+        expect(result.afterDisposeVsNone).toBeLessThan(0.002);
+        expect(result.released).toBe(true);
+    });
+}

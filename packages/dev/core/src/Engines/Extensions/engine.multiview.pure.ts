@@ -12,6 +12,9 @@ import { Camera } from "../../Cameras/camera.pure";
 import { Engine } from "../../Engines/engine.pure";
 import { UniformBuffer } from "../../Materials/uniformBuffer";
 import { AddSceneUboUniforms } from "../../Materials/sceneUniformBuffer.functions";
+import { WebGLHardwareTexture } from "../WebGL/webGLHardwareTexture";
+import { MultiviewPostProcessing } from "../../PostProcesses/multiviewPostProcessing";
+import { type Nullable } from "../../types";
 
 let _Registered = false;
 /**
@@ -106,6 +109,40 @@ export function RegisterEngineMultiview(): void {
         }
     };
 
+    Engine.prototype._wrapMultiviewColorLayers = function (_multiviewTarget: RenderTargetWrapper, wrapper: Nullable<RenderTargetWrapper>): RenderTargetWrapper {
+        const multiviewTarget = _multiviewTarget as WebGLRenderTargetWrapper;
+        const colorTextureArray = multiviewTarget._colorTextureArray;
+        if (!colorTextureArray) {
+            throw new Error("Invalid multiview render target");
+        }
+
+        const layers = wrapper as Nullable<WebGLRenderTargetWrapper>;
+        if (layers && layers.width === multiviewTarget.width && layers.height === multiviewTarget.height) {
+            // the texture array of a WebXR layer can change in every frame (a swap chain): bindFramebuffer attaches the layer it binds
+            (layers.texture!._hardwareTexture as WebGLHardwareTexture).set(colorTextureArray);
+            return layers;
+        }
+        layers?.dispose();
+
+        const width = multiviewTarget.width;
+        const height = multiviewTarget.height;
+        const rtWrapper = this._createHardwareRenderTargetWrapper(false, false, { width, height, layers: 2 }) as WebGLRenderTargetWrapper;
+        rtWrapper._framebuffer = this._gl.createFramebuffer();
+        // the texture array is the multiview target's
+        rtWrapper._disposeOnlyFramebuffers = true;
+
+        const texture = new InternalTexture(this, InternalTextureSource.Unknown, true);
+        texture.width = texture.baseWidth = width;
+        texture.height = texture.baseHeight = height;
+        texture.depth = texture.baseDepth = 2;
+        texture.is2DArray = true;
+        texture.isReady = true;
+        texture._hardwareTexture = new WebGLHardwareTexture(colorTextureArray, this._gl);
+        rtWrapper.setTextures(texture);
+
+        return rtWrapper;
+    };
+
     Engine.prototype.bindSpaceWarpFramebuffer = function (_spaceWarpTexture: RenderTargetWrapper) {
         const spaceWarpTexture = _spaceWarpTexture as WebGLRenderTargetWrapper;
 
@@ -125,6 +162,8 @@ export function RegisterEngineMultiview(): void {
     Camera.prototype._useMultiviewToSingleView = false;
 
     Camera.prototype._multiviewTexture = null;
+
+    Camera.prototype._multiviewPostProcessing = null;
 
     Camera.prototype._resizeOrCreateMultiviewTexture = function (width: number, height: number) {
         if (!this._multiviewTexture) {
@@ -198,6 +237,26 @@ export function RegisterEngineMultiview(): void {
                 this._multiviewSceneUbo.updateMatrix("inverseProjectionR", this._inverseProjectionMatrixR);
             }
         }
+    };
+
+    Scene.prototype._prepareMultiviewPostProcessing = function (camera: Camera): Nullable<MultiviewPostProcessing> {
+        if (!camera._multiviewPostProcessing) {
+            if (!this.postProcessesEnabled || !camera._rigCameras.length || !camera._rigCameras[0]._getFirstPostProcess()) {
+                return null;
+            }
+            camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
+        }
+        return camera._multiviewPostProcessing.prepare() ? camera._multiviewPostProcessing : null;
+    };
+
+    Scene.prototype._isMultiviewPostProcessingReady = function (camera: Camera): boolean {
+        if (!camera._multiviewPostProcessing) {
+            if (!this.postProcessesEnabled || !camera._rigCameras.length || !camera._rigCameras[0]._getFirstPostProcess()) {
+                return true;
+            }
+            camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
+        }
+        return camera._multiviewPostProcessing.isReady();
     };
 
     Scene.prototype._renderMultiviewToSingleView = function (camera: Camera) {

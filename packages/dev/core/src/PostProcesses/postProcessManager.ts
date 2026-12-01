@@ -113,9 +113,12 @@ export class PostProcessManager {
         }
 
         if (!this._multiviewWarningIssued && camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1) {
-            // the post-processes render the views of the camera in single view textures
+            // the post-processes render the views of the camera in single view textures: they run for each eye of a camera rendering the
+            // eyes of its rig at once (MultiviewPostProcessing), not for a camera rendering to a multiview render target itself
             this._multiviewWarningIssued = true;
-            Logger.Warn(`Post-processes are not supported by cameras rendering to multiview render targets (camera "${camera.name}"): disable multiview to use them.`);
+            Logger.Warn(
+                `Post-processes are not supported by a camera rendering to a multiview render target without the eyes of a rig (camera "${camera.name}"): disable multiview to use them.`
+            );
         }
 
         postProcesses[0].activate(camera, sourceTexture, postProcesses !== null && postProcesses !== undefined);
@@ -185,6 +188,7 @@ export class PostProcessManager {
      * @param faceIndex The index of the face to bind the target texture to.
      * @param postProcesses The array of post processes to render.
      * @param forceFullscreenViewport force gl.viewport to be full screen eg. 0,0,textureWidth,textureHeight (default: false)
+     * @param layer The layer of the target texture to render to, if it is a texture array (default: 0)
      * @internal
      */
     public _finalizeFrame(
@@ -192,7 +196,8 @@ export class PostProcessManager {
         targetTexture?: RenderTargetWrapper,
         faceIndex?: number,
         postProcesses?: Array<PostProcess>,
-        forceFullscreenViewport = false
+        forceFullscreenViewport = false,
+        layer = 0
     ): void {
         const camera = this._scene.activeCamera;
 
@@ -215,7 +220,7 @@ export class PostProcessManager {
                 pp._outputTexture = postProcesses[index + 1].activate(camera, targetTexture?.texture);
             } else {
                 if (targetTexture) {
-                    engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport);
+                    engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, 0, layer);
                     pp._outputTexture = targetTexture;
                 } else {
                     engine.restoreDefaultFramebuffer();
