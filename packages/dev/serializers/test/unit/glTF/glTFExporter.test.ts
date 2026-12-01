@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Vector3 } from "core/Maths/math.vector";
 import { TransformNode } from "core/Meshes/transformNode";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
@@ -7,8 +7,11 @@ import { SubMesh } from "core/Meshes/subMesh";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
+import { Logger } from "core/Misc/logger";
 import { type IAccessor, type ICamera } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
+import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
+import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
 import {
     CreateTestScene,
     CreateTriangleGltf,
@@ -294,5 +297,53 @@ describe("glTF exporter", () => {
             expect(ortho.orthographic).toMatchObject({ znear: 0.5, zfar: 20 });
             expect(ortho.orthographic.xmag / ortho.orthographic.ymag).toBeCloseTo(2);
         });
+    });
+
+    describe("extension cleanup", () => {
+        // An extension that fails the export, and fails to dispose, ahead of one that disposes normally.
+        const disposed: string[] = [];
+        const createExtension = (name: string, failing: boolean): IGLTFExporterExtensionV2 => ({
+            name,
+            enabled: true,
+            required: false,
+            wasUsed: false,
+            preGenerateBinaryAsync: failing
+                ? async () => {
+                      throw new Error("Forced export failure");
+                  }
+                : undefined,
+            dispose: () => {
+                disposed.push(name);
+                if (failing) {
+                    throw new Error("Forced cleanup failure");
+                }
+            },
+        });
+
+        beforeEach(() => {
+            disposed.length = 0;
+            GLTFExporter.RegisterExtension("test_failing", () => createExtension("test_failing", true), 0);
+            GLTFExporter.RegisterExtension("test_disposed", () => createExtension("test_disposed", false), 1000);
+        });
+
+        afterEach(() => {
+            GLTFExporter.UnregisterExtension("test_failing");
+            GLTFExporter.UnregisterExtension("test_disposed");
+            vi.restoreAllMocks();
+        });
+
+        for (const format of ["gltf", "glb"] as const) {
+            it(`rejects with the export error and disposes every extension when one also fails to dispose (${format})`, async () => {
+                CreateBox("box", {}, testScene.scene);
+                const loggedErrors: unknown[] = [];
+                vi.spyOn(Logger, "Error").mockImplementation((message) => loggedErrors.push(message));
+
+                const exportAsync = format === "gltf" ? GLTF2Export.GLTFAsync : GLTF2Export.GLBAsync;
+                await expect(exportAsync(testScene.scene, "model", { exportWithoutWaitingForScene: true })).rejects.toThrow("Forced export failure");
+
+                expect(disposed).toEqual(["test_failing", "test_disposed"]);
+                expect(loggedErrors).toEqual([expect.stringContaining("Forced cleanup failure")]);
+            });
+        }
     });
 });

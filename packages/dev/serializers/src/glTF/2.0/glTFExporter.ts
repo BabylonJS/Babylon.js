@@ -453,10 +453,18 @@ export class GLTFExporter {
         this._loadExtensions();
     }
 
+    /**
+     * Disposes the extensions, which release what they made for the export. Every extension is disposed even when
+     * another fails to, and a failure is logged rather than thrown, so that it cannot hide why an export failed.
+     */
     public dispose() {
         for (const key in this._extensions) {
             const extension = this._extensions[key];
-            extension.dispose();
+            try {
+                extension.dispose();
+            } catch (error) {
+                Logger.Error(`glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`);
+            }
         }
     }
 
