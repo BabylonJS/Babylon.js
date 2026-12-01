@@ -258,12 +258,14 @@ export class RenderingGroup {
     ): void {
         let subIndex = 0;
         let subMesh: SubMesh;
-        const cameraPosition = camera ? camera.globalPosition : RenderingGroup._ZeroVector;
-
-        if (transparent) {
+        const useAlphaIndex = transparent || sortCompareFn === RenderingGroup.defaultTransparentSortCompare;
+        if (useAlphaIndex || sortCompareFn === RenderingGroup.frontToBackSortCompare || sortCompareFn === RenderingGroup.backToFrontSortCompare) {
+            const cameraPosition = camera ? camera.globalPosition : RenderingGroup._ZeroVector;
             for (; subIndex < subMeshes.length; subIndex++) {
                 subMesh = subMeshes.data[subIndex];
-                subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
+                if (useAlphaIndex) {
+                    subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
+                }
                 subMesh._distanceToCamera = Vector3.Distance(subMesh.getBoundingInfo().boundingSphere.centerWorld, cameraPosition);
             }
         }
