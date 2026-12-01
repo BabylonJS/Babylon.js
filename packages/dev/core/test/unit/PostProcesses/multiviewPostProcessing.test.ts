@@ -8,7 +8,7 @@ import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTa
 import { Vector3 } from "core/Maths/math.vector";
 import { Logger } from "core/Misc/logger";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
-import { type PostProcess } from "core/PostProcesses/postProcess";
+import { PostProcess } from "core/PostProcesses/postProcess";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
@@ -510,7 +510,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             const prePassPostProcessing: string[] = [];
             vi.spyOn(prePassRenderer, "_afterDraw").mockImplementation((faceIndex, layer) => {
                 prePassPostProcessing.push(scene.activeCamera!.name);
-                afterDraw(faceIndex, layer);
+                return afterDraw(faceIndex, layer);
             });
             const draws: { camera: string; target: unknown }[] = [];
             scene.onBeforeDrawPhaseObservable.add(() => draws.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget }));
@@ -540,6 +540,197 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             ]);
             // the first post-process of each eye reads the prepass
             expect((eyes[1]._postProcesses[0] as any)._forcedOutputTexture).toBe(prePassRenderer.defaultRT.renderTarget);
+        });
+
+        // a post-process reading the depth of the prepass (SSAO2, for e.g.)
+        const createPrePassEffect = (head: Camera) => {
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            const pass = new PassPostProcess("pass", 1, head);
+            pass._prePassEffectConfiguration = { name: "depth", texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+            return { prePassRenderer, pass };
+        };
+
+        // the shaders of the eyes' path compile: they are imported and compiled asynchronously, in the first frames of a session
+        const pendEyePath = () => {
+            const isReady = PostProcess.prototype.isReady;
+            return vi.spyOn(PostProcess.prototype, "isReady").mockImplementation(function (this: PostProcess) {
+                return this.name === "multiviewLayer" ? false : isReady.call(this);
+            });
+        };
+
+        const renderFrames = async (count = 3) => {
+            for (let frame = 0; frame < count; frame++) {
+                await vi.dynamicImportSettled();
+                scene.render();
+            }
+        };
+
+        // what the head's draw binds and compiles: its framebuffer, the attachments of the prepass, and the prepass outputs of its materials
+        const recordHeadDraw = (renderPassId: () => number) => {
+            const draws: { target: unknown; prePassAttachments: boolean; prePassDefines: boolean | undefined }[] = [];
+            let drawing = false;
+            let prePassAttachments = false;
+            vi.mocked(engine.bindAttachments).mockImplementation((attachments) => {
+                if (drawing && attachments.length > 1) {
+                    prePassAttachments = true;
+                }
+            });
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                drawing = true;
+                prePassAttachments = false;
+                draws.push({ target: engine._currentRenderTarget, prePassAttachments: false, prePassDefines: undefined });
+            });
+            scene.onAfterDrawPhaseObservable.add(() => {
+                drawing = false;
+                const draw = draws[draws.length - 1];
+                draw.prePassAttachments = prePassAttachments;
+                draw.prePassDefines = (scene.meshes[0].subMeshes[0]._getDrawWrapper(renderPassId())?.defines as any)?.PREPASS;
+            });
+            return draws;
+        };
+
+        it("renders without the prepass, in one mode, while the path of the eyes is not ready, then with it", async () => {
+            const head = createHead();
+            const { prePassRenderer } = createPrePassEffect(head);
+            addEyes(head);
+            const output = renderMultiview(head);
+            const finalized = spyOnPostProcessing();
+            const composition = vi.spyOn(scene.postProcessManager, "_directRender");
+            const draws = recordHeadDraw(() => head.renderPassId);
+            const pending = pendEyePath();
+
+            await renderFrames();
+
+            // the prepass is on (the effect asks for it), but the head draws as without it: into its output, with the attachment of its
+            // output only, and materials without prepass outputs; nothing composes the prepass, and no single view is drawn into both eyes
+            expect(scene.prePassRenderer!.defaultRT.enabled).toBe(true);
+            expect(head._multiviewPostProcessing!.isRenderingScene).toBe(false);
+            expect(draws.length).toBeGreaterThan(0);
+            for (const draw of draws) {
+                expect(draw).toEqual({ target: output.renderTarget, prePassAttachments: false, prePassDefines: false });
+            }
+            expect(finalized).toEqual([]);
+            expect(composition).not.toHaveBeenCalled();
+            // the prepass renders again for what renders after the head
+            expect(prePassRenderer._sceneTargetSuspended).toBe(false);
+            expect(scene.prePass).toBe(true);
+
+            // the shaders of the path are ready: the head draws both eyes into the prepass of its eyes, with the prepass outputs
+            pending.mockRestore();
+            draws.length = 0;
+            await renderFrames();
+            const postProcessing = head._multiviewPostProcessing as any;
+            expect(postProcessing.renderingPrePass).toBe(true);
+            expect(draws[draws.length - 1]).toEqual({ target: postProcessing._sceneTarget, prePassAttachments: true, prePassDefines: true });
+            expect(finalized.slice(-2).map(({ camera }) => camera)).toEqual(["eye0", "eye1"]);
+        });
+
+        it("keeps the prepass of a camera rendering a single view, before and after a camera rendering both eyes at once without it", async () => {
+            const head = createHead();
+            createPrePassEffect(head);
+            addEyes(head);
+            const output = renderMultiview(head);
+            const mono = new FreeCamera("mono", new Vector3(0, 0, -5), scene);
+            const monoPass = new PassPostProcess("monoPass", 1, mono);
+            monoPass._prePassEffectConfiguration = { name: "depth", texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+            scene.activeCameras = [mono, head];
+            pendEyePath();
+            const passes: { camera: string; target: unknown; prePass: boolean }[] = [];
+            scene.onBeforeDrawPhaseObservable.add(() => passes.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget, prePass: scene.prePass }));
+
+            await renderFrames();
+
+            const prePassTarget = scene.prePassRenderer!.defaultRT.renderTarget;
+            expect(passes.slice(-2)).toEqual([
+                { camera: "mono", target: prePassTarget, prePass: true },
+                { camera: "head", target: output.renderTarget, prePass: false },
+            ]);
+            const defines = (renderPassId: number) => (scene.meshes[0].subMeshes[0]._getDrawWrapper(renderPassId)?.defines as any)?.PREPASS;
+            expect(defines(mono.renderPassId)).toBe(true);
+            expect(defines(head.renderPassId)).toBe(false);
+        });
+
+        it("presents the view of an eye without its post-processes while one of them cannot draw, never a layer it did not write", async () => {
+            const head = createHead();
+            new PassPostProcess("pass", 1, head);
+            const late = new PassPostProcess("late", 1, head);
+            addEyes(head);
+            renderMultiview(head);
+            await render();
+            const postProcessing = head._multiviewPostProcessing as any;
+            // the post-process drawing last into the layer of each eye
+            const written = new Map<number, string>();
+            let bound: { target: unknown; layer: number } = { target: null, layer: 0 };
+            const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+            vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
+                bound = { target, layer: layer ?? 0 };
+                bindFramebuffer(target, faceIndex, w, h, fullscreen, lod, layer);
+            });
+            const apply = PostProcess.prototype.apply;
+            vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
+                const effect = apply.call(this);
+                if (effect && bound.target === postProcessing._eyeOutputs) {
+                    written.set(bound.layer, this.name);
+                }
+                return effect;
+            });
+
+            scene.render();
+            expect(Object.fromEntries(written)).toEqual({ 0: "late", 1: "late" });
+
+            // the last post-process is enabled again while the session runs: its shader compiles
+            written.clear();
+            const lateIsReady = vi.spyOn((late as any)._effectWrapper, "isReady").mockReturnValue(false);
+            scene.render();
+            expect(Object.fromEntries(written)).toEqual({ 0: "multiviewLayer", 1: "multiviewLayer" });
+
+            // an intermediate post-process, the same
+            lateIsReady.mockRestore();
+            const passIsReady = vi.spyOn((head._postProcesses[0] as any)._effectWrapper, "isReady").mockReturnValue(false);
+            written.clear();
+            scene.render();
+            expect(Object.fromEntries(written)).toEqual({ 0: "multiviewLayer", 1: "multiviewLayer" });
+
+            passIsReady.mockRestore();
+            written.clear();
+            scene.render();
+            expect(Object.fromEntries(written)).toEqual({ 0: "late", 1: "late" });
+        });
+
+        it("creates its targets again after a context loss, with a multisampled prepass", async () => {
+            const head = createHead();
+            const { prePassRenderer } = createPrePassEffect(head);
+            prePassRenderer.samples = 4;
+            addEyes(head);
+            renderMultiview(head);
+            await render();
+            scene.render();
+            const postProcessing = head._multiviewPostProcessing as any;
+            const lostTarget = postProcessing._sceneTarget;
+            const lostColors = postProcessing._sceneColors.slice();
+            const lostEyeOutputs = postProcessing._eyeOutputs;
+            expect(lostTarget).toBeTruthy();
+            expect(lostTarget.samples).toBe(4);
+            const disposed = vi.spyOn(lostTarget, "dispose");
+
+            const restored = vi.fn();
+            engine.onContextRestoredObservable.add(restored);
+            (engine as any)._restoreEngineAfterContextLost(async () => {});
+            await vi.waitFor(() => expect(restored).toHaveBeenCalledOnce());
+            const draws: unknown[] = [];
+            scene.onBeforeDrawPhaseObservable.add(() => draws.push(engine._currentRenderTarget));
+            scene.render();
+
+            // a new framebuffer attaching new texture arrays, of the same kind
+            expect(disposed).toHaveBeenCalled();
+            expect(postProcessing._sceneTarget).not.toBe(lostTarget);
+            expect(postProcessing._sceneTarget.samples).toBe(4);
+            expect(postProcessing._sceneColors.length).toBe(lostColors.length);
+            for (const color of postProcessing._sceneColors) {
+                expect(lostColors).not.toContain(color);
+            }
+            expect(postProcessing._eyeOutputs).not.toBe(lostEyeOutputs);
+            expect(draws).toEqual([postProcessing._sceneTarget]);
         });
     });
 });

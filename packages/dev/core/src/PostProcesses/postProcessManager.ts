@@ -149,7 +149,10 @@ export class PostProcessManager {
         this._directRender(postProcesses, targetTexture, null, false, faceIndex, undefined, forceFullscreenViewport, lodLevel, doNotBindFrambuffer, numPostsProcesses);
     }
 
-    /** @internal */
+    /**
+     * @internal
+     * @returns true if every post-process drew (false if one of them was not ready)
+     */
     public _directRender(
         postProcesses: PostProcess[],
         targetTexture: Nullable<RenderTargetWrapper>,
@@ -161,8 +164,9 @@ export class PostProcessManager {
         lodLevel = 0,
         doNotBindFrambuffer = false,
         numPostsProcesses = postProcesses.length
-    ): void {
+    ): boolean {
         const engine = this._scene.getEngine();
+        let drawn = true;
 
         for (let index = 0; index < numPostsProcesses; index++) {
             if (index < postProcesses.length - 1) {
@@ -194,12 +198,15 @@ export class PostProcessManager {
                 engine.drawElementsType(Constants.MATERIAL_TriangleFillMode, 0, 6);
 
                 pp.onAfterRenderObservable.notifyObservers(effect);
+            } else {
+                drawn = false;
             }
         }
 
         // Restore depth buffer
         engine.setDepthBuffer(true);
         engine.setDepthWrite(true);
+        return drawn;
     }
 
     /**
@@ -211,6 +218,7 @@ export class PostProcessManager {
      * @param forceFullscreenViewport force gl.viewport to be full screen eg. 0,0,textureWidth,textureHeight (default: false)
      * @param layer Explicit output slice when rendering an array or volume texture.
      * @param presentToCamera Use the scene's camera bind-and-clear when pre-pass deferred it to presentation.
+     * @returns true if every post-process drew, into the target for the last one (false if one of them was not ready, or nothing ran)
      * @internal
      */
     public _finalizeFrame(
@@ -221,20 +229,21 @@ export class PostProcessManager {
         forceFullscreenViewport = false,
         layer?: number,
         presentToCamera = false
-    ): void {
+    ): boolean {
         const camera = this._scene.activeCamera;
 
         if (!camera) {
-            return;
+            return false;
         }
 
         this.onBeforeRenderObservable.notifyObservers(this);
 
         postProcesses = postProcesses || this._getActivePostProcesses(camera._postProcesses);
         if (postProcesses.length === 0 || !this._scene.postProcessesEnabled) {
-            return;
+            return false;
         }
         const engine = this._scene.getEngine();
+        let drawn = !doNotPresent;
 
         for (let index = 0, len = postProcesses.length; index < len; index++) {
             const pp = postProcesses[index];
@@ -279,6 +288,8 @@ export class PostProcessManager {
                 engine.drawElementsType(Constants.MATERIAL_TriangleFillMode, 0, 6);
 
                 pp.onAfterRenderObservable.notifyObservers(effect);
+            } else {
+                drawn = false;
             }
         }
 
@@ -286,6 +297,7 @@ export class PostProcessManager {
         engine.setDepthBuffer(true);
         engine.setDepthWrite(true);
         engine.setAlphaMode(Constants.ALPHA_DISABLE);
+        return drawn;
     }
 
     /**

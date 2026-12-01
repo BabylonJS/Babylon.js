@@ -96,6 +96,7 @@ export class MultiviewPostProcessing {
     private _layer = 0;
     private readonly _eyePostProcesses: PostProcess[] = [];
     private _disposeObserver: Nullable<Observer<any>>;
+    private _contextRestoredObserver: Nullable<Observer<any>>;
 
     /**
      * True while the scene renders the views of the camera into the scene target (from prepare, until the post-processes run)
@@ -112,6 +113,12 @@ export class MultiviewPostProcessing {
      */
     constructor(private readonly _camera: Camera) {
         this._disposeObserver = _camera.onDisposeObservable.add(() => this.dispose());
+        // After a context loss, the engine creates the textures of the targets again: the multiview framebuffer of the scene target still
+        // attaches the texture arrays of the lost context (its key is unchanged). The targets are created again on the next frame.
+        this._contextRestoredObserver = _camera
+            .getScene()
+            .getEngine()
+            .onContextRestoredObservable.add(() => this._releaseTargets());
     }
 
     private _getEyePostProcesses(eye: Camera): PostProcess[] {
@@ -304,19 +311,28 @@ export class MultiviewPostProcessing {
                 }
                 // the eye renders in the viewport of the camera, in its layer
                 engine.setViewport(camera.viewport);
+                // the layer of the eye is presented only if every pass of the eye wrote its output in this frame: a post-process whose shader
+                // compiles (an effect enabled while the session runs, for e.g.) skips its draw, which would present the cleared or stale layer
+                let written: boolean;
                 if (prePassRenderer) {
                     // the prepass of the eye, then the post-processes of the prepass, which prepare the first post-process of the eye
                     engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
-                    prePassRenderer._afterDraw();
+                    written = prePassRenderer._afterDraw();
                 } else {
-                    if (!manager._prepareFrame(output.texture, postProcesses)) {
-                        continue;
+                    written = manager._prepareFrame(output.texture, postProcesses);
+                    if (written) {
+                        // the input of the first post-process is bound: it receives the view of the eye
+                        this._layer = eye;
+                        manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                     }
-                    // the input of the first post-process is bound: it receives the view of the eye
+                }
+                written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
+                if (!written) {
+                    // the view of the eye without its post-processes (the color the scene rendered), until they all run
+                    engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);
                     this._layer = eye;
                     manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                 }
-                manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
             }
         } finally {
             if (prePassTarget) {
@@ -402,6 +418,8 @@ export class MultiviewPostProcessing {
         this._layerPostProcesses.length = 0;
         this._camera.onDisposeObservable.remove(this._disposeObserver);
         this._disposeObserver = null;
+        this._camera.getScene().getEngine().onContextRestoredObservable.remove(this._contextRestoredObserver);
+        this._contextRestoredObserver = null;
         if (this._camera._multiviewPostProcessing === this) {
             this._camera._multiviewPostProcessing = null;
         }

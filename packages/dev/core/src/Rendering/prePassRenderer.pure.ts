@@ -303,10 +303,42 @@ export class PrePassRenderer {
     private readonly _postProcessesForUpdate: PostProcess[] = [];
 
     /**
-     * Indicates if the prepass is enabled
+     * Indicates if the prepass is enabled (for the target it currently renders: see _setSceneTargetSuspended)
      */
     public get enabled() {
-        return this._enabled;
+        return this._enabled && !(this._sceneTargetSuspended && this._currentTarget === this.defaultRT);
+    }
+
+    /**
+     * @internal
+     * True while a camera renders without the prepass of the scene (see _setSceneTargetSuspended)
+     */
+    public _sceneTargetSuspended = false;
+
+    // the render passes (of the cameras) whose materials prepared their defines without the prepass of the scene
+    private readonly _suspendedRenderPassIds = new Set<number>();
+
+    /**
+     * @internal
+     * Suspends or resumes the prepass of the scene for the camera starting to render. A camera rendering both eyes at once (multiview) can
+     * only render the prepass through the path of its eyes (MultiviewPostProcessing), into texture arrays: a multiview draw into the
+     * single-view textures of the prepass is invalid. Until that path renders the scene (its shaders compile, or its eyes have no
+     * post-processes), the camera renders as without the prepass, in one mode: the scene binds the output of the camera, its materials
+     * draw without prepass outputs, and the prepass is neither bound, nor cleared, nor composed. Every other camera resumes it.
+     * @param suspended whether the prepass of the scene is suspended for the camera
+     * @param renderPassId the render pass of the camera, in which its materials prepare their defines
+     */
+    public _setSceneTargetSuspended(suspended: boolean, renderPassId: number): void {
+        this._sceneTargetSuspended = suspended;
+        if (suspended !== this._suspendedRenderPassIds.has(renderPassId)) {
+            if (suspended) {
+                this._suspendedRenderPassIds.add(renderPassId);
+            } else {
+                this._suspendedRenderPassIds.delete(renderPassId);
+            }
+            // the materials of the pass prepare their prepass defines again, in the mode of the pass
+            this._markAllMaterialsAsPrePassDirty();
+        }
     }
 
     /**
@@ -532,7 +564,7 @@ export class PrePassRenderer {
             this._update();
         }
 
-        if (!this._enabled || !this._currentTarget.enabled) {
+        if (!this.enabled || !this._currentTarget.enabled) {
             return;
         }
 
@@ -581,7 +613,7 @@ export class PrePassRenderer {
         return true;
     }
 
-    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
+    private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number): boolean {
         const firstPP = this._postProcessesSourceForThisPass[0];
         const camera = this._scene.activeCamera;
         const cameraOutput = GetCameraOutput(camera);
@@ -617,7 +649,7 @@ export class PrePassRenderer {
             // An intermediate does not inherit the final eye or array slice.
             const output = outputTexture && destination?.renderTarget === outputTexture ? destination : null;
             this._scene.postProcessManager._prepareFrame(this._currentTarget.renderTarget?.texture, postProcessChain);
-            this._scene.postProcessManager._directRender(
+            return this._scene.postProcessManager._directRender(
                 postProcessChain,
                 outputTexture,
                 output,
@@ -626,6 +658,7 @@ export class PrePassRenderer {
                 layer
             );
         }
+        return true;
     }
 
     /**
@@ -640,15 +673,17 @@ export class PrePassRenderer {
 
     /**
      * @internal
+     * @returns false if a post-process of the prepass was not ready (its output was not written)
      */
-    public _afterDraw(faceIndex?: number, layer?: number) {
+    public _afterDraw(faceIndex?: number, layer?: number): boolean {
         if (this._getMultiviewPostProcessing()) {
             // the eyes run the post-processes of the prepass in turn, once both are drawn
-            return;
+            return true;
         }
-        if (this._enabled && this._currentTarget.enabled) {
-            this._renderPostProcesses(this._currentTarget, faceIndex, layer);
+        if (this.enabled && this._currentTarget.enabled) {
+            return this._renderPostProcesses(this._currentTarget, faceIndex, layer);
         }
+        return true;
     }
 
     /**
@@ -666,7 +701,7 @@ export class PrePassRenderer {
             return;
         }
 
-        if (this._enabled && this._currentTarget.enabled) {
+        if (this.enabled && this._currentTarget.enabled) {
             this._bindFrameBuffer();
 
             this._clearAuxiliaryAttachments();

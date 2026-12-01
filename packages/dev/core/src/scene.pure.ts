@@ -1563,7 +1563,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * Flag indicating that the frame buffer binding is handled by another component
      */
     public get prePass(): boolean {
-        return !!this.prePassRenderer && this.prePassRenderer.defaultRT.enabled;
+        return !!this.prePassRenderer && this.prePassRenderer.defaultRT.enabled && !this.prePassRenderer._sceneTargetSuspended;
     }
 
     private _needsPreviousWorldMatrices = false;
@@ -5250,6 +5250,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // A camera rendering both eyes at once (multiview) renders them into a target of its own when they have post-processes, which then
         // run for each eye
         const multiviewPostProcessing = camera._renderingMultiview ? (this._prepareMultiviewPostProcessing?.(camera) ?? null) : null;
+        // Such a camera renders the prepass of the scene through the path of its eyes only: until that path renders the scene, the camera
+        // renders without the prepass (framebuffer, material defines and composition alike)
+        const prePassRenderer = this.prePassRenderer;
+        if (prePassRenderer) {
+            // (the camera draws in its own render pass with the prepass renderer: see PrePassRenderer._setRenderTarget)
+            prePassRenderer._setSceneTargetSuspended(camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera.renderPassId);
+        }
         // The post-processes of the camera render single views: with both eyes in one target, they run for each eye (above), or not at all
         // until they can (a single view drawn into a target of two views is an error)
         const singleViewPostProcesses = !multiviewPostProcessing && !(camera._renderingMultiview && camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1);
@@ -5429,6 +5436,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Reset some special arrays
         this._renderTargets.reset();
+
+        if (prePassRenderer) {
+            // what renders after the camera renders with the prepass of the scene again
+            prePassRenderer._sceneTargetSuspended = false;
+        }
 
         this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
     }
