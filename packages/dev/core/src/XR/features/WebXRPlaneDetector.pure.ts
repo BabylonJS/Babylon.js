@@ -116,6 +116,14 @@ export class WebXRPlaneDetector extends WebXRAbstractFeature {
     }
 
     /**
+     * Babylon Native turns plane detection on when this feature initializes, so it does not need a session grant there.
+     * @returns true if the native session can enable plane detection on demand.
+     */
+    protected override _isEnabledOnDemand(): boolean {
+        return this._xrSessionManager.isNative && !!this._xrSessionManager.session?.updateWorldTrackingState;
+    }
+
+    /**
      * detach this feature.
      * Will usually be called by the features manager
      *

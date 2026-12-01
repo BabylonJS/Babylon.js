@@ -9,6 +9,7 @@ import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { WebXRAbstractFeature } from "core/XR/features/WebXRAbstractFeature";
 import { WebXRFeaturePointSystem } from "core/XR/features/WebXRFeaturePointSystem.pure";
 import { WebXRMeshDetector } from "core/XR/features/WebXRMeshDetector.pure";
+import { WebXRPlaneDetector } from "core/XR/features/WebXRPlaneDetector.pure";
 import { WebXRBodyTracking } from "core/XR/features/WebXRBodyTracking.pure";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 
@@ -16,7 +17,7 @@ class GrantedFeature extends WebXRAbstractFeature {
     protected _onXRFrame(): void {}
 }
 
-type NativeToggle = "trySetFeaturePointCloudEnabled" | "trySetMeshDetectorEnabled";
+type NativeToggle = "trySetFeaturePointCloudEnabled" | "trySetMeshDetectorEnabled" | "updateWorldTrackingState";
 
 interface IRuntime {
     name: string;
@@ -74,6 +75,19 @@ const FeatureCases: IFeatureCase[] = [
         featureName: "mesh-detection",
         granted: false,
         create: (sessionManager) => new WebXRMeshDetector(sessionManager),
+    },
+    {
+        name: "plane detection with the native toggle",
+        featureName: "plane-detection",
+        granted: false,
+        toggle: "updateWorldTrackingState",
+        create: (sessionManager) => new WebXRPlaneDetector(sessionManager),
+    },
+    {
+        name: "plane detection without the native toggle",
+        featureName: "plane-detection",
+        granted: false,
+        create: (sessionManager) => new WebXRPlaneDetector(sessionManager),
     },
 ];
 
