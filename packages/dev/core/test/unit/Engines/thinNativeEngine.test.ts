@@ -515,6 +515,23 @@ describe("ThinNativeEngine", () => {
             expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
         });
 
+        it("rejects ending a scene render's scope without submitting early", () => {
+            const { engine, submissions } = createEngineWithEncoder();
+            const scene = {
+                render: () => {
+                    engine.enableScissor(1, 2, 3, 4);
+                    expect(() => engine.endCommandScope()).toThrow("Cannot end a command scope begun by Scene.render");
+                    engine.disableScissor();
+                    expect(submissions).toEqual([]);
+                },
+            };
+            (engine as unknown as TestCommandScopeEngine)._wrapSceneRenderWithCommandScope(scene);
+
+            scene.render();
+            expect(submissions).toEqual([[42, 1, 2, 3, 4, 42, 0, 0, 0, 0]]);
+            expect(() => engine.endCommandScope()).toThrow("Command scope is not active");
+        });
+
         it("submits encoded commands after a render exception and permits later frames", () => {
             const { engine, submissions } = createEngineWithEncoder();
             const renderError = new Error("render failed");

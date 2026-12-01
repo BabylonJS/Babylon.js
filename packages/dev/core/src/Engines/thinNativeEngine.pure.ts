@@ -139,31 +139,38 @@ export interface ThinNativeEngineOptions extends AbstractEngineOptions {
     adaptToDeviceRatio?: boolean;
 }
 
+/** Only the owner that began a command scope may end it. */
+type CommandScopeOwner = "beginCommandScope" | "Scene.render";
+
 /** @internal */
 class CommandBufferEncoder {
     private readonly _commandStream: NativeDataStream;
     private readonly _pending = new Array<NativeData>();
-    private _isCommandBufferScopeActive = false;
+    private _commandScopeOwner: Nullable<CommandScopeOwner> = null;
 
     public constructor(private readonly _engine: INativeEngine) {
         this._commandStream = ThinNativeEngine._createNativeDataStream();
         this._engine.setCommandDataStream(this._commandStream);
     }
 
-    public beginCommandScope() {
-        if (this._isCommandBufferScopeActive) {
+    public beginCommandScope(owner: CommandScopeOwner) {
+        if (this._commandScopeOwner) {
             throw new Error("Command scope already active.");
         }
 
-        this._isCommandBufferScopeActive = true;
+        this._commandScopeOwner = owner;
     }
 
-    public endCommandScope() {
-        if (!this._isCommandBufferScopeActive) {
+    public endCommandScope(owner: CommandScopeOwner) {
+        if (!this._commandScopeOwner) {
             throw new Error("Command scope is not active.");
         }
 
-        this._isCommandBufferScopeActive = false;
+        if (this._commandScopeOwner !== owner) {
+            throw new Error(`Cannot end a command scope begun by ${this._commandScopeOwner}.`);
+        }
+
+        this._commandScopeOwner = null;
         this._submit();
     }
 
@@ -201,7 +208,7 @@ class CommandBufferEncoder {
     }
 
     public finishEncodingCommand() {
-        if (!this._isCommandBufferScopeActive) {
+        if (!this._commandScopeOwner) {
             this._submit();
         }
     }
@@ -722,16 +729,17 @@ export class ThinNativeEngine extends ThinEngine {
      * ```
      */
     public beginCommandScope(): void {
-        this._commandBufferEncoder.beginCommandScope();
+        this._commandBufferEncoder.beginCommandScope("beginCommandScope");
     }
 
     /**
      * Ends the active command scope and submits its encoded commands, including commands encoded before
-     * a rendering exception. Calling this without an active scope throws. If submission throws, the
-     * scope is still closed, but the result of the native submission is not guaranteed.
+     * a rendering exception. Calling this without an active scope, or while a Scene render owns the
+     * scope, throws without submitting. If submission throws, the scope is still closed, but the result
+     * of the native submission is not guaranteed.
      */
     public endCommandScope(): void {
-        this._commandBufferEncoder.endCommandScope();
+        this._commandBufferEncoder.endCommandScope("beginCommandScope");
     }
 
     /**
@@ -741,7 +749,7 @@ export class ThinNativeEngine extends ThinEngine {
     private _wrapSceneRenderWithCommandScope(scene: Scene): void {
         const originalRender = scene.render;
         scene.render = (...args: Parameters<typeof originalRender>) => {
-            this._commandBufferEncoder.beginCommandScope();
+            this._commandBufferEncoder.beginCommandScope("Scene.render");
             try {
                 originalRender.apply(scene, args);
             } catch (renderException) {
@@ -750,7 +758,7 @@ export class ThinNativeEngine extends ThinEngine {
                 // active.", so one recoverable error permanently breaks the engine instead
                 // of affecting just this frame.
                 try {
-                    this._commandBufferEncoder.endCommandScope();
+                    this._commandBufferEncoder.endCommandScope("Scene.render");
                 } catch (endException) {
                     // Never let this replace the root cause; report it separately instead.
                     Logger.Error(`Failed to end the command scope while unwinding a render error: ${endException}`);
@@ -758,7 +766,7 @@ export class ThinNativeEngine extends ThinEngine {
                 throw renderException;
             }
 
-            this._commandBufferEncoder.endCommandScope();
+            this._commandBufferEncoder.endCommandScope("Scene.render");
         };
     }
 
