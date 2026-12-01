@@ -68,7 +68,7 @@ export class PlayHeadComponent extends React.Component<IPlayHeadComponentProps, 
 
             if (runtimeAnimation) {
                 this._moveHead(runtimeAnimation.currentFrame);
-            } else if (!this._playHeadCircle.current?.innerHTML) {
+            } else if (!this._playHeadCircle.current?.textContent) {
                 this._moveHead(0);
             }
         });
@@ -99,7 +99,7 @@ export class PlayHeadComponent extends React.Component<IPlayHeadComponentProps, 
         }
 
         this._playHead.current.style.left = this._frameToPixel(frame) + "px";
-        this._playHeadCircle.current.innerHTML = frame.toFixed(0);
+        this._playHeadCircle.current.textContent = frame.toFixed(0);
 
         this.props.context.activeFrame = frame;
         this.props.context.onPlayheadMoved.notifyObservers(frame);

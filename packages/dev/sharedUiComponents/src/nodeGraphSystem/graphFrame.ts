@@ -78,9 +78,19 @@ export class GraphFrame {
 
     public onExpandStateChanged = new Observable<GraphFrame>();
 
-    private readonly _closeSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30"><g id="Layer_2" data-name="Layer 2"><path d="M16,15l5.85,5.84-1,1L15,15.93,9.15,21.78l-1-1L14,15,8.19,9.12l1-1L15,14l5.84-5.84,1,1Z"/></g></svg>`;
-    private readonly _expandSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30"><g id="Layer_2" data-name="Layer 2"><path d="M22.31,7.69V22.31H7.69V7.69ZM21.19,8.81H8.81V21.19H21.19Zm-6.75,6.75H11.06V14.44h3.38V11.06h1.12v3.38h3.38v1.12H15.56v3.38H14.44Z"/></g></svg>`;
-    private readonly _collapseSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30"><g id="Layer_2" data-name="Layer 2"><path d="M22.31,7.69V22.31H7.69V7.69ZM21.19,8.81H8.81V21.19H21.19Zm-2.25,6.75H11.06V14.44h7.88Z"/></g></svg>`;
+    private static readonly _CloseIconPath = "M16,15l5.85,5.84-1,1L15,15.93,9.15,21.78l-1-1L14,15,8.19,9.12l1-1L15,14l5.84-5.84,1,1Z";
+    private static readonly _ExpandIconPath = "M22.31,7.69V22.31H7.69V7.69ZM21.19,8.81H8.81V21.19H21.19Zm-6.75,6.75H11.06V14.44h3.38V11.06h1.12v3.38h3.38v1.12H15.56v3.38H14.44Z";
+    private static readonly _CollapseIconPath = "M22.31,7.69V22.31H7.69V7.69ZM21.19,8.81H8.81V21.19H21.19Zm-2.25,6.75H11.06V14.44h7.88Z";
+
+    private static _SetHeaderIcon(button: HTMLElement, pathData: string): void {
+        const svgNamespace = "http://www.w3.org/2000/svg";
+        const svg = button.ownerDocument.createElementNS(svgNamespace, "svg");
+        svg.setAttribute("viewBox", "0 0 30 30");
+        const path = button.ownerDocument.createElementNS(svgNamespace, "path");
+        path.setAttribute("d", pathData);
+        svg.appendChild(path);
+        button.replaceChildren(svg);
+    }
 
     public get id() {
         return this._id;
@@ -349,8 +359,8 @@ export class GraphFrame {
             return;
         }
 
-        this._outputPortContainer.innerHTML = "";
-        this._inputPortContainer.innerHTML = "";
+        this._outputPortContainer.replaceChildren();
+        this._inputPortContainer.replaceChildren();
         this.ports.forEach((framePort: FrameNodePort) => {
             framePort.dispose();
         });
@@ -398,8 +408,8 @@ export class GraphFrame {
             this.element.classList.remove(styles.collapsed);
             this._headerElement.classList.remove(styles.collapsedHeader);
 
-            this._outputPortContainer.innerHTML = "";
-            this._inputPortContainer.innerHTML = "";
+            this._outputPortContainer.replaceChildren();
+            this._inputPortContainer.replaceChildren();
 
             this._frameInPorts.forEach((p) => {
                 p.dispose();
@@ -431,10 +441,10 @@ export class GraphFrame {
 
         // UI
         if (this._isCollapsed) {
-            this._headerCollapseElement.innerHTML = this._expandSVG;
+            GraphFrame._SetHeaderIcon(this._headerCollapseElement, GraphFrame._ExpandIconPath);
             this._headerCollapseElement.title = "Expand (Shift+click for focus mode)";
         } else {
-            this._headerCollapseElement.innerHTML = this._collapseSVG;
+            GraphFrame._SetHeaderIcon(this._headerCollapseElement, GraphFrame._CollapseIconPath);
             this._headerCollapseElement.title = "Collapse";
         }
 
@@ -648,7 +658,7 @@ export class GraphFrame {
                 this.isCollapsed = !this.isCollapsed;
             }
         });
-        this._headerCollapseElement.innerHTML = this._collapseSVG;
+        GraphFrame._SetHeaderIcon(this._headerCollapseElement, GraphFrame._CollapseIconPath);
         this._headerElement.appendChild(this._headerCollapseElement);
 
         // Close
@@ -664,7 +674,7 @@ export class GraphFrame {
             evt.stopPropagation();
             this.dispose();
         });
-        this._headerCloseElement.innerHTML = this._closeSVG;
+        GraphFrame._SetHeaderIcon(this._headerCloseElement, GraphFrame._CloseIconPath);
         this._headerElement.appendChild(this._headerCloseElement);
 
         this._portContainer = root.ownerDocument.createElement("div");

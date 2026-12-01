@@ -101,11 +101,12 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         this._loadingTextDiv.style.color = "white";
         this._loadingTextDiv.style.textAlign = "center";
         this._loadingTextDiv.style.zIndex = "1";
-        this._loadingTextDiv.innerHTML = "Loading";
+        this._loadingTextDiv.textContent = "Loading";
 
         loadingDiv.appendChild(this._loadingTextDiv);
 
         //set the predefined text
+        // eslint-disable-next-line github/no-inner-html -- Preserve markup support in the loading screen constructor.
         this._loadingTextDiv.innerHTML = this._loadingText;
 
         // Generating keyframes
@@ -118,7 +119,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
                             0% { transform: rotate(0deg);}
                             100% { transform: rotate(360deg);}
                         }`;
-        this._style.innerHTML = keyFrames;
+        this._style.textContent = keyFrames;
         document.getElementsByTagName("head")[0].appendChild(this._style);
 
         const svgSupport = !!window.SVGSVGElement;
@@ -269,6 +270,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         if (this._loadingTextDiv) {
             this._loadingDivToRenderingCanvasMap.forEach((_, loadingDiv) => {
                 // set loadingTextDiv of current loadingDiv
+                // eslint-disable-next-line github/no-inner-html -- Preserve markup support for existing loadingUIText callers.
                 loadingDiv.children[0].innerHTML = this._loadingText;
             });
         }
