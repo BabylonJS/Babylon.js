@@ -71,9 +71,9 @@ void main() {
     vec3 nPos = mix(sogMeansMin, sogMeansMax, q16);
     vec3 center = sign(nPos) * (exp(abs(nPos)) - vec3(1.0));
 
-    // Scale (v1: lerp+exp ; v2: codebook lookup)
+    // Scale (v1: lerp+exp ; v2+: codebook lookup)
     vec3 splatScale;
-    if (uVersion == 2) {
+    if (uVersion >= 2) {
         vec3 sIdx = floor(sRaw * 255.0 + 0.5);
         splatScale.x = exp(texelFetch(sogCodebookTex, ivec2(int(sIdx.x), 0), 0).r);
         splatScale.y = exp(texelFetch(sogCodebookTex, ivec2(int(sIdx.y), 0), 0).r);
@@ -82,20 +82,28 @@ void main() {
         splatScale = exp(mix(sogScalesMin, sogScalesMax, sRaw));
     }
 
-    // Quaternion (largest-omitted, mode in alpha as 252 + omitted-index)
-    const float invSqrt2 = 0.70710678118;
-    vec3 qabc = (qRaw.xyz - vec3(0.5)) * 2.0 * invSqrt2;
-    int qMode = int(qRaw.w * 255.0 + 0.5) - 252;
-    float qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
+    // Quaternion (v1/v2: largest-omitted, mode in alpha as 252 + omitted-index ; v3: 24-bit exponential map in RGB)
     vec4 quat;
-    if (qMode == 0) {
-        quat = vec4(qd, qabc.x, qabc.y, qabc.z);
-    } else if (qMode == 1) {
-        quat = vec4(qabc.x, qd, qabc.y, qabc.z);
-    } else if (qMode == 2) {
-        quat = vec4(qabc.x, qabc.y, qd, qabc.z);
+    if (uVersion >= 3) {
+        vec3 qp = (floor(qRaw.xyz * 255.0 + 0.5) - vec3(128.0)) / 127.0;
+        float qr = length(qp);
+        float qTheta = 1.5707963267948966 * qr;
+        float qk = qr > 0.0 ? sin(qTheta) / qr : 0.0;
+        quat = vec4(cos(qTheta), qp * qk);
     } else {
-        quat = vec4(qabc.x, qabc.y, qabc.z, qd);
+        const float invSqrt2 = 0.70710678118;
+        vec3 qabc = (qRaw.xyz - vec3(0.5)) * 2.0 * invSqrt2;
+        int qMode = int(qRaw.w * 255.0 + 0.5) - 252;
+        float qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
+        if (qMode == 0) {
+            quat = vec4(qd, qabc.x, qabc.y, qabc.z);
+        } else if (qMode == 1) {
+            quat = vec4(qabc.x, qd, qabc.y, qabc.z);
+        } else if (qMode == 2) {
+            quat = vec4(qabc.x, qabc.y, qd, qabc.z);
+        } else {
+            quat = vec4(qabc.x, qabc.y, qabc.z, qd);
+        }
     }
 
     float qw = quat.x, qx = quat.y, qy = quat.z, qz = quat.w;
@@ -115,13 +123,19 @@ void main() {
     const float SH_C0 = 0.28209479177387814;
     vec3 colRgb;
     float colA;
-    if (uVersion == 2) {
+    if (uVersion >= 2) {
         vec3 c3;
         c3.x = texelFetch(sogCodebookTex, ivec2(256 + int(c0.x * 255.0 + 0.5), 0), 0).r;
         c3.y = texelFetch(sogCodebookTex, ivec2(256 + int(c0.y * 255.0 + 0.5), 0), 0).r;
         c3.z = texelFetch(sogCodebookTex, ivec2(256 + int(c0.z * 255.0 + 0.5), 0), 0).r;
         colRgb = vec3(0.5) + c3 * SH_C0;
-        colA = c0.w;
+        if (uVersion >= 3) {
+            // v3 opacity is (a / 204)^2, clamped to 1 as over-unity opacity is not supported
+            float a3 = c0.w * 255.0 / 204.0;
+            colA = min(1.0, a3 * a3);
+        } else {
+            colA = c0.w;
+        }
     } else {
         vec4 cLerp = mix(sogSh0Min, sogSh0Max, c0);
         colRgb = vec3(0.5) + cLerp.xyz * SH_C0;
@@ -197,7 +211,7 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     let center : vec3<f32> = sign(nPos) * (exp(abs(nPos)) - vec3<f32>(1.0));
 
     var splatScale : vec3<f32>;
-    if (uniforms.uVersion == 2) {
+    if (uniforms.uVersion >= 2) {
         let sIdx : vec3<f32> = floor(sRaw * 255.0 + 0.5);
         splatScale.x = exp(textureLoad(sogCodebookTex, vec2<i32>(i32(sIdx.x), 0), 0).r);
         splatScale.y = exp(textureLoad(sogCodebookTex, vec2<i32>(i32(sIdx.y), 0), 0).r);
@@ -206,19 +220,30 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         splatScale = exp(mix(uniforms.sogScalesMin, uniforms.sogScalesMax, sRaw));
     }
 
-    let invSqrt2 : f32 = 0.70710678118;
-    let qabc : vec3<f32> = (qRaw.xyz - vec3<f32>(0.5)) * 2.0 * invSqrt2;
-    let qMode : i32 = i32(qRaw.w * 255.0 + 0.5) - 252;
-    let qd : f32 = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
     var quat : vec4<f32>;
-    if (qMode == 0) {
-        quat = vec4<f32>(qd, qabc.x, qabc.y, qabc.z);
-    } else if (qMode == 1) {
-        quat = vec4<f32>(qabc.x, qd, qabc.y, qabc.z);
-    } else if (qMode == 2) {
-        quat = vec4<f32>(qabc.x, qabc.y, qd, qabc.z);
+    if (uniforms.uVersion >= 3) {
+        let qp : vec3<f32> = (floor(qRaw.xyz * 255.0 + 0.5) - vec3<f32>(128.0)) / 127.0;
+        let qr : f32 = length(qp);
+        let qTheta : f32 = 1.5707963267948966 * qr;
+        var qk : f32 = 0.0;
+        if (qr > 0.0) {
+            qk = sin(qTheta) / qr;
+        }
+        quat = vec4<f32>(cos(qTheta), qp * qk);
     } else {
-        quat = vec4<f32>(qabc.x, qabc.y, qabc.z, qd);
+        let invSqrt2 : f32 = 0.70710678118;
+        let qabc : vec3<f32> = (qRaw.xyz - vec3<f32>(0.5)) * 2.0 * invSqrt2;
+        let qMode : i32 = i32(qRaw.w * 255.0 + 0.5) - 252;
+        let qd : f32 = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
+        if (qMode == 0) {
+            quat = vec4<f32>(qd, qabc.x, qabc.y, qabc.z);
+        } else if (qMode == 1) {
+            quat = vec4<f32>(qabc.x, qd, qabc.y, qabc.z);
+        } else if (qMode == 2) {
+            quat = vec4<f32>(qabc.x, qabc.y, qd, qabc.z);
+        } else {
+            quat = vec4<f32>(qabc.x, qabc.y, qabc.z, qd);
+        }
     }
 
     let qw : f32 = quat.x;
@@ -240,13 +265,19 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     let SH_C0 : f32 = 0.28209479177387814;
     var colRgb : vec3<f32>;
     var colA : f32;
-    if (uniforms.uVersion == 2) {
+    if (uniforms.uVersion >= 2) {
         var c3 : vec3<f32>;
         c3.x = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.x * 255.0 + 0.5), 0), 0).r;
         c3.y = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.y * 255.0 + 0.5), 0), 0).r;
         c3.z = textureLoad(sogCodebookTex, vec2<i32>(256 + i32(c0.z * 255.0 + 0.5), 0), 0).r;
         colRgb = vec3<f32>(0.5) + c3 * SH_C0;
-        colA = c0.w;
+        if (uniforms.uVersion >= 3) {
+            // v3 opacity is (a / 204)^2, clamped to 1 as over-unity opacity is not supported
+            let a3 : f32 = c0.w * 255.0 / 204.0;
+            colA = min(1.0, a3 * a3);
+        } else {
+            colA = c0.w;
+        }
     } else {
         let cLerp : vec4<f32> = mix(uniforms.sogSh0Min, uniforms.sogSh0Max, c0);
         colRgb = vec3<f32>(0.5) + cLerp.xyz * SH_C0;
@@ -304,7 +335,7 @@ void main() {
     vec4 qRaw = texelFetch(sogQuatsTex, src, 0);
 
     vec3 splatScale;
-    if (uVersion == 2) {
+    if (uVersion >= 2) {
         vec3 sIdx = floor(sRaw * 255.0 + 0.5);
         splatScale.x = exp(texelFetch(sogCodebookTex, ivec2(int(sIdx.x), 0), 0).r);
         splatScale.y = exp(texelFetch(sogCodebookTex, ivec2(int(sIdx.y), 0), 0).r);
@@ -313,19 +344,27 @@ void main() {
         splatScale = exp(mix(sogScalesMin, sogScalesMax, sRaw));
     }
 
-    const float invSqrt2 = 0.70710678118;
-    vec3 qabc = (qRaw.xyz - vec3(0.5)) * 2.0 * invSqrt2;
-    int qMode = int(qRaw.w * 255.0 + 0.5) - 252;
-    float qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
     vec4 quat;
-    if (qMode == 0) {
-        quat = vec4(qd, qabc.x, qabc.y, qabc.z);
-    } else if (qMode == 1) {
-        quat = vec4(qabc.x, qd, qabc.y, qabc.z);
-    } else if (qMode == 2) {
-        quat = vec4(qabc.x, qabc.y, qd, qabc.z);
+    if (uVersion >= 3) {
+        vec3 qp = (floor(qRaw.xyz * 255.0 + 0.5) - vec3(128.0)) / 127.0;
+        float qr = length(qp);
+        float qTheta = 1.5707963267948966 * qr;
+        float qk = qr > 0.0 ? sin(qTheta) / qr : 0.0;
+        quat = vec4(cos(qTheta), qp * qk);
     } else {
-        quat = vec4(qabc.x, qabc.y, qabc.z, qd);
+        const float invSqrt2 = 0.70710678118;
+        vec3 qabc = (qRaw.xyz - vec3(0.5)) * 2.0 * invSqrt2;
+        int qMode = int(qRaw.w * 255.0 + 0.5) - 252;
+        float qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
+        if (qMode == 0) {
+            quat = vec4(qd, qabc.x, qabc.y, qabc.z);
+        } else if (qMode == 1) {
+            quat = vec4(qabc.x, qd, qabc.y, qabc.z);
+        } else if (qMode == 2) {
+            quat = vec4(qabc.x, qabc.y, qd, qabc.z);
+        } else {
+            quat = vec4(qabc.x, qabc.y, qabc.z, qd);
+        }
     }
 
     float qw = quat.x, qx = quat.y, qy = quat.z, qz = quat.w;
@@ -376,7 +415,7 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     let qRaw : vec4<f32> = textureLoad(sogQuatsTex, src, 0);
 
     var splatScale : vec3<f32>;
-    if (uniforms.uVersion == 2) {
+    if (uniforms.uVersion >= 2) {
         let sIdx : vec3<f32> = floor(sRaw * 255.0 + 0.5);
         splatScale.x = exp(textureLoad(sogCodebookTex, vec2<i32>(i32(sIdx.x), 0), 0).r);
         splatScale.y = exp(textureLoad(sogCodebookTex, vec2<i32>(i32(sIdx.y), 0), 0).r);
@@ -385,19 +424,30 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
         splatScale = exp(mix(uniforms.sogScalesMin, uniforms.sogScalesMax, sRaw));
     }
 
-    let invSqrt2 : f32 = 0.70710678118;
-    let qabc : vec3<f32> = (qRaw.xyz - vec3<f32>(0.5)) * 2.0 * invSqrt2;
-    let qMode : i32 = i32(qRaw.w * 255.0 + 0.5) - 252;
-    let qd : f32 = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
     var quat : vec4<f32>;
-    if (qMode == 0) {
-        quat = vec4<f32>(qd, qabc.x, qabc.y, qabc.z);
-    } else if (qMode == 1) {
-        quat = vec4<f32>(qabc.x, qd, qabc.y, qabc.z);
-    } else if (qMode == 2) {
-        quat = vec4<f32>(qabc.x, qabc.y, qd, qabc.z);
+    if (uniforms.uVersion >= 3) {
+        let qp : vec3<f32> = (floor(qRaw.xyz * 255.0 + 0.5) - vec3<f32>(128.0)) / 127.0;
+        let qr : f32 = length(qp);
+        let qTheta : f32 = 1.5707963267948966 * qr;
+        var qk : f32 = 0.0;
+        if (qr > 0.0) {
+            qk = sin(qTheta) / qr;
+        }
+        quat = vec4<f32>(cos(qTheta), qp * qk);
     } else {
-        quat = vec4<f32>(qabc.x, qabc.y, qabc.z, qd);
+        let invSqrt2 : f32 = 0.70710678118;
+        let qabc : vec3<f32> = (qRaw.xyz - vec3<f32>(0.5)) * 2.0 * invSqrt2;
+        let qMode : i32 = i32(qRaw.w * 255.0 + 0.5) - 252;
+        let qd : f32 = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
+        if (qMode == 0) {
+            quat = vec4<f32>(qd, qabc.x, qabc.y, qabc.z);
+        } else if (qMode == 1) {
+            quat = vec4<f32>(qabc.x, qd, qabc.y, qabc.z);
+        } else if (qMode == 2) {
+            quat = vec4<f32>(qabc.x, qabc.y, qd, qabc.z);
+        } else {
+            quat = vec4<f32>(qabc.x, qabc.y, qabc.z, qd);
+        }
     }
 
     let qw : f32 = quat.x;
@@ -455,11 +505,14 @@ void main() {
     }
     int kLocal = global - uOffset + uSourceOffset;
 
-    // 16-bit label for this source splat (LSB in r, MSB in g), indexed over the labels texture's own width.
+    // Label for this source splat (16-bit in r,g for v2 ; 24-bit in r,g,b for v3), indexed over the labels texture's own width.
     ivec2 lsz = textureSize(sogShLabelsTex, 0);
     ivec2 lsrc = ivec2(kLocal - (kLocal / lsz.x) * lsz.x, kLocal / lsz.x);
     vec4 labelRaw = texelFetch(sogShLabelsTex, lsrc, 0);
     int n = int(labelRaw.r * 255.0 + 0.5) + int(labelRaw.g * 255.0 + 0.5) * 256;
+    if (uVersion >= 3) {
+        n += int(labelRaw.b * 255.0 + 0.5) * 65536;
+    }
     int u = (n - (n / 64) * 64) * uCoeffs;
     int v = n / 64;
 
@@ -477,7 +530,7 @@ void main() {
             vec4 centroidRaw = texelFetch(sogShCentroidsTex, ivec2(u + kc, v), 0);
             float ch = (j == 0) ? centroidRaw.r : ((j == 1) ? centroidRaw.g : centroidRaw.b);
             float coeff;
-            if (uVersion == 2) {
+            if (uVersion >= 2) {
                 int cidx = int(ch * 255.0 + 0.5);
                 coeff = texelFetch(sogCodebookTex, ivec2(512 + cidx, 0), 0).r;
             } else {
@@ -532,7 +585,10 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
     let lsz : vec2<i32> = vec2<i32>(textureDimensions(sogShLabelsTex, 0));
     let lsrc : vec2<i32> = vec2<i32>(kLocal - (kLocal / lsz.x) * lsz.x, kLocal / lsz.x);
     let labelRaw : vec4<f32> = textureLoad(sogShLabelsTex, lsrc, 0);
-    let n : i32 = i32(labelRaw.r * 255.0 + 0.5) + i32(labelRaw.g * 255.0 + 0.5) * 256;
+    var n : i32 = i32(labelRaw.r * 255.0 + 0.5) + i32(labelRaw.g * 255.0 + 0.5) * 256;
+    if (uniforms.uVersion >= 3) {
+        n = n + i32(labelRaw.b * 255.0 + 0.5) * 65536;
+    }
     let u : i32 = (n - (n / 64) * 64) * uniforms.uCoeffs;
     let v : i32 = n / 64;
 
@@ -548,7 +604,7 @@ fn main(input : FragmentInputs) -> FragmentOutputs {
             var ch : f32 = centroidRaw.b;
             if (j == 0) { ch = centroidRaw.r; } else if (j == 1) { ch = centroidRaw.g; }
             var coeff : f32;
-            if (uniforms.uVersion == 2) {
+            if (uniforms.uVersion >= 2) {
                 let cidx : i32 = i32(ch * 255.0 + 0.5);
                 coeff = textureLoad(sogCodebookTex, vec2<i32>(512 + cidx, 0), 0).r;
             } else {

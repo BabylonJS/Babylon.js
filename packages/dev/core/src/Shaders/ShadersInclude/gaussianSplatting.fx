@@ -110,16 +110,25 @@ Splat readSplat(float splatIndex)
     vec3 splatScale = exp(mix(sogScalesMin, sogScalesMax, sRaw.xyz));
 #endif
 
-    // Reconstruct quaternion (largest-omitted, mode in alpha as 252+omitted-index)
+    vec4 quat;
+#ifdef USE_SOG_V3
+    // v3: 24-bit exponential map in RGB (alpha ignored), quaternion ordered (w,x,y,z)
+    vec3 qp = (floor(qRaw.xyz * 255.0 + 0.5) - vec3(128.0)) / 127.0;
+    float qr = length(qp);
+    float qTheta = 1.5707963267948966 * qr;
+    float qk = qr > 0.0 ? sin(qTheta) / qr : 0.0;
+    quat = vec4(cos(qTheta), qp * qk);
+#else
+    // v1/v2: largest-omitted, mode in alpha as 252+omitted-index
     const float invSqrt2 = 0.70710678118;
     vec3 qabc = (qRaw.xyz - vec3(0.5)) * 2.0 * invSqrt2;
     int qMode = int(qRaw.w * 255.0 + 0.5) - 252;
     float qd = sqrt(max(0.0, 1.0 - dot(qabc, qabc)));
-    vec4 quat;
     if (qMode == 0)      quat = vec4(qd, qabc.x, qabc.y, qabc.z);
     else if (qMode == 1) quat = vec4(qabc.x, qd, qabc.y, qabc.z);
     else if (qMode == 2) quat = vec4(qabc.x, qabc.y, qd, qabc.z);
     else                 quat = vec4(qabc.x, qabc.y, qabc.z, qd);
+#endif
 
     // Build rotation matrix from quaternion (w,x,y,z)
     float qw = quat.x, qx = quat.y, qy = quat.z, qz = quat.w;
@@ -145,7 +154,12 @@ Splat readSplat(float splatIndex)
     c3.y = texelFetch(sogCodebookTexture, ivec2(256 + int(c0.y * 255.0 + 0.5), 0), 0).r;
     c3.z = texelFetch(sogCodebookTexture, ivec2(256 + int(c0.z * 255.0 + 0.5), 0), 0).r;
     vec3 colRgb = vec3(0.5) + c3 * SH_C0;
+#ifdef USE_SOG_V3
+    // v3 opacity is (a/204)^2, which can exceed 1: clamp since over-unity opacity is not supported
+    float colA = min(1.0, (c0.w * 255.0 / 204.0) * (c0.w * 255.0 / 204.0));
+#else
     float colA = c0.w; // already 0..1
+#endif
 #else
     vec4 cLerp = mix(sogSh0Min, sogSh0Max, c0);
     vec3 colRgb = vec3(0.5) + cLerp.xyz * SH_C0;
@@ -288,13 +302,16 @@ vec3 computeSH(Splat splat, vec3 dir)
     vec3 sh[25];
     sh[0] = vec3(0., 0., 0.);
 
-    // Read 16-bit label for this splat from the labels texture (LSB in r, MSB in g).
+    // Read the label for this splat from the labels texture (16-bit: r + g<<8, 24-bit in v3: + b<<16).
     ivec2 labelSize = textureSize(sogShNLabelsTexture, 0);
     int idx = int(splat.splatIndex + 0.5);
     int lx = idx - (idx / labelSize.x) * labelSize.x;
     int ly = idx / labelSize.x;
     vec4 labelRaw = texelFetch(sogShNLabelsTexture, ivec2(lx, ly), 0);
     int n = int(labelRaw.r * 255.0 + 0.5) + int(labelRaw.g * 255.0 + 0.5) * 256;
+#ifdef USE_SOG_V3
+    n += int(labelRaw.b * 255.0 + 0.5) * 65536;
+#endif
 
     int coeffs = int(sogShCoeffCount + 0.5);
     int u = (n - (n / 64) * 64) * coeffs;

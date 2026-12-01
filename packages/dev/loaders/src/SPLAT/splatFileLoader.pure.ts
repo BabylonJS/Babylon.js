@@ -271,6 +271,11 @@ export class SPLATFileLoader implements ISceneLoaderPluginAsync, ISceneLoaderPlu
                     new GaussianSplattingMesh("GaussianSplatting", null, scene, this._loadingOptions.keepInRam, this._loadingOptions.needsRotationScaleTextures);
                 gaussianSplatting._parentContainer = this._assetContainer;
                 babylonMeshesArray.push(gaussianSplatting);
+                if (parsedSOG.trainedWithAntialiasing) {
+                    const gsMaterial = gaussianSplatting.material as GaussianSplattingMaterial;
+                    gsMaterial.kernelSize = 0.1;
+                    gsMaterial.compensation = true;
+                }
                 if (parsedSOG.sogTextures) {
                     gaussianSplatting.setSogTextureData(parsedSOG.sogTextures);
                 } else {

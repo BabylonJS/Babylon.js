@@ -119,8 +119,10 @@ class GaussianSplattingMaterialDefines extends GaussianSplattingMaterialDefinesB
     public MAX_PART_COUNT = GaussianSplattingMaxPartCount;
     /** Defines whether SOG raw-texture in-shader dequantization is enabled */
     public USE_SOG = false;
-    /** Defines whether SOG v2 (codebook) dequantization is enabled */
+    /** Defines whether SOG v2+ (codebook) dequantization is enabled */
     public USE_SOG_V2 = false;
+    /** Defines whether SOG v3 (exponential-map quaternions, squared opacity, 24-bit SH labels) dequantization is enabled */
+    public USE_SOG_V3 = false;
 
     /**
      * Constructor of the defines.
@@ -413,7 +415,8 @@ export class GaussianSplattingMaterial extends PushMaterial {
             }
         }
         defines["USE_SOG"] = gsMesh.useSog;
-        defines["USE_SOG_V2"] = gsMesh.useSog && gsMesh.sogParams?.version === 2;
+        defines["USE_SOG_V2"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 2;
+        defines["USE_SOG_V3"] = gsMesh.useSog && (gsMesh.sogParams?.version ?? 1) >= 3;
 
         // Compensation
         const splatMaterial = gsMesh.material as GaussianSplattingMaterial;

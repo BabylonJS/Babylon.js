@@ -425,6 +425,38 @@
             "excludeFromPerformance": true
         },
         {
+            "title": "SOG v3 with SH",
+            "playgroundId": "#J15936#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 with SH no texture lookup",
+            "playgroundId": "#U18XQI#1",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-sh-nolookup.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 raw textures",
+            "playgroundId": "#9RIN2S#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-raw-textures.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
+            "title": "SOG v3 Unicorn",
+            "playgroundId": "#D81LR1#2",
+            "errorRatio": 5,
+            "referenceImage": "gsplat-sog-v3-unicorn.png",
+            "dependsOn": ["GaussianSplatting", "SPLATLoader", "Loaders"],
+            "excludeFromPerformance": true
+        },
+        {
             "title": "Gaussian Splatting Part Test",
             "playgroundId": "#BTS11N#0",
             "errorRatio": 5,

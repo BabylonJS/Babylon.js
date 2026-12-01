@@ -55,7 +55,7 @@ async function _LoadGpuSortDependenciesAsync(): Promise<void> {
 
 /** Internal mirror of ISogTexturePack (defined in loaders) — avoids a circular import. */
 interface ISogPackInternal {
-    version: 1 | 2;
+    version: 1 | 2 | 3;
     splatCount: number;
     shDegree: number;
     meansTextureL: BaseTexture;
