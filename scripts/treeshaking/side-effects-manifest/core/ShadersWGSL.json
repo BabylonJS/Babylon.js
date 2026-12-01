@@ -71,6 +71,7 @@
         "ShadersWGSL/ShadersInclude/morphTargetsVertexDeclaration.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/morphTargetsVertexGlobal.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/morphTargetsVertexGlobalDeclaration.ts": ["shader-store-write"],
+        "ShadersWGSL/ShadersInclude/multiviewEyeDeclaration.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/objectIdFunctions.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/oitDeclaration.ts": ["shader-store-write"],
         "ShadersWGSL/ShadersInclude/oitFragment.ts": ["shader-store-write"],

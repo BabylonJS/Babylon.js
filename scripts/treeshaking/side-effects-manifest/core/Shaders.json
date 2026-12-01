@@ -82,6 +82,7 @@
         "Shaders/ShadersInclude/morphTargetsVertexGlobal.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/morphTargetsVertexGlobalDeclaration.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/mrtFragmentDeclaration.ts": ["shader-store-write"],
+        "Shaders/ShadersInclude/multiviewEyeDeclaration.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/objectIdFunctions.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/oitDeclaration.ts": ["shader-store-write"],
         "Shaders/ShadersInclude/oitFragment.ts": ["shader-store-write"],
