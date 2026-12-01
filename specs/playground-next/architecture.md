@@ -18,7 +18,8 @@ Commands, from `packages/tools/playground`:
 
 - `npm run serve:next` serves the preview at `http://localhost:1339/next/`.
 - `npm run build:next` builds the preview only. `npm run build` and `npm run build:deployment` build legacy first, then the preview.
-- Run browser tests against a build with `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` from the repo root while `npx vite preview --port 1338` serves `dist`.
+- Run browser tests against a build with `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` from the repo root while `npx vite preview --port 1338` serves `dist`. That runs the legacy and preview tests together, as CI does against the deployed snapshot.
+- Preview tests are opt-in: without `PLAYGROUND_BASE_URL` or `PLAYGROUND_NEXT_URL` (for example `http://localhost:1339/next/` with `serve:next`) they are skipped, so legacy-only runs need no preview server. Every preview test file must follow this pattern and wait for `#root[data-playground-next-ready="true"]`, which `src/next/readyService.ts` sets once the shell and all core services exist.
 
 ## Components
 
@@ -58,7 +59,7 @@ Each stream works in its own branch and lands one small PR at a time (about 600 
 | D. Editor service       | `src/next/editor/**`; coordinated edits to `src/tools/monaco/**`                                                                | Monaco host, workers in dev and production, type profiles, diagnostics, source maps.         |
 | E. ESM delivery         | `src/next/resolve/**`, spike scripts                                                                                            | Measure self-hosted versioned bundles vs. exact-pinned ESM CDN, decide, build the resolver.  |
 
-The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `vite.next.config.ts`, `test/next.playground.test.ts`, `package.json`, and `package-lock.json`. Each stream owns its own browser test file, `test/next.<stream>.playground.test.ts` (for example `next.shell.playground.test.ts`), which the `playground` Playwright project picks up. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
+The coordinator owns `src/next/contracts/**`, `src/next/main.tsx`, `src/next/readyService.ts`, `vite.next.config.ts`, `test/next.playground.test.ts`, `package.json`, and `package-lock.json`. Each stream owns its own browser test file, `test/next.<stream>.playground.test.ts` (for example `next.shell.playground.test.ts`), which the `playground` Playwright project picks up. When a stream's real service lands, that stream's PR swaps its mock for the real service in `main.tsx`; that one-line edit is allowed. Stream-specific Vite plugins live in the stream's own folder and are imported by the config through a coordinator-reviewed change.
 
 Later streams: G (Babylon.js ESM adapter), H (workflow wiring), I (classic compatibility), J (generic ESM module and `@babylonjs/lite-gl`).
 

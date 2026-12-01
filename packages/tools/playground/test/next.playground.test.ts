@@ -1,21 +1,20 @@
 import { test, expect } from "@playwright/test";
-import { getGlobalConfig } from "@tools/test-tools";
 
-// The preview is deployed beside the legacy Playground under next/. Locally it has its own dev server.
+// The preview is opt-in. CI runs it against the deployed snapshot (PLAYGROUND_BASE_URL), where it is
+// deployed beside the legacy Playground under next/. Locally, set PLAYGROUND_NEXT_URL (for example
+// http://localhost:1339/next/) to run it; otherwise it is skipped so legacy-only runs need no preview server.
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
-const cdnPort = ":" + (process.env.CDN_PORT || 1337);
-const nextUrl = process.env.PLAYGROUND_BASE_URL
-    ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot
-    : getGlobalConfig().baseUrl.replace(cdnPort, ":" + (process.env.PLAYGROUND_NEXT_PORT || 1339)) + "/next/index.html" + snapshot;
+const nextUrl =
+    process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
 test("Playground preview shell loads", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
 
-    await page.goto(nextUrl, { waitUntil: "load" });
+    await page.goto(nextUrl!, { waitUntil: "load" });
 
-    // Stream-independent: the modular shell mounted and nothing threw. Feature tests live in per-stream files.
-    await expect(page.locator("#root > *").first()).toBeVisible({ timeout: 30000 });
-    await page.waitForLoadState("networkidle");
+    // Set once the shell and every core service are created, whichever stream provides them.
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
     expect(errors).toEqual([]);
 });
