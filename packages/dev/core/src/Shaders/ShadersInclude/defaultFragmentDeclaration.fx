@@ -1,4 +1,7 @@
 uniform vec4 vEyePosition;
+// the viewport in fragment coordinates: its origin (xy) and the inverse of its size (zw)
+uniform vec4 viewportInfo;
+#define SCENE_VIEWPORT_INFO
 
 uniform vec4 vDiffuseColor;
 uniform vec4 vSpecularColor;

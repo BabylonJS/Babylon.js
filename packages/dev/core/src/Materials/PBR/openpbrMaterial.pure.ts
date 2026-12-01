@@ -2761,7 +2761,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
 
             // image processing
-            this._imageProcessingConfiguration.bind(this._activeEffect);
+            this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
 
             // Log. depth
             BindLogDepth(defines, this._activeEffect, scene);
@@ -3020,6 +3020,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             "viewProjection",
             "projection",
             "vEyePosition",
+            "viewportInfo",
             "inverseProjection",
             "renderTargetSize",
             "vLightsType",

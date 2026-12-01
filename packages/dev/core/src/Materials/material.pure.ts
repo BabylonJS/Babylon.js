@@ -1697,6 +1697,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public bindEyePosition(effect: Effect, variableName?: string): void {
         if (!this._useUBO) {
             this._scene.bindEyePosition(effect, variableName);
+            this._scene._bindViewportInfo(effect);
         } else {
             this._needToBindSceneUbo = true;
         }

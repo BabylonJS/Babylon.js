@@ -13,6 +13,8 @@ struct Scene {
     inverseProjectionR : mat4x4<f32>,
     vEyePositionR : vec4<f32>,
 #endif
+    // the viewport in fragment coordinates: its origin (xy) and the inverse of its size (zw)
+    viewportInfo : vec4<f32>,
     previousViewProjection : mat4x4<f32>,
     taaJitter : vec2<f32>,
 #ifdef MULTIVIEW

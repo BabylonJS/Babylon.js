@@ -189,6 +189,9 @@ uniform vec2 vThinFilmThicknessInfos;
 
 // Scene uniforms (view, viewProjection, etc.) are included via sceneFragmentDeclaration or sceneUboDeclaration
 #include<sceneFragmentDeclaration>
+// the viewport in fragment coordinates: its origin (xy) and the inverse of its size (zw)
+uniform vec4 viewportInfo;
+#define SCENE_VIEWPORT_INFO
 
 // Reflection
 #ifdef REFLECTION

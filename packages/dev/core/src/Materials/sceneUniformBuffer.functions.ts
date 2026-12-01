@@ -25,6 +25,8 @@ export function AddSceneUboUniforms(ubo: UniformBuffer, multiview: boolean, webG
         ubo.addUniform("inverseProjectionR", 16);
         ubo.addUniform("vEyePositionR", 4);
     }
+    // the viewport in fragment coordinates: its origin and the inverse of its size (see Scene.finalizeSceneUbo)
+    ubo.addUniform("viewportInfo", 4);
     if (webGPU) {
         ubo.addUniform("previousViewProjection", 16);
         ubo.addUniform("taaJitter", 2);

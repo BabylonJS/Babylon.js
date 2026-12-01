@@ -1134,6 +1134,7 @@ export class StandardMaterial extends StandardMaterialBase {
                 "view",
                 "viewProjection",
                 "vEyePosition",
+                "viewportInfo",
                 "vLightsType",
                 "vAmbientColor",
                 "vDiffuseColor",
@@ -1661,7 +1662,7 @@ export class StandardMaterial extends StandardMaterialBase {
 
             // image processing
             if (this._imageProcessingConfiguration && !this._imageProcessingConfiguration.applyByPostProcess) {
-                this._imageProcessingConfiguration.bind(this._activeEffect);
+                this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
             }
         }
 
