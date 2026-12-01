@@ -717,7 +717,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * list, or null to leave the render state as it is. While earlier requests are pending, the edit waits until they are
      * accepted or rejected, so that it starts from the render state the session settled on and never overwrites a newer
      * request. A rejected edit is logged; the layers it took out stay in the render state.
-     * @param edit computes the new layers from the current ones; it must not have side effects, see {@link _projectedRenderStateLayers}
+     * @param edit computes the new layers from the current ones, or throws if they would be invalid, which rejects the edit; it
+     * must not have side effects, see {@link _projectedRenderStateLayers}
      * @param onSettled called with true once the session accepted the edit (or the edit left the render state as it was),
      * or with false once the session rejected it or ended before it applied. Not called outside a session.
      * @internal
@@ -735,19 +736,34 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     private _runLayerEdit(edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>, onSettled?: (accepted: boolean) => void): void {
-        const layers = edit(this._requestedRenderStateLayers);
+        let layers: Nullable<XRLayer[]>;
+        try {
+            layers = edit(this._requestedRenderStateLayers);
+        } catch (error) {
+            // The layers the edit computed are invalid (for example, too many): it is rejected without a request.
+            Logger.Warn(["Could not apply a render state update.", error]);
+            onSettled?.(false);
+            return;
+        }
         if (!layers) {
             onSettled?.(true);
             return;
         }
+        let settled = false;
         try {
             this._requestRenderState({ layers }, (accepted) => {
+                settled = true;
                 if (!accepted) {
                     Logger.Warn("The XR session rejected a render state update.");
                 }
                 onSettled?.(accepted);
             });
         } catch (error) {
+            if (settled) {
+                // Accepted, and applying it threw: like a promise-returning host, don't report it as rejected as well.
+                Logger.Warn(["Could not apply a render state update.", error]);
+                return;
+            }
             Logger.Warn(["The XR session rejected a render state update.", error]);
             onSettled?.(false);
         }
@@ -775,7 +791,11 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 layers = latest.layers;
             }
             for (const queued of requests.queued) {
-                layers = queued.edit(layers) ?? layers;
+                try {
+                    layers = queued.edit(layers) ?? layers;
+                } catch {
+                    // The edit will be rejected when it runs, leaving the layers as they are.
+                }
             }
         }
         return layers;
@@ -928,16 +948,38 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
-     * Switches to the pending base layer if the starting frame is the first one since the session accepted it.
+     * Switches to the pending base layer once a frame after the one in which the session accepted it starts with a render
+     * state that holds it. A later accepted update can supersede that render state before it takes effect (for example,
+     * the app puts the previous layers back): while the render state in effect holds the current base layer and not the
+     * pending one, the compositor keeps using the current one, and so does the camera; the switch stays pending until the
+     * pending layer is in effect, another base layer is requested, the pending layer is disposed or the session ends. A
+     * render state that holds neither (for example, a runtime that does not report its layers) switches right away.
      * @param frame the XR frame that is starting
      */
     private _applyPendingBaseLayer(frame: XRFrame): void {
         const pending = this._pendingBaseLayer;
         // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
-        if (pending && (pending.frame !== frame || pending.timestamp !== this.currentTimestamp)) {
+        if (
+            pending &&
+            (pending.frame !== frame || pending.timestamp !== this.currentTimestamp) &&
+            (this._isInEffectiveRenderState(pending.wrappedLayer) || !this._isInEffectiveRenderState(this._baseLayerWrapper))
+        ) {
             this._pendingBaseLayer = null;
             this._switchBaseLayer(pending.wrappedLayer);
         }
+    }
+
+    /**
+     * @param wrappedLayer a layer wrapper
+     * @returns whether the render state in effect holds the layer, as its base layer or in its layers
+     */
+    private _isInEffectiveRenderState(wrappedLayer: Nullable<WebXRLayerWrapper>): boolean {
+        const renderState = wrappedLayer && this.session?.renderState;
+        if (!renderState) {
+            return false;
+        }
+        const layer = wrappedLayer.layer;
+        return renderState.baseLayer === layer || !!renderState.layers?.includes(layer);
     }
 
     /**
@@ -974,6 +1016,11 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         }
         if (ready) {
             retiredLayers.length = kept;
+            const pendingBaseLayer = this._pendingBaseLayer?.wrappedLayer;
+            if (pendingBaseLayer && ready.includes(pendingBaseLayer)) {
+                // Disposed before the render state with it took effect: it never will.
+                this._pendingBaseLayer = null;
+            }
         }
         if (!kept && !this._pendingBaseLayer && this._removeRetirementObservers) {
             this._removeRetirementObservers();
