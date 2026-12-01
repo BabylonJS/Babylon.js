@@ -735,12 +735,17 @@ export const createScene = async function (engine: Engine, canvas: HTMLCanvasEle
             "position:fixed;top:14px;left:16px;z-index:20;pointer-events:none;" +
             "font-family:'Segoe UI',system-ui,sans-serif;font-weight:700;color:#ffffff;" +
             "text-shadow:0 2px 4px rgba(0,0,0,0.65);";
-        hud.innerHTML =
-            '<div style="font-size:26px;letter-spacing:1px">SCORE&nbsp;<span id="bbScore">0</span></div>' +
-            '<div id="bbState" style="font-size:32px;color:#ffe14d;margin-top:6px"></div>';
+        const scoreLabel = document.createElement("div");
+        scoreLabel.style.cssText = "font-size:26px;letter-spacing:1px";
+        const scoreEl = document.createElement("span");
+        scoreEl.id = "bbScore";
+        scoreEl.textContent = "0";
+        scoreLabel.append("SCORE\u00a0", scoreEl);
+        const stateEl = document.createElement("div");
+        stateEl.id = "bbState";
+        stateEl.style.cssText = "font-size:32px;color:#ffe14d;margin-top:6px";
+        hud.append(scoreLabel, stateEl);
         document.body.appendChild(hud);
-        const scoreEl = hud.querySelector("#bbScore") as HTMLSpanElement;
-        const stateEl = hud.querySelector("#bbState") as HTMLDivElement;
         scene.onDisposeObservable.addOnce(() => hud.remove());
         scene.onBeforeRenderObservable.add(() => {
             if (!hudContext) {

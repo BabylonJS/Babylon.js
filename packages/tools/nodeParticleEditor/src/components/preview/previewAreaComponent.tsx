@@ -30,10 +30,10 @@ export class PreviewAreaComponent extends React.Component<IPreviewAreaComponentP
 
         props.globalState.updateState = (left: string, right: string) => {
             if (this._leftRef.current) {
-                this._leftRef.current.innerHTML = left;
+                this._leftRef.current.textContent = left;
             }
             if (this._rightRef.current) {
-                this._rightRef.current.innerHTML = right;
+                this._rightRef.current.textContent = right;
             }
         };
     }
