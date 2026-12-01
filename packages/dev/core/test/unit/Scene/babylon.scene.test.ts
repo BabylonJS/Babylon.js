@@ -1,5 +1,6 @@
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { type Engine } from "core/Engines/engine";
+import { Color4 } from "core/Maths/math.color";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -125,6 +126,44 @@ describe("Babylon Scene", () => {
 
         expect(first.renderPassId).not.toBe(second.renderPassId);
         expect(passes).toEqual([first.renderPassId]);
+    });
+
+    it("Clears the output render target of a camera that a render target makes first, when the camera change moves it to second place", () => {
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        const added = new FreeCamera("added", Vector3.Zero(), scene);
+        first.outputRenderTarget = new RenderTargetTexture("firstOutput", 16, scene);
+        const output = new RenderTargetTexture("addedOutput", 16, scene);
+        output.clearColor = new Color4(1, 0, 1, 1);
+        added.outputRenderTarget = output;
+        scene.activeCameras = [first];
+        scene.render();
+        // The added camera's output render target is marked as cleared by an earlier frame, and the camera is not active when the next frame starts.
+        output._cleared = true;
+
+        // A render target makes the added camera the first one, and an observer of the camera change puts it back in second place.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        scene.customRenderTargets.push(target);
+        target.onAfterRenderObservable.addOnce(() => {
+            scene.activeCameras = [added];
+        });
+        scene.onActiveCameraChanged.add(() => {
+            if (scene.activeCamera === added) {
+                scene.activeCameras = [first, added];
+            }
+        });
+        const clears: boolean[] = [];
+        const clear = subject.clear.bind(subject);
+        subject.clear = (color, backBuffer, depth, stencil) => {
+            if (color === output.clearColor) {
+                clears.push(backBuffer);
+            }
+            clear(color, backBuffer, depth, stencil);
+        };
+        scene.render();
+
+        // The added camera draws second, and clears the color of its output render target.
+        expect(clears).toEqual([true]);
     });
 
     describe("isReady with customRenderTargets", () => {
