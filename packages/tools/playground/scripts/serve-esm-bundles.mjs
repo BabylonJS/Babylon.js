@@ -1,7 +1,6 @@
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, extname, resolve, sep } from "node:path";
+import { dirname, extname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -30,7 +29,25 @@ function resolveArgument(name, fallback) {
     return resolve(process.cwd(), stringArgument(name, fallback));
 }
 
-const server = createServer(async (request, response) => {
+async function loadFiles(directory) {
+    const files = new Map();
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const path = resolve(directory, entry.name);
+        if (entry.isDirectory()) {
+            for (const [nestedPath, contents] of await loadFiles(path)) {
+                files.set(nestedPath, contents);
+            }
+        } else if (entry.isFile()) {
+            files.set(path, await readFile(path));
+        }
+    }
+    return files;
+}
+
+const esmRoot = resolve(root, "esm");
+const files = new Map([...(await loadFiles(esmRoot))].map(([path, contents]) => [`/esm/${relative(esmRoot, path).split(sep).join("/")}`, { path, contents }]));
+
+const server = createServer((request, response) => {
     let pathname;
     try {
         pathname = decodeURIComponent(new URL(request.url ?? "/", `http://${request.headers.host ?? host}`).pathname);
@@ -38,35 +55,23 @@ const server = createServer(async (request, response) => {
         response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }).end("Bad request");
         return;
     }
-    const requestedPath = resolve(root, `.${pathname}`);
-    if (requestedPath !== root && !requestedPath.startsWith(`${root}${sep}`)) {
+    const file = files.get(pathname);
+    if (!file && pathname !== "/esm" && !pathname.startsWith("/esm/")) {
         response.writeHead(403).end("Forbidden");
         return;
     }
-
-    const fileStats = await stat(requestedPath).catch(() => undefined);
-    if (!fileStats?.isFile()) {
+    if (!file) {
         response.writeHead(404, { "Access-Control-Allow-Origin": "*" }).end("Not found");
         return;
     }
 
-    const stream = createReadStream(requestedPath);
-    stream.once("error", () => {
-        if (!response.headersSent) {
-            response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" }).end("Unable to read file");
-        } else {
-            response.destroy();
-        }
+    response.writeHead(200, {
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+        "Content-Length": file.contents.byteLength,
+        "Content-Type": contentTypes.get(extname(file.path)) ?? "application/octet-stream",
     });
-    stream.once("open", () => {
-        response.writeHead(200, {
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-            "Content-Length": fileStats.size,
-            "Content-Type": contentTypes.get(extname(requestedPath)) ?? "application/octet-stream",
-        });
-        stream.pipe(response);
-    });
+    response.end(file.contents);
 });
 
 server.listen(port, host, () => {

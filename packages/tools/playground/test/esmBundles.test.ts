@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
+import { rename } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const baseUrl = "http://127.0.0.1:1374/esm/";
@@ -39,7 +40,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    if (server.exitCode === null) {
+    if (server.exitCode === null && server.signalCode === null) {
         server.kill("SIGTERM");
         await new Promise((resolve) => server.once("exit", resolve));
     }
@@ -50,14 +51,17 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     const manifest = await manifestResponse.json();
     const loaderManifest = manifest.bundles.find((bundle: { packageName: string }) => bundle.packageName === "@babylonjs/loaders");
     const gltfLoaderConflict = loaderManifest.deepImportConflicts.find((conflict: { name: string }) => conflict.name === "GLTFLoader");
+    const gltfFileLoaderConflict = loaderManifest.deepImportConflicts.find((conflict: { name: string }) => conflict.name === "GLTFFileLoader");
     const gltf2LoaderOrigin = gltfLoaderConflict.origins.find((origin: { origin: string }) => origin.origin === "glTF/2.0/glTFLoader.pure.js");
     const gltf1LoaderExport = loaderManifest.subpathExports["glTF/1.0"].GLTFLoader;
     const gltf2LoaderExport = loaderManifest.subpathExports["glTF/2.0"].GLTFLoader;
     expect(manifest.schemaVersion).toBe(1);
     expect(gltfLoaderConflict.origins).toHaveLength(2);
+    expect(gltfFileLoaderConflict).toBeUndefined();
     expect(gltf1LoaderExport).not.toBe(gltf2LoaderExport);
     expect(gltf2LoaderOrigin.bundleExportName).toBe(gltf2LoaderExport);
     expect(loaderManifest.subpathExports["glTF/2.0/glTFLoader.pure"].GLTFLoader).toBe(gltf2LoaderExport);
+    expect(loaderManifest.subpathExports["glTF/2.0"].GLTFFileLoader).toBe(loaderManifest.subpathExports["glTF/glTFFileLoader.pure"].GLTFFileLoader);
     expect(Object.keys(loaderManifest.subpathExports).length).toBeGreaterThanOrEqual(loaderManifest.publicModules);
     expect(loaderManifest.bindingIdentityGaps).toBe(0);
 
@@ -116,4 +120,15 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.inspectorExports).toBeGreaterThan(0);
     expect(result.inspectorUsesCoreObservable).toBe(true);
     expect(requests.size).toBe(9);
+
+    const esmDirectory = resolve(process.cwd(), ".temp/esm");
+    const backupDirectory = resolve(process.cwd(), ".temp/esm-test-backup");
+    await rename(esmDirectory, backupDirectory);
+    try {
+        const pinnedManifestResponse = await fetch(`${baseUrl}manifest.json`);
+        expect(pinnedManifestResponse.ok).toBe(true);
+        expect((await pinnedManifestResponse.json()).schemaVersion).toBe(1);
+    } finally {
+        await rename(backupDirectory, esmDirectory);
+    }
 });

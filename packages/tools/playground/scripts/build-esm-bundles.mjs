@@ -210,12 +210,32 @@ async function readModuleExports(file, cache) {
     const [imports, exports] = parse(source);
     const ambiguousStarExports = new Set();
     const explicitExportNames = new Set();
+    const importedBindings = new Map();
+
+    for (const imported of imports) {
+        if (!imported.n) {
+            continue;
+        }
+        const targetFile = await resolveModuleFile(file, imported.n);
+        if (!targetFile) {
+            continue;
+        }
+        const declaration = source.slice(imported.ss, imported.se).match(/^import\s+\{([^}]+)\}\s+from\b/)?.[1];
+        if (!declaration) {
+            continue;
+        }
+        const targetExports = await readModuleExports(targetFile, cache);
+        for (const part of declaration.split(",")) {
+            const [importedName, localName = importedName] = part.trim().split(/\s+as\s+/);
+            importedBindings.set(localName, targetExports.get(importedName) ?? targetFile);
+        }
+    }
 
     for (const exported of exports) {
         explicitExportNames.add(exported.n);
         const reexport = imports.find((imported) => imported.ss === exported.ss);
         if (!reexport?.n) {
-            result.set(exported.n, file);
+            result.set(exported.n, importedBindings.get(exported.ln) ?? file);
             continue;
         }
         const targetFile = await resolveModuleFile(file, reexport.n);
@@ -542,7 +562,10 @@ try {
                     .join("\n")}`
             );
         }
-        const sourceInputs = [...includedInputs].filter((input) => input.startsWith(resolve(repoRoot, "packages") + sep) && input.split(sep).includes("src"));
+        const sourceInputs = [...includedInputs].filter((input) => {
+            const path = relative(repoRoot, input).split(sep);
+            return path[0] === "packages" && path[3] === "src";
+        });
         if (sourceInputs.length) {
             throw new Error(
                 `${bundle.packageName} unexpectedly bundled ${sourceInputs.length} workspace source files instead of compiled output:\n${sourceInputs
