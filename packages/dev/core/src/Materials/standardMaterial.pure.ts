@@ -20,6 +20,7 @@ import { type ICustomShaderNameResolveOptions } from "../Materials/material";
 import { MaterialPluginEvent } from "./materialPluginEvent";
 import { MaterialDefines } from "../Materials/materialDefines";
 import { PushMaterial } from "./pushMaterial";
+import { ShaderLanguage } from "./shaderLanguage";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type CubeTexture } from "../Materials/Textures/cubeTexture.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";

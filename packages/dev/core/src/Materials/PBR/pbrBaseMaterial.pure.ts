@@ -74,6 +74,7 @@ import { MaterialHelperGeometryRendering } from "../materialHelper.geometryrende
 import { UVDefinesMixin } from "../uv.defines";
 import { PrepassDefinesMixin } from "../prepass.defines";
 import { ImageProcessingMixin } from "../imageProcessing";
+import { ShaderLanguage } from "../shaderLanguage";
 
 class PBRMaterialDefinesBase extends PrepassDefinesMixin(UVDefinesMixin(MaterialDefines)) {}
 
