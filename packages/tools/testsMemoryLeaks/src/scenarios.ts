@@ -68,8 +68,8 @@ export interface IViewerScenarioDefinition extends IBaseScenarioDefinition {
     kind: "viewer";
     /** Relative path of the page that serves the viewer app. */
     urlPath: string;
-    /** HTML injected into the page to create the viewer scenario. */
-    viewerHtml: string;
+    /** Attributes to set on the viewer for this scenario. */
+    viewerAttributes: IViewerSceneBrowserOptions["viewerAttributes"];
     /** Required minimum rendered frame count. */
     minFrameCount?: number;
 }
@@ -365,7 +365,12 @@ export const DefaultScenarioDefinitions: MemoryLeakScenarioDefinition[] = [
         timeoutMs: 90000,
         urlPath: "/packages/tools/viewer/test/apps/web/test.html",
         minFrameCount: 20,
-        viewerHtml: '<babylon-viewer render-when-idle source="https://assets.babylonjs.com/meshes/boombox.glb" environment="auto" animation-auto-play></babylon-viewer>',
+        viewerAttributes: [
+            ["render-when-idle", ""],
+            ["source", "https://assets.babylonjs.com/meshes/boombox.glb"],
+            ["environment", "auto"],
+            ["animation-auto-play", ""],
+        ],
         settleAfterReadyMs: 150,
         settleAfterDisposeMs: 150,
         leakFilterOptions: { minRetainedSize: 50000 },
@@ -508,7 +513,7 @@ export function CreateMemlabScenario(definition: MemoryLeakScenarioDefinition, c
     }
 
     const browserOptions: IViewerSceneBrowserOptions = {
-        viewerHtml: definition.viewerHtml,
+        viewerAttributes: definition.viewerAttributes,
         minFrameCount: definition.minFrameCount,
         settleAfterReadyMs: definition.settleAfterReadyMs,
         settleAfterDisposeMs: definition.settleAfterDisposeMs,

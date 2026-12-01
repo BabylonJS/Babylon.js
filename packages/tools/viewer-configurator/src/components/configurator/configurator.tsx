@@ -1208,7 +1208,7 @@ export const Configurator: FunctionComponent<{ viewerOptions: ViewerOptions; vie
 
     // This resets and adds <babylon-viewer-annotation> elements to the viewer element for each hot spot.
     useEffect(() => {
-        viewerElement.innerHTML = "";
+        viewerElement.replaceChildren();
         for (const hotspot of hotspots) {
             const annotation = new HTML3DAnnotationElement();
             annotation.hotSpot = hotspot.name;

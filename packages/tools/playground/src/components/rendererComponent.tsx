@@ -429,7 +429,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
                     // Update FPS if camera is not a webxr camera
                     if (!(this._scene.activeCamera && this._scene.activeCamera.getClassName && this._scene.activeCamera.getClassName() === "WebXRCamera")) {
                         if (this.props.globalState.runtimeMode !== RuntimeMode.Full) {
-                            this.props.globalState.fpsElement.innerHTML = this._engine.getFps().toFixed() + " fps";
+                            this.props.globalState.fpsElement.textContent = this._engine.getFps().toFixed() + " fps";
                         }
                     }
                 });
