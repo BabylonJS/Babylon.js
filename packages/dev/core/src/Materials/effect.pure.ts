@@ -466,8 +466,9 @@ export class Effect implements IDisposable {
 
         this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
         const defines = this.defines;
-        // The integer vertex inputs are read now, as the WebGPU shader processors replace them in the processing context.
-        const prepared: _IPreparedSources = { defines, integerVertexInputs: this._processingContext?.vertexBufferKindToNumberOfComponents };
+        const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
+        // A copy, as the WebGPU shader processors clear them from the processing context.
+        const prepared: _IPreparedSources = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
         // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
         if (this._fallbacks?.hasMoreFallbacks) {
             prepared.includes = {};

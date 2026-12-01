@@ -567,7 +567,22 @@ void main() {
         expect(processFinalCode).toHaveBeenCalledTimes(2);
     });
 
-    it("prepares the sources again for the integer vertex inputs it was prepared for", async () => {
+    type IntegerInputsContext = { vertexBufferKindToNumberOfComponents: { [kind: string]: number } };
+    it.each<[string, (context: IntegerInputsContext) => void]>([
+        // The WebGPU shader processors replace the map once they have prepared the sources.
+        [
+            "replaces them",
+            (context) => {
+                context.vertexBufferKindToNumberOfComponents = {};
+            },
+        ],
+        [
+            "changes them in place",
+            (context) => {
+                delete context.vertexBufferKindToNumberOfComponents["matricesIndices"];
+            },
+        ],
+    ])("prepares the sources again for the integer vertex inputs it was prepared for when the processing context %s", async (_, clearInputs) => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         // Processing contexts as the Native and WebGPU engines give, the first one asking for an integer input.
         const first: { vertexBufferKindToNumberOfComponents: { [kind: string]: number } } = { vertexBufferKindToNumberOfComponents: { matricesIndices: 4 } };
@@ -579,8 +594,7 @@ void main() {
                 return retries[retries.length - 1];
             });
         vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
-            // The WebGPU shader processors clear the integer inputs from the context once they have prepared the sources.
-            first.vertexBufferKindToNumberOfComponents = {};
+            clearInputs(first);
             throw new Error("Optional shader feature is unsupported");
         });
 
