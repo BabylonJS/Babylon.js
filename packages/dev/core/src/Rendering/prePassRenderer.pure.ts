@@ -26,6 +26,101 @@ function GetCameraOutput(camera: Nullable<Camera>): Nullable<RenderTargetTexture
 }
 
 /**
+ * What the post-processes of a render target need from the prepass: their prepass effects, by name and textures, and whether they include image
+ * processing. Filled again in place at each check, so that requirements are compared without allocating.
+ */
+class PrePassTargetRequirement {
+    /** Whether the post-processes include image processing */
+    public hasImageProcessing = false;
+    /** The number of distinct prepass effects */
+    public effectCount = 0;
+    /** The names of the effects, of which the first `effectCount` are used */
+    public readonly effectNames: string[] = [];
+    /** The textures of effect i are those of `textures` from `textureStarts[i]` to `textureStarts[i + 1]`. */
+    public readonly textureStarts: number[] = [0];
+    /** The textures of the effects, one effect after the other */
+    public readonly textures: number[] = [];
+
+    /**
+     * Sets the requirement of post-processes. The attachments do not depend on the order of the post-processes, so it is ignored.
+     * @param postProcesses The post-processes of a render target
+     * @returns true if the post-processes need a prepass effect or image processing
+     */
+    public set(postProcesses: Nullable<Nullable<PostProcess>[]>): boolean {
+        this.hasImageProcessing = false;
+        this.effectCount = 0;
+        this.textures.length = 0;
+        if (postProcesses) {
+            for (let i = 0; i < postProcesses.length; i++) {
+                const postProcess = postProcesses[i];
+                const configuration = postProcess?._prePassEffectConfiguration;
+                if (configuration) {
+                    if (!this.hasEffect(configuration.name, configuration.texturesRequired)) {
+                        this.effectNames[this.effectCount] = configuration.name;
+                        for (let j = 0; j < configuration.texturesRequired.length; j++) {
+                            this.textures.push(configuration.texturesRequired[j]);
+                        }
+                        this.effectCount++;
+                        this.textureStarts[this.effectCount] = this.textures.length;
+                    }
+                } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
+                    this.hasImageProcessing = true;
+                }
+            }
+        }
+
+        return this.hasImageProcessing || this.effectCount > 0;
+    }
+
+    /**
+     * Checks if the requirement includes an effect with the given name and textures, in the same order.
+     * @param name The name of the effect
+     * @param textures The array holding the textures of the effect
+     * @param start The index of the first texture of the effect in that array
+     * @param end The index after the last texture of the effect in that array
+     * @returns true if the effect is included
+     */
+    public hasEffect(name: string, textures: number[], start = 0, end = textures.length): boolean {
+        for (let i = 0; i < this.effectCount; i++) {
+            const ownStart = this.textureStarts[i];
+            if (this.effectNames[i] !== name || this.textureStarts[i + 1] - ownStart !== end - start) {
+                continue;
+            }
+
+            let j = 0;
+            while (start + j < end && this.textures[ownStart + j] === textures[start + j]) {
+                j++;
+            }
+            if (start + j === end) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks if another requirement is the same as this one.
+     * @param other The other requirement
+     * @returns true if both have the same image processing and the same effects, in any order
+     */
+    public equals(other: PrePassTargetRequirement): boolean {
+        if (this.hasImageProcessing !== other.hasImageProcessing || this.effectCount !== other.effectCount) {
+            return false;
+        }
+
+        // The effects of a requirement are distinct, so the same count and inclusion make the same set.
+        for (let i = 0; i < other.effectCount; i++) {
+            if (!this.hasEffect(other.effectNames[i], other.textures, other.textureStarts[i], other.textureStarts[i + 1])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+/**
  * Renders a pre pass of the scene
  * This means every mesh in the scene will be rendered to a render target texture
  * And then this texture will be composited to the rendering canvas with post processes
@@ -212,18 +307,14 @@ export class PrePassRenderer {
         },
     ];
 
-    /**
-     * The requirement of a render target whose post-processes need no prepass effect and no image processing.
-     */
-    private static readonly _NoRequirement = /*#__PURE__*/ JSON.stringify([false, []]);
-
     private _isDirty: boolean = true;
     private _cameraForUpdate: Nullable<Camera> = null;
     private _inheritedCameraForUpdate: Nullable<Camera> = null;
     private readonly _camerasForUpdate: Camera[] = [];
-    private _cameraRequirements: string[] = [];
-    private _cameraRequirementsForCheck: string[] = [];
-    private readonly _effectRequirements: string[] = [];
+    /** The requirement of each render target at the last update, null for a render target that needs no prepass effect and no image processing. */
+    private readonly _cameraRequirements: Nullable<PrePassTargetRequirement>[] = [];
+    private readonly _cameraRequirementPool: PrePassTargetRequirement[] = [];
+    private readonly _cameraRequirementForCheck = new PrePassTargetRequirement();
     private _hasUnknownCameraRequirements = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
@@ -389,7 +480,7 @@ export class PrePassRenderer {
         } else if (!this._isDirty) {
             // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the other
             // render targets and the materials need what they needed at the last update.
-            this._cameraRequirements.push(PrePassRenderer._NoRequirement);
+            this._cameraRequirements.push(null);
             if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
                 this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
             }
@@ -411,7 +502,7 @@ export class PrePassRenderer {
 
         // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the prepass is
         // updated before it is used again, also for the same cameras, as it may no longer need the attachments of that render target.
-        if (this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === PrePassRenderer._NoRequirement) {
+        if (this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
             this._cameraRequirements.splice(index, 1);
         } else {
             this._isDirty = true;
@@ -1029,8 +1120,7 @@ export class PrePassRenderer {
             return false;
         }
 
-        this._collectCameraRequirements(camera, inheritedCamera, cameras, this._cameraRequirementsForCheck);
-        return this._areCameraRequirementsUnchanged();
+        return this._areCameraRequirementsUnchanged(camera, inheritedCamera, cameras);
     }
 
     /**
@@ -1120,46 +1210,27 @@ export class PrePassRenderer {
     }
 
     /**
-     * Gets the prepass effects (with their textures) that post-processes need and whether they include image processing.
-     * The attachments do not depend on the order of the post-processes, so it is ignored.
-     * @param postProcesses The post-processes of a render target
-     * @returns the requirement, as a string that is equal for equal requirements only
-     */
-    private _getRequirement(postProcesses: Nullable<Nullable<PostProcess>[]>): string {
-        const effects = this._effectRequirements;
-        effects.length = 0;
-        let hasImageProcessing = false;
-        if (postProcesses) {
-            for (let i = 0; i < postProcesses.length; i++) {
-                const postProcess = postProcesses[i];
-                const configuration = postProcess?._prePassEffectConfiguration;
-                if (configuration) {
-                    // Serialized as JSON, the name and the textures of an effect cannot be confused with those of other effects.
-                    const effect = JSON.stringify([configuration.name, configuration.texturesRequired]);
-                    if (effects.indexOf(effect) === -1) {
-                        effects.push(effect);
-                    }
-                } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
-                    hasImageProcessing = true;
-                }
-            }
-        }
-
-        effects.sort();
-        return JSON.stringify([hasImageProcessing, effects]);
-    }
-
-    /**
-     * Lists, for each render target, the prepass effects (with their textures) that its post-processes need and whether they include image processing.
+     * Sets, for each render target, the prepass effects (with their textures) that its post-processes need and whether they include image processing.
      * @param camera The camera used for the scene prepass
      * @param inheritedCamera The camera used by render targets that inherit the active camera
      * @param cameras The active cameras that draw the render targets in their custom render targets
-     * @param requirements The list to fill, with one entry per render target
      */
-    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>, requirements: string[]): void {
+    private _collectCameraRequirements(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
+        const requirements = this._cameraRequirements;
+        const pool = this._cameraRequirementPool;
         requirements.length = 0;
+        let used = 0;
         for (let i = 0; i < this.renderTargets.length; i++) {
-            requirements.push(this._getRequirement(this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras)));
+            if (used === pool.length) {
+                pool.push(new PrePassTargetRequirement());
+            }
+            const requirement = pool[used];
+            if (requirement.set(this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras))) {
+                requirements.push(requirement);
+                used++;
+            } else {
+                requirements.push(null);
+            }
         }
     }
 
@@ -1215,15 +1286,24 @@ export class PrePassRenderer {
         return true;
     }
 
-    private _areCameraRequirementsUnchanged(): boolean {
+    /**
+     * Checks if the post-processes of each render target need what they needed at the last update.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @returns true if the requirements are unchanged
+     */
+    private _areCameraRequirementsUnchanged(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
         const current = this._cameraRequirements;
-        const requirements = this._cameraRequirementsForCheck;
-        if (current.length !== requirements.length) {
+        if (current.length !== this.renderTargets.length) {
             return false;
         }
 
+        const requirement = this._cameraRequirementForCheck;
         for (let i = 0; i < current.length; i++) {
-            if (current[i] !== requirements[i]) {
+            const needed = requirement.set(this._getPostProcessesForUpdate(this.renderTargets[i], camera, inheritedCamera, cameras));
+            const previous = current[i];
+            if (previous ? !needed || !previous.equals(requirement) : needed) {
                 return false;
             }
         }
@@ -1294,7 +1374,7 @@ export class PrePassRenderer {
         }
 
         // Collected after registration, so the requirements are those of the installed effect configurations.
-        this._collectCameraRequirements(camera, inheritedCamera, cameras, this._cameraRequirements);
+        this._collectCameraRequirements(camera, inheritedCamera, cameras);
         this._markAllMaterialsAsPrePassDirty();
         this._isDirty = false;
 

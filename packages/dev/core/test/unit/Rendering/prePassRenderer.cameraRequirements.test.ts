@@ -62,6 +62,28 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.getIndex(velocity)).not.toBe(-1);
     });
 
+    it("keeps the prepass when cameras whose post-processes need the same effects in another order alternate", () => {
+        const depth = Constants.PREPASS_DEPTH_TEXTURE_TYPE;
+        const velocity = Constants.PREPASS_VELOCITY_TEXTURE_TYPE;
+        const material = new StandardMaterial("material", scene);
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        addEffect(first, "a", [depth, velocity]);
+        addEffect(first, "b", [velocity]);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        addEffect(second, "b", [velocity]);
+        addEffect(second, "a", [depth, velocity]);
+        addEffect(second, "b", [velocity]);
+
+        prePassRenderer._updateForCamera(first);
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
+        prePassRenderer._updateForCamera(second);
+        prePassRenderer._updateForCamera(first);
+
+        expect(markAsDirty).not.toHaveBeenCalled();
+        expect(prePassRenderer.getIndex(depth)).not.toBe(-1);
+        expect(prePassRenderer.getIndex(velocity)).not.toBe(-1);
+    });
+
     it("keeps a clean disabled prepass when a new render target adds no requirement", () => {
         const material = new StandardMaterial("material", scene);
         prePassRenderer.update();
