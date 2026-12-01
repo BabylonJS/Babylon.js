@@ -15,7 +15,7 @@ import { constants, createBrotliCompress, createGzip } from "node:zlib";
 
 const root = realpathSync(".");
 const host = process.env.HOST || "127.0.0.1";
-const port = Number(process.env.PORT) || 1343;
+const port = process.env.PORT ? Number(process.env.PORT) : 1343;
 const brotliQuality = process.argv.includes("--brotli-max") ? constants.BROTLI_MAX_QUALITY : 4;
 
 const contentTypes = {
@@ -43,20 +43,23 @@ const compressible = /^(text\/|application\/(json|wasm)|image\/svg|model\/gltf\+
  * Resolves a request URL to a file inside the served root, following symlinks so that a link cannot
  * expose files outside it.
  * @param {string} url The request URL.
- * @returns {{ path: string, size: number } | undefined} The file, or undefined when it is missing or outside the root.
+ * @returns {{ path: string, name: string, size: number } | undefined} The canonical file path, the requested (logical) file
+ *   name used for the media type, and the size; or undefined when it is missing or outside the root.
  */
 function resolveFile(url) {
     try {
         const pathname = decodeURIComponent(new URL(url, "http://localhost").pathname);
-        let file = realpathSync(join(root, pathname));
+        let name = join(root, pathname);
+        let file = realpathSync(name);
         if (statSync(file).isDirectory()) {
+            name = join(name, "index.html");
             file = realpathSync(join(file, "index.html"));
         }
         if (file !== root && !file.startsWith(root + sep)) {
             return undefined;
         }
         const stats = statSync(file);
-        return stats.isFile() ? { path: file, size: stats.size } : undefined;
+        return stats.isFile() ? { path: file, name, size: stats.size } : undefined;
     } catch {
         return undefined;
     }
@@ -64,7 +67,8 @@ function resolveFile(url) {
 
 /**
  * Picks the response encoding from an Accept-Encoding header, honoring quality values
- * (RFC 9110 §12.5.3). The highest-weighted acceptable compression is used, preferring Brotli on ties.
+ * (RFC 9110 §12.5.3). The highest-weighted acceptable compression is used, preferring Brotli on ties, unless an
+ * explicitly listed `identity` coding has a higher weight.
  * @param {string} header The Accept-Encoding header value.
  * @returns {"br" | "gzip" | undefined} The encoding, or undefined for identity.
  */
@@ -80,7 +84,8 @@ function negotiateEncoding(header) {
         qualities.set(name, Number.isNaN(quality) ? 0 : quality);
     }
     const qualityOf = (encoding) => qualities.get(encoding) ?? qualities.get("*") ?? 0;
-    return ["br", "gzip"].filter((encoding) => qualityOf(encoding) > 0).sort((a, b) => qualityOf(b) - qualityOf(a))[0];
+    const best = ["br", "gzip"].filter((encoding) => qualityOf(encoding) > 0).sort((a, b) => qualityOf(b) - qualityOf(a))[0];
+    return best && !(qualities.has("identity") && qualities.get("identity") > qualityOf(best)) ? best : undefined;
 }
 
 /**
@@ -113,11 +118,12 @@ const server = createServer((request, response) => {
         return;
     }
 
-    const contentType = contentTypes[extname(file.path).toLowerCase()] ?? "application/octet-stream";
+    const contentType = contentTypes[extname(file.name).toLowerCase()] ?? "application/octet-stream";
     const isCompressible = compressible.test(contentType);
     const headers = { "Content-Type": contentType, "Cache-Control": "no-cache", "Accept-Ranges": "bytes", ...(isCompressible ? { Vary: "Accept-Encoding" } : {}) };
 
-    const range = request.headers.range ? parseRange(request.headers.range, file.size) : undefined;
+    // Range applies only to GET. This server emits no validators, so a conditional If-Range request gets the full file.
+    const range = request.method === "GET" && request.headers.range && !request.headers["if-range"] ? parseRange(request.headers.range, file.size) : undefined;
     if (range === null) {
         response.writeHead(416, { ...headers, "Content-Range": `bytes */${file.size}` }).end();
         return;
@@ -155,5 +161,5 @@ const server = createServer((request, response) => {
 });
 
 server.listen(port, host, () => {
-    console.log(`Serving "${root}" at http://${host}:${port} (Brotli quality ${brotliQuality})`);
+    console.log(`Serving "${root}" at http://${host}:${server.address().port} (Brotli quality ${brotliQuality})`);
 });
