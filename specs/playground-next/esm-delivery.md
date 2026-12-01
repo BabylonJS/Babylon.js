@@ -7,7 +7,7 @@ Status: approved for publishing. Stream F owns implementation and deployment of 
 Use two delivery paths:
 
 1. **Babylon framework packages:** self-hosted, versioned, module-shaped bundles for stable, preview, snapshot, and local builds. Secondary bundles must consume the same core instance as the core bundle.
-2. **Other browser ESM packages:** exact-pinned esm.sh URLs, with raw jsDelivr ESM as the fallback. This includes `@babylonjs/lite-gl`.
+2. **Other browser ESM packages:** exact-pinned esm.sh entry URLs, including `@babylonjs/lite-gl`. Raw jsDelivr ESM is an unvalidated candidate, not an enabled fallback.
 
 Use these URLs behind the opt-in preview. Keep the local bundle base configurable, with port `1374` as the default. Stream F will publish the framework bundles separately from the resolver.
 
@@ -15,19 +15,19 @@ Use these URLs behind the opt-in preview. Keep the local bundle base configurabl
 
 Measured 2026-11-30 in headless Chromium from Germany with `@babylonjs/*@9.38.0` and `@babylonjs/lite-gl@1.26.0`. These are import completion or failure timings, not first-frame timings. The committed script reproduces the unbundled esm.sh and jsDelivr configurations; the bundled result came from a separate exploratory import map.
 
-Run `node packages/tools/playground/src/next/resolve/spike/measureDelivery.mjs` from the repository root with Playwright Chromium installed. Optional arguments are the framework version, Lite GL version, and provider (`esm.sh` or `jsDelivr`). The script reports request counts and encoded bytes for both the cold load and the same-context warm rerun; the table uses cold counts and bytes.
+Run `node packages/tools/playground/src/next/resolve/spike/measureDelivery.mjs` from the repository root with Playwright Chromium installed. Optional arguments are the framework version, Lite GL version, and provider (`esm.sh` or `jsDelivr`). The harness reports script requests, cache hits, encoded bytes, observed module URLs, and any observation timeout for two pages on the same loopback origin. The historical table uses first-run counts and bytes. Those first and second runs used `about:blank` pages and did not verify browser cache reuse.
 
-| Candidate               |      Cold completion | Warm rerun | Requests | Encoded bytes | Result                                                                            |
+| Candidate               | First run completion | Second run | Requests | Encoded bytes | Result                                                                            |
 | ----------------------- | -------------------: | ---------: | -------: | ------------: | --------------------------------------------------------------------------------- |
 | esm.sh bundled          | 2.24 s until failure |     0.23 s |        8 |       2.55 MB | Secondary deep imports were unresolved when core was externalized.                |
 | esm.sh exact, unbundled |              93.21 s |     1.93 s |    3,861 |      36.30 MB | Loaded, but root and secondary build variants produced different core identities. |
 | jsDelivr `+esm`         |  ~51 s until failure |      ~51 s |        1 |             0 | `@babylonjs/core@9.38.0/+esm` returned HTTP 500.                                  |
 
-The CDN results rule out third-party transformation for Babylon itself:
+Neither tested third-party configuration reliably loads the Babylon framework as one shared graph:
 
 - Correct side-effect registration and `instanceof` behavior require one core module identity across core, loaders, GUI, materials, and Inspector.
 - Babylon core has no `exports` map and supports deep subpath imports. Transforming root and deep modules independently creates duplicate singleton/class identities.
-- Raw package ESM avoids transformation mismatch, but requires thousands of requests and a complete transitive peer import map. Inspector adds React, Fluent, editor, and other Babylon peers.
+- Raw package ESM would need a transitive import map for the package's dependencies. Inspector adds React, Fluent, editor, and other Babylon peers. This spike did not measure raw jsDelivr module loading, and the `+esm` run stopped at core before reaching Lite GL.
 - Both esm.sh (`X-TypeScript-Types`) and jsDelivr expose exact package declarations suitable for the editor.
 - `@babylonjs/lite-gl@1.26.0` loaded from exact-pinned esm.sh and exposed `createGLEngine`.
 
@@ -56,10 +56,12 @@ BabylonJS/Babylon-Lite#944 independently reduced the self-hosted Lite engine's e
 - Stable framework versions are immutable and resolve below `https://cdn.babylonjs.com/v<version>/esm/`.
 - Preview, snapshot references, and local builds are marked mutable.
 - Local framework bundles default to `http://<host>:1374/esm/`; the resolver option can replace that base without changing resolution rules.
-- Third-party packages resolve their current exact npm version once, then the execution snapshot records the exact version and immutable URL.
+- Third-party packages resolve their current exact npm entry version once, then the execution snapshot records that version and URL. An exact entry pin is not evidence that the transformer will reproduce a full graph of ranged transitive dependencies.
 - Explicit URL mappings are preserved but marked mutable.
 - Node builtins, unresolved local imports, absolute local paths, and mixed stable Babylon versions are rejected before execution.
 
 ## Publishing follow-up (Stream F)
 
 The [local build (#19290)](https://github.com/BabylonJS/Babylon.js/pull/19290) validates bundle contents, registration, and shared core identity on port `1374`. Snapshot and CDN delivery for stable and preview builds remain separate follow-ups. Declaration profile alignment and cold and warm first-frame measurements still need validation.
+
+The [resolver (#19287)](https://github.com/BabylonJS/Babylon.js/pull/19287) uses the pinned bundle manifest to generate per-subpath `data:` module shims. Each shim imports only its absolute package bundle URL; the saved pin remains the bundle URL. If the runner sets a CSP `script-src` directive, it must allow `data:` for these shims.

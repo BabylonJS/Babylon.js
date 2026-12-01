@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
-import { chromium } from "playwright";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { performance } from "node:perf_hooks";
+import { chromium, errors } from "playwright";
 
 const frameworkVersion = process.argv[2] ?? "9.38.0";
 const liteVersion = process.argv[3] ?? "1.26.0";
@@ -37,6 +40,10 @@ const providers = {
     ]),
 };
 
+if (selectedProvider !== undefined && !Object.hasOwn(providers, selectedProvider)) {
+    throw new Error(`Unknown provider '${selectedProvider}'. Use ${Object.keys(providers).join(" or ")}.`);
+}
+
 function pageHtml(importMap) {
     return `<!doctype html>
 <canvas id="renderCanvas"></canvas>
@@ -64,46 +71,95 @@ try {
 </script>`;
 }
 
-async function runPage(context, importMap) {
-    const page = await context.newPage();
-    const client = await context.newCDPSession(page);
-    const scripts = new Map();
-    await client.send("Network.enable");
-    client.on("Network.responseReceived", ({ requestId, response, type }) => {
-        if (type === "Script") {
-            scripts.set(requestId, { url: response.url, bytes: 0 });
-        }
-    });
-    client.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
-        const script = scripts.get(requestId);
-        if (script) {
-            script.bytes = encodedDataLength;
-        }
-    });
+const observationTimeoutMs = 120000;
 
-    await page.setContent(pageHtml(importMap), { waitUntil: "load" });
-    await page.waitForFunction(() => "__deliveryResult" in window, undefined, { timeout: 120000 });
-    const result = await page.evaluate(() => window.__deliveryResult);
-    await page.waitForTimeout(250);
-    await page.close();
-    return {
-        ...result,
-        requestCount: scripts.size,
-        transferredBytes: [...scripts.values()].reduce((total, script) => total + script.bytes, 0),
-    };
+async function runPage(context, pageUrl) {
+    const page = await context.newPage();
+    const scripts = new Map();
+    try {
+        const client = await context.newCDPSession(page);
+        await client.send("Network.enable");
+        client.on("Network.requestWillBeSent", ({ requestId, request, type }) => {
+            if (type === "Script") {
+                scripts.set(requestId, { url: request.url, bytes: 0, cached: false });
+            }
+        });
+        client.on("Network.responseReceived", ({ requestId, response, type }) => {
+            if (type === "Script") {
+                const script = scripts.get(requestId) ?? { url: response.url, bytes: 0, cached: false };
+                script.url = response.url;
+                script.cached ||= response.fromDiskCache || response.fromPrefetchCache || false;
+                scripts.set(requestId, script);
+            }
+        });
+        client.on("Network.requestServedFromCache", ({ requestId }) => {
+            const script = scripts.get(requestId);
+            if (script) {
+                script.cached = true;
+            }
+        });
+        client.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
+            const script = scripts.get(requestId);
+            if (script) {
+                script.bytes = encodedDataLength;
+            }
+        });
+
+        await page.goto(pageUrl, { waitUntil: "commit" });
+        const started = performance.now();
+        let result;
+        try {
+            const handle = await page.waitForFunction(() => window.__deliveryResult, undefined, { timeout: observationTimeoutMs });
+            result = await handle.jsonValue();
+        } catch (error) {
+            if (!(error instanceof errors.TimeoutError)) {
+                throw error;
+            }
+            result = { timedOut: true, elapsedMs: Math.round(performance.now() - started), observationTimeoutMs };
+        }
+
+        const requests = [...scripts.values()];
+        return {
+            ...result,
+            requestCount: requests.length,
+            cachedRequestCount: requests.filter((request) => request.cached).length,
+            transferredBytes: requests.reduce((total, script) => total + script.bytes, 0),
+            moduleUrls: [...new Set(requests.map((request) => request.url))],
+        };
+    } finally {
+        await page.close();
+    }
 }
 
 const browser = await chromium.launch({ headless: true });
 try {
-    for (const [name, importMap] of Object.entries(providers)) {
-        if (selectedProvider && selectedProvider !== name) {
-            continue;
+    const server = createServer((request, response) => {
+        const name = request.url?.slice(1);
+        if (!Object.hasOwn(providers, name)) {
+            response.writeHead(404).end();
+            return;
         }
-        const context = await browser.newContext();
-        const cold = await runPage(context, importMap);
-        const warm = await runPage(context, importMap);
-        console.log(JSON.stringify({ provider: name, frameworkVersion, liteVersion, cold, warm }));
-        await context.close();
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }).end(pageHtml(providers[name]));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+        for (const name of Object.keys(providers)) {
+            if (selectedProvider !== undefined && selectedProvider !== name) {
+                continue;
+            }
+            const context = await browser.newContext();
+            const pageUrl = `http://127.0.0.1:${server.address().port}/${name}`;
+            try {
+                const first = await runPage(context, pageUrl);
+                const rerun = await runPage(context, pageUrl);
+                console.log(JSON.stringify({ provider: name, frameworkVersion, liteVersion, first, rerun }));
+            } finally {
+                await context.close();
+            }
+        }
+    } finally {
+        server.close();
     }
 } finally {
     await browser.close();
