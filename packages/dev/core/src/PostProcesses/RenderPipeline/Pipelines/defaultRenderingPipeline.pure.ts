@@ -8,6 +8,7 @@ import { type Observer } from "../../../Misc/observable";
 import { type IAnimatable } from "../../../Animations/animatable.interface";
 import { Logger } from "../../../Misc/logger";
 import { type Camera } from "../../../Cameras/camera.pure";
+import { type Node } from "../../../node";
 import { type ImageProcessingConfiguration } from "../../../Materials/imageProcessingConfiguration.pure";
 import { Texture } from "../../../Materials/Textures/texture.pure";
 import { type AbstractEngine } from "../../../Engines/abstractEngine.pure";
@@ -585,6 +586,11 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
     }
 
     private _depthOfFieldSceneObserver: Nullable<Observer<Scene>> = null;
+    private _depthOfFieldEyeObserver: Nullable<Observer<Camera>> = null;
+    // the depth renderers the pipeline enabled for the eyes (rig cameras) of its cameras, and the observers disposing them with their eye
+    private _eyeDepthRenderers = new Map<Camera, Nullable<Observer<Node>>>();
+    // the depth renderers the pipeline enabled for its cameras
+    private _cameraDepthRenderers = new Set<DepthRenderer>();
     private _activeCameraChangedObserver: Nullable<Observer<Scene>> = null;
     private _activeCamerasChangedObserver: Nullable<Observer<Scene>> = null;
 
@@ -607,11 +613,17 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         this._prevPrevPostProcess = null;
         this._hasCleared = false;
 
+        this._scene.onBeforeCameraRenderObservable.remove(this._depthOfFieldEyeObserver);
+        this._depthOfFieldEyeObserver = null;
+
         if (this.depthOfFieldEnabled) {
+            // the eyes (rig cameras) of a stereo or XR camera render their own views, one at a time: each one needs the depth of its view
+            this._depthOfFieldEyeObserver = this._scene.onBeforeCameraRenderObservable.add((camera) => this._useDepthOfEye(camera));
+
             // Multi camera suport
             if (this._cameras.length > 1) {
                 for (const camera of this._cameras) {
-                    const depthRenderer = this._scene.enableDepthRenderer(camera);
+                    const depthRenderer = this._enableCameraDepthRenderer(camera);
                     depthRenderer.useOnlyInActiveCamera = true;
                 }
 
@@ -622,7 +634,11 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
                 });
             } else {
                 this._scene.onAfterRenderTargetsRenderObservable.remove(this._depthOfFieldSceneObserver);
-                const depthRenderer = this._scene.enableDepthRenderer(this._cameras[0]);
+                const depthRenderer = this._enableCameraDepthRenderer(this._cameras[0]);
+                if (this._cameras[0] && DefaultRenderingPipeline._RendersEyes(this._cameras[0]) && this._cameraDepthRenderers.has(depthRenderer)) {
+                    // the camera does not render itself, its eyes do: rendering its depth (the view of the head) in each frame is wasted
+                    depthRenderer.useOnlyInActiveCamera = true;
+                }
                 this.depthOfField.depthTexture = depthRenderer.getDepthMap();
             }
 
@@ -633,6 +649,7 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
             this._setAutoClearAndTextureSharing(this.depthOfField._effects[0], true);
         } else {
             this._scene.onAfterRenderTargetsRenderObservable.remove(this._depthOfFieldSceneObserver);
+            this._disposeEyeDepthRenderers();
         }
 
         if (this.bloomEnabled) {
@@ -751,6 +768,67 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         this.onBuildObservable.notifyObservers(this);
     }
 
+    /**
+     * Whether the views of a camera are rendered by its eyes (rig cameras), one at a time, and not by the camera itself
+     * @param camera defines the camera
+     * @returns true if the eyes of the camera render its views
+     */
+    private static _RendersEyes(camera: Camera): boolean {
+        return camera.cameraRigMode !== Constants.RIG_MODE_NONE && !camera._renderingMultiview && camera._rigCameras.length > 0;
+    }
+
+    private _enableCameraDepthRenderer(camera: Nullable<Camera> | undefined): DepthRenderer {
+        // enableDepthRenderer falls back to the active camera
+        const resolvedCamera = camera || this._scene.activeCamera;
+        const existing = resolvedCamera ? this._scene._depthRenderer?.[resolvedCamera.uniqueId] : undefined;
+        const depthRenderer = this._scene.enableDepthRenderer(camera);
+        if (!existing) {
+            this._cameraDepthRenderers.add(depthRenderer);
+        }
+        return depthRenderer;
+    }
+
+    /**
+     * Makes the depth of field use the depth of the view of an eye (rig camera) of a camera of the pipeline, before the eye renders.
+     * The depth renderer of the eye is enabled when the eye first renders (the eyes of an XR camera are created when the session reports its views)
+     * @param camera defines the camera about to render
+     */
+    private _useDepthOfEye(camera: Camera): void {
+        const head = camera.rigParent;
+        if (!head || this._cameras.indexOf(head) === -1 || !this.depthOfField) {
+            return;
+        }
+
+        let depthRenderer = this._scene._depthRenderer?.[camera.uniqueId];
+        if (!depthRenderer) {
+            depthRenderer = this._scene.enableDepthRenderer(camera);
+            depthRenderer.useOnlyInActiveCamera = true;
+            this._eyeDepthRenderers.set(
+                camera,
+                camera.onDisposeObservable.addOnce(() => {
+                    this._eyeDepthRenderers.delete(camera);
+                    this._scene.disableDepthRenderer(camera);
+                })
+            );
+        }
+
+        // the head does not render while its eyes do: rendering its depth (the view of the head) in each frame is wasted
+        const headDepthRenderer = this._scene._depthRenderer?.[head.uniqueId];
+        if (headDepthRenderer && this._cameraDepthRenderers.has(headDepthRenderer)) {
+            headDepthRenderer.useOnlyInActiveCamera = true;
+        }
+
+        this.depthOfField.depthTexture = depthRenderer.getDepthMap();
+    }
+
+    private _disposeEyeDepthRenderers(): void {
+        for (const [camera, observer] of this._eyeDepthRenderers) {
+            camera.onDisposeObservable.remove(observer);
+            this._scene.disableDepthRenderer(camera);
+        }
+        this._eyeDepthRenderers.clear();
+    }
+
     private _disposePostProcesses(disposeNonRecreated = false): void {
         for (let i = 0; i < this._cameras.length; i++) {
             const camera = this._cameras[i];
@@ -771,6 +849,8 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
 
                 if (this.depthOfField) {
                     this._scene.onAfterRenderTargetsRenderObservable.remove(this._depthOfFieldSceneObserver);
+                    this._scene.onBeforeCameraRenderObservable.remove(this._depthOfFieldEyeObserver);
+                    this._depthOfFieldEyeObserver = null;
                     this.depthOfField.disposeEffects(camera);
                 }
 
@@ -833,6 +913,10 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
         this._buildAllowed = false;
         this.onBuildObservable.clear();
         this._disposePostProcesses(true);
+        this._scene.onBeforeCameraRenderObservable.remove(this._depthOfFieldEyeObserver);
+        this._depthOfFieldEyeObserver = null;
+        this._disposeEyeDepthRenderers();
+        this._cameraDepthRenderers.clear();
         this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
         this._scene._postProcessRenderPipelineManager.removePipeline(this.name);
         this._scene.autoClear = true;
