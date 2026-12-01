@@ -358,9 +358,11 @@ describe("ThinSSAO2PostProcess", () => {
 
     it("should build the SSAO effect once on the first draw when the normal space changed after the pipeline was created", () => {
         // The normal-space sync on the first draw rebuilds the effect under the "ssao" name for the drawing camera, so the first
-        // draw must not rebuild it again: that would set up the same variant twice and call the custom bindings twice.
+        // draw must not rebuild it again: that would set up the same variant twice and call the custom bindings twice. The camera
+        // is orthographic, so that the sole build must also be the variant of the drawing camera.
         engine._features.supportSSAO2 = true;
         const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
         scene.activeCamera = camera;
         const pipeline = new SSAO2RenderingPipeline("ssaoPipeline", scene, 1, [camera]);
         const thinPostProcess = getSSAO2PostProcess(pipeline);
@@ -377,6 +379,7 @@ describe("ThinSSAO2PostProcess", () => {
             expect(updateEffect).toHaveBeenCalledTimes(1);
             expect(defineCustomBindings).toHaveBeenCalledTimes(1);
             expect(definesAtUpdate).toHaveLength(1);
+            expect(definesAtUpdate[0]).toContain("#define ORTHOGRAPHIC_CAMERA");
             expect(definesAtUpdate[0]).toContain("#define NORMAL_WORLDSPACE");
 
             // Later draws do not rebuild it either.
