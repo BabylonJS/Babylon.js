@@ -295,6 +295,8 @@ export class PrePassRenderer {
 
     private _enabled: boolean = false;
     private _activeCameraChangedObserver: Nullable<Observer<Scene>>;
+    // the camera whose post-processes select what the prepass of the scene renders (see _update)
+    private _setupCamera: Nullable<Camera> = null;
 
     private readonly _geometryBufferRenderList: AbstractMesh[] = [];
     private _needsCompositionForThisPass = false;
@@ -385,8 +387,20 @@ export class PrePassRenderer {
         this._currentTarget = this.defaultRT;
 
         // What the prepass renders comes from the post-processes of the active camera (see _update): another camera can need other textures,
-        // or none (an XR session makes its camera active, with the post-processes attached to it before the session)
-        this._activeCameraChangedObserver = scene.onActiveCameraChanged.add(() => this.markAsDirty());
+        // or none (an XR session makes its camera active, with the post-processes attached to it before the session).
+        // The scene also changes its active camera while it renders (each of its active cameras in turn, a render target with a camera of
+        // its own): the prepass is set up again only when the camera it is set up from changes.
+        this._setupCamera = this._getSetupCamera();
+        this._activeCameraChangedObserver = scene.onActiveCameraChanged.add(() => {
+            if (scene._intermediateRendering) {
+                return;
+            }
+            const camera = this._getSetupCamera();
+            if (camera !== this._setupCamera) {
+                this._setupCamera = camera;
+                this.markAsDirty();
+            }
+        });
     }
 
     /**
@@ -1034,7 +1048,8 @@ export class PrePassRenderer {
                 // When there are multiple active cameras, we have to choose one. We assume it's the first one and not scene.activeCamera, because in a number of cases,
                 // _update() will be called from an async method, meaning the active camera will be the last one in the list of active cameras,
                 // which is generally not the right camera to use for the prepass setup.
-                const camera = this._scene.activeCameras && this._scene.activeCameras.length > 0 ? this._scene.activeCameras[0] : this._scene.activeCamera;
+                const camera = this._getSetupCamera();
+                this._setupCamera = camera;
                 if (!camera) {
                     continue;
                 }
@@ -1076,6 +1091,12 @@ export class PrePassRenderer {
         if (enablePrePass) {
             this._enable();
         }
+    }
+
+    // The camera the prepass of the scene is set up from: the first of the active cameras, else the active camera
+    private _getSetupCamera(): Nullable<Camera> {
+        const activeCameras = this._scene.activeCameras;
+        return activeCameras && activeCameras.length > 0 ? activeCameras[0] : this._scene.activeCamera;
     }
 
     private _markAllMaterialsAsPrePassDirty() {
