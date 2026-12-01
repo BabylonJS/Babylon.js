@@ -37,9 +37,14 @@ describe("viewer local static server (serve.mjs)", () => {
         });
     });
 
-    afterAll(() => {
-        server?.kill();
-        fs.rmSync(dir, { recursive: true, force: true });
+    afterAll(async () => {
+        // Wait for the server to exit: Windows cannot delete a directory that is a running process's working directory.
+        if (server && server.exitCode === null && server.signalCode === null) {
+            const exited = new Promise((resolve) => server.once("exit", resolve));
+            server.kill();
+            await exited;
+        }
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     });
 
     it("serves single byte ranges for GET", async () => {
