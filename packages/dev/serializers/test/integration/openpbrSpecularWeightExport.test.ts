@@ -620,4 +620,68 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             }
         });
     }
+
+    test("bakes a specular texture again when its source gets mipmaps between two materials", async () => {
+        const result = await page.evaluate(
+            async ({ weightTexels, colorTexels }) => {
+                const scene = window.scene!;
+                const createTexture = (name: string, texels: number[][]) => {
+                    const texture = new BABYLON.RawTexture(
+                        new Uint8Array(texels.flat()),
+                        2,
+                        2,
+                        BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                        scene,
+                        false,
+                        false,
+                        BABYLON.Texture.TRILINEAR_SAMPLINGMODE
+                    );
+                    texture.name = name;
+                    return texture;
+                };
+                // Both are baked for export: a weight read from red, and a color that stores linear RGB.
+                const weight = createTexture("weight", weightTexels);
+                const color = createTexture("color", colorTexels);
+                color.gammaSpace = false;
+                for (const name of ["first", "second"]) {
+                    const box = BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial(name, scene);
+                    mat.specularWeightTexture = weight;
+                    mat.specularColorTexture = color;
+                    box.material = mat;
+                }
+                // Once the first material is exported, the sources get mipmaps, which the second one then samples.
+                const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter
+                    .Extensions;
+                const prototype = extensions.KHR_materials_sheen.prototype;
+                const postExportMaterialAsync = prototype.postExportMaterialAsync as (...args: unknown[]) => Promise<unknown>;
+                prototype.postExportMaterialAsync = async function (this: unknown, context: string, node: unknown, material: { name: string }) {
+                    const result = await postExportMaterialAsync.call(this, context, node, material);
+                    if (material.name === "first") {
+                        weight.getInternalTexture()!.useMipMaps = true;
+                        color.getInternalTexture()!.useMipMaps = true;
+                    }
+                    return result;
+                };
+
+                const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                const json = JSON.parse(exported.files["rt.gltf"] as string);
+                const minFilter = (info: { index: number }) => (json.samplers?.[json.textures[info.index].sampler] ?? {}).minFilter ?? null;
+                return json.materials.map(
+                    (material: { name: string; extensions: { KHR_materials_specular: { specularTexture: { index: number }; specularColorTexture: { index: number } } } }) => ({
+                        name: material.name,
+                        specular: minFilter(material.extensions.KHR_materials_specular.specularTexture),
+                        color: minFilter(material.extensions.KHR_materials_specular.specularColorTexture),
+                    })
+                );
+            },
+            { weightTexels: WeightTexels, colorTexels: ColorTexels }
+        );
+
+        // LINEAR without mipmaps, LINEAR_MIPMAP_LINEAR with.
+        expect(result).toEqual([
+            { name: "first", specular: 9729, color: 9729 },
+            { name: "second", specular: 9987, color: 9987 },
+        ]);
+    });
 });

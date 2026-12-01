@@ -34,13 +34,13 @@ function GetOpenPBRSpecularWeightSource(material: OpenPBRMaterial): Nullable<{ t
 
 /**
  * Gets the key of a texture baked from a source texture: a specular weight repacked from red, or a specular color
- * encoded as sRGB. The baked texture copies the sampling and filtering of its source, so it can only be shared by
- * sources that are sampled and filtered identically.
+ * encoded as sRGB. The baked texture copies the sampling of its source and the filtering it is sampled with, so it
+ * can only be shared by sources that are sampled and filtered identically.
  * @param texture The source texture
  * @returns The key of the baked texture
  */
 function GetBakedTextureKey(texture: BaseTexture): string {
-    return `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${texture.samplingMode}`;
+    return `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${GetEffectiveSamplingMode(texture)}`;
 }
 
 /** The sampling modes with a mipmap filter, and the mode a texture without mipmaps is sampled with instead. */
