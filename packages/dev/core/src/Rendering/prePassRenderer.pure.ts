@@ -317,6 +317,8 @@ export class PrePassRenderer {
     private readonly _cameraRequirementPool: PrePassTargetRequirement[] = [];
     private readonly _cameraRequirementForCheck = new PrePassTargetRequirement();
     private _hasUnknownCameraRequirements = false;
+    /** Whether a render target removed since the last update needed something from the prepass, so its requirements must be checked again. */
+    private _hasRemovedRequirement = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
     /**
@@ -491,7 +493,7 @@ export class PrePassRenderer {
     }
 
     /**
-     * Removes a render target. The prepass is updated before it is used again if the render target needed something from it at the last update.
+     * Removes a render target. The next check of the requirements updates the prepass if the render target needed something from it at the last update.
      * @internal
      * @param prePassRenderTarget The render target
      */
@@ -501,13 +503,14 @@ export class PrePassRenderer {
             return;
         }
 
-        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the prepass is
-        // updated before it is used again, also for the same cameras, as it may no longer need the attachments of that render target. A custom
+        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the next check
+        // of the requirements updates the prepass, also for the same cameras, as it may no longer need the attachments of that render target. It is
+        // not marked as dirty, which would update it at the next draw, possibly after its attachments were cleared for that draw. A custom
         // registration hook can have enabled attachments that the requirements do not show.
         if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
             this._cameraRequirements.splice(index, 1);
         } else {
-            this._isDirty = true;
+            this._hasRemovedRequirement = true;
         }
         this.renderTargets.splice(index, 1);
     }
@@ -1089,7 +1092,7 @@ export class PrePassRenderer {
     }
 
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
-        if (!this._isDirty) {
+        if (!this._isDirty && !this._hasRemovedRequirement) {
             const sameCameras = this._areCamerasForUpdate(cameras);
             if (sameCameras && this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
                 return;
@@ -1318,6 +1321,7 @@ export class PrePassRenderer {
         this._inheritedCameraForUpdate = inheritedCamera;
         this._setCamerasForUpdate(cameras);
         this._hasUnknownCameraRequirements = false;
+        this._hasRemovedRequirement = false;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
