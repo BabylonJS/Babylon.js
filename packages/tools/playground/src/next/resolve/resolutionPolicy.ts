@@ -1,9 +1,10 @@
 import { init, parse } from "es-module-lexer";
 
 import { type DeepReadonly, type IFrameworkPin, type IPlaygroundDocument, type IResolutionSnapshot, type IResolvedDependency } from "../contracts";
+import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 /** Current resolver policy. Increment when generated URLs or pinning rules change. */
-export const ResolutionPolicyVersion = 1;
+export const ResolutionPolicyVersion = 2;
 
 const EsmCdnBase = "https://esm.sh/";
 const ExactVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
@@ -101,33 +102,13 @@ function ParseImportUrl(specifier: string, value: string): URL {
     throw new Error(`Import '${specifier}' must resolve to a valid absolute browser URL; got '${value}'.`);
 }
 
-function IsRelativeImport(specifier: string): boolean {
-    return specifier.startsWith("./") || specifier.startsWith("../");
+interface IFrameworkDelivery {
+    baseUrl: string;
+    version?: string;
+    immutable: boolean;
 }
 
-function ResolveLocalPath(fromPath: string, specifier: string, files: Readonly<Record<string, string>>): string | undefined {
-    const parts = fromPath.split("/");
-    parts.pop();
-    for (const part of specifier.split("/")) {
-        if (!part || part === ".") {
-            continue;
-        }
-        if (part === "..") {
-            if (!parts.length) {
-                return undefined;
-            }
-            parts.pop();
-        } else {
-            parts.push(part);
-        }
-    }
-    const path = parts.join("/");
-    return [path, `${path}.ts`, `${path}.tsx`, `${path}.js`, `${path}.jsx`, `${path}/index.ts`, `${path}/index.tsx`, `${path}/index.js`].find((candidate) =>
-        Object.prototype.hasOwnProperty.call(files, candidate)
-    );
-}
-
-function FrameworkBaseUrl(framework: Readonly<IFrameworkPin>, options: Readonly<IResolutionOptions>): { baseUrl: string; version?: string; immutable: boolean } {
+function FrameworkBaseUrl(framework: Readonly<IFrameworkPin>, options: Readonly<IResolutionOptions>): IFrameworkDelivery {
     switch (framework.channel) {
         case "stable":
             if (!framework.version || !ExactVersion.test(framework.version)) {
@@ -161,12 +142,34 @@ function CreateThirdPartyCdnUrl(specifier: string, version: string): string {
     return `${EsmCdnBase}${packageName}@${version}${subpath}`;
 }
 
-function AssertCompatibleBabylonMapping(specifier: string, mappedUrl: string, version: string): void {
-    const url = new URL(mappedUrl);
-    const match = url.hostname === "cdn.babylonjs.com" ? url.pathname.match(/^\/v([^/]+)\//) : url.pathname.match(/@babylonjs\/[^/@]+@([^/]+)/);
-    if (match && match[1] !== version) {
-        throw new Error(`Mixed Babylon.js core versions are not supported: framework ${version}, but '${specifier}' maps to ${match[1]}.`);
+function AssertCompatibleBabylonMapping(specifier: string, url: URL, framework: IFrameworkDelivery, frameworkBundle?: string): void {
+    const packagePath = url.pathname.match(/(?:^|\/)(@babylonjs\/[^/@]+)(?:@([^/]+))?(?:\/|$)/);
+    const urlBundle = (packagePath && FrameworkBundleNames.get(packagePath[1])) || [...FrameworkBundleNames.values()].find((file) => url.pathname.endsWith(`/${file}`));
+    const bundle = frameworkBundle ?? urlBundle;
+    if (!bundle) {
+        return;
     }
+    const urlVersion = (url.hostname === "cdn.babylonjs.com" && url.pathname.match(/^\/v([^/]+)\//)?.[1]) || packagePath?.[2];
+    if (framework.version && urlVersion && urlVersion !== framework.version) {
+        throw new Error(`Mixed Babylon.js core versions are not supported: framework ${framework.version}, but '${specifier}' maps to ${urlVersion}.`);
+    }
+    if (url.href !== ParseImportUrl(specifier, framework.baseUrl + bundle).href) {
+        throw new Error(`Import '${specifier}' must use the pinned Babylon.js bundle '${bundle}' to preserve one framework instance.`);
+    }
+}
+
+function SavedPackageVersions(document: DeepReadonly<IPlaygroundDocument>): Map<string, Set<string>> {
+    const versions = new Map<string, Set<string>>();
+    for (const [specifier, { immutable, version, url }] of Object.entries(document.resolution?.dependencies ?? {})) {
+        if (!immutable || !version || !ExactVersion.test(version) || url !== CreateThirdPartyCdnUrl(specifier, version)) {
+            continue;
+        }
+        const packageName = PackageNameFromSpecifier(specifier);
+        const saved = versions.get(packageName) ?? new Set<string>();
+        saved.add(version);
+        versions.set(packageName, saved);
+    }
+    return versions;
 }
 
 async function CollectImports(modules: Readonly<Record<string, string>>): Promise<Set<string>> {
@@ -186,7 +189,7 @@ async function CollectImports(modules: Readonly<Record<string, string>>): Promis
                 throw new Error(`Nonportable local import '${specifier}' in '${path}'. Use a relative path.`);
             }
             if (IsRelativeImport(specifier)) {
-                if (!ResolveLocalPath(path, specifier, modules)) {
+                if (!ResolveLocalSpecifier(path, specifier, (candidate) => Object.prototype.hasOwnProperty.call(modules, candidate))) {
                     throw new Error(`Unresolved local import '${specifier}' in '${path}'.`);
                 }
                 continue;
@@ -217,8 +220,10 @@ export async function ResolveDependenciesAsync(
     const importMap: Record<string, string> = Object.create(null);
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
+    const packageVersions = SavedPackageVersions(document);
 
     for (const specifier of specifiers) {
+        signal?.throwIfAborted();
         const packageName = PackageNameFromSpecifier(specifier);
         const frameworkBundle = FrameworkBundleNames.get(packageName);
         if (specifier.startsWith("node:") || NodeBuiltins.has(packageName)) {
@@ -227,18 +232,21 @@ export async function ResolveDependenciesAsync(
 
         if (Object.prototype.hasOwnProperty.call(document.imports, specifier)) {
             const explicitMapping = document.imports[specifier];
-            ParseImportUrl(specifier, explicitMapping);
-            if (frameworkBundle && framework?.version) {
-                AssertCompatibleBabylonMapping(specifier, explicitMapping, framework.version);
+            const url = ParseImportUrl(specifier, explicitMapping);
+            if (framework) {
+                AssertCompatibleBabylonMapping(specifier, url, framework, frameworkBundle);
             }
-            importMap[specifier] = explicitMapping;
-            dependencies[specifier] = { specifier, url: explicitMapping, immutable: false };
+            importMap[specifier] = url.href;
+            dependencies[specifier] = { specifier, url: url.href, immutable: false };
             continue;
         }
 
         if (IsAbsoluteUrl(specifier)) {
-            ParseImportUrl(specifier, specifier);
-            dependencies[specifier] = { specifier, url: specifier, immutable: false };
+            const url = ParseImportUrl(specifier, specifier);
+            if (framework) {
+                AssertCompatibleBabylonMapping(specifier, url, framework);
+            }
+            dependencies[specifier] = { specifier, url: url.href, immutable: false };
             continue;
         }
 
@@ -254,18 +262,19 @@ export async function ResolveDependenciesAsync(
             continue;
         }
 
-        const pinned = document.resolution?.dependencies[specifier];
-        if (pinned?.immutable && pinned.version && ExactVersion.test(pinned.version) && pinned.url === CreateThirdPartyCdnUrl(specifier, pinned.version)) {
-            importMap[specifier] = pinned.url;
-            dependencies[specifier] = { ...pinned };
-            continue;
+        const versions = packageVersions.get(packageName);
+        if (versions && versions.size > 1) {
+            throw new Error(`Conflicting saved versions for '${packageName}': ${[...versions].sort().join(", ")}.`);
         }
 
         // Package resolutions are independent, but sequential lookup avoids bursting the registry for small snippets.
         // eslint-disable-next-line no-await-in-loop
-        const version = await resolvePackageVersion(packageName, signal);
+        const version = versions ? [...versions][0] : await resolvePackageVersion(packageName, signal);
         if (!ExactVersion.test(version)) {
             throw new Error(`Unable to resolve '${packageName}' to an exact npm version.`);
+        }
+        if (!versions) {
+            packageVersions.set(packageName, new Set([version]));
         }
         const url = CreateThirdPartyCdnUrl(specifier, version);
         importMap[specifier] = url;

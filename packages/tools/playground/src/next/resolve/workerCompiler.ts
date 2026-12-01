@@ -20,7 +20,20 @@ export interface IModuleCompiler {
 export function CreateWorkerCompiler(): IModuleCompiler {
     const worker = new Worker(new URL("./compiler.worker.ts", import.meta.url), { type: "module" });
     let nextId = 0;
+    let failure: Error | undefined;
     const pending = new Map<number, { resolve: (result: ICompileResult) => void; reject: (error: unknown) => void }>();
+
+    const stop = (error: Error) => {
+        if (failure) {
+            return;
+        }
+        failure = error;
+        worker.terminate();
+        for (const request of pending.values()) {
+            request.reject(error);
+        }
+        pending.clear();
+    };
 
     worker.onmessage = (event: MessageEvent<ICompileResponse>) => {
         const request = pending.get(event.data.id);
@@ -38,21 +51,17 @@ export function CreateWorkerCompiler(): IModuleCompiler {
         }
     };
     worker.onerror = (event) => {
-        const error = new Error(event.message || "Resolver compiler worker failed.");
-        for (const request of pending.values()) {
-            request.reject(error);
-        }
-        pending.clear();
+        stop(new Error(event.message || "Resolver compiler worker failed."));
     };
 
     return {
         compileAsync: async (files, signal) => {
+            signal?.throwIfAborted();
+            if (failure) {
+                throw failure;
+            }
             const id = ++nextId;
             return await new Promise<ICompileResult>((resolve, reject) => {
-                if (signal?.aborted) {
-                    reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
-                    return;
-                }
                 const abort = () => {
                     pending.delete(id);
                     reject(signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
@@ -78,11 +87,7 @@ export function CreateWorkerCompiler(): IModuleCompiler {
             });
         },
         dispose: () => {
-            worker.terminate();
-            for (const request of pending.values()) {
-                request.reject(new Error("Resolver compiler was disposed."));
-            }
-            pending.clear();
+            stop(new Error("Resolver compiler was disposed."));
         },
     };
 }

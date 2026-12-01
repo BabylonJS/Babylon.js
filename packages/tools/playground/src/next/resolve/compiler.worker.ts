@@ -1,5 +1,7 @@
 import * as ts from "typescript";
 
+import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
+
 interface ICompileRequest {
     id: number;
     files: Record<string, string>;
@@ -12,14 +14,57 @@ interface ICompileResponse {
     error?: { message: string; file?: string; line?: number; column?: number };
 }
 
+function IsDeclaration(file: string): boolean {
+    return /\.d\.(?:ts|mts|cts)$/.test(file);
+}
+
+function ResolveModuleSpecifiers(file: string, hasModule: (path: string) => boolean): ts.TransformerFactory<ts.SourceFile> {
+    return (context) => {
+        const rewrite = (specifier: ts.Expression | undefined) => {
+            if (specifier && ts.isStringLiteralLike(specifier) && IsRelativeImport(specifier.text)) {
+                const resolved = ResolveLocalSpecifier(file, specifier.text, hasModule);
+                if (resolved && resolved !== specifier.text) {
+                    return ts.setTextRange(ts.factory.createStringLiteral(resolved), specifier);
+                }
+            }
+            return undefined;
+        };
+        const visit: ts.Visitor = (node) => {
+            if (ts.isImportDeclaration(node)) {
+                const specifier = rewrite(node.moduleSpecifier);
+                if (specifier) {
+                    return ts.factory.updateImportDeclaration(node, node.modifiers, node.importClause, specifier, node.attributes);
+                }
+            } else if (ts.isExportDeclaration(node)) {
+                const specifier = rewrite(node.moduleSpecifier);
+                if (specifier) {
+                    return ts.factory.updateExportDeclaration(node, node.modifiers, node.isTypeOnly, node.exportClause, specifier, node.attributes);
+                }
+            } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+                const specifier = rewrite(node.arguments[0]);
+                if (specifier) {
+                    return ts.factory.updateCallExpression(node, node.expression, node.typeArguments, [specifier, ...node.arguments.slice(1)]);
+                }
+            }
+            return ts.visitEachChild(node, visit, context);
+        };
+        return (sourceFile) => ts.visitEachChild(sourceFile, visit, context);
+    };
+}
+
 self.onmessage = (event: MessageEvent<ICompileRequest>) => {
+    // Dedicated worker messages can have an empty origin.
+    if (event.origin !== "" && event.origin !== self.location.origin) {
+        return;
+    }
     const { id, files } = event.data;
-    const modules: Record<string, string> = {};
-    const sourceMaps: Record<string, string> = {};
+    const modules = new Map<string, string>();
+    const sourceMaps = new Map<string, string>();
+    const hasModule = (path: string) => Object.prototype.hasOwnProperty.call(files, path) && !IsDeclaration(path);
 
     try {
         for (const [file, source] of Object.entries(files)) {
-            if (/\.d\.(?:ts|mts|cts)$/.test(file)) {
+            if (IsDeclaration(file)) {
                 continue;
             }
             if (/\.c[jt]s$/.test(file)) {
@@ -31,6 +76,7 @@ self.onmessage = (event: MessageEvent<ICompileRequest>) => {
             const result = ts.transpileModule(source, {
                 fileName: file,
                 reportDiagnostics: true,
+                transformers: { before: [ResolveModuleSpecifiers(file, hasModule)] },
                 compilerOptions: {
                     target: ts.ScriptTarget.ES2022,
                     module: ts.ModuleKind.ESNext,
@@ -50,12 +96,12 @@ self.onmessage = (event: MessageEvent<ICompileRequest>) => {
                     column: position ? position.character + 1 : undefined,
                 };
             }
-            modules[file] = result.outputText.replace(/\n?\/\/# sourceMappingURL=.*$/u, "");
+            modules.set(file, result.outputText.replace(/\n?\/\/# sourceMappingURL=.*$/u, ""));
             if (result.sourceMapText) {
-                sourceMaps[file] = result.sourceMapText;
+                sourceMaps.set(file, result.sourceMapText);
             }
         }
-        self.postMessage({ id, modules, sourceMaps } satisfies ICompileResponse);
+        self.postMessage({ id, modules: Object.fromEntries(modules), sourceMaps: Object.fromEntries(sourceMaps) } satisfies ICompileResponse);
     } catch (error) {
         const detail = error as ICompileResponse["error"];
         self.postMessage({ id, error: detail?.message ? detail : { message: String(error) } } satisfies ICompileResponse);

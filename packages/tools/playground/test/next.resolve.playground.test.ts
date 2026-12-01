@@ -26,6 +26,11 @@ test("Playground resolver worker loads with the preview", async ({ page }) => {
             return {
                 esm: await compileAsync({ "index.ts": "const answer: number = 42; export { answer };", "globals.d.ts": "declare const version: string;" }),
                 commonJs: await compileAsync({ "index.cjs": "module.exports = 42;" }),
+                local: await compileAsync({
+                    "index.ts": 'import "./helper.js"; export * from "./widgets"; export const load = () => import("./helper.js");',
+                    "helper.ts": "export const answer = 42;",
+                    "widgets/index.jsx": "export const widget = 42;",
+                }),
             };
         } finally {
             worker.terminate();
@@ -38,5 +43,10 @@ test("Playground resolver worker loads with the preview", async ({ page }) => {
     expect(compilation.esm.sourceMaps?.["index.ts"]).toContain('"version":3');
     expect(compilation.esm.sourceMaps).not.toHaveProperty(["globals.d.ts"]);
     expect(compilation.commonJs.error).toMatchObject({ file: "index.cjs", message: expect.stringContaining("CommonJS files are not supported") });
+    expect(compilation.local.error).toBeUndefined();
+    expect(compilation.local.modules?.["index.ts"]).toContain('import "./helper.ts"');
+    expect(compilation.local.modules?.["index.ts"]).toContain('from "./widgets/index.jsx"');
+    expect(compilation.local.modules?.["index.ts"]).toContain('import("./helper.ts")');
+    expect(compilation.local.sourceMaps?.["index.ts"]).toContain("./helper.js");
     expect(errors).toEqual([]);
 });

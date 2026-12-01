@@ -95,6 +95,39 @@ describe("Playground resolver", () => {
         expect(result.resolution.dependencies["example-package"].version).toBe("2.4.1");
     });
 
+    it("reuses a saved package version for newly imported subpaths", async () => {
+        const files = { "index.ts": 'import "react/jsx-runtime"; import "react";' };
+        const resolution = {
+            policyVersion: 1,
+            dependencies: { react: { specifier: "react", url: "https://esm.sh/react@18.3.1", version: "18.3.1", immutable: true } },
+        };
+        const lookup = vi.fn(async () => "19.0.0");
+        const result = await ResolveDependenciesAsync(document({ files, resolution }), files, lookup);
+        expect(result.importMap["react/jsx-runtime"]).toBe("https://esm.sh/react@18.3.1/jsx-runtime");
+        expect(result.importMap.react).toBe("https://esm.sh/react@18.3.1");
+        expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it("rejects conflicting saved versions for an imported package", async () => {
+        const files = { "index.ts": 'import "react/jsx-runtime";' };
+        const resolution = {
+            policyVersion: 1,
+            dependencies: {
+                react: { specifier: "react", url: "https://esm.sh/react@18.3.1", version: "18.3.1", immutable: true },
+                "react/jsx-runtime": { specifier: "react/jsx-runtime", url: "https://esm.sh/react@19.0.0/jsx-runtime", version: "19.0.0", immutable: true },
+            },
+        };
+        await expect(ResolveDependenciesAsync(document({ files, resolution }), files, async () => "19.0.0")).rejects.toThrow("Conflicting saved versions for 'react'");
+    });
+
+    it("performs a single registry lookup for multiple subpaths of a new package", async () => {
+        const files = { "index.ts": 'import "react"; import "react/jsx-runtime";' };
+        const lookup = vi.fn(async () => "19.0.0");
+        const result = await ResolveDependenciesAsync(document({ files }), files, lookup);
+        expect(result.importMap["react/jsx-runtime"]).toBe("https://esm.sh/react@19.0.0/jsx-runtime");
+        expect(lookup).toHaveBeenCalledExactlyOnceWith("react", undefined);
+    });
+
     it.each([
         ["Node builtins", 'import "node:fs";', "Node builtin 'node:fs'"],
         ["unprefixed Node builtin subpaths", 'import "fs/promises";', "Node builtin 'fs/promises'"],
@@ -128,6 +161,29 @@ describe("Playground resolver", () => {
             ).rejects.toThrow("Mixed Babylon.js core versions");
         }
     );
+
+    it.each([
+        ['import "https://esm.sh/@babylonjs/core@8.56.2";', {}],
+        ['import "engine-alias";', { "engine-alias": "https://cdn.jsdelivr.net/npm/@babylonjs/core@8.56.2/+esm" }],
+    ])("rejects mixed framework versions through URLs and aliases (%s)", async (source, imports) => {
+        const files = { "index.ts": source };
+        await expect(ResolveDependenciesAsync(document({ files, imports }), files, async () => "1.0.0")).rejects.toThrow("Mixed Babylon.js core versions");
+    });
+
+    it("rejects a same-version framework override with a different module identity", async () => {
+        const files = { "index.ts": 'import "@babylonjs/core"; import "@babylonjs/core/Maths/math.vector";' };
+        const imports = { "@babylonjs/core": "https://esm.sh/@babylonjs/core@9.38.0" };
+        await expect(ResolveDependenciesAsync(document({ files, imports }), files, async () => "1.0.0")).rejects.toThrow("preserve one framework instance");
+    });
+
+    it("allows canonical framework aliases and independent Lite GL URLs", async () => {
+        const liteGlUrl = "https://esm.sh/@babylonjs/lite-gl@1.26.0";
+        const files = { "index.ts": `import "engine-alias"; import "${liteGlUrl}";` };
+        const coreUrl = "https://cdn.babylonjs.com/v9.38.0/esm/babylon.esm.js";
+        const result = await ResolveDependenciesAsync(document({ files, imports: { "engine-alias": coreUrl } }), files, async () => "1.0.0");
+        expect(result.importMap["engine-alias"]).toBe(coreUrl);
+        expect(result.resolution.dependencies[liteGlUrl].url).toBe(liteGlUrl);
+    });
 
     it("rejects non-exact stable versions and registry versions", async () => {
         const source = 'import "example-package";';
@@ -178,7 +234,7 @@ describe("Playground resolver", () => {
         const snapshot = await service.createSnapshotAsync(source);
 
         expect(snapshot.sourceMaps?.["index.ts"]).toBe('{"version":3}');
-        expect(snapshot.resolution.policyVersion).toBe(1);
+        expect(snapshot.resolution.policyVersion).toBe(2);
         expect(snapshot.importMap["@babylonjs/core"]).toContain("/v9.38.0/");
         snapshot.framework.version = "9.0.0";
         expect(source.framework.version).toBe("9.38.0");
@@ -264,6 +320,31 @@ describe("Playground resolver", () => {
                 line: 2,
                 column: 4,
             });
+        } finally {
+            service.dispose();
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("rejects requests promptly after a worker startup failure", async () => {
+        let reportError: (() => void) | undefined;
+        const postMessage = vi.fn();
+        const terminate = vi.fn();
+        class MockWorker {
+            public constructor() {
+                reportError = () => this.onerror?.({ message: "Worker script failed to load" });
+            }
+            public onerror?: (event: Pick<ErrorEvent, "message">) => void;
+            public postMessage = postMessage;
+            public terminate = terminate;
+        }
+        vi.stubGlobal("Worker", MockWorker);
+        const service = new ResolverService(CreateWorkerCompiler());
+        try {
+            reportError?.();
+            await expect(service.createSnapshotAsync(document())).rejects.toMatchObject({ phase: "compile", message: "Worker script failed to load" });
+            expect(postMessage).not.toHaveBeenCalled();
+            expect(terminate).toHaveBeenCalledOnce();
         } finally {
             service.dispose();
             vi.unstubAllGlobals();
