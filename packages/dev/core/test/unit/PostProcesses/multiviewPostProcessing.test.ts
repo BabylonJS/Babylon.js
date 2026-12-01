@@ -493,6 +493,37 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(gBuffer.textures[0].getInternalTexture()).toBe(sampled[0].geometry);
             expect(depthMap.getInternalTexture()).toBe(sampled[0].depth);
         });
+        it("renders a depth map once, with the view of the left eye, when the eyes run no post-process, and per eye when they do", async () => {
+            const head = createHead();
+            const depthRenderer = scene.enableDepthRenderer();
+            addEyes(head);
+            renderMultiview(head);
+            const depthMap = depthRenderer.getDepthMap();
+            const passes: string[] = [];
+            depthMap.onBeforeRenderObservable.add(() => passes.push(scene.activeCamera!.name));
+            const eyeTargets = () => depthMap._eyeTargetCount;
+
+            await render();
+            passes.length = 0;
+            scene.render();
+            expect(passes).toEqual(["eye0"]);
+            expect(eyeTargets()).toBe(0);
+
+            // the post-processes of the eyes ask for the view of each eye, and release it when they go
+            const pass = new PassPostProcess("pass", 1, head);
+            await render();
+            passes.length = 0;
+            scene.render();
+            expect(passes).toEqual(["eye0", "eye1"]);
+            expect(eyeTargets()).toBe(2);
+
+            pass.dispose(head);
+            passes.length = 0;
+            scene.render();
+            expect(passes).toEqual(["eye0"]);
+            expect(eyeTargets()).toBe(0);
+        });
+
         it("renders the prepass of both eyes at once, and gives the post-processes of each eye the prepass of the eye", async () => {
             const head = createHead();
             const prePassRenderer = scene.enablePrePassRenderer()!;

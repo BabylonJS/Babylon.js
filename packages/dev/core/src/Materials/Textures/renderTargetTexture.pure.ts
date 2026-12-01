@@ -487,6 +487,13 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
      */
     public _renderEyeTargetsInMultiview = false;
 
+    /**
+     * @internal
+     * Tells whether the views of the eyes (see _renderEyeTargetsInMultiview) are used in this frame, when only some consumers of the texture
+     * use them (the post-processes of the eyes, for a depth map): the texture renders the view of the left eye otherwise, once
+     */
+    public _eyeTargetsAreUsed: Nullable<() => boolean> = null;
+
     // the render targets of the eyes (the left eye's is the texture's own), for the render target of the texture they were created for
     private _eyeTargets: Nullable<{ ownTarget: RenderTargetWrapper; targets: RenderTargetWrapper[] }> = null;
     private _currentEye = 0;
@@ -1327,7 +1334,16 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     // A texture rendered by the scene for the views of the camera (with no post-processes of its own): it can hold a view per eye. The
     // WGSL shaders have no multiview: a camera rendering both eyes at once is a WebGL camera.
     private _canRenderEyeTargets(useCameraPostProcess: boolean): boolean {
-        return this._renderEyeTargetsInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this._postProcessManager && !useCameraPostProcess && !!this._renderTarget;
+        return (
+            this._renderEyeTargetsInMultiview &&
+            !this.isCube &&
+            !this.is2DArray &&
+            !this.is3D &&
+            !this._postProcessManager &&
+            !useCameraPostProcess &&
+            !!this._renderTarget &&
+            (!this._eyeTargetsAreUsed || this._eyeTargetsAreUsed())
+        );
     }
 
     private _renderEyeTargets(eyes: Camera[], useCameraPostProcess: boolean, dumpForDebug: boolean): void {
