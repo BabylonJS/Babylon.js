@@ -1251,4 +1251,54 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.loadObserversAfter).toBe(0);
         expect(result.disposeObserversAfter).toBe(0);
     });
+
+    test("repacks a red weight map into bytes on an engine that cannot render to half floats", async () => {
+        const result = await page.evaluate(
+            async ({ weightTexels }) => {
+                const scene = window.scene!;
+                // An engine that can sample the weight map but cannot render to a half-float texture.
+                scene.getEngine().getCaps().textureHalfFloatRender = false;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                mat.specularWeightTexture = new BABYLON.RawTexture(
+                    new Uint8Array(weightTexels.flat()),
+                    2,
+                    2,
+                    BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                    scene,
+                    false,
+                    false,
+                    BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                );
+                // The type of the texture the weight is repacked into.
+                const repackedTypes: number[] = [];
+                const render = BABYLON.ProceduralTexture.prototype.render;
+                BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
+                    if (this.name === "SpecularWeightTexture") {
+                        repackedTypes.push(this.getInternalTexture()!.type);
+                    }
+                    return render.apply(this, args);
+                };
+
+                const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                const json = JSON.parse(exported.files["rt.gltf"] as string);
+                const info = json.materials[0].extensions.KHR_materials_specular.specularTexture;
+                const image = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                // The canvas premultiplies the color by alpha, but keeps alpha as it is.
+                const bitmap = await createImageBitmap(image, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                const canvas = document.createElement("canvas");
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+                const context = canvas.getContext("2d")!;
+                context.drawImage(bitmap, 0, 0);
+                const pixels = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+                return { repackedTypes, alpha: [0, 1, 2, 3].map((i) => pixels[i * 4 + 3]) };
+            },
+            { weightTexels: WeightTexels }
+        );
+
+        expect(result.repackedTypes, "the weight is repacked into an unsigned byte texture").toEqual([0]); // TEXTURETYPE_UNSIGNED_BYTE
+        expectTexelsClose(result.alpha, channel(WeightTexels, 0), 1, "the exported alpha holds the weight read from red");
+    });
 });

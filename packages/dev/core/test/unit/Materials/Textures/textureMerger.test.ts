@@ -27,8 +27,10 @@ vi.mock("core/Materials/Textures/Procedurals/proceduralTexture.pure", () => {
         wRotationCenter = 0.5;
         matrices: Record<string, unknown> = {};
         disposed = false;
+        options: Record<string, unknown>;
 
-        constructor() {
+        constructor(_name: string, _size: unknown, _shader: string, _scene: unknown, options: Record<string, unknown>) {
+            this.options = options;
             _capturedPTs.push(this);
         }
 
@@ -175,6 +177,20 @@ describe("TextureMerger", () => {
         expect(result.defines).not.toContain("TEXTURE1_MATRIX");
         expect(result.matrices["inputTexture0Matrix"]).toBe(scaled);
         expect(result.uScale).toBe(1);
+    });
+
+    it("renders to a half-float texture unless given another output texture type", async () => {
+        const input = makeFakeTexture({});
+
+        const halfFloat = await MergeTexturesAsync("merged", CreateRGBAConfiguration(CreateTextureInput(input, 0)), makeFakeScene());
+        const bytes = await MergeTexturesAsync(
+            "merged",
+            { ...CreateRGBAConfiguration(CreateTextureInput(input, 0)), outputTextureType: Constants.TEXTURETYPE_UNSIGNED_BYTE },
+            makeFakeScene()
+        );
+
+        expect((halfFloat as any).options.type).toBe(Constants.TEXTURETYPE_HALF_FLOAT);
+        expect((bytes as any).options.type).toBe(Constants.TEXTURETYPE_UNSIGNED_BYTE);
     });
 
     it("disposes the merged texture when rendering it fails", async () => {

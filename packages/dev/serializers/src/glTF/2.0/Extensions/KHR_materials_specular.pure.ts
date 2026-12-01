@@ -309,7 +309,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return null;
         }
         const weight = CreateTextureInput(weightSource.texture, 0);
-        const merged = await MergeTexturesAsync("SpecularWeightTexture", CreateRGBAConfiguration(weight, weight, weight, weight), material.getScene());
+        const configuration = CreateRGBAConfiguration(weight, weight, weight, weight);
+        // The merge renders to a half-float texture by default. The exported image has 8 bits per channel, so render to
+        // bytes on an engine that cannot render to half floats.
+        if (!material.getScene().getEngine().getCaps().textureHalfFloatRender) {
+            configuration.outputTextureType = Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        }
+        const merged = await MergeTexturesAsync("SpecularWeightTexture", configuration, material.getScene());
         // The merge renders with nearest filtering; export the filtering of the source instead.
         sampling.applyTo(merged);
         return this._keepBakedTexture(this._repackedSpecularWeightTextures, sampling.key, merged);
