@@ -231,6 +231,26 @@ describe("Playground next run service", () => {
         expect(frame.element.isConnected).toBe(false);
     });
 
+    it("reports an authenticated protocol mismatch without sending the snapshot", async () => {
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+        const protocol = RunnerProtocolVersion + 1;
+        const ready = { ...frame.envelope, type: "ready", protocol };
+        frame.send({ type: "ready" }, { data: { ...ready, nonce: "wrong" } });
+        frame.send({ type: "ready" }, { data: ready, origin: "https://wrong.invalid" });
+        frame.send({ type: "ready" }, { data: ready, source: window });
+        expect(service.state).toBe("preparing");
+
+        frame.send({ type: "ready" }, { data: ready });
+        await start;
+        expect(service.state).toBe("failed");
+        expect(service.errors).toEqual([{ phase: "load", message: expect.stringContaining(`expected ${RunnerProtocolVersion}, received ${protocol}`) }]);
+        expect(frame.post).not.toHaveBeenCalled();
+        expect(frame.element.isConnected).toBe(false);
+    });
+
     it("keeps the newest console entries and retires a run that reports failure", async () => {
         const { service, container } = Setup();
         const start = service.runAsync(Snapshot);

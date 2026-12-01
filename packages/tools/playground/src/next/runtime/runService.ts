@@ -3,7 +3,7 @@ import { Deferred } from "core/Misc/deferred";
 import { Observable } from "core/Misc/observable";
 
 import { type EffectiveBackend } from "../contracts/document";
-import { type HostToRunnerMessage, type IExecutionSnapshot, type IRunError, type RunnerToHostMessage, type RunState } from "../contracts/runner";
+import { type HostToRunnerMessage, type IExecutionSnapshot, type IRunError, RunnerProtocolVersion, type RunnerToHostMessage, type RunState } from "../contracts/runner";
 import { type IConsoleEntry, type IRunService } from "../contracts/services";
 import { CreateHostRunnerBridge, type IRunnerBridge } from "./bridge";
 
@@ -174,7 +174,15 @@ export class RunService implements IRunService, IDisposable {
             if (!runnerWindow) {
                 throw new Error("Could not open the Playground runner frame.");
             }
-            const bridge = CreateHostRunnerBridge({ runId, nonce, eventWindow: host, runnerWindow, runnerOrigin, onMessage: (message) => this._onMessage(run, message) });
+            const bridge = CreateHostRunnerBridge({
+                runId,
+                nonce,
+                eventWindow: host,
+                runnerWindow,
+                runnerOrigin,
+                onMessage: (message) => this._onMessage(run, message),
+                onProtocolMismatch: (version) => this._onProtocolMismatch(run, version),
+            });
             run.frame = { element, bridge };
         } catch (error) {
             element.remove();
@@ -183,6 +191,21 @@ export class RunService implements IRunService, IDisposable {
         }
 
         run.startupTimer = setTimeout(() => this._fail(run, { phase: "load", message: "The Playground runner timed out before starting." }), StartupTimeoutMs);
+    }
+
+    private _onProtocolMismatch(run: IRun, version: number): void {
+        const frame = run.frame;
+        if (!run.snapshot || !frame) {
+            return;
+        }
+
+        frame.bridge.dispose();
+        frame.element.remove();
+        run.frame = undefined;
+        this._fail(run, {
+            phase: "load",
+            message: `Incompatible Playground runner protocol: expected ${RunnerProtocolVersion}, received ${version}. Reload the Playground and try again.`,
+        });
     }
 
     private _onMessage(run: IRun, message: RunnerToHostMessage): void {

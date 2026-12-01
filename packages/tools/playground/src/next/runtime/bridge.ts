@@ -42,6 +42,7 @@ interface IBridgeOptions<IncomingT> extends RunnerBridgeContext {
     outgoingOrigin: string;
     isIncomingMessage: (value: unknown, context: RunnerBridgeContext) => value is IncomingT;
     onMessage: (message: IncomingT) => void;
+    onProtocolMismatch?: (version: number) => void;
 }
 
 const RuntimeProfiles = new Set(["babylon-esm", "classic", "esm-module"]);
@@ -93,8 +94,12 @@ function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
     );
 }
 
+function MatchesRun(value: unknown, context: RunnerBridgeContext): value is Record<string, unknown> {
+    return IsRecord(value) && value.channel === RunnerChannel && value.runId === context.runId && value.nonce === context.nonce;
+}
+
 function HasEnvelope(value: unknown, context: RunnerBridgeContext): value is IRunnerEnvelope & Record<string, unknown> {
-    return IsRecord(value) && value.channel === RunnerChannel && value.protocol === RunnerProtocolVersion && value.runId === context.runId && value.nonce === context.nonce;
+    return MatchesRun(value, context) && value.protocol === RunnerProtocolVersion;
 }
 
 function IsExecutionSnapshot(value: unknown): value is IExecutionSnapshot {
@@ -266,10 +271,18 @@ export function ParseRunnerBootstrap(hash: string): IRunnerBootstrap | undefined
 function CreateBridge<IncomingT, OutgoingT>(options: IBridgeOptions<IncomingT>): IRunnerBridge<OutgoingT> {
     const context = { runId: options.runId, nonce: options.nonce };
     const listener = (event: MessageEvent<unknown>) => {
-        if (event.origin !== options.incomingOrigin || event.source !== options.targetWindow || !options.isIncomingMessage(event.data, context)) {
+        if (event.origin !== options.incomingOrigin || event.source !== options.targetWindow) {
             return;
         }
-        options.onMessage(event.data);
+        const message = event.data;
+        if (options.isIncomingMessage(message, context)) {
+            options.onMessage(message);
+        } else if (options.onProtocolMismatch && MatchesRun(message, context) && message.type === "ready") {
+            const version = message.protocol;
+            if (typeof version === "number" && Number.isSafeInteger(version) && version > 0 && version !== RunnerProtocolVersion) {
+                options.onProtocolMismatch(version);
+            }
+        }
     };
 
     options.eventWindow.addEventListener("message", listener);
@@ -301,6 +314,7 @@ export function CreateHostRunnerBridge(
         runnerWindow: Window;
         runnerOrigin: string;
         onMessage: (message: RunnerToHostMessage) => void;
+        onProtocolMismatch?: (version: number) => void;
     }
 ): IRunnerBridge<HostToRunnerMessage> {
     return CreateBridge<RunnerToHostMessage, HostToRunnerMessage>({
