@@ -181,8 +181,9 @@ export class MultiviewPostProcessing {
             // the output of a WebXR session can change in every frame (a swap chain)
             (this._sceneTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray = outputDepthStencil;
         }
-        // the multisampling of the output, which the views would have without post-processes
-        this._sceneTarget!._samples = output.samples;
+        // the multisampling of the output, which the views would have without post-processes, or the prepass's (the textures of the prepass,
+        // floating point ones among them, are not multisampled unless the prepass asks for it)
+        this._sceneTarget!._samples = prePassTarget ? prePassTarget.samples : output.samples;
 
         this.renderingPrePass = !!prePassTarget;
         this.isRenderingScene = true;
@@ -241,6 +242,12 @@ export class MultiviewPostProcessing {
         // the textures the post-processes sample in screen space (geometry buffer, depth maps) hold the view of each eye
         const eyeTargetTextures = scene._eyeTargetTextures;
         const prePassRenderer = this.renderingPrePass ? scene.prePassRenderer : null;
+        // the layers of the eyes are copied into the textures of a multisampled prepass, not into its multisampled buffers: they are not resolved
+        const prePassTarget = prePassRenderer?.defaultRT.renderTarget;
+        const prePassAutomaticResolve = prePassTarget ? !prePassTarget.disableAutomaticMSAAResolve : false;
+        if (prePassTarget) {
+            prePassTarget.disableAutomaticMSAAResolve = true;
+        }
 
         try {
             for (let eye = 0; eye < eyes.length; eye++) {
@@ -269,6 +276,9 @@ export class MultiviewPostProcessing {
                 manager._finalizeFrame(eyeCamera.isIntermediate, this._outputLayers, 0, postProcesses, false, eye);
             }
         } finally {
+            if (prePassTarget) {
+                prePassTarget.disableAutomaticMSAAResolve = !prePassAutomaticResolve;
+            }
             for (const texture of eyeTargetTextures) {
                 texture._useEyeTarget(0);
             }

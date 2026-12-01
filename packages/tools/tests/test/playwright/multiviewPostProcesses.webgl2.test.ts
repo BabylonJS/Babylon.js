@@ -5,7 +5,7 @@ import { getGlobalConfig } from "@tools/test-tools";
 // the two layers of its output, and the post-processes of the parent run for each eye (its rig camera). Each eye must look as it does when
 // it renders on its own with the same post-processes: the post-processes of an eye read the view of the eye, with the matrices and the
 // histories of the eye, and write the layer of the eye.
-const Cases = ["image processing", "TAA", "SSAO2 (prepass)", "SSAO2 (geometry buffer)", "SSR (prepass)", "SSR (geometry buffer)"] as const;
+const Cases = ["image processing", "TAA", "SSAO2 (prepass)", "SSAO2 (multisampled prepass)", "SSAO2 (geometry buffer)", "SSR (prepass)", "SSR (geometry buffer)"] as const;
 
 for (const pipelineName of Cases) {
     test(`runs the post-processes of each eye with multiview: ${pipelineName}`, async ({ page }) => {
@@ -127,6 +127,7 @@ for (const pipelineName of Cases) {
                                     return pipeline;
                                 }
                                 case "SSAO2 (prepass)":
+                                case "SSAO2 (multisampled prepass)":
                                 case "SSAO2 (geometry buffer)": {
                                     const pipeline = new BABYLON.SSAO2RenderingPipeline(
                                         "ssao",
@@ -139,6 +140,12 @@ for (const pipelineName of Cases) {
                                     pipeline.totalStrength = 2;
                                     pipeline.samples = 8;
                                     pipeline.expensiveBlur = false;
+                                    if (pipelineName === "SSAO2 (multisampled prepass)" && cameras[0] === head) {
+                                        // (the views are not multisampled without OVR_multiview_multisampled_render_to_texture: each eye renders
+                                        // as it renders alone without multisampling, from the textures of the prepass, which are not resolved
+                                        // from its multisampled buffers)
+                                        pipeline.textureSamples = 4;
+                                    }
                                     return pipeline;
                                 }
                                 default: {
