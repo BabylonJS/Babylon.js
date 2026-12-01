@@ -85,4 +85,25 @@ describe("Clear of a camera's target with a GUI texture", () => {
     it("is cleared after the camera's render targets while the GUI texture does not render", () => {
         expect(RenderFrame()).toEqual(["clear output", "render background", "clear output", "draw into output"]);
     });
+
+    // The GUI texture is clean when the camera's render begins; the camera's projection-change callback dirties it, between the
+    // bind of the camera's target and the before-camera observers.
+    // A callback that may draw keeps the clear before it, as when the camera's target was cleared first.
+    it.each([
+        { callback: "a callback known not to draw", registered: true, frame: ["clear output", "projection changes", "clear output"] },
+        { callback: "a callback that may draw", registered: false, frame: ["clear output", "clear output", "projection changes"] },
+    ])("is cleared before a GUI render observer runs when $callback dirties the GUI texture on a projection change", ({ registered, frame }) => {
+        camera.customRenderTargets.length = 0;
+        const observer = camera.onProjectionMatrixChangedObservable.add(() => {
+            events.push("projection changes");
+            gui.markAsDirty();
+        });
+        if (registered) {
+            scene._observersDrawingIntoCameraTarget.set(observer, () => false);
+        }
+        // the projection is computed again in the camera's render
+        scene.onBeforeRenderObservable.add(() => (camera.fov += 0.01));
+
+        expect(RenderFrame()).toEqual([...frame, "GUI render observer draws into output", "draw into output"]);
+    });
 });

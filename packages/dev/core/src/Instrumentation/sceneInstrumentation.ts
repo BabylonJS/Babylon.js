@@ -141,18 +141,18 @@ export class SceneInstrumentation implements IDisposable {
 
         if (value) {
             for (const objectRenderer of this.scene.objectRenderers) {
-                this._onBeforeRenderTargetsRenderObserver.push(
-                    objectRenderer.onInitRenderingObservable.add(() => {
-                        Tools.StartPerformanceCounter("Render targets rendering");
-                        this._renderTargetsRenderTime.beginMonitoring();
-                    })
-                );
-                this._onAfterRenderTargetsRenderObserver.push(
-                    objectRenderer.onFinishRenderingObservable.add(() => {
-                        Tools.EndPerformanceCounter("Render targets rendering");
-                        this._renderTargetsRenderTime.endMonitoring(false);
-                    })
-                );
+                const onInitRenderingObserver = objectRenderer.onInitRenderingObservable.add(() => {
+                    Tools.StartPerformanceCounter("Render targets rendering");
+                    this._renderTargetsRenderTime.beginMonitoring();
+                });
+                const onFinishRenderingObserver = objectRenderer.onFinishRenderingObservable.add(() => {
+                    Tools.EndPerformanceCounter("Render targets rendering");
+                    this._renderTargetsRenderTime.endMonitoring(false);
+                });
+                this.scene._observersDrawingIntoCameraTarget.set(onInitRenderingObserver, () => false);
+                this.scene._observersDrawingIntoCameraTarget.set(onFinishRenderingObserver, () => false);
+                this._onBeforeRenderTargetsRenderObserver.push(onInitRenderingObserver);
+                this._onAfterRenderTargetsRenderObserver.push(onFinishRenderingObserver);
             }
         } else {
             for (let i = 0; i < this.scene.objectRenderers.length; ++i) {

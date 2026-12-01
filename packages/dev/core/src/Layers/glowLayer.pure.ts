@@ -295,7 +295,7 @@ export class GlowLayer extends EffectLayer {
         this._postProcesses2 = [this._horizontalBlurPostprocess2, this._verticalBlurPostprocess2];
 
         this._mainTexture.samples = this._options.mainTextureSamples!;
-        this._mainTexture.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._mainTexture.onAfterUnbindObservable.add(() => {
             const internalTexture = this._blurTexture1.renderTarget;
             if (internalTexture) {
                 this._scene.postProcessManager.directRender(this._postProcesses1, internalTexture, true);
@@ -307,6 +307,8 @@ export class GlowLayer extends EffectLayer {
                 this._engine.unBindFramebuffer(internalTexture2 ?? internalTexture, true);
             }
         });
+        // blurs into the layer's own textures
+        this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
 
         // Prevent autoClear.
         this._postProcesses.map((pp) => {

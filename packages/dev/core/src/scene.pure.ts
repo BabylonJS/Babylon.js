@@ -5186,27 +5186,31 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * @internal
-     * Observers that run before a camera's target is cleared (of onBeforeCameraRenderObservable, onBeforeActiveMeshesEvaluationObservable,
-     * onAfterActiveMeshesEvaluationObservable, onBeforeRenderTargetsRenderObservable, and of the onBeforeBindObservable and
-     * onAfterUnbindObservable of the camera's render targets) that tell whether they may draw into the bound target this time: the
-     * function returns true if the observer may. An observer that is not in this map may draw. The camera's target is cleared after
-     * its render targets unless one of them may, else before the first observer that may.
+     * Observers that run before a camera's target is cleared (of the camera's view and projection matrix observables,
+     * onBeforeCameraRenderObservable, onBeforeActiveMeshesEvaluationObservable, onAfterActiveMeshesEvaluationObservable,
+     * onBeforeRenderTargetsRenderObservable, and of the onBeforeBindObservable and onAfterUnbindObservable of the render targets the
+     * camera renders, and of their object renderers' onInitRenderingObservable and onFinishRenderingObservable) that tell whether
+     * they may draw into the bound target this time: the function returns true if the observer may. An observer that is not in this
+     * map may draw. The camera's target is cleared after its render targets unless one of them may, else before the first observer
+     * that may.
      */
     public _observersDrawingIntoCameraTarget = new WeakMap<Observer<any>, () => boolean>();
 
     /**
      * @internal
      * Notified once the camera's render targets have rendered and its target is bound again, before that target is cleared if its
-     * clear was deferred past the render targets (it is notified before onAfterRenderTargetsRenderObservable either way).
+     * clear was deferred past the render targets, and once the scene's render targets have rendered (in a frame rendered by the
+     * scene's cameras or by a frame graph): it is notified before each onAfterRenderTargetsRenderObservable notification.
      */
     public _onRenderTargetsRenderedObservable = new Observable<Scene>();
 
     /**
+     * @internal
      * Whether an observer may draw into the bound target (the camera's target, not cleared yet)
-     * @param observable onBeforeCameraRenderObservable or onBeforeRenderTargetsRenderObservable
+     * @param observable an observable whose observers run before the camera's target is cleared
      * @returns true if an observer may draw
      */
-    private _mayDrawIntoCameraTarget(observable: Observable<any>): boolean {
+    public _mayDrawIntoCameraTarget(observable: Observable<any>): boolean {
         const observers = observable.observers;
         for (let index = 0; index < observers.length; index++) {
             const observer = observers[index];
@@ -5222,20 +5226,88 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     /**
-     * Whether the bind or unbind observers of a render target may draw into the camera's target: its bind observers run with the
-     * camera's target bound until a render target renders, and with the default framebuffer bound after that, as its unbind
-     * observers do (the camera's target when the camera renders to the default framebuffer)
+     * Whether the observers of a camera's view or projection matrix changes may draw into the bound target: they run when the
+     * camera's matrices are computed again (a camera notifies its parent camera's view observers too)
+     * @param camera the camera
+     * @returns true if an observer may draw
+     */
+    private _cameraMatrixObserversMayDraw(camera: Camera): boolean {
+        const parent = camera.parent as Nullable<Camera>;
+        return (
+            this._mayDrawIntoCameraTarget(camera.onViewMatrixChangedObservable) ||
+            this._mayDrawIntoCameraTarget(camera.onProjectionMatrixChangedObservable) ||
+            (!!parent && !!parent.onViewMatrixChangedObservable && this._mayDrawIntoCameraTarget(parent.onViewMatrixChangedObservable))
+        );
+    }
+
+    /**
+     * Whether the observers of the matrix changes of a camera may draw into its target: the scene's transform is updated for the
+     * camera (for the cameras of its views, when it renders them at once) after its target is bound
+     * @param camera the camera
+     * @returns true if an observer may draw
+     */
+    private _transformObserversMayDrawIntoCameraTarget(camera: Camera): boolean {
+        if (this._cameraMatrixObserversMayDraw(camera)) {
+            return true;
+        }
+        if (camera._renderingMultiview) {
+            for (let index = 0; index < camera._rigCameras.length; index++) {
+                if (this._cameraMatrixObserversMayDraw(camera._rigCameras[index])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the observers a render target notifies while it is not bound may draw into the camera's target. Its bind observers,
+     * its object renderer's init observers and the matrix observers of its own camera run before it binds: with the camera's target
+     * bound until a render target renders, and with the default framebuffer bound after that. Its unbind observers and its object
+     * renderer's finish observers run after it unbinds, with the default framebuffer bound. The default framebuffer is the camera's
+     * target when the camera renders to it.
      * @param camera the camera
      * @param renderTarget the render target about to render
      * @param targetsRendered whether a render target rendered already
      * @returns true if an observer may draw into the camera's target
      */
-    private _renderTargetMayDrawIntoCameraTarget(camera: Camera, renderTarget: RenderTargetTexture, targetsRendered: boolean): boolean {
+    public _renderTargetMayDrawIntoCameraTarget(camera: Camera, renderTarget: RenderTargetTexture, targetsRendered: boolean): boolean {
         const rendersToDefaultFrameBuffer = !camera._multiviewTexture && !camera.outputRenderTarget;
+        const renderer = renderTarget._renderer;
+        if (!targetsRendered || rendersToDefaultFrameBuffer) {
+            const ownCamera = renderTarget.activeCamera;
+            if (
+                this._mayDrawIntoCameraTarget(renderTarget.onBeforeBindObservable) ||
+                this._mayDrawIntoCameraTarget(renderer.onInitRenderingObservable) ||
+                (!!ownCamera && ownCamera !== camera && this._cameraMatrixObserversMayDraw(ownCamera))
+            ) {
+                return true;
+            }
+        }
         return (
-            ((!targetsRendered || rendersToDefaultFrameBuffer) && this._mayDrawIntoCameraTarget(renderTarget.onBeforeBindObservable)) ||
-            (rendersToDefaultFrameBuffer && this._mayDrawIntoCameraTarget(renderTarget.onAfterUnbindObservable))
+            rendersToDefaultFrameBuffer &&
+            (this._mayDrawIntoCameraTarget(renderTarget.onAfterUnbindObservable) || this._mayDrawIntoCameraTarget(renderer.onFinishRenderingObservable))
         );
+    }
+
+    /**
+     * Clears the camera's target, whose clear was deferred, before a hook that may draw into it: binds it again first if needed, and
+     * clears it with the camera's pass state (not as an intermediate rendering, which a clear observer that draws would see)
+     * @param camera the camera
+     * @param targetsRendered whether a render target rendered already
+     */
+    private _clearPendingCameraFrameBuffer(camera: Camera, targetsRendered: boolean): void {
+        if (targetsRendered || this._mustBindCameraFrameBufferAgain(camera)) {
+            this._bindFrameBuffer(this._activeCamera, false);
+        }
+        if (targetsRendered) {
+            this.updateTransformMatrix();
+        }
+        const intermediateRendering = this._intermediateRendering;
+        this._intermediateRendering = false;
+        this._bindAndClearCameraFrameBuffer(camera, false);
+        this._intermediateRendering = intermediateRendering;
     }
 
     /**
@@ -5309,13 +5381,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // The camera's target is cleared after the camera's render targets render (shadow maps, a refraction background): clearing
         // it first ends its render pass before them, which makes a tiled GPU store the target and load it back. It is cleared here,
         // first, when an observer may draw into it before the render targets, and with snapshot rendering, which records the passes
-        // as they are bound.
+        // as they are bound. Else it is cleared before the first hook that may draw into it, each hook being checked right before it
+        // runs (an earlier one may change whether it draws).
         let clearPending = false;
         if (!this.prePass && bindFrameBuffer) {
             if (
                 engine.snapshotRendering ||
                 // the target bound by the caller would not be bound again after the render targets
                 this._useCurrentFrameBuffer ||
+                this._transformObserversMayDrawIntoCameraTarget(camera) ||
                 this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable) ||
                 this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
                 this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
@@ -5330,10 +5404,24 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this.updateTransformMatrix();
 
+        // A matrix observer may have changed what a before-camera observer does (dirtied a GUI texture, which then renders)
+        if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable)) {
+            this._clearPendingCameraFrameBuffer(camera, false);
+            clearPending = false;
+        }
+
         this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
         // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
         this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+
+        if (
+            clearPending &&
+            (this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) || this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable))
+        ) {
+            this._clearPendingCameraFrameBuffer(camera, false);
+            clearPending = false;
+        }
 
         // Meshes
         this._evaluateActiveMeshes();
@@ -5346,6 +5434,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Render targets
+        if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)) {
+            this._clearPendingCameraFrameBuffer(camera, false);
+            clearPending = false;
+        }
         this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
         this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
@@ -5384,13 +5476,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     if (renderTarget._shouldRender()) {
                         if (clearPending && this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget, needRebind)) {
                             // Clear the camera's target before the render target's observers run
-                            if (needRebind || this._mustBindCameraFrameBufferAgain(camera)) {
-                                this._bindFrameBuffer(this._activeCamera, false);
-                            }
-                            if (needRebind) {
-                                this.updateTransformMatrix();
-                            }
-                            this._bindAndClearCameraFrameBuffer(camera, false);
+                            this._clearPendingCameraFrameBuffer(camera, needRebind);
                             clearPending = false;
                         }
                         this._renderId++;
@@ -5426,6 +5512,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
 
                 for (const step of this._cameraDrawRenderTargetStage) {
+                    // The hooks of the step's render targets (an effect layer's blur observers) may draw into the camera's target
+                    if (clearPending && step.component._stepMayDrawIntoCameraTarget?.(camera, needRebind)) {
+                        this._clearPendingCameraFrameBuffer(camera, needRebind);
+                        clearPending = false;
+                    }
                     // effect layer call object renderer in this step so bounding box render list must be restored
                     needRebind = step.action(this.activeCamera) || needRebind;
                 }
@@ -5742,6 +5833,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._renderId++;
         }
 
+        this._onRenderTargetsRenderedObservable.notifyObservers(this);
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
         // We must keep these steps because the procedural texture component relies on them.
@@ -5990,6 +6082,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(this._activeCamera, false);
             }
+            this._onRenderTargetsRenderedObservable.notifyObservers(this);
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
             for (const step of this._beforeClearStage) {

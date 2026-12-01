@@ -475,13 +475,15 @@ export class ObjectRenderer {
         this._renderingManager._useSceneAutoClearSetup = true;
 
         if (this.options.enableClusteredLights) {
-            this.onInitRenderingObservable.add(() => {
+            const onInitRenderingObserver = this.onInitRenderingObservable.add(() => {
                 for (const light of this._scene.lights) {
                     if (light.getTypeID() === LightConstants.LIGHTTYPEID_CLUSTERED_CONTAINER && (light as ClusteredLightContainer).isSupported) {
                         (light as ClusteredLightContainer)._updateBatches(this.activeCamera).render();
                     }
                 }
             });
+            // renders the lights' tiles into their own texture
+            this._scene._observersDrawingIntoCameraTarget.set(onInitRenderingObserver, () => false);
         }
 
         this._scene.addObjectRenderer(this);

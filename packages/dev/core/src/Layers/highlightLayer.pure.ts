@@ -380,7 +380,7 @@ export class HighlightLayer extends EffectLayer {
             this._postProcesses = [this._horizontalBlurPostprocess, this._verticalBlurPostprocess];
         }
 
-        this._mainTexture.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._mainTexture.onAfterUnbindObservable.add(() => {
             this.onBeforeBlurObservable.notifyObservers(this);
 
             const internalTexture = this._blurTexture.renderTarget;
@@ -391,6 +391,11 @@ export class HighlightLayer extends EffectLayer {
 
             this.onAfterBlurObservable.notifyObservers(this);
         });
+        // blurs into the layer's own textures; the blur observers run with no target of the layer bound, and may draw
+        this._scene._observersDrawingIntoCameraTarget.set(
+            onAfterUnbindObserver,
+            () => this._scene._mayDrawIntoCameraTarget(this.onBeforeBlurObservable) || this._scene._mayDrawIntoCameraTarget(this.onAfterBlurObservable)
+        );
 
         // Prevent autoClear.
         this._postProcesses.map((pp) => {

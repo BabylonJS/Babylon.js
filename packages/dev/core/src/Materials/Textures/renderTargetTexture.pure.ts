@@ -424,6 +424,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     }
 
     protected _objectRenderer: ObjectRenderer;
+
+    /** @internal */
+    public get _renderer(): ObjectRenderer {
+        return this._objectRenderer;
+    }
+
     protected _doNotChangeAspectRatio: boolean;
     protected _textureMatrix: Matrix;
     protected _samples = 1;
