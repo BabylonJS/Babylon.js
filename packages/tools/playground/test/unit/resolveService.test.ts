@@ -149,6 +149,21 @@ describe("Playground resolver", () => {
         ).rejects.toThrow("Invalid snapshot reference");
     });
 
+    it.each([
+        ['import "https://";', {}],
+        ['import "example-package";', { "example-package": "https://" }],
+    ])("rejects malformed browser URLs in %s", async (source, mappings) => {
+        const files = { "index.ts": source };
+        await expect(ResolveDependenciesAsync(document({ files, imports: mappings }), files, async () => "1.0.0")).rejects.toThrow("valid absolute browser URL");
+    });
+
+    it("does not resolve a runtime import to a declaration-only file", async () => {
+        const source = 'import "./globals.d.ts";';
+        const modules = { "index.ts": source };
+        const doc = document({ files: { ...modules, "globals.d.ts": "declare const version: string;" } });
+        await expect(ResolveDependenciesAsync(doc, modules, async () => "1.0.0")).rejects.toThrow("Unresolved local import './globals.d.ts'");
+    });
+
     it("returns compiled modules, source maps, and the resolution snapshot", async () => {
         const compiler: IModuleCompiler = {
             compileAsync: async () => ({
@@ -181,6 +196,52 @@ describe("Playground resolver", () => {
         await expect(service.createSnapshotAsync(document())).rejects.toEqual(
             expect.objectContaining({ phase: "compile", message: "Unexpected token", file: "index.ts", line: 2, column: 4 })
         );
+    });
+
+    it("rejects an entry that is not present in the compiled modules", async () => {
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: { "helper.ts": "" }, sourceMaps: {} }),
+            dispose: () => {},
+        });
+        await expect(service.createSnapshotAsync(document())).rejects.toMatchObject({
+            phase: "compile",
+            file: "index.ts",
+            message: expect.stringContaining("did not compile to an executable module"),
+        });
+    });
+
+    it("rejects cancellation after compilation without resolving dependencies", async () => {
+        const controller = new AbortController();
+        const source = 'import "example-package";';
+        const resolveVersion = vi.fn(async () => "1.0.0");
+        const service = new ResolverService(
+            {
+                compileAsync: async () => {
+                    controller.abort(new Error("Run superseded"));
+                    return { modules: { "index.ts": source }, sourceMaps: {} };
+                },
+                dispose: () => {},
+            },
+            resolveVersion
+        );
+        await expect(service.createSnapshotAsync(document(), controller.signal)).rejects.toMatchObject({ phase: "compile", message: "Run superseded" });
+        expect(resolveVersion).not.toHaveBeenCalled();
+    });
+
+    it("rejects cancellation immediately before returning a resolved snapshot", async () => {
+        const controller = new AbortController();
+        const source = 'import "example-package";';
+        const service = new ResolverService(
+            {
+                compileAsync: async () => ({ modules: { "index.ts": source }, sourceMaps: {} }),
+                dispose: () => {},
+            },
+            async () => {
+                controller.abort(new Error("Run superseded"));
+                return "1.0.0";
+            }
+        );
+        await expect(service.createSnapshotAsync(document(), controller.signal)).rejects.toMatchObject({ phase: "resolve", message: "Run superseded" });
     });
 
     it("keeps the message and source position returned by the worker", async () => {

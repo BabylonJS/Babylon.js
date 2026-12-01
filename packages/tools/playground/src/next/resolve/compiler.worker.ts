@@ -19,9 +19,14 @@ self.onmessage = (event: MessageEvent<ICompileRequest>) => {
 
     try {
         for (const [file, source] of Object.entries(files)) {
-            if (!/\.[cm]?[jt]sx?$/.test(file)) {
-                modules[file] = source;
+            if (/\.d\.(?:ts|mts|cts)$/.test(file)) {
                 continue;
+            }
+            if (/\.c[jt]s$/.test(file)) {
+                throw { message: "CommonJS files are not supported in browser Playground modules.", file };
+            }
+            if (!/\.(?:[jt]sx?|m[jt]s)$/.test(file)) {
+                throw { message: "Unsupported Playground module type. Use a JavaScript or TypeScript source file.", file };
             }
             const result = ts.transpileModule(source, {
                 fileName: file,

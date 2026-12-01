@@ -39,13 +39,19 @@ export class ResolverService implements IResolverService, IDisposable {
     public async createSnapshotAsync(document: DeepReadonly<IPlaygroundDocument>, signal?: AbortSignal): Promise<IExecutionSnapshot> {
         let compiled;
         try {
+            signal?.throwIfAborted();
             compiled = await this._compiler.compileAsync(document.files, signal);
+            signal?.throwIfAborted();
+            if (!Object.prototype.hasOwnProperty.call(compiled.modules, document.entry)) {
+                throw { message: `Playground entry '${document.entry}' did not compile to an executable module.`, file: document.entry };
+            }
         } catch (error) {
             throw RunError("compile", error);
         }
 
         try {
             const resolved = await ResolveDependenciesAsync(document, compiled.modules, this._resolvePackageVersion, this._options, signal);
+            signal?.throwIfAborted();
             return {
                 runtime: document.runtime,
                 backend: document.backend,

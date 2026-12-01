@@ -90,6 +90,17 @@ function IsAbsoluteUrl(specifier: string): boolean {
     return /^(?:https?:|data:|blob:)/i.test(specifier);
 }
 
+function ParseImportUrl(specifier: string, value: string): URL {
+    if (IsAbsoluteUrl(value)) {
+        try {
+            return new URL(value);
+        } catch {
+            // Report the originating import instead of the URL constructor's generic error.
+        }
+    }
+    throw new Error(`Import '${specifier}' must resolve to a valid absolute browser URL; got '${value}'.`);
+}
+
 function IsRelativeImport(specifier: string): boolean {
     return specifier.startsWith("./") || specifier.startsWith("../");
 }
@@ -158,7 +169,7 @@ function AssertCompatibleBabylonMapping(specifier: string, mappedUrl: string, ve
     }
 }
 
-async function CollectImports(modules: Readonly<Record<string, string>>, files: Readonly<Record<string, string>>): Promise<Set<string>> {
+async function CollectImports(modules: Readonly<Record<string, string>>): Promise<Set<string>> {
     await init;
     const imports = new Set<string>();
     for (const [path, source] of Object.entries(modules)) {
@@ -175,7 +186,7 @@ async function CollectImports(modules: Readonly<Record<string, string>>, files: 
                 throw new Error(`Nonportable local import '${specifier}' in '${path}'. Use a relative path.`);
             }
             if (IsRelativeImport(specifier)) {
-                if (!ResolveLocalPath(path, specifier, files)) {
+                if (!ResolveLocalPath(path, specifier, modules)) {
                     throw new Error(`Unresolved local import '${specifier}' in '${path}'.`);
                 }
                 continue;
@@ -202,7 +213,7 @@ export async function ResolveDependenciesAsync(
     options: Readonly<IResolutionOptions> = {},
     signal?: AbortSignal
 ): Promise<IResolutionResult> {
-    const specifiers = await CollectImports(modules, document.files);
+    const specifiers = await CollectImports(modules);
     const importMap: Record<string, string> = Object.create(null);
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
@@ -216,9 +227,7 @@ export async function ResolveDependenciesAsync(
 
         if (Object.prototype.hasOwnProperty.call(document.imports, specifier)) {
             const explicitMapping = document.imports[specifier];
-            if (!IsAbsoluteUrl(explicitMapping)) {
-                throw new Error(`Import mapping for '${specifier}' must be an absolute browser URL.`);
-            }
+            ParseImportUrl(specifier, explicitMapping);
             if (frameworkBundle && framework?.version) {
                 AssertCompatibleBabylonMapping(specifier, explicitMapping, framework.version);
             }
@@ -228,6 +237,7 @@ export async function ResolveDependenciesAsync(
         }
 
         if (IsAbsoluteUrl(specifier)) {
+            ParseImportUrl(specifier, specifier);
             dependencies[specifier] = { specifier, url: specifier, immutable: false };
             continue;
         }

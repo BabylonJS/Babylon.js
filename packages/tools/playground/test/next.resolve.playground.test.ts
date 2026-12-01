@@ -17,17 +17,26 @@ test("Playground resolver worker loads with the preview", async ({ page }) => {
     const compilation = await page.evaluate(async (url) => {
         const worker = new Worker(url, { type: "module" });
         try {
-            return await new Promise<{ modules?: Record<string, string>; sourceMaps?: Record<string, string>; error?: { message: string } }>((resolve) => {
-                worker.onmessage = (event) => resolve(event.data);
-                worker.postMessage({ id: 1, files: { "index.ts": "const answer: number = 42; export { answer };" } });
-            });
+            type CompileResponse = { modules?: Record<string, string>; sourceMaps?: Record<string, string>; error?: { message: string; file: string } };
+            const compileAsync = (files: Record<string, string>) =>
+                new Promise<CompileResponse>((resolve) => {
+                    worker.onmessage = (event) => resolve(event.data);
+                    worker.postMessage({ id: 1, files });
+                });
+            return {
+                esm: await compileAsync({ "index.ts": "const answer: number = 42; export { answer };", "globals.d.ts": "declare const version: string;" }),
+                commonJs: await compileAsync({ "index.cjs": "module.exports = 42;" }),
+            };
         } finally {
             worker.terminate();
         }
     }, workerUrl);
 
-    expect(compilation.error).toBeUndefined();
-    expect(compilation.modules?.["index.ts"]).toContain("const answer = 42");
-    expect(compilation.sourceMaps?.["index.ts"]).toContain('"version":3');
+    expect(compilation.esm.error).toBeUndefined();
+    expect(compilation.esm.modules?.["index.ts"]).toContain("const answer = 42");
+    expect(compilation.esm.modules).not.toHaveProperty(["globals.d.ts"]);
+    expect(compilation.esm.sourceMaps?.["index.ts"]).toContain('"version":3');
+    expect(compilation.esm.sourceMaps).not.toHaveProperty(["globals.d.ts"]);
+    expect(compilation.commonJs.error).toMatchObject({ file: "index.cjs", message: expect.stringContaining("CommonJS files are not supported") });
     expect(errors).toEqual([]);
 });
