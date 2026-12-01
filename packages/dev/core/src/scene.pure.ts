@@ -5861,20 +5861,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._renderId++;
             }
 
-            // A render target can replace the first of the active cameras: the camera that draws first is the one bound, cleared and prepared for.
-            const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : currentActiveCamera;
+            // Restore back buffer. A render target can replace the first of the active cameras.
+            this.activeCamera = this.activeCameras?.length ? this.activeCameras[0] : currentActiveCamera;
+            // An observer of the camera change can select another camera, but the first of the active cameras draws first: that camera is the
+            // one bound, cleared and prepared for. Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged, as when it draws.
+            const firstCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            this._activeCamera = firstCamera;
             if (firstCamera !== currentActiveCamera) {
                 // Its output render target was not prepared for this frame with those of the cameras active at its start.
                 this._checkCameraRenderTarget(firstCamera);
             }
             this._engine.currentRenderPassId = firstCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
-
-            // Restore back buffer
-            this.activeCamera = firstCamera;
             // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
-            this.prePassRenderer?._updateForFrame(this.activeCamera, defaultCamera);
-            if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
-                this._bindFrameBuffer(this._activeCamera, false);
+            this.prePassRenderer?._updateForFrame(firstCamera, defaultCamera);
+            if (firstCamera && firstCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+                this._bindFrameBuffer(firstCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
