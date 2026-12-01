@@ -564,6 +564,101 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // A nonblocking texture created without a URL, which the export waits for while the scene loads, when the scene
+    // finishes loading: another observer of that gives the texture its image, or starts loading more data into the
+    // scene, after which the texture gets its image.
+    for (const next of ["updateURL", "pendingData"] as const) {
+        test(`waits for a specular map that gets its image once the scene has loaded (${next})`, async () => {
+            const result = await page.evaluate(
+                async ({ next, colorTexels }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const pending = new BABYLON.Texture(null, scene, { noMipmap: true });
+                    pending.name = "pending";
+                    pending.isBlocking = false;
+                    mat.specularColorTexture = pending;
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(colorTexels.flat()), 2, 2), 0, 0);
+                    const png = new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer());
+
+                    const loading = {};
+                    scene.addPendingData(loading);
+                    const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                        (exported) => ({
+                            error: null,
+                            specularColorTexture: (JSON.parse(exported.files["rt.gltf"] as string).materials[0].extensions?.KHR_materials_specular?.specularColorTexture ??
+                                null) as unknown,
+                        }),
+                        (e) => ({ error: String(e) })
+                    );
+                    // Once the export waits for the texture, finish loading the scene, with an observer added after the
+                    // export's that continues loading.
+                    await new Promise((resolve) => setTimeout(resolve, 200));
+                    const nextStage = {};
+                    scene.onDataLoadedObservable.addOnce(() => {
+                        if (next === "updateURL") {
+                            pending.updateURL("data:pending", png);
+                        } else {
+                            scene.addPendingData(nextStage);
+                        }
+                    });
+                    scene.removePendingData(loading);
+                    if (next === "pendingData") {
+                        await new Promise((resolve) => setTimeout(resolve, 100));
+                        pending.updateURL("data:pending", png);
+                        scene.removePendingData(nextStage);
+                    }
+                    return await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                },
+                { next, colorTexels: ColorTexels }
+            );
+
+            expect(result).toMatchObject({ error: null, specularColorTexture: expect.anything() });
+        });
+    }
+
+    // A subclass of Texture created without a URL that gives itself its image later, which the export waits for
+    // though nothing is loading into the scene.
+    test("waits for a specular map of a texture subclass that supplies its own image", async () => {
+        const result = await page.evaluate(async (colorTexels) => {
+            const scene = window.scene!;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+            box.material = mat;
+            class SelfLoadingTexture extends BABYLON.Texture {}
+            const texture = new SelfLoadingTexture(null, scene, { noMipmap: true });
+            texture.name = "selfLoading";
+            texture.isBlocking = false;
+            mat.specularColorTexture = texture;
+            const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+            canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(colorTexels.flat()), 2, 2), 0, 0);
+            const png = new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer());
+
+            await scene.whenReadyAsync();
+            let settled = false;
+            const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                (exported) => ({
+                    error: null,
+                    specularColorTexture: (JSON.parse(exported.files["rt.gltf"] as string).materials[0].extensions?.KHR_materials_specular?.specularColorTexture ??
+                        null) as unknown,
+                }),
+                (e) => ({ error: String(e) })
+            );
+            void outcome.finally(() => (settled = true));
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            const settledBeforeImage = settled;
+            texture.updateURL("data:selfLoading", png);
+            const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+            return { ...result, inheritsClassName: texture.getClassName() === "Texture", settledBeforeImage };
+        }, ColorTexels);
+
+        expect(result.inheritsClassName, "the subclass inherits the class name of Texture").toBe(true);
+        expect(result.settledBeforeImage, "the export waits for the texture").toBe(false);
+        expect(result).toMatchObject({ error: null, specularColorTexture: expect.anything() });
+    });
+
     // A specular map that belongs to an engine rather than a scene, so it has no scene while its image loads, in the
     // slot the map is assigned to. Its image is held back until the export has started.
     for (const slot of ["color", "red", "alpha"] as const) {

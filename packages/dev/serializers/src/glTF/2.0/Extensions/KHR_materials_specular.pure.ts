@@ -98,15 +98,15 @@ function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode
 }
 
 /**
- * Gets whether a texture is known to have no image and nothing to load one from: a plain texture created without a URL
- * that has not been given one, which only loads once it is given a URL, as the glTF loader does with updateURL. Other
- * textures without an internal texture yet, such as a video texture that creates it once the video can play, load on
- * their own.
+ * Gets whether a texture is known to have no image and nothing to load one from: a texture of the Texture class itself,
+ * not a subclass, created without a URL and not given one yet, which only loads once it is given a URL, as the glTF
+ * loader does with updateURL. Other textures without an internal texture yet, such as a video texture that creates it
+ * once the video can play, or a subclass that supplies its own image, load on their own.
  * @param texture The texture
  * @returns Whether the texture has no source
  */
 function HasNoSource(texture: BaseTexture): texture is Texture {
-    return texture.getClassName() === "Texture" && !(texture as Texture).url && !texture.getInternalTexture();
+    return Object.getPrototypeOf(texture) === Texture.prototype && !(texture as Texture).url && !texture.getInternalTexture();
 }
 
 /**
@@ -360,7 +360,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     /**
      * Waits for a texture that has nothing to load to be given an image and load it, or fail to, while its scene is
      * loading, and fails if the scene finishes loading first with the texture still without an image. A texture given
-     * an image keeps the scene loading until the image loads, but unrelated data can keep it loading longer.
+     * an image keeps the scene loading until the image loads, but unrelated data can keep it loading longer. When the
+     * scene finishes loading, the outcome is decided once every observer has been notified, as one can give the
+     * texture its image or start loading more data into the scene.
      * @param texture The texture, which has no source
      * @param scene The scene of the texture
      * @param description The description of the texture in errors and warnings
@@ -375,7 +377,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if the scene finishes loading first.`);
         // Once the texture loads or fails to, the caller reads the outcome from it.
         await new Promise<void>((resolve, reject) => {
+            let settled = false;
             const settle = (error: Nullable<Error>) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
                 scene.onDataLoadedObservable.remove(onDataLoaded);
                 texture.onLoadObservable.remove(onLoad);
                 Texture.OnTextureLoadErrorObservable.remove(onError);
@@ -387,7 +394,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     resolve();
                 }
             };
-            const onDataLoaded = scene.onDataLoadedObservable.add(() => settle(texture.getInternalTexture() ? null : noImage()));
+            // The scene notifies the observers synchronously, so decide once they have all run.
+            const onDataLoaded = scene.onDataLoadedObservable.add(() =>
+                queueMicrotask(() => {
+                    if (texture.getInternalTexture()) {
+                        settle(null);
+                    } else if (!scene.isLoading) {
+                        settle(noImage());
+                    }
+                })
+            );
             const onLoad = texture.onLoadObservable.add(() => settle(null));
             const onError = Texture.OnTextureLoadErrorObservable.add((failed) => {
                 if (failed === texture) {
