@@ -986,10 +986,11 @@ export class PrePassRenderer {
      * Checks the prepass requirements again for the cameras of a frame, once the scene's render targets are drawn: a render target can change them
      * (for example by detaching a post-process), or update the prepass for its own camera.
      * @internal
+     * @param camera The camera that draws first, which determines the scene prepass
      * @param inheritedCamera The camera used by the scene's render targets without a camera of their own
      */
-    public _updateForFrame(inheritedCamera: Nullable<Camera>): void {
-        this._updateForCameras(this._getCameraForUpdate(), inheritedCamera, this._scene.activeCameras);
+    public _updateForFrame(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>): void {
+        this._updateForCameras(camera, inheritedCamera, this._scene.activeCameras);
     }
 
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {

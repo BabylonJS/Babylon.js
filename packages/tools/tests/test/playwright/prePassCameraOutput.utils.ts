@@ -26,7 +26,8 @@ type Scenario =
     | "sharedRenderTarget"
     | "outputAfterDetach"
     | "updateDuringTarget"
-    | "firstCameraReplaced";
+    | "firstCameraReplaced"
+    | "firstCameraReplacedWithoutPrePass";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -49,6 +50,7 @@ type ScenarioResult = {
     targetsDuringFrames?: RenderTargetState[];
     targetsDuringCapture?: RenderTargetState[];
     outputFrame?: { boundToOutput: boolean; prePass: boolean };
+    replacedOutputCorner?: number[];
     prePassAtViewportDraw?: PrePassState;
     prePassAtTargetCameraDraw?: PrePassState;
 };
@@ -74,6 +76,7 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
 
             const targetCamera = new B.FreeCamera("target", viewport.position.clone(), scene);
             targetCamera.setTarget(B.Vector3.Zero());
+            const firstCameraReplaced = scenario === "firstCameraReplaced" || scenario === "firstCameraReplacedWithoutPrePass";
 
             const alternating = scenario === "alternatingCameras" || scenario === "alternatingCamerasImageProcessing" || scenario === "alternatingCamerasCustomRegistration";
             if (scenario === "alternatingCamerasImageProcessing") {
@@ -139,8 +142,17 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 // A render target with its own camera, without post-processes.
                 createTarget("explicit", targetCamera);
             }
-            if (scenario === "firstCameraReplaced") {
-                // The viewport, without post-processes, renders first, and a scene render target without post-processes renders before it.
+            let viewportOutput: RenderTargetTexture | null = null;
+            let targetOutput: RenderTargetTexture | null = null;
+            if (firstCameraReplaced) {
+                // The viewport renders first, to its output render target, and a scene render target without post-processes renders before it. The
+                // viewport has SSAO2 when the target camera replacing it has none, and none when the target camera has SSAO2.
+                viewportOutput = new B.RenderTargetTexture("viewportOutput", 64, scene);
+                viewport.outputRenderTarget = viewportOutput;
+                // The target camera draws to an output render target of its own, cleared to yellow.
+                targetOutput = new B.RenderTargetTexture("targetOutput", 64, scene);
+                targetOutput.clearColor = new B.Color4(1, 1, 0, 1);
+                targetCamera.outputRenderTarget = targetOutput;
                 createTarget("replacing", null).useCameraPostProcesses = false;
                 scene.activeCameras = [viewport, capture];
             }
@@ -164,7 +176,6 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 customTargets.push(shared);
                 scene.activeCameras = [viewport];
             }
-            let viewportOutput: RenderTargetTexture | null = null;
             if (scenario === "outputAfterDetach") {
                 // The viewport, with SSAO2, renders first to its output render target, and a scene render target without post-processes renders before it.
                 viewportOutput = new B.RenderTargetTexture("viewportOutput", 64, scene);
@@ -245,21 +256,38 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 return result;
             }
 
-            if (scenario === "firstCameraReplaced") {
-                // The scene render target makes the target camera, with SSAO2, the first camera, so it must draw with the SSAO2 prepass in that frame.
+            if (firstCameraReplaced) {
+                // The scene render target makes the target camera the first camera, so it must draw with its own prepass state, to its own output
+                // render target, in that frame.
+                const output = targetOutput!;
                 let replaced = false;
                 scene.customRenderTargets[0].onAfterRenderObservable.addOnce(() => {
                     scene.activeCameras![0] = targetCamera;
+                    // A new clear color shows whether the viewport output render target is cleared in that frame, which it must not be.
+                    viewportOutput!.clearColor = new B.Color4(0, 1, 0, 1);
                     replaced = true;
                 });
+                scene.onBeforeDrawPhaseObservable.add(() => {
+                    if (replaced && scene.activeCamera === targetCamera && !result.outputFrame) {
+                        result.prePassAtTargetCameraDraw = readPrePassState();
+                        result.outputFrame = { boundToOutput: engine._currentRenderTarget === output.renderTarget, prePass: scene.prePass };
+                    }
+                });
+                // Reads the output render targets as left by that frame, before another frame can render them.
                 await new Promise<void>((resolve) =>
-                    scene.onBeforeDrawPhaseObservable.add(() => {
-                        if (replaced && scene.activeCamera === targetCamera && !result.prePassAtTargetCameraDraw) {
-                            result.prePassAtTargetCameraDraw = readPrePassState();
+                    scene.onAfterRenderObservable.add(() => {
+                        if (replaced) {
+                            engine.stopRenderLoop();
                             resolve();
                         }
                     })
                 );
+                const size = output.getSize();
+                const rgba = (await output.readPixels()) as Uint8Array;
+                const center = (Math.floor(size.height / 2) * size.width + Math.floor(size.width / 2)) * 4;
+                result.center = Array.from(rgba.slice(center, center + 4));
+                result.corner = Array.from(rgba.slice(0, 4));
+                result.replacedOutputCorner = Array.from(((await viewportOutput!.readPixels()) as Uint8Array).slice(0, 4));
                 return result;
             }
 
@@ -533,6 +561,17 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         const result = await runScenarioAsync(page, "firstCameraReplaced");
 
         expect(result.prePassAtTargetCameraDraw).toEqual(viewportPrePass);
+        expect(result.replacedOutputCorner).not.toEqual([0, 255, 0, 255]);
+    });
+
+    test(`A first camera without post-processes set by a render target draws to its output render target in the same frame on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "firstCameraReplacedWithoutPrePass");
+
+        expect(result.outputFrame).toEqual({ boundToOutput: true, prePass: false });
+        expect(result.center).toEqual([255, 0, 0, 255]);
+        expect(result.corner).toEqual([255, 255, 0, 255]);
+        // The replaced viewport's output render target is not cleared in that frame.
+        expect(result.replacedOutputCorner).not.toEqual([0, 255, 0, 255]);
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {
