@@ -304,6 +304,8 @@ describe("glTF exporter", () => {
     describe("extension cleanup", () => {
         // An extension that fails the export, and fails to dispose, ahead of one that disposes normally.
         const disposed: string[] = [];
+        // What the failing extension throws when it is disposed.
+        let cleanupError: Error;
         const createExtension = (name: string, failing: boolean): IGLTFExporterExtensionV2 => ({
             name,
             enabled: true,
@@ -317,13 +319,14 @@ describe("glTF exporter", () => {
             dispose: () => {
                 disposed.push(name);
                 if (failing) {
-                    throw new Error("Forced cleanup failure");
+                    throw cleanupError;
                 }
             },
         });
 
         beforeEach(() => {
             disposed.length = 0;
+            cleanupError = new Error("Forced cleanup failure");
             GLTFExporter.RegisterExtension("test_failing", () => createExtension("test_failing", true), 0);
             GLTFExporter.RegisterExtension("test_disposed", () => createExtension("test_disposed", false), 1000);
         });
@@ -357,10 +360,11 @@ describe("glTF exporter", () => {
                 vi.spyOn(Logger, "Error").mockImplementation((message) => loggedErrors.push(message));
 
                 const exportAsync = format === "gltf" ? GLTF2Export.GLTFAsync : GLTF2Export.GLBAsync;
-                await expect(exportAsync(testScene.scene, "model", { exportWithoutWaitingForScene: true })).rejects.toThrow("Forced cleanup failure");
+                // The export rejects with what the extension threw, and logs which extension threw it.
+                await expect(exportAsync(testScene.scene, "model", { exportWithoutWaitingForScene: true })).rejects.toBe(cleanupError);
 
                 expect(disposed).toEqual(["test_failing", "test_disposed"]);
-                expect(loggedErrors).toEqual([]);
+                expect(loggedErrors).toEqual(["glTF exporter: the test_failing extension failed to dispose: Forced cleanup failure"]);
             });
         }
     });

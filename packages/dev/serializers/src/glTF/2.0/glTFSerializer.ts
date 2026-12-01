@@ -153,8 +153,9 @@ export interface IExportOptions {
 
 /**
  * Generates an export, then disposes the exporter, which releases what the extensions made for it, also when the
- * export fails. When the export fails, its error is kept and a failure to dispose is logged; when it succeeds, a
- * failure to dispose fails it, once every extension is disposed.
+ * export fails. A failure to dispose is logged, with the name of the extension. When the export fails, its error is
+ * kept; when it succeeds, the first failure to dispose fails it with what the extension threw, once every extension
+ * is disposed.
  * @param exporter The exporter
  * @param generateAsync Generates the export
  * @returns The exported data
@@ -167,12 +168,13 @@ async function GenerateAndDisposeAsync(exporter: GLTFExporter, generateAsync: ()
         exporter.dispose();
         throw error;
     }
-    const [failure, ...otherFailures] = exporter._disposeExtensions();
-    for (const otherFailure of otherFailures) {
-        Logger.Error(otherFailure.message);
+    const failures = exporter._disposeExtensions();
+    for (const failure of failures) {
+        Logger.Error(failure.message);
     }
-    if (failure) {
-        throw failure;
+    if (failures.length) {
+        // Reject with what the extension threw, as the message logged above names the extension.
+        throw failures[0].error;
     }
     return data;
 }
