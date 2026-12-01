@@ -1449,12 +1449,7 @@ async function _RenderThinWalledWeightAsync(
     const pt = _CreateProcessorTexture(name, defines, _ResolveOutputSize([transmission, scatter]), scene);
     _SetOperandUniforms(pt, transmission, "textureA", "factorA", bakeTransform);
     _SetOperandUniforms(pt, scatter, "textureB", "factorB", bakeTransform);
-    try {
-        await _RenderAsync(pt);
-    } catch (error) {
-        pt.dispose();
-        throw error;
-    }
+    await _RenderAsync(pt);
 
     _CopyTextureMetadata(allTextures[0], pt, canPropagate);
     return { texture: pt, dispose: () => pt.dispose() };
