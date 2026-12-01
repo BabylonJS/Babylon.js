@@ -1714,7 +1714,8 @@ export class WebGPUTextureManager {
             const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
-            if (aligned) {
+            // Compressed mip chains often have aligned block rows. Queue writes avoid a separate staging buffer and submission for each mip.
+            if (aligned && !WebGPUTextureHelper.IsCompressedFormat(format)) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(
