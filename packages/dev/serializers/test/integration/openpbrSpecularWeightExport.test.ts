@@ -808,15 +808,13 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     });
 
     // What happens while the specular color is baked: the weight map is replaced and disposed, or the color map gets
-    // another sampling mode.
+    // another sampling mode, UV set, wrapping and transform, which it gets back once the material is exported, before
+    // a second material that shares it is.
     for (const change of ["disposeWeight", "colorSampling"] as const) {
         test(`exports the specular textures of a material changed during the color bake (${change})`, async () => {
             const result = await page.evaluate(
                 async ({ change, weightTexels, colorTexels }) => {
                     const scene = window.scene!;
-                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
-                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
-                    box.material = mat;
                     const createTexture = (name: string, texels: number[][]) => {
                         const texture = new BABYLON.RawTexture(
                             new Uint8Array(texels.flat()),
@@ -835,11 +833,24 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                     const color = createTexture("color", colorTexels);
                     color.gammaSpace = false;
                     const weight = createTexture("weight", weightTexels);
-                    mat.specularColorTexture = color;
-                    mat.specularWeightTexture = weight;
+                    const materials = (change === "colorSampling" ? ["first", "second"] : ["first"]).map((name) => {
+                        const box = BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene);
+                        const mat = new BABYLON.OpenPBRMaterial(name, scene);
+                        mat.specularColorTexture = color;
+                        mat.specularWeightTexture = weight;
+                        box.material = mat;
+                        return mat;
+                    });
 
                     // The scene makes textures of its own once its materials are ready, before the export starts.
                     await scene.whenReadyAsync();
+                    // A raw texture clamps by default.
+                    const setColorSampling = (changed: boolean) => {
+                        color.updateSamplingMode(changed ? BABYLON.Texture.NEAREST_SAMPLINGMODE : BABYLON.Texture.BILINEAR_SAMPLINGMODE);
+                        color.coordinatesIndex = changed ? 1 : 0;
+                        color.wrapU = changed ? BABYLON.Texture.MIRROR_ADDRESSMODE : BABYLON.Texture.CLAMP_ADDRESSMODE;
+                        color.uOffset = changed ? 0.25 : 0;
+                    };
                     let changed = false;
                     const observer = scene.onNewTextureAddedObservable.add((texture) => {
                         queueMicrotask(() => {
@@ -847,20 +858,45 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                                 scene.onNewTextureAddedObservable.remove(observer);
                                 changed = true;
                                 if (change === "disposeWeight") {
-                                    mat.specularWeightTexture = createTexture("other", weightTexels);
+                                    materials[0].specularWeightTexture = createTexture("other", weightTexels);
                                     weight.dispose();
                                 } else {
-                                    color.updateSamplingMode(BABYLON.Texture.NEAREST_SAMPLINGMODE);
+                                    setColorSampling(true);
                                 }
                             }
                         });
                     });
+                    // The color map gets its sampling back once the first material is exported.
+                    const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter
+                        .Extensions;
+                    const prototype = extensions.KHR_materials_sheen.prototype;
+                    const postExportMaterialAsync = prototype.postExportMaterialAsync as (...args: unknown[]) => Promise<unknown>;
+                    prototype.postExportMaterialAsync = async function (this: unknown, context: string, node: unknown, material: { name: string }) {
+                        const result = await postExportMaterialAsync.call(this, context, node, material);
+                        if (change === "colorSampling" && material.name === "first") {
+                            setColorSampling(false);
+                        }
+                        return result;
+                    };
+
+                    type TextureInfo = { index: number; texCoord?: number; extensions?: Record<string, unknown> };
                     const exportAsync = async () => {
                         try {
                             const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
                             const json = JSON.parse(exported.files["rt.gltf"] as string);
-                            const info = json.materials[0].extensions.KHR_materials_specular.specularColorTexture;
-                            return { colorMinFilter: ((json.samplers?.[json.textures[info.index].sampler] ?? {}).minFilter ?? null) as number | null };
+                            return {
+                                colors: json.materials.map((material: { name: string; extensions: { KHR_materials_specular: { specularColorTexture: TextureInfo } } }) => {
+                                    const info = material.extensions.KHR_materials_specular.specularColorTexture;
+                                    const sampler = json.samplers?.[json.textures[info.index].sampler] ?? {};
+                                    return {
+                                        name: material.name,
+                                        minFilter: (sampler.minFilter ?? null) as number | null,
+                                        wrapS: (sampler.wrapS ?? null) as number | null,
+                                        texCoord: info.texCoord ?? 0,
+                                        transformed: !!info.extensions?.KHR_texture_transform,
+                                    };
+                                }),
+                            };
                         } catch (e) {
                             return { error: String(e) };
                         }
@@ -876,8 +912,15 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 // The weight map the export started with can no longer load, so the export fails rather than waits.
                 expect(result).toMatchObject({ error: expect.stringContaining("disposed") });
             } else {
-                // The copy gets the filtering the color map had when the bake started.
-                expect(result).toMatchObject({ colorMinFilter: 9729 });
+                // The copy gets the filtering, UV set, wrapping and transform the color map had when the bake started,
+                // and so does the second material, which samples the color map the same way and shares the copy.
+                const sampledAsBefore = { minFilter: 9729, wrapS: 33071, texCoord: 0, transformed: false }; // LINEAR, CLAMP_TO_EDGE
+                expect(result).toMatchObject({
+                    colors: [
+                        { name: "first", ...sampledAsBefore },
+                        { name: "second", ...sampledAsBefore },
+                    ],
+                });
             }
         });
     }

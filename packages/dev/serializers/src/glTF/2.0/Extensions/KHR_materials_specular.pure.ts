@@ -4,6 +4,7 @@ import { GLTFExporter } from "../glTFExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type Texture } from "core/Materials/Textures/texture";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput } from "core/Materials/Textures/textureMerger";
@@ -32,18 +33,6 @@ function GetOpenPBRSpecularWeightSource(material: OpenPBRMaterial): Nullable<{ t
     return null;
 }
 
-/**
- * Gets the key of a texture baked from a source texture: a specular weight repacked from red, or a specular color
- * encoded as sRGB. The baked texture copies the sampling of its source and the filtering it is sampled with, so it
- * can only be shared by sources that are sampled and filtered identically.
- * @param texture The source texture
- * @param samplingMode The sampling mode the source is sampled with, which the baked texture gets
- * @returns The key of the baked texture
- */
-function GetBakedTextureKey(texture: BaseTexture, samplingMode: number): string {
-    return `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${samplingMode}`;
-}
-
 /** The sampling modes with a mipmap filter, and the mode a texture without mipmaps is sampled with instead. */
 const SamplingModesWithoutMipmaps: { [samplingMode: number]: number } = {
     [Constants.TEXTURE_NEAREST_NEAREST_MIPNEAREST]: Constants.TEXTURE_NEAREST_NEAREST,
@@ -65,6 +54,46 @@ const SamplingModesWithoutMipmaps: { [samplingMode: number]: number } = {
 function GetEffectiveSamplingMode(texture: BaseTexture): number {
     const samplingMode = texture.samplingMode;
     return texture.getInternalTexture()?.useMipMaps ? samplingMode : (SamplingModesWithoutMipmaps[samplingMode] ?? samplingMode);
+}
+
+/**
+ * Captures how a source texture is sampled, which a texture baked from it gets: its UV set, wrapping and transform, and
+ * the filtering it is sampled with. The export gives the baked texture what it captured before the bake, rather than
+ * what the bake copies from the source, which can change while it bakes, so that the baked texture is sampled as the
+ * key it is kept under says. A baked texture can only be shared by sources that are sampled and filtered identically.
+ * @param texture The source texture
+ * @returns The key of a texture baked from the source with this sampling, its sampling mode, and a function that gives
+ * a baked texture this sampling
+ */
+function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode: number; applyTo: (baked: ProceduralTexture) => void } {
+    const samplingMode = GetEffectiveSamplingMode(texture);
+    // The UV set, wrapping and transform, as a bake of a single texture copies them.
+    const { coordinatesIndex, wrapU, wrapV } = texture;
+    const source = texture as BaseTexture & Partial<Texture>;
+    const transform: Partial<Texture> = {
+        uOffset: source.uOffset ?? 0,
+        vOffset: source.vOffset ?? 0,
+        uScale: source.uScale ?? 1,
+        vScale: source.vScale ?? 1,
+        uAng: source.uAng ?? 0,
+        vAng: source.vAng ?? 0,
+        wAng: source.wAng ?? 0,
+        uRotationCenter: source.uRotationCenter ?? 0.5,
+        vRotationCenter: source.vRotationCenter ?? 0.5,
+        wRotationCenter: source.wRotationCenter ?? 0.5,
+        homogeneousRotationInUVTransform: source.homogeneousRotationInUVTransform ?? false,
+    };
+    return {
+        key: `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${samplingMode}`,
+        samplingMode,
+        applyTo: (baked) => {
+            baked.coordinatesIndex = coordinatesIndex;
+            baked.wrapU = wrapU;
+            baked.wrapV = wrapV;
+            Object.assign(baked, transform);
+            baked.updateSamplingMode(samplingMode);
+        },
+    };
 }
 
 /**
@@ -211,10 +240,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
             return texture;
         }
-        // The copy takes the UV set, wrapping and transform of the source, and the filtering it is sampled with.
-        const samplingMode = GetEffectiveSamplingMode(texture);
-        const key = GetBakedTextureKey(texture, samplingMode);
-        const encoded = this._encodedSpecularColorTextures.get(key);
+        // The copy takes the UV set, wrapping and transform of the source, and the filtering it is sampled with, as
+        // they are before the bake.
+        const sampling = CaptureBakedSampling(texture);
+        const encoded = this._encodedSpecularColorTextures.get(sampling.key);
         if (encoded) {
             return encoded;
         }
@@ -222,9 +251,12 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return null;
         }
         const source = CreateTextureOperand(texture);
-        const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, { samplingMode });
-        (output.texture as ProceduralTexture).updateSamplingMode(samplingMode);
-        return this._keepBakedTexture(this._encodedSpecularColorTextures, key, output.texture as ProceduralTexture);
+        const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, {
+            samplingMode: sampling.samplingMode,
+        });
+        const baked = output.texture as ProceduralTexture;
+        sampling.applyTo(baked);
+        return this._keepBakedTexture(this._encodedSpecularColorTextures, sampling.key, baked);
     }
 
     /**
@@ -256,9 +288,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return weightSource.texture;
         }
         // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
-        const samplingMode = GetEffectiveSamplingMode(weightSource.texture);
-        const key = GetBakedTextureKey(weightSource.texture, samplingMode);
-        const repacked = this._repackedSpecularWeightTextures.get(key);
+        const sampling = CaptureBakedSampling(weightSource.texture);
+        const repacked = this._repackedSpecularWeightTextures.get(sampling.key);
         if (repacked) {
             return repacked;
         }
@@ -268,8 +299,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         const weight = CreateTextureInput(weightSource.texture, 0);
         const merged = await MergeTexturesAsync("SpecularWeightTexture", CreateRGBAConfiguration(weight, weight, weight, weight), material.getScene());
         // The merge renders with nearest filtering; export the filtering of the source instead.
-        merged.updateSamplingMode(samplingMode);
-        return this._keepBakedTexture(this._repackedSpecularWeightTextures, key, merged);
+        sampling.applyTo(merged);
+        return this._keepBakedTexture(this._repackedSpecularWeightTextures, sampling.key, merged);
     }
 
     /**
