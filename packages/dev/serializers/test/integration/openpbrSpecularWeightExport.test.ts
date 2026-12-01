@@ -1689,7 +1689,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     // the graph does not reference. Each gets a weight map read from red on TEXCOORD_1 and is shared by a box with
     // TEXCOORD_1 and a box without it; the loaded triangle, which has no UV set, also uses the first. The graph is
     // exported by the export plan of the imported graph.
-    test("leaves out a specular map that only some primitives of a material KHR_interactivity references can sample", async () => {
+    test("does not bind a specular map that only some primitives of a material KHR_interactivity references can sample", async () => {
         const result = await page.evaluate(
             async ({ weightTexels }) => {
                 const scene = window.scene!;
@@ -1821,7 +1821,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
         expect(result.error).toBeNull();
         // The graph sets the one glTF material of the referenced material, which every primitive using it uses. It
-        // keeps the specular factor, without the map, which the box without TEXCOORD_1 and the triangle cannot sample.
+        // keeps the specular factor, without binding the map, which the box without TEXCOORD_1 and the triangle cannot
+        // sample.
         expect(result.pointer).toBe("/materials/0/pbrMetallicRoughness/metallicFactor");
         expect(result.materialNames!.filter((name) => name === "referenced")).toHaveLength(1);
         expect(result.materialNames![0]).toBe("referenced");
@@ -1833,10 +1834,10 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         // The other material keeps its map on the box with TEXCOORD_1, and a copy without it for the other box.
         expect(result.primitives!.otherWithUV2).toMatchObject({ specularTexture: true, missingTexCoords: [] });
         expect(result.primitives!.otherWithoutUV2).toMatchObject({ specularTexture: false, missingTexCoords: [] });
-        // Only the map of the other material is repacked and written.
-        expect(result.bakes).toBe(1);
-        expect(result.imageCount).toBe(1);
-        expect(result.warnings).toEqual([expect.stringContaining("specular weight texture referenced weight of referenced is not exported")]);
+        // Both maps are still repacked and written, as a graph can reference a texture itself.
+        expect(result.bakes).toBe(2);
+        expect(result.imageCount).toBe(2);
+        expect(result.warnings).toEqual([expect.stringContaining("specular weight texture referenced weight of referenced is not bound to the material")]);
     });
 
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or

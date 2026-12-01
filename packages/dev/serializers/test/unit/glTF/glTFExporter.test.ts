@@ -9,11 +9,12 @@ import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
-import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { Texture } from "core/Materials/Textures/texture";
 import { Logger } from "core/Misc/logger";
-import { type IAccessor, type ICamera, type IMaterial } from "babylonjs-gltf2interface";
+import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
+import { KHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
 import {
     CreateTestScene,
@@ -466,16 +467,28 @@ describe("glTF exporter", () => {
         });
     });
 
-    describe("OpenPBR specular maps of a material KHR_interactivity references", () => {
+    describe("OpenPBR specular maps with a KHR_interactivity graph", () => {
+        // A 1x1 red PNG, which the exporter writes as it is.
+        const onePixelRedPng = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0x99, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x5b, 0x82, 0x5c,
+            0x17, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]);
         let material: OpenPBRMaterial;
+        let map: Texture;
+        let warnings: unknown[];
 
         beforeEach(() => {
             material = new OpenPBRMaterial("referenced", testScene.scene);
             material.specularWeight = 0.5;
-            const map = RawTexture.CreateRGBATexture(new Uint8Array(16), 2, 2, testScene.scene);
-            map.name = "weight";
+            // A specular color map on TEXCOORD_1, in gamma space, which is exported as it is.
+            map = new Texture("color.png", testScene.scene, { buffer: onePixelRedPng, mimeType: "image/png" });
+            map.getInternalTexture()!._buffer = onePixelRedPng;
+            map.name = "color";
             map.coordinatesIndex = 1;
-            material.specularWeightTexture = map;
+            material.specularColorTexture = map;
+            warnings = [];
+            vi.spyOn(Logger, "Warn").mockImplementation((message) => warnings.push(message));
         });
 
         afterEach(() => {
@@ -490,38 +503,110 @@ describe("glTF exporter", () => {
             box.material = material;
         };
 
-        it("leaves out a specular map that only some primitives can sample, so that they all share one material", async () => {
+        // A provider whose graph resolves the material and the map, and that reports the materials it references, cannot
+        // tell (undefined), or does not implement the report.
+        const graphOptions = (referenced: readonly Material[] | undefined | "unimplemented", resolved: unknown[], reports = { count: 0 }): IExportOptions => ({
+            khrInteractivity: {
+                required: false,
+                additionalExtensionsUsed: [],
+                additionalExtensionsRequired: [],
+                build: (context) => {
+                    resolved.push(context.getMaterialIndex(material), context.getRootIndex!("textures", map));
+                    return { graphs: [{}] };
+                },
+                getReferencedMaterials:
+                    referenced === "unimplemented"
+                        ? undefined
+                        : () => {
+                              reports.count++;
+                              return referenced;
+                          },
+            },
+        });
+        const specularColorTextures = (gltf: GltfJson) =>
+            (gltf.materials as IMaterial[]).map((m) => (m.extensions!.KHR_materials_specular as IKHRMaterialsSpecular).specularColorTexture);
+        const notBound =
+            "KHR_materials_specular: the specular color texture color of referenced is not bound to the material, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.";
+
+        for (const referenced of ["reported", "unknown", "unimplemented"] as const) {
+            it(`exports a map only some primitives can sample without binding it to a material the graph references (${referenced})`, async () => {
+                createBox("withUV2", true);
+                createBox("withoutUV2", false);
+                const resolved: unknown[] = [];
+
+                const gltf = await ExportGltfAsync(
+                    testScene.scene,
+                    graphOptions(referenced === "reported" ? [material] : referenced === "unknown" ? undefined : "unimplemented", resolved)
+                );
+
+                // Every primitive uses the one material the graph references, which keeps the factor, and the map is
+                // still exported, so the graph can reference it.
+                expect(gltf.materials).toHaveLength(1);
+                expect(specularColorTextures(gltf)).toEqual([undefined]);
+                expect((gltf.materials as IMaterial[])[0].extensions!.KHR_materials_specular).toMatchObject({ specularFactor: 0.5 });
+                expect(primitiveMaterials(gltf)).toEqual([0, 0]);
+                expect(gltf.textures).toHaveLength(1);
+                expect(resolved).toEqual([0, 0]);
+                expect(warnings).toEqual([notBound]);
+            });
+        }
+
+        it("binds a map only some primitives can sample to a material the graph does not reference, and copies it for the others", async () => {
             createBox("withUV2", true);
             createBox("withoutUV2", false);
-            const warnings: unknown[] = [];
-            vi.spyOn(Logger, "Warn").mockImplementation((message) => warnings.push(message));
-            const resolved: (number | undefined)[] = [];
+            const resolved: unknown[] = [];
 
-            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, true));
+            const gltf = await ExportGltfAsync(testScene.scene, graphOptions([new OpenPBRMaterial("other", testScene.scene)], resolved));
 
-            const materials = gltf.materials as IMaterial[];
-            expect(materials).toHaveLength(1);
-            expect(materials[0].extensions!.KHR_materials_specular).toMatchObject({ specularFactor: 0.5 });
-            expect(materials[0].extensions!.KHR_materials_specular).not.toHaveProperty("specularTexture");
-            expect(gltf.textures).toBeUndefined();
-            expect(primitiveMaterials(gltf)).toEqual([0, 0]);
-            expect(resolved).toEqual([0]);
-            expect(warnings).toEqual([
-                "KHR_materials_specular: the specular weight texture weight of referenced is not exported, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.",
-            ]);
+            expect(specularColorTextures(gltf)).toMatchObject([{ index: 0, texCoord: 1 }, undefined]);
+            expect(primitiveMaterials(gltf)).toEqual([0, 1]);
+            expect(resolved).toEqual([undefined, 0]);
+            expect(warnings).toEqual([]);
         });
 
-        it("does not ask the provider for the materials it references when no material has a map only some primitives can sample", async () => {
+        it("exports a map no primitive can sample, as the graph can reference it", async () => {
             createBox("first", false);
             createBox("second", false);
-            const reports = { count: 0 };
-            const resolved: (number | undefined)[] = [];
+            const resolved: unknown[] = [];
 
-            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, true, reports));
+            const gltf = await ExportGltfAsync(testScene.scene, graphOptions([material], resolved));
+
+            expect(gltf.textures).toHaveLength(1);
+            expect(specularColorTextures(gltf)).toEqual([undefined]);
+            expect(primitiveMaterials(gltf)).toEqual([0, 0]);
+            expect(resolved).toEqual([0, 0]);
+        });
+
+        it("does not ask the provider for the materials it references when every primitive can sample the map", async () => {
+            createBox("first", true);
+            createBox("second", true);
+            const reports = { count: 0 };
+            const resolved: unknown[] = [];
+
+            const gltf = await ExportGltfAsync(testScene.scene, graphOptions([material], resolved, reports));
 
             expect(reports.count).toBe(0);
-            expect(gltf.materials).toHaveLength(1);
-            expect(resolved).toEqual([0]);
+            expect(specularColorTextures(gltf)).toMatchObject([{ index: 0, texCoord: 1 }]);
+            expect(resolved).toEqual([0, 0]);
+        });
+
+        it("ignores the provider when KHR_interactivity is not registered", async () => {
+            GLTFExporter.UnregisterExtension("KHR_interactivity");
+            try {
+                createBox("withUV2", true);
+                createBox("withoutUV2", false);
+                const reports = { count: 0 };
+
+                const gltf = await ExportGltfAsync(testScene.scene, graphOptions([material], [], reports));
+
+                // As without a graph: the map is bound for the primitive that can sample it, and copied for the other.
+                expect(reports.count).toBe(0);
+                expect(specularColorTextures(gltf)).toMatchObject([{ index: 0, texCoord: 1 }, undefined]);
+                expect(primitiveMaterials(gltf)).toEqual([0, 1]);
+                expect(gltf.extensions?.KHR_interactivity).toBeUndefined();
+            } finally {
+                GLTFExporter.RegisterExtension("KHR_interactivity", (exporter) => new KHR_interactivity(exporter), 200);
+            }
         });
     });
 });

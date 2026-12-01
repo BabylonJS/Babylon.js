@@ -279,8 +279,8 @@ export class GLTFExporter {
     // Babylon material -> the UV sets (vertex buffer kinds) that some, and every, primitive using it has
     private readonly _materialUVKinds = new Map<Material, { some: Set<string>; every: Set<string> }>();
 
-    // The materials the KHR_interactivity graph references, once read from its provider
-    private _khrInteractivityMaterials?: Set<Material>;
+    // The materials the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
+    private _khrInteractivityMaterials?: Nullable<Set<Material>>;
 
     // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
     // that primitives lacking their UV sets cannot sample, by the missing UV sets
@@ -1128,15 +1128,32 @@ export class GLTFExporter {
     }
 
     /**
-     * Gets whether the KHR_interactivity graph references a material, as its provider reports before the export.
-     * The provider is asked once, the first time this is called.
-     * @param material The material
-     * @returns Whether the graph references the material
+     * Gets whether the export writes a KHR_interactivity graph: whether the extension is registered and enabled, as it
+     * is with a graph provider.
+     * @returns Whether the export writes a KHR_interactivity graph
      * @internal
      */
-    public _isReferencedByKHRInteractivity(material: Material): boolean {
-        this._khrInteractivityMaterials ??= new Set(this._options.khrInteractivity?.getReferencedMaterials?.() ?? []);
-        return this._khrInteractivityMaterials.has(material);
+    public _hasInteractivityGraph(): boolean {
+        return this.isExtensionEnabled("KHR_interactivity");
+    }
+
+    /**
+     * Gets whether the KHR_interactivity graph of the export references a material, as its provider reports before the
+     * export. The provider is asked once, the first time this is called. When it cannot tell, every material counts as
+     * referenced.
+     * @param material The material
+     * @returns Whether the graph references the material, or false when the export writes no graph
+     * @internal
+     */
+    public _isReferencedByInteractivityGraph(material: Material): boolean {
+        if (!this._hasInteractivityGraph()) {
+            return false;
+        }
+        if (this._khrInteractivityMaterials === undefined) {
+            const referenced = this._options.khrInteractivity?.getReferencedMaterials?.();
+            this._khrInteractivityMaterials = referenced ? new Set(referenced) : null;
+        }
+        return this._khrInteractivityMaterials?.has(material) ?? true;
     }
 
     private _shouldExportNode(babylonNode: Node): boolean {
