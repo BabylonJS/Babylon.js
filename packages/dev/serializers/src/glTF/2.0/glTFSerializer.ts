@@ -84,6 +84,15 @@ export interface IKHRInteractivityExportProvider {
      * @returns canonical KHR_interactivity extension payload
      */
     build(context: IKHRInteractivityExportContext): IKHRInteractivity;
+    /**
+     * Gets the materials the graphs reference, before the export. Each of them is exported as one glTF material that
+     * every primitive using it shares, so that the graph reaches all of them: an OpenPBR specular map that only some of
+     * them can sample, as the others lack its UV set, is left out, with a warning. Without it, such a material is
+     * exported as a glTF material for the primitives that can sample the map and a copy without it for the others, and
+     * has no single glTF material to reference.
+     * @returns the referenced Babylon materials
+     */
+    getReferencedMaterials?(): readonly Material[];
 }
 
 /**

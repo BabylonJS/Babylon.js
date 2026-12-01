@@ -193,6 +193,12 @@ export interface IKHRInteractivityExportProvider {
      * @returns KHR_interactivity extension payload
      */
     build(context: IKHRInteractivitySerializerContext): IKHRInteractivity;
+    /**
+     * Gets the materials the graphs reference, before glTF entity indices are known, so that the serializer can export
+     * each of them as one glTF material that every primitive using it shares.
+     * @returns the referenced Babylon materials
+     */
+    getReferencedMaterials?(): readonly Material[];
 }
 
 /**
@@ -834,6 +840,35 @@ export class KHRInteractivityExportPlan implements IKHRInteractivityExportProvid
             throw new Error("Source glTF data is required to retain entity indices.");
         }
         return this.build(this._createSourceIndexContext());
+    }
+
+    /**
+     * Gets the materials the graphs reference, before glTF entity indices are known, as build resolves them: build runs
+     * with a context that records each material it looks up and gives every entity a placeholder index, and its result
+     * is discarded. A material index the graph computes at run time is not looked up, so its material is not included.
+     * @returns the referenced Babylon materials
+     */
+    public getReferencedMaterials(): readonly Material[] {
+        const materials = new Set<Material>();
+        const lookUpMaterial = (material: object) => {
+            materials.add(material as Material);
+            return 0;
+        };
+        try {
+            this.build({
+                getNodeCount: () => 0,
+                getNodeIndex: () => 0,
+                getAnimationIndex: () => 0,
+                getCameraIndex: () => 0,
+                getMaterialIndex: lookUpMaterial,
+                getRootIndex: (collection, entity) => (collection === "materials" ? lookUpMaterial(entity) : 0),
+                setNodeExtension: () => {},
+            });
+        } catch {
+            // A build that fails with the placeholder indices does so once it has looked up every reference, and one
+            // that fails before that fails the export as well.
+        }
+        return Array.from(materials);
     }
 
     private _getSourceGraph(graph: FlowGraph, graphIndex: number): IKHRInteractivity_Graph | undefined {

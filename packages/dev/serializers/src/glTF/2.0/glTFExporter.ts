@@ -276,8 +276,11 @@ export class GLTFExporter {
     private readonly _skinMap = new Map<Skeleton, ISkin>();
     private readonly _nodesSkinMap = new Map<ISkin, INode[]>();
 
-    // Babylon material -> the UV sets (vertex buffer kinds) of the primitives that use it
-    private readonly _materialUVKinds = new Map<Material, Set<string>>();
+    // Babylon material -> the UV sets (vertex buffer kinds) that some, and every, primitive using it has
+    private readonly _materialUVKinds = new Map<Material, { some: Set<string>; every: Set<string> }>();
+
+    // The materials the KHR_interactivity graph references, once read from its provider
+    private _khrInteractivityMaterials?: Set<Material>;
 
     // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
     // that primitives lacking their UV sets cannot sample, by the missing UV sets
@@ -1084,14 +1087,18 @@ export class GLTFExporter {
                 for (const subMesh of babylonMesh.subMeshes) {
                     let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
                     material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
-                    let kinds = this._materialUVKinds.get(material);
-                    if (!kinds) {
-                        kinds = new Set();
-                        this._materialUVKinds.set(material, kinds);
-                    }
-                    for (const kind of UVKinds) {
-                        if (vertexBuffers[kind]) {
-                            kinds.add(kind);
+                    const kinds = UVKinds.filter((kind) => vertexBuffers[kind]);
+                    const collected = this._materialUVKinds.get(material);
+                    if (!collected) {
+                        this._materialUVKinds.set(material, { some: new Set(kinds), every: new Set(kinds) });
+                    } else {
+                        for (const kind of kinds) {
+                            collected.some.add(kind);
+                        }
+                        for (const kind of collected.every) {
+                            if (!vertexBuffers[kind]) {
+                                collected.every.delete(kind);
+                            }
                         }
                     }
                 }
@@ -1103,16 +1110,29 @@ export class GLTFExporter {
     }
 
     /**
-     * Gets whether a primitive that uses a material has a UV set, and so can sample a texture of the material on it.
+     * Gets which of the exported primitives that use a material have a UV set, and so can sample a texture of the
+     * material on it.
      * @param material The material
      * @param texCoord The UV set
-     * @returns Whether an exported primitive that uses the material has the UV set, or true when no exported mesh uses
-     * the material
+     * @returns Whether all, some or none of them have it, or "all" when no exported mesh uses the material
      * @internal
      */
-    public _hasPrimitiveWithUVSet(material: Material, texCoord: number): boolean {
+    public _getPrimitivesWithUVSet(material: Material, texCoord: number): "all" | "some" | "none" {
         const kinds = this._materialUVKinds.get(material);
-        return !kinds || kinds.has(UVKinds[texCoord]);
+        const kind = UVKinds[texCoord];
+        return !kinds || kinds.every.has(kind) ? "all" : kinds.some.has(kind) ? "some" : "none";
+    }
+
+    /**
+     * Gets whether the KHR_interactivity graph references a material, as its provider reports before the export.
+     * The provider is asked once, the first time this is called.
+     * @param material The material
+     * @returns Whether the graph references the material
+     * @internal
+     */
+    public _isReferencedByKHRInteractivity(material: Material): boolean {
+        this._khrInteractivityMaterials ??= new Set(this._options.khrInteractivity?.getReferencedMaterials?.() ?? []);
+        return this._khrInteractivityMaterials.has(material);
     }
 
     private _shouldExportNode(babylonNode: Node): boolean {

@@ -237,11 +237,27 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         } else if (babylonMaterial instanceof OpenPBRMaterial) {
             // Read the textures before exporting any, so that a change to the material while they export cannot pair the
             // weight with another color texture. Leave out a texture that no primitive using the material can sample, as
-            // none has its UV set, rather than wait for, bake and export it.
-            const isSampled = (texture: Nullable<BaseTexture>) => !!texture && this._exporter._hasPrimitiveWithUVSet(babylonMaterial, texture.coordinatesIndex);
-            const colorSource = isSampled(babylonMaterial.specularColorTexture) ? babylonMaterial.specularColorTexture : null;
+            // none has its UV set, rather than wait for, bake and export it. A material that KHR_interactivity references
+            // is exported as one glTF material that all its primitives share, so leave out a texture that only some of
+            // them can sample too.
+            const isExported = (texture: Nullable<BaseTexture>, slot: "color" | "weight") => {
+                if (!texture) {
+                    return false;
+                }
+                const primitives = this._exporter._getPrimitivesWithUVSet(babylonMaterial, texture.coordinatesIndex);
+                if (primitives === "some" && this._exporter._isReferencedByKHRInteractivity(babylonMaterial)) {
+                    Logger.Warn(
+                        `${NAME}: the specular ${slot} texture ${texture.name} of ${babylonMaterial.name} is not exported, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.`
+                    );
+                    return false;
+                }
+                return primitives !== "none";
+            };
+            const colorSource = isExported(babylonMaterial.specularColorTexture, "color") ? babylonMaterial.specularColorTexture : null;
             const weight = GetOpenPBRSpecularWeightSource(babylonMaterial);
-            const weightSource = weight && isSampled(weight.texture) ? weight : null;
+            // A weight in the specular color texture is exported with it, or not at all.
+            const isWeightExported = weight && (weight.texture === babylonMaterial.specularColorTexture ? !!colorSource : isExported(weight.texture, "weight"));
+            const weightSource = isWeightExported ? weight : null;
             // Note the textures disposed from now on, as a disposed texture never gets ready.
             const disposalObservers = [colorSource, weightSource?.texture].map(
                 (texture) => texture && { texture, observer: texture.onDisposeObservable.add(() => this._disposedSources.add(texture)) }

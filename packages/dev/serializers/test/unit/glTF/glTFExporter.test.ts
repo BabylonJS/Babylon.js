@@ -9,9 +9,10 @@ import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Logger } from "core/Misc/logger";
 import { type IAccessor, type ICamera, type IMaterial } from "babylonjs-gltf2interface";
-import { GLTF2Export } from "serializers/glTF/2.0";
+import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
 import {
@@ -20,6 +21,7 @@ import {
     ExportGltfAsync,
     ExportGltfWithBinaryAsync,
     GetBlobFile,
+    type GltfJson,
     GetTextFile,
     ImportGltfAsync,
     ParseGltfJson,
@@ -369,17 +371,35 @@ describe("glTF exporter", () => {
         }
     });
 
+    // A KHR_interactivity provider that resolves materials, as a graph that references them does, and can report them
+    // before the export.
+    const interactivityResolving = (materials: Material[], resolved: (number | undefined)[], reportsMaterials: boolean, reports = { count: 0 }): IExportOptions => ({
+        khrInteractivity: {
+            required: false,
+            additionalExtensionsUsed: [],
+            additionalExtensionsRequired: [],
+            build: (context) => {
+                resolved.push(...materials.map((material) => context.getMaterialIndex(material)));
+                return { graphs: [{}] };
+            },
+            getReferencedMaterials: reportsMaterials
+                ? () => {
+                      reports.count++;
+                      return materials;
+                  }
+                : undefined,
+        },
+    });
+    const primitiveMaterials = (gltf: GltfJson) => (gltf.meshes as { primitives: { material: number }[] }[]).map((mesh) => mesh.primitives[0].material);
+
     describe("OpenPBR specular textures on primitives without their UV set", () => {
-        // Writes a KHR_materials_specular texture on TEXCOORD_1, as the extension does for a specular map on that UV set,
-        // and records the glTF material the exporter resolves the material to.
-        let materialIndex: number | undefined | null = null;
+        // Writes a KHR_materials_specular texture on TEXCOORD_1, as the extension does for a specular map on that UV set.
         let material: Material;
 
         beforeEach(() => {
-            materialIndex = null;
             GLTFExporter.RegisterExtension(
                 "test_specular_texture",
-                (exporter) => ({
+                () => ({
                     name: "test_specular_texture",
                     enabled: true,
                     required: false,
@@ -387,9 +407,6 @@ describe("glTF exporter", () => {
                     postExportMaterialAsync: async (_context: string, node: IMaterial) => {
                         node.extensions = { ...node.extensions, KHR_materials_specular: { specularFactor: 0.5, specularTexture: { index: 0, texCoord: 1 } } };
                         return node;
-                    },
-                    preGenerateBinaryAsync: async () => {
-                        materialIndex = exporter._getMaterialIndex(material);
                     },
                     dispose: () => {},
                 }),
@@ -410,41 +427,101 @@ describe("glTF exporter", () => {
             box.material = material;
         };
 
-        it("gives a primitive without the UV set a copy of the material without the texture, and no unique material index", async () => {
+        it("gives a primitive without the UV set a copy of the material without the texture, which leaves the material no single index", async () => {
             createBox("withUV2", true);
             createBox("withoutUV2", false);
+            const resolved: (number | undefined)[] = [];
 
-            const gltf = await ExportGltfAsync(testScene.scene);
+            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, false));
 
             const materials = gltf.materials as IMaterial[];
             expect(materials).toHaveLength(2);
             expect(materials[0].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5, specularTexture: { index: 0, texCoord: 1 } });
             expect(materials[1].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
-            const meshes = gltf.meshes as { primitives: { material: number }[] }[];
-            expect(meshes.map((mesh) => mesh.primitives[0].material)).toEqual([0, 1]);
-            expect(materialIndex).toBeUndefined();
+            expect(primitiveMaterials(gltf)).toEqual([0, 1]);
+            expect(resolved).toEqual([undefined]);
         });
 
         it("gives the material the index of its copy when no primitive has the UV set", async () => {
             createBox("first", false);
             createBox("second", false);
+            const resolved: (number | undefined)[] = [];
 
-            const gltf = await ExportGltfAsync(testScene.scene);
+            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, false));
 
-            const meshes = gltf.meshes as { primitives: { material: number }[] }[];
-            expect(meshes.map((mesh) => mesh.primitives[0].material)).toEqual([1, 1]);
+            expect(primitiveMaterials(gltf)).toEqual([1, 1]);
             expect((gltf.materials as IMaterial[])[1].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
-            expect(materialIndex).toBe(1);
+            expect(resolved).toEqual([1]);
         });
 
         it("keeps one material, and its index, when every primitive has the UV set", async () => {
             createBox("first", true);
             createBox("second", true);
+            const resolved: (number | undefined)[] = [];
 
-            const gltf = await ExportGltfAsync(testScene.scene);
+            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, false));
 
             expect(gltf.materials).toHaveLength(1);
-            expect(materialIndex).toBe(0);
+            expect(resolved).toEqual([0]);
+        });
+    });
+
+    describe("OpenPBR specular maps of a material KHR_interactivity references", () => {
+        let material: OpenPBRMaterial;
+
+        beforeEach(() => {
+            material = new OpenPBRMaterial("referenced", testScene.scene);
+            material.specularWeight = 0.5;
+            const map = RawTexture.CreateRGBATexture(new Uint8Array(16), 2, 2, testScene.scene);
+            map.name = "weight";
+            map.coordinatesIndex = 1;
+            material.specularWeightTexture = map;
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        const createBox = (name: string, uv2: boolean) => {
+            const box = CreateBox(name, {}, testScene.scene);
+            if (uv2) {
+                box.setVerticesData(VertexBuffer.UV2Kind, box.getVerticesData(VertexBuffer.UVKind)!);
+            }
+            box.material = material;
+        };
+
+        it("leaves out a specular map that only some primitives can sample, so that they all share one material", async () => {
+            createBox("withUV2", true);
+            createBox("withoutUV2", false);
+            const warnings: unknown[] = [];
+            vi.spyOn(Logger, "Warn").mockImplementation((message) => warnings.push(message));
+            const resolved: (number | undefined)[] = [];
+
+            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, true));
+
+            const materials = gltf.materials as IMaterial[];
+            expect(materials).toHaveLength(1);
+            expect(materials[0].extensions!.KHR_materials_specular).toMatchObject({ specularFactor: 0.5 });
+            expect(materials[0].extensions!.KHR_materials_specular).not.toHaveProperty("specularTexture");
+            expect(gltf.textures).toBeUndefined();
+            expect(primitiveMaterials(gltf)).toEqual([0, 0]);
+            expect(resolved).toEqual([0]);
+            expect(warnings).toEqual([
+                "KHR_materials_specular: the specular weight texture weight of referenced is not exported, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.",
+            ]);
+        });
+
+        it("does not ask the provider for the materials it references when no material has a map only some primitives can sample", async () => {
+            createBox("first", false);
+            createBox("second", false);
+            const reports = { count: 0 };
+            const resolved: (number | undefined)[] = [];
+
+            const gltf = await ExportGltfAsync(testScene.scene, interactivityResolving([material], resolved, true, reports));
+
+            expect(reports.count).toBe(0);
+            expect(gltf.materials).toHaveLength(1);
+            expect(resolved).toEqual([0]);
         });
     });
 });

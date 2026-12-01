@@ -674,6 +674,37 @@ describe("KHR_interactivity FlowGraph export", () => {
         expect(() => plan.build(context)).toThrowError(KHRInteractivityExportError);
     });
 
+    it.each(["literal", "ref-style"])("reports the material a %s material pointer references before the export", async (style) => {
+        const material = {};
+        const other = {};
+        const pointer = style === "literal" ? "/materials/0/pbrMetallicRoughness/metallicFactor" : "/materials/{target}/pbrMetallicRoughness/metallicFactor";
+        const graph: IKHRInteractivity_Graph = {
+            types: [{ signature: "ref" }, { signature: "float" }],
+            declarations: [{ op: "pointer/set" }],
+            nodes: [
+                {
+                    declaration: 0,
+                    configuration: { pointer: { value: [pointer] }, type: { value: [1] } },
+                    values: { ...(style === "literal" ? {} : { target: { type: 0, value: ["/materials/0"] } }), value: { type: 1, value: [0.25] } },
+                },
+            ],
+        };
+        const sourceGLTF = {
+            materials: [material, other].map((babylonMaterial, index) => ({
+                index,
+                _data: { 0: { babylonMaterial, babylonMeshes: [], promise: Promise.resolve() } },
+            })),
+        };
+        const plan = await CreatePlan({ graphs: [graph] }, sourceGLTF);
+        expect(plan.analyze().diagnostics).toEqual([]);
+
+        expect(plan.getReferencedMaterials()).toEqual([material]);
+        // The real build is unaffected.
+        let resolved: unknown;
+        plan.build({ ...context, getMaterialIndex: (target) => ((resolved = target), 3) });
+        expect(resolved).toBe(material);
+    });
+
     it("rejects an extension-backed pointer with a ref-style material index", async () => {
         const material = {};
         const graph: IKHRInteractivity_Graph = {
