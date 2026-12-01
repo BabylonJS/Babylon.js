@@ -594,8 +594,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _specularWeight: Property<number> = new Property<number>("specular_weight", 1, "vReflectanceInfo", 4, 3);
 
     /**
-     * Weight texture of the specular lobe, read from its red channel.
+     * Weight texture of the specular lobe, read from its red channel unless a loader selects alpha.
      * See OpenPBR's specs for specular_weight
+     * The glTF loader can instead read the weight from the alpha channel of specularColorTexture, when both use the
+     * same texture. This then returns null, but assigning null still clears that weight. If specularColorTexture is
+     * then replaced or removed, its previous texture becomes this texture, still read from alpha, and stays in use.
      */
     public get specularWeightTexture(): Nullable<BaseTexture> {
         // Material plugins can read this while the base class constructor runs, before the sampler exists.
@@ -623,6 +626,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specular Color Texture property.
      * See OpenPBR's specs for specular_color
+     * When the specular weight is read from the alpha channel of this texture, as the glTF loader does when both use
+     * the same texture, replacing or removing it does not release the previous texture: it becomes
+     * specularWeightTexture and the weight is still read from its alpha channel. Assign null to specularWeightTexture
+     * to stop using it, for instance before disposing of it.
      */
     public get specularColorTexture(): Nullable<BaseTexture> {
         // Material plugins can read this while the base class constructor runs, before the sampler exists.
