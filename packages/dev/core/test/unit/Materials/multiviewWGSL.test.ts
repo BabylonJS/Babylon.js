@@ -12,7 +12,7 @@ import { CreateLines } from "core/Meshes/Builders/linesBuilder";
 import "core/ShadersWGSL/color.fragment";
 import "core/ShadersWGSL/color.vertex";
 
-import { type IProcessedWGSL, ProcessEffectWGSL } from "./helpers/effectWGSL";
+import { type IProcessedWGSL, ProcessEffectWGSL, TextureViewDimension } from "./helpers/effectWGSL";
 import { CompileVariant, CreateWebGPUStereoScene, type IMaterialVariant, type IWebGPUStereoScene, MaterialVariants } from "./helpers/multiviewMaterials";
 
 // A vertex shader reading the view it renders (with a vertex buffer of integers bound to a float attribute, or not), and a fragment
@@ -164,6 +164,45 @@ describe("Material WGSL shaders in multiview", () => {
                     expect(code).not.toMatch(/view_index|viewIndex|view_instancing|vEyeLayer|multiviewEyePosition|viewProjectionR|vEyePositionR|texture_2d_array/);
                 }
                 expect(Code(processed.fragmentCode)).toContain("scene.vEyePosition");
+                stereoScene!.scene.dispose();
+                stereoScene!.engine.dispose();
+            }
+            stereoScene = null;
+        });
+    });
+
+    describe.each(MaterialVariants.filter((variant) => variant.eyeLayers).map((variant) => [variant.name, variant] as const))("%s", (_name, variant) => {
+        const { define, sampler } = variant.eyeLayers!;
+
+        it("samples the view of the eye it renders from the layers of a texture array", () => {
+            const { defines, processed } = Compile(variant, true, true);
+            const fragmentCode = Code(processed.fragmentCode);
+
+            expect(defines).toContain(`#define ${define}\n`);
+            expect(fragmentCode).toMatch(new RegExp(`var ${sampler}: texture_2d_array<f32>;`));
+            expect(TextureViewDimension(processed, sampler)).toBe("2d-array");
+            // each sample reads the layer of the eye, at the projection of the eye
+            const samples = fragmentCode.match(new RegExp(`textureSample(Level)?\\(${sampler},[^;]*`, "g"))!;
+            expect(samples.length).toBeGreaterThan(0);
+            for (const sample of samples) {
+                // the layer follows the coordinates (the level follows the layer)
+                expect(sample).toMatch(/^textureSample(Level)?\([^,]+,[^,]+,[^,]+,fragmentInputs\.vEyeLayer[,)]/);
+            }
+            expect(fragmentCode).toContain("fn eyeLayerProjectionCoords(");
+            expect(fragmentCode).toMatch(/if \(fragmentInputs\.vEyeLayer==0u\) \{clip=scene\.viewProjection\*/);
+            expect(fragmentCode).toMatch(/clip=scene\.viewProjectionR\*/);
+            expect(fragmentCode).not.toMatch(/backgroundRefractionMatrix\*\(scene\.view\*|refractionMatrix\*\(view\*/);
+        });
+
+        it("samples a 2D texture without the layers", () => {
+            for (const multiview of [true, false]) {
+                const { defines, processed } = Compile(variant, multiview, false);
+                const fragmentCode = Code(processed.fragmentCode);
+
+                expect(defines).not.toContain(define);
+                expect(fragmentCode).toMatch(new RegExp(`var ${sampler}: texture_2d<f32>;`));
+                expect(TextureViewDimension(processed, sampler)).toBe("2d");
+                expect(fragmentCode).not.toContain("eyeLayerProjectionCoords");
                 stereoScene!.scene.dispose();
                 stereoScene!.engine.dispose();
             }

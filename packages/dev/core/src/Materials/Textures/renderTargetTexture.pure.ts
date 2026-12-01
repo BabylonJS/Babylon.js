@@ -1217,19 +1217,9 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         return output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
     }
 
-    // The post processes of a texture or of a camera render to the texture itself: they have no eye layers. The WGSL shaders of the
-    // materials have no eye layer path (they sample the texture as a 2D texture, which then holds the view of the left eye).
+    // The post processes of a texture or of a camera render to the texture itself: they have no eye layers.
     private _canRenderEyeLayers(useCameraPostProcess: boolean): boolean {
-        return (
-            this._renderEyeLayersInMultiview &&
-            !this.isCube &&
-            !this.is2DArray &&
-            !this.is3D &&
-            !this.isMulti &&
-            !this._postProcessManager &&
-            !useCameraPostProcess &&
-            !this.getScene()!.getEngine().isWebGPU
-        );
+        return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager && !useCameraPostProcess;
     }
 
     private _renderEyeLayers(eyes: Camera[], useCameraPostProcess: boolean, dumpForDebug: boolean): void {

@@ -33,10 +33,18 @@ var slab_translucent_background: vec4f = vec4f(0., 0., 0., 1.);
                 let t_rg: f32 = clamp(t * 2.0f, 0.0f, 1.0f);
                 let t_gb: f32 = clamp((t - 0.5f) * 2.0f, 0.0f, 1.0f);
                 let refVec: vec3f = mix(mix(refractedViewVectors[0], refractedViewVectors[1], t_rg), refractedViewVectors[2], t_gb);
-                let uvw: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refVec * geometry_thickness, 1.0f))).xyz);
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    let uvw: vec3f = eyeLayerProjectionCoords(fragmentInputs.vPositionW + refVec * geometry_thickness);
+                #else
+                    let uvw: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refVec * geometry_thickness, 1.0f))).xyz);
+                #endif
                 var coords: vec2f = uvw.xy / uvw.z;
                 coords.y = 1.0f - coords.y;
-                let s: vec4f = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, refractionLOD);
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    let s: vec4f = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, fragmentInputs.vEyeLayer, refractionLOD);
+                #else
+                    let s: vec4f = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, refractionLOD);
+                #endif
                 // Tent-function spectral weights: each peaks at its anchor wavelength
                 let rw: f32 = max(0.0f, 1.0f - 2.0f * t);
                 let gw: f32 = max(0.0f, 1.0f - abs(2.0f * t - 1.0f));
@@ -51,21 +59,37 @@ var slab_translucent_background: vec4f = vec4f(0., 0., 0., 1.);
         // Low quality: one sample per channel, noise-dithered when blurring.
         for (var i: i32 = 0; i < 3; i++) {
             let refractedViewVector: vec3f = refractedViewVectors[i];
-            let uvw: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness, 1.0f))).xyz);
+            #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                let uvw: vec3f = eyeLayerProjectionCoords(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness);
+            #else
+                let uvw: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness, 1.0f))).xyz);
+            #endif
             var coords: vec2f = uvw.xy / uvw.z;
             coords.y = 1.0f - coords.y;
             if (refractionLOD > 0.0f) {
                 let noiseOffset: vec2f = noise.xy * lodTexelSize;
-                slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, refractionLOD)[i];
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, fragmentInputs.vEyeLayer, refractionLOD)[i];
+                #else
+                    slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords + noiseOffset, refractionLOD)[i];
+                #endif
             } else {
-                slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords, 0.0f)[i];
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords, fragmentInputs.vEyeLayer, 0.0f)[i];
+                #else
+                    slab_translucent_background[i] = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, coords, 0.0f)[i];
+                #endif
             }
         }
         #endif
     }
     #else
     {
-        let refractionUVW: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness, 1.0f))).xyz);
+        #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+            let refractionUVW: vec3f = eyeLayerProjectionCoords(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness);
+        #else
+            let refractionUVW: vec3f = vec3f((uniforms.backgroundRefractionMatrix * (scene.view * vec4f(fragmentInputs.vPositionW + refractedViewVector * geometry_thickness, 1.0f))).xyz);
+        #endif
         var refractionCoords: vec2f = refractionUVW.xy / refractionUVW.z;
         refractionCoords.y = 1.0f - refractionCoords.y;
         if (refractionLOD > 0.0f) {
@@ -78,18 +102,35 @@ var slab_translucent_background: vec4f = vec4f(0., 0., 0., 1.);
                 let sinA: f32 = sin(noise.x * PI);
                 let u: vec2f = vec2f( cosA, sinA) * (0.5f * lodTexelSize);
                 let v: vec2f = vec2f(-sinA, cosA) * (0.5f * lodTexelSize);
-                slab_translucent_background = 0.25f * (
-                    textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u + v, refractionLOD) +
-                    textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u + v, refractionLOD) +
-                    textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u - v, refractionLOD) +
-                    textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u - v, refractionLOD)
-                );
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    slab_translucent_background = 0.25f * (
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u + v, fragmentInputs.vEyeLayer, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u + v, fragmentInputs.vEyeLayer, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u - v, fragmentInputs.vEyeLayer, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u - v, fragmentInputs.vEyeLayer, refractionLOD)
+                    );
+                #else
+                    slab_translucent_background = 0.25f * (
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u + v, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u + v, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + u - v, refractionLOD) +
+                        textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords - u - v, refractionLOD)
+                    );
+                #endif
             #else
                 let noiseOffset: vec2f = noise.xy * lodTexelSize;
-                slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + noiseOffset, refractionLOD);
+                #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                    slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + noiseOffset, fragmentInputs.vEyeLayer, refractionLOD);
+                #else
+                    slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords + noiseOffset, refractionLOD);
+                #endif
             #endif
         } else {
-            slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords, 0.0f);
+            #if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+                slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords, fragmentInputs.vEyeLayer, 0.0f);
+            #else
+                slab_translucent_background = textureSampleLevel(backgroundRefractionSampler, backgroundRefractionSamplerSampler, refractionCoords, 0.0f);
+            #endif
         }
     }
     #endif
