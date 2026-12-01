@@ -6156,8 +6156,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._engine.currentRenderPassId = firstCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
             // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
             this.prePassRenderer?._updateForFrame(firstCamera, defaultCamera);
-            if (firstCamera && firstCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
-                this._bindFrameBuffer(firstCamera, false);
+            // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first:
+            // that camera is bound and cleared, but drawn with the prepass state computed for the previous one.
+            const drawCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+            this._activeCamera = drawCamera;
+            if (drawCamera !== firstCamera) {
+                if (drawCamera !== currentActiveCamera) {
+                    this._checkCameraRenderTarget(drawCamera);
+                }
+                this._engine.currentRenderPassId = drawCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+            }
+            if (drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+                this._bindFrameBuffer(drawCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
