@@ -414,7 +414,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     });
 
     // A nonblocking texture created without a URL, in the slot the map is assigned to, that gets its image only once
-    // the export is waiting for it, as the glTF loader gives a texture its image once it has loaded it.
+    // the export is waiting for it, as the glTF loader gives a texture its image once it has loaded it, while the
+    // scene loader keeps the scene loading.
     for (const slot of ["color", "red", "alpha"] as const) {
         test(`waits for a specular map that gets its image during the export (${slot})`, async () => {
             const result = await page.evaluate(
@@ -450,14 +451,20 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                         warnings.push(String(message));
                         warn(message, limit);
                     };
+                    // Something loads into the scene, which can give the texture its image, as the scene loader does
+                    // while the glTF loader loads. The scene is not ready while it loads, so export without waiting.
+                    const loading = {};
+                    scene.addPendingData(loading);
                     let settled = false;
-                    const exportPromise = BABYLON.GLTF2Export.GLTFAsync(scene, "rt").finally(() => (settled = true));
+                    const exportPromise = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).finally(() => (settled = true));
                     const start = performance.now();
                     while (!warnings.some((warning) => warning.includes("pending")) && !settled && performance.now() - start < 5000) {
                         await new Promise((resolve) => setTimeout(resolve, 10));
                     }
                     const waitedWithWarning = warnings.some((warning) => warning.includes("pending")) && !settled;
                     pending.updateURL("data:pending", png);
+                    // The texture keeps the scene loading until its image loads.
+                    scene.removePendingData(loading);
                     const exported = await Promise.race([exportPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000))]);
                     BABYLON.Logger.Warn = warn;
                     if (!exported) {
@@ -500,6 +507,146 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 // glTF stores the weight in alpha.
                 const weight = channel(WeightTexels, slot === "red" ? 0 : 3);
                 expectTexelsClose(channel(result.texels!, 3), weight, 1, "the exported weight");
+            }
+        });
+    }
+
+    // A nonblocking texture created without a URL that nothing gives an image: nothing is loading into the scene when
+    // the export starts, or the scene finishes loading while the export waits for the texture.
+    for (const loading of ["notLoading", "loadingEnds"] as const) {
+        test(`fails to export a specular map that nothing gives an image (${loading})`, async () => {
+            const result = await page.evaluate(async (loading) => {
+                const scene = window.scene!;
+                const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                box.material = mat;
+                const pending = new BABYLON.Texture(null, scene);
+                pending.name = "pending";
+                pending.isBlocking = false;
+                mat.specularWeightTexture = pending;
+
+                await scene.whenReadyAsync();
+                const loadingToken = {};
+                if (loading === "loadingEnds") {
+                    scene.addPendingData(loadingToken);
+                }
+                const dataLoadedObservers = scene.onDataLoadedObservable.observers.length;
+                let settled = false;
+                const exportAsync = async () => {
+                    try {
+                        await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true });
+                        return { error: null };
+                    } catch (e) {
+                        return { error: String(e) };
+                    } finally {
+                        settled = true;
+                    }
+                };
+                const outcome = exportAsync();
+                let settledWhileLoading = false;
+                if (loading === "loadingEnds") {
+                    await new Promise((resolve) => setTimeout(resolve, 200));
+                    settledWhileLoading = settled;
+                    scene.removePendingData(loadingToken);
+                }
+                const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                // An observer removed while its observable notifies is removed after a timeout.
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                return { ...result, settledWhileLoading, dataLoadedObserversLeft: scene.onDataLoadedObservable.observers.length - dataLoadedObservers };
+            }, loading);
+
+            // The export waits while something loading into the scene can still give the texture an image.
+            expect(result.settledWhileLoading, "the export waits while the scene loads").toBe(false);
+            expect(result).toMatchObject({ error: expect.stringContaining("pending") });
+            expect(result).toMatchObject({ error: expect.stringContaining("specularWeight") });
+            expect(result).toMatchObject({ error: expect.stringContaining("no image") });
+            expect(result.dataLoadedObserversLeft, "the export leaves no observer on the scene").toBe(0);
+        });
+    }
+
+    // A specular map that belongs to an engine rather than a scene, so it has no scene while its image loads, in the
+    // slot the map is assigned to. Its image is held back until the export has started.
+    for (const slot of ["color", "red", "alpha"] as const) {
+        test(`waits for a specular map without a scene that is loading (${slot})`, async () => {
+            const url = `${getGlobalConfig().baseUrl}/openpbr-specular-engine-texture-${slot}.png`;
+            // The color and the red weight are opaque, as a canvas premultiplies alpha, which changes the color of a
+            // translucent texel but not its alpha.
+            const texels = slot === "color" ? ColorTexels : slot === "red" ? WeightTexels.map((texel) => [...texel.slice(0, 3), 255]) : WeightTexels;
+            const png = await page.evaluate(async (texels) => {
+                const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(texels.flat()), 2, 2), 0, 0);
+                return Array.from(new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer()));
+            }, texels);
+            let releaseImage = () => {};
+            const imageReleased = new Promise<void>((resolve) => (releaseImage = resolve));
+            await page.route(url, async (route) => {
+                await imageReleased;
+                await route.fulfill({ status: 200, contentType: "image/png", body: Buffer.from(png) });
+            });
+
+            const started = await page.evaluate(
+                async ({ slot, url }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const loading = new BABYLON.Texture(url, scene.getEngine(), { noMipmap: true, invertY: false, samplingMode: BABYLON.Texture.BILINEAR_SAMPLINGMODE });
+                    loading.name = "loading";
+                    const gltf = (BABYLON as unknown as { GLTF2: { OpenPBRMaterialLoadingAdapter: typeof OpenPBRMaterialLoadingAdapter } }).GLTF2;
+                    if (slot === "color") {
+                        mat.specularColorTexture = loading;
+                    } else if (slot === "red") {
+                        mat.specularWeightTexture = loading;
+                    } else {
+                        new gltf.OpenPBRMaterialLoadingAdapter(mat).specularWeightTexture = loading;
+                    }
+                    // The material is not ready while its map loads, so export without waiting for the scene.
+                    let error: string | null = null;
+                    const exportPromise = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).catch((e) => {
+                        error = String(e);
+                        return null;
+                    });
+                    (window as unknown as { specularExport: typeof exportPromise }).specularExport = exportPromise;
+                    await new Promise((resolve) => setTimeout(resolve, 200));
+                    return { hasScene: !!loading.getScene(), loaded: loading.isReady(), error };
+                },
+                { slot, url }
+            );
+            releaseImage();
+
+            const result = await page.evaluate(async (slot) => {
+                const exportPromise = (window as unknown as { specularExport: Promise<Awaited<ReturnType<typeof BABYLON.GLTF2Export.GLTFAsync>> | null> }).specularExport;
+                const exported = await Promise.race([exportPromise, new Promise<"timedOut">((resolve) => setTimeout(() => resolve("timedOut"), 5000))]);
+                if (!exported || exported === "timedOut") {
+                    return { exported: false };
+                }
+                const json = JSON.parse(exported.files["rt.gltf"] as string);
+                const specular = json.materials[0].extensions?.KHR_materials_specular ?? {};
+                const info = slot === "color" ? specular.specularColorTexture : specular.specularTexture;
+                // The texels of the exported image, alpha as stored.
+                const blob = exported.files[json.images[json.textures[info.index].source].uri] as Blob;
+                const bitmap = await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                const context = Object.assign(document.createElement("canvas"), { width: 2, height: 2 }).getContext("2d")!;
+                context.drawImage(bitmap, 0, 0);
+                const pixels = Array.from(context.getImageData(0, 0, 2, 2).data);
+                return { exported: true, texels: [0, 1, 2, 3].map((i) => pixels.slice(i * 4, i * 4 + 4)) };
+            }, slot);
+            await page.unroute(url);
+
+            expect(started.hasScene, "the map has no scene").toBe(false);
+            expect(started.loaded, "the map was still loading once the export had started").toBe(false);
+            expect(started.error, "the export does not fail for the loading map").toBeNull();
+            expect(result.exported, "the export finishes once the map loads").toBe(true);
+            if (slot === "color") {
+                expectTexelsClose(
+                    result.texels!.map((texel) => texel.slice(0, 3)),
+                    ColorTexels.map((texel) => texel.slice(0, 3)),
+                    1,
+                    "the exported color"
+                );
+            } else {
+                // glTF stores the weight in alpha.
+                expectTexelsClose(channel(result.texels!, 3), channel(WeightTexels, slot === "red" ? 0 : 3), 1, "the exported weight");
             }
         });
     }
@@ -931,7 +1078,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
             const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
             box.material = mat;
-            // A map without an image, which the export waits for.
+            // A map without an image, which the export waits for while something loads into the scene.
             const pending = new BABYLON.Texture(null, scene);
             pending.name = "pending";
             pending.isBlocking = false;
@@ -944,26 +1091,34 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             };
 
             await scene.whenReadyAsync();
+            const loading = {};
+            scene.addPendingData(loading);
             const errorObservers = BABYLON.Texture.OnTextureLoadErrorObservable.observers.length;
+            const dataLoadedObservers = scene.onDataLoadedObservable.observers.length;
             let error: string | null = null;
             try {
-                await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true });
             } catch (e) {
                 error = String(e);
             }
             await new Promise((resolve) => setTimeout(resolve, 100));
-            return {
+            const result = {
                 error,
                 errorObservers,
                 errorObserversAfter: BABYLON.Texture.OnTextureLoadErrorObservable.observers.length,
+                dataLoadedObservers,
+                dataLoadedObserversAfter: scene.onDataLoadedObservable.observers.length,
                 loadObserversAfter: pending.onLoadObservable.observers.length,
                 disposeObserversAfter: pending.onDisposeObservable.observers.length,
             };
+            scene.removePendingData(loading);
+            return result;
         });
 
         expect(result.error, "the export fails").toContain("Forced export failure");
         // Nothing the export subscribed is left on the texture or the global error observable.
         expect(result.errorObserversAfter).toBe(result.errorObservers);
+        expect(result.dataLoadedObserversAfter).toBe(result.dataLoadedObservers);
         expect(result.loadObserversAfter).toBe(0);
         expect(result.disposeObserversAfter).toBe(0);
     });

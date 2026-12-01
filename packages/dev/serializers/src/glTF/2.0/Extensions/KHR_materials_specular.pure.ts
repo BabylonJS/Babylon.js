@@ -13,6 +13,7 @@ import { WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Logger } from "core/Misc/logger";
 import { Constants } from "core/Engines/constants";
 import { type Nullable } from "core/types";
+import { type Scene } from "core/scene";
 import { GetSampledTextureKey } from "../glTFUtilities";
 
 const NAME = "KHR_materials_specular";
@@ -97,13 +98,12 @@ function CaptureBakedSampling(texture: BaseTexture): { key: string; samplingMode
 }
 
 /**
- * Gets whether a texture has an image or a URL to load one from. A texture without either, such as a texture created
- * without a URL, may still be given one later, as the glTF loader does once it has the image, or never be.
- * @param texture The texture
- * @returns Whether the texture has a source
+ * Creates the error an export fails with for a specular texture that was disposed, which can no longer load.
+ * @param description The description of the texture
+ * @returns The error
  */
-function HasTextureSource(texture: BaseTexture): boolean {
-    return !!texture.getInternalTexture() || !!(texture as { url?: Nullable<string> }).url;
+function DisposedTextureError(description: string): Error {
+    return new Error(`${NAME}: ${description} was disposed, so it cannot be exported.`);
 }
 
 /**
@@ -304,24 +304,74 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     /**
-     * Waits for a specular texture of an OpenPBR material to load. A texture without an image or a URL is waited for
-     * too, as it can still be given one, but with a warning: the export waits until it loads, and fails if it is
-     * disposed first. The wait ends when the extension is disposed.
-     * A disposed texture never gets ready, so it fails the export rather than being waited for: one disposed since the
-     * export read it is noted then, and one disposed before has no scene any more, as disposing a texture detaches it
-     * from its scene, while a texture that can still load keeps the scene it was created in.
+     * Waits for a specular texture of an OpenPBR material to load, or fails the export when it cannot load.
+     * A texture keeps its internal texture while it loads and once it has loaded, until it is disposed, whether it
+     * belongs to a scene or only to an engine, so the export waits for a texture that has one. A texture without one
+     * has nothing to load:
+     * - Without a scene, nothing can give it an image, as a texture loads an image it is given into its scene, so the
+     *   export fails. Disposing a texture releases its internal texture and detaches it from its scene, so this is
+     *   also how a texture disposed before the export fails it.
+     * - In a scene, it can still be given an image while something loads into the scene, as the glTF loader does once
+     *   it has the image of a texture it created without one: the scene loader keeps the scene loading until the
+     *   glTF loader has given its textures their images and they have loaded. So the export waits, with a warning, for
+     *   the scene to finish loading, and then for the texture to load, and fails if the scene is not loading or
+     *   finishes loading with the texture still without an image.
+     * A texture disposed since the export read it fails the export too. Every wait ends when the extension is disposed.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
      */
     private async _whenTextureReadyAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight"): Promise<void> {
-        if (this._disposedSources.has(texture) || (!texture.isReady() && !texture.getScene())) {
-            throw new Error(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} was disposed, so it cannot be exported.`);
+        const description = `the specular ${slot} texture ${texture.name} of ${material.name}`;
+        if (this._disposedSources.has(texture)) {
+            throw DisposedTextureError(description);
         }
-        if (!HasTextureSource(texture)) {
-            Logger.Warn(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} has nothing to load yet; the export waits until it loads or is disposed.`);
+        // isReady() also starts the load of a texture whose loading is delayed, which gives it an internal texture.
+        if (!texture.isReady() && !texture.getInternalTexture()) {
+            const scene = texture.getScene();
+            if (!scene) {
+                throw new Error(`${NAME}: ${description} was disposed, or has no image and no scene to load one into, so it cannot be exported.`);
+            }
+            await this._whenSceneLoadsTextureAsync(texture, scene, description);
+            // The texture can be disposed as the scene finishes loading.
+            if (this._disposedSources.has(texture)) {
+                throw DisposedTextureError(description);
+            }
         }
         await WhenTextureReadyAsync(texture, this._disposal.signal);
+    }
+
+    /**
+     * Waits for a scene to finish loading, for a texture in it that has nothing to load yet, and fails unless the
+     * texture has been given an image by then. A texture given an image keeps the scene loading until the image loads.
+     * @param texture The texture, which has no internal texture
+     * @param scene The scene of the texture
+     * @param description The description of the texture in errors and warnings
+     */
+    private async _whenSceneLoadsTextureAsync(texture: BaseTexture, scene: Scene, description: string): Promise<void> {
+        const noImage = () => new Error(`${NAME}: ${description} has no image, and nothing loading into the scene gave it one, so it cannot be exported.`);
+        if (!scene.isLoading) {
+            throw noImage();
+        }
+        const signal = this._disposal.signal;
+        signal.throwIfAborted();
+        Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for the scene to finish loading, and fails if the texture has no image by then.`);
+        await new Promise<void>((resolve, reject) => {
+            const settle = (error: Nullable<Error>) => {
+                scene.onDataLoadedObservable.remove(onDataLoaded);
+                texture.onDisposeObservable.remove(onDispose);
+                signal.removeEventListener("abort", onAbort);
+                if (error) {
+                    reject(error);
+                } else {
+                    resolve();
+                }
+            };
+            const onDataLoaded = scene.onDataLoadedObservable.add(() => settle(texture.getInternalTexture() ? null : noImage()));
+            const onDispose = texture.onDisposeObservable.add(() => settle(DisposedTextureError(description)));
+            const onAbort = () => settle(signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+        });
     }
 
     /**
