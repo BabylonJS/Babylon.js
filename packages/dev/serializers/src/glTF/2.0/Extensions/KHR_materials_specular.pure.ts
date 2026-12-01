@@ -37,10 +37,11 @@ function GetOpenPBRSpecularWeightSource(material: OpenPBRMaterial): Nullable<{ t
  * encoded as sRGB. The baked texture copies the sampling of its source and the filtering it is sampled with, so it
  * can only be shared by sources that are sampled and filtered identically.
  * @param texture The source texture
+ * @param samplingMode The sampling mode the source is sampled with, which the baked texture gets
  * @returns The key of the baked texture
  */
-function GetBakedTextureKey(texture: BaseTexture): string {
-    return `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${GetEffectiveSamplingMode(texture)}`;
+function GetBakedTextureKey(texture: BaseTexture, samplingMode: number): string {
+    return `${GetSampledTextureKey(texture, `${texture.uniqueId}`)}:${samplingMode}`;
 }
 
 /** The sampling modes with a mipmap filter, and the mode a texture without mipmaps is sampled with instead. */
@@ -103,8 +104,11 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
     private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture> }>();
 
-    /** Whether the extension was disposed, which happens before bakes still in flight finish when an export fails */
-    private _isDisposed = false;
+    /** Aborted when the extension is disposed, which happens before the bakes and waits in flight finish when an export fails */
+    private readonly _disposal = new AbortController();
+
+    /** The specular textures of the OpenPBR materials being exported that were disposed during the export */
+    private readonly _disposedSources = new Set<BaseTexture>();
 
     constructor(exporter: GLTFExporter) {
         this._exporter = exporter;
@@ -112,7 +116,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
 
     /** Dispose */
     public dispose() {
-        this._isDisposed = true;
+        // Stop waiting for textures, which would keep the export reachable from their observers.
+        this._disposal.abort(new Error(`${NAME}: the export was disposed.`));
+        this._disposedSources.clear();
         for (const texture of this._repackedSpecularWeightTextures.values()) {
             texture.dispose();
         }
@@ -122,6 +128,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         this._encodedSpecularColorTextures.clear();
         this._openPBRSpecularTextures.clear();
+    }
+
+    private get _isDisposed() {
+        return this._disposal.signal.aborted;
     }
 
     /** @internal */
@@ -154,8 +164,20 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             // weight with another color texture.
             const colorSource = babylonMaterial.specularColorTexture;
             const weightSource = GetOpenPBRSpecularWeightSource(babylonMaterial);
-            const colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource);
-            const specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture);
+            // Note the textures disposed from now on, as a disposed texture never gets ready.
+            const disposalObservers = [colorSource, weightSource?.texture].map(
+                (texture) => texture && { texture, observer: texture.onDisposeObservable.add(() => this._disposedSources.add(texture)) }
+            );
+            let colorTexture: Nullable<BaseTexture>;
+            let specularTexture: Nullable<BaseTexture>;
+            try {
+                colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource);
+                specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture);
+            } finally {
+                for (const disposalObserver of disposalObservers) {
+                    disposalObserver?.texture.onDisposeObservable.remove(disposalObserver.observer);
+                }
+            }
             // Keep the selection for postExportMaterialAsync, as the source sampling can change while textures export.
             this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, specularTexture });
             if (colorTexture) {
@@ -189,7 +211,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
             return texture;
         }
-        const encoded = this._encodedSpecularColorTextures.get(GetBakedTextureKey(texture));
+        // The copy takes the UV set, wrapping and transform of the source, and the filtering it is sampled with.
+        const samplingMode = GetEffectiveSamplingMode(texture);
+        const key = GetBakedTextureKey(texture, samplingMode);
+        const encoded = this._encodedSpecularColorTextures.get(key);
         if (encoded) {
             return encoded;
         }
@@ -197,12 +222,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return null;
         }
         const source = CreateTextureOperand(texture);
-        const outputOptions = { samplingMode: GetEffectiveSamplingMode(texture) };
-        const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, outputOptions);
-        // The copy takes the UV set, wrapping and transform the source has once it is rendered; give it the filtering
-        // the source has then too, and cache it under that sampling.
-        (output.texture as ProceduralTexture).updateSamplingMode(GetEffectiveSamplingMode(texture));
-        return this._keepBakedTexture(this._encodedSpecularColorTextures, GetBakedTextureKey(texture), output.texture as ProceduralTexture);
+        const output = await ExtractChannelAsync("SpecularColorTexture", source, TextureChannel.RGBA, material.getScene(), TextureColorSpace.SRGB, undefined, { samplingMode });
+        (output.texture as ProceduralTexture).updateSamplingMode(samplingMode);
+        return this._keepBakedTexture(this._encodedSpecularColorTextures, key, output.texture as ProceduralTexture);
     }
 
     /**
@@ -234,7 +256,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return weightSource.texture;
         }
         // glTF reads the specular weight from alpha, so copy a weight read from red into every channel.
-        const key = GetBakedTextureKey(weightSource.texture);
+        const samplingMode = GetEffectiveSamplingMode(weightSource.texture);
+        const key = GetBakedTextureKey(weightSource.texture, samplingMode);
         const repacked = this._repackedSpecularWeightTextures.get(key);
         if (repacked) {
             return repacked;
@@ -245,40 +268,45 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         const weight = CreateTextureInput(weightSource.texture, 0);
         const merged = await MergeTexturesAsync("SpecularWeightTexture", CreateRGBAConfiguration(weight, weight, weight, weight), material.getScene());
         // The merge renders with nearest filtering; export the filtering of the source instead.
-        merged.updateSamplingMode(GetEffectiveSamplingMode(weightSource.texture));
+        merged.updateSamplingMode(samplingMode);
         return this._keepBakedTexture(this._repackedSpecularWeightTextures, key, merged);
     }
 
     /**
      * Waits for a specular texture of an OpenPBR material to load. A texture without an image or a URL is waited for
      * too, as it can still be given one, but with a warning: the export waits until it loads, and fails if it is
-     * disposed first.
+     * disposed first. The wait ends when the extension is disposed.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
      */
     private async _whenTextureReadyAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight"): Promise<void> {
+        if (this._disposedSources.has(texture)) {
+            throw new Error(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} was disposed during the export.`);
+        }
         if (!HasTextureSource(texture)) {
             Logger.Warn(`${NAME}: the specular ${slot} texture ${texture.name} of ${material.name} has nothing to load yet; the export waits until it loads or is disposed.`);
         }
-        await WhenTextureReadyAsync(texture);
+        await WhenTextureReadyAsync(texture, this._disposal.signal);
     }
 
     /**
      * Keeps a texture baked for the export, to be disposed with the extension, or disposes it right away when the
-     * extension was disposed while it baked, as when the export failed.
+     * extension was disposed while it baked, as when the export failed, or when the same texture was baked meanwhile.
      * @param cache The baked textures to keep it in
      * @param key The key to keep it under
      * @param texture The baked texture
-     * @returns The texture, or null when it was disposed
+     * @returns The texture kept under the key, or null when the extension was disposed
      */
     private _keepBakedTexture(cache: Map<string, ProceduralTexture>, key: string, texture: ProceduralTexture): Nullable<ProceduralTexture> {
-        if (this._isDisposed) {
+        const kept = this._isDisposed ? null : (cache.get(key) ?? texture);
+        if (kept !== texture) {
             texture.dispose();
-            return null;
         }
-        cache.set(key, texture);
-        return texture;
+        if (kept) {
+            cache.set(key, kept);
+        }
+        return kept;
     }
 
     private _isExtensionEnabled(mat: PBRMaterial): boolean {

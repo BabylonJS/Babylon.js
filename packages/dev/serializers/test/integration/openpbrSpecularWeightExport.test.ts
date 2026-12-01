@@ -684,4 +684,122 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             { name: "second", specular: 9987, color: 9987 },
         ]);
     });
+
+    // What happens while the specular color is baked: the weight map is replaced and disposed, or the color map gets
+    // another sampling mode.
+    for (const change of ["disposeWeight", "colorSampling"] as const) {
+        test(`exports the specular textures of a material changed during the color bake (${change})`, async () => {
+            const result = await page.evaluate(
+                async ({ change, weightTexels, colorTexels }) => {
+                    const scene = window.scene!;
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const createTexture = (name: string, texels: number[][]) => {
+                        const texture = new BABYLON.RawTexture(
+                            new Uint8Array(texels.flat()),
+                            2,
+                            2,
+                            BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            scene,
+                            false,
+                            false,
+                            BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                        );
+                        texture.name = name;
+                        return texture;
+                    };
+                    // A color that stores linear RGB, which is baked into an sRGB copy, and a weight read from red.
+                    const color = createTexture("color", colorTexels);
+                    color.gammaSpace = false;
+                    const weight = createTexture("weight", weightTexels);
+                    mat.specularColorTexture = color;
+                    mat.specularWeightTexture = weight;
+
+                    // The scene makes textures of its own once its materials are ready, before the export starts.
+                    await scene.whenReadyAsync();
+                    let changed = false;
+                    const observer = scene.onNewTextureAddedObservable.add((texture) => {
+                        queueMicrotask(() => {
+                            if (texture.name === "SpecularColorTexture") {
+                                scene.onNewTextureAddedObservable.remove(observer);
+                                changed = true;
+                                if (change === "disposeWeight") {
+                                    mat.specularWeightTexture = createTexture("other", weightTexels);
+                                    weight.dispose();
+                                } else {
+                                    color.updateSamplingMode(BABYLON.Texture.NEAREST_SAMPLINGMODE);
+                                }
+                            }
+                        });
+                    });
+                    const exportAsync = async () => {
+                        try {
+                            const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                            const json = JSON.parse(exported.files["rt.gltf"] as string);
+                            const info = json.materials[0].extensions.KHR_materials_specular.specularColorTexture;
+                            return { colorMinFilter: ((json.samplers?.[json.textures[info.index].sampler] ?? {}).minFilter ?? null) as number | null };
+                        } catch (e) {
+                            return { error: String(e) };
+                        }
+                    };
+                    const outcome = await Promise.race([exportAsync(), new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+                    return { changed, ...outcome };
+                },
+                { change, weightTexels: WeightTexels, colorTexels: ColorTexels }
+            );
+
+            expect(result.changed, "the material changed during the bake").toBe(true);
+            if (change === "disposeWeight") {
+                // The weight map the export started with can no longer load, so the export fails rather than waits.
+                expect(result).toMatchObject({ error: expect.stringContaining("disposed") });
+            } else {
+                // The copy gets the filtering the color map had when the bake started.
+                expect(result).toMatchObject({ colorMinFilter: 9729 });
+            }
+        });
+    }
+
+    test("stops waiting for a specular map when the export fails", async () => {
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+            box.material = mat;
+            // A map without an image, which the export waits for.
+            const pending = new BABYLON.Texture(null, scene);
+            pending.name = "pending";
+            pending.isBlocking = false;
+            mat.specularWeightTexture = pending;
+            // Make another extension reject while the export waits for it.
+            const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, { prototype: Record<string, unknown> }> } } }).GLTF2.Exporter.Extensions;
+            extensions.KHR_materials_sheen.prototype.postExportMaterialAdditionalTexturesAsync = async () => {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                throw new Error("Forced export failure");
+            };
+
+            await scene.whenReadyAsync();
+            const errorObservers = BABYLON.Texture.OnTextureLoadErrorObservable.observers.length;
+            let error: string | null = null;
+            try {
+                await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+            } catch (e) {
+                error = String(e);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return {
+                error,
+                errorObservers,
+                errorObserversAfter: BABYLON.Texture.OnTextureLoadErrorObservable.observers.length,
+                loadObserversAfter: pending.onLoadObservable.observers.length,
+                disposeObserversAfter: pending.onDisposeObservable.observers.length,
+            };
+        });
+
+        expect(result.error, "the export fails").toContain("Forced export failure");
+        // Nothing the export subscribed is left on the texture or the global error observable.
+        expect(result.errorObserversAfter).toBe(result.errorObservers);
+        expect(result.loadObserversAfter).toBe(0);
+        expect(result.disposeObserversAfter).toBe(0);
+    });
 });
