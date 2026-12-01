@@ -6,6 +6,7 @@ import { Constants } from "../Engines/constants";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type RenderTargetWrapper } from "../Engines/renderTargetWrapper";
 import { Observable } from "../Misc/observable";
+import { Logger } from "../Misc/logger";
 import { type Scene } from "../scene";
 
 /**
@@ -17,6 +18,7 @@ export class PostProcessManager {
     private _indexBuffer: Nullable<DataBuffer>;
     private _vertexBuffers: { [key: string]: Nullable<VertexBuffer> } = {};
     private readonly _activePostProcesses: PostProcess[] = [];
+    private _multiviewWarningIssued = false;
 
     /**
      * Creates a new instance PostProcess
@@ -108,6 +110,12 @@ export class PostProcessManager {
 
         if (!postProcesses || postProcesses.length === 0 || !this._scene.postProcessesEnabled) {
             return false;
+        }
+
+        if (!this._multiviewWarningIssued && camera.outputRenderTarget && camera.outputRenderTarget.getViewCount() > 1) {
+            // the post-processes render the views of the camera in single view textures
+            this._multiviewWarningIssued = true;
+            Logger.Warn(`Post-processes are not supported by cameras rendering to multiview render targets (camera "${camera.name}"): disable multiview to use them.`);
         }
 
         postProcesses[0].activate(camera, sourceTexture, postProcesses !== null && postProcesses !== undefined);
