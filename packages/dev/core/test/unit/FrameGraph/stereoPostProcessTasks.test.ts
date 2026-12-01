@@ -8,6 +8,7 @@ import "core/Shaders/taa.fragment";
 import "core/Shaders/volumetricLightingBlendVolume.fragment";
 import "core/Shaders/volumetricLightingRenderVolume.vertex";
 import "core/Shaders/volumetricLightingRenderVolume.fragment";
+import "core/Shaders/iblShadowVoxelTracing.fragment";
 import { type Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
@@ -23,6 +24,7 @@ import { FrameGraphTAATask } from "core/FrameGraph/Tasks/PostProcesses/taaTask";
 import { FrameGraphVolumetricLightingBlendVolumeTask } from "core/FrameGraph/Tasks/PostProcesses/volumetricLightingBlendVolumeTask";
 import { FrameGraphVolumetricLightingTask } from "core/FrameGraph/Tasks/PostProcesses/volumetricLightingTask";
 import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
+import { FrameGraphIblShadowsTracingTask } from "core/FrameGraph/Tasks/Rendering/iblShadows/iblShadowsTracingTask";
 import { type IViewportLike } from "core/Maths/math.like";
 import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
@@ -324,6 +326,62 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         }
 
         task.dispose();
+    });
+
+    it("traces the IBL shadows of each eye with its matrices, in its viewport", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        const task = new FrameGraphIblShadowsTracingTask("trace", frameGraph);
+        task.camera = camera;
+        task.voxelGridTexture = createTexture("voxels");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.normalTexture = createTexture("normal");
+        task.icdfTexture = createTexture("icdf");
+        task.blueNoiseTexture = createTexture("noise");
+        frameGraph.addTask(task);
+        await frameGraph.buildAsync(false);
+        const { effect, matrices } = recordingEffect();
+        task.postProcess.drawWrapper.effect = effect as never;
+
+        frameGraph.execute();
+
+        expect(matrices["projMtx"]).toHaveLength(2);
+        expect(matrices["viewMtx"][0].equals(left.getViewMatrix())).toBe(true);
+        expect(matrices["viewMtx"][1].equals(right.getViewMatrix())).toBe(true);
+        const world = new Vector3(0.4, 1.5, 1);
+        [left, right].forEach((eye, index) => {
+            const viewPoint = Vector3.TransformCoordinates(world, eye.getViewMatrix());
+            const ndc = project(new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1), matrices["projMtx"][index]);
+            const expected = ndcInTarget(eye, new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1));
+            expect(ndc.x).toBeCloseTo(expected.x, 5);
+            expect(ndc.y).toBeCloseTo(expected.y, 5);
+            const back = Vector3.TransformCoordinates(new Vector3(ndc.x, ndc.y, ndc.z), matrices["invVPMtx"][index]);
+            expect(back.x).toBeCloseTo(world.x, 3);
+            expect(back.y).toBeCloseTo(world.y, 3);
+            expect(back.z).toBeCloseTo(world.z, 3);
+        });
+        expect(scissors).toEqual([{ x: 0, y: 0, width: 128, height: Height }, { x: 128, y: 0, width: 128, height: Height }, null]);
+    });
+
+    it("traces the IBL shadows of a camera without rig once, as before", async () => {
+        const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        const task = new FrameGraphIblShadowsTracingTask("trace", frameGraph);
+        task.camera = camera;
+        task.voxelGridTexture = createTexture("voxels");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.normalTexture = createTexture("normal");
+        task.icdfTexture = createTexture("icdf");
+        task.blueNoiseTexture = createTexture("noise");
+        frameGraph.addTask(task);
+        await frameGraph.buildAsync(false);
+        const { effect, matrices } = recordingEffect();
+        task.postProcess.drawWrapper.effect = effect as never;
+
+        frameGraph.execute();
+
+        expect(matrices["projMtx"]).toHaveLength(1);
+        expect(matrices["projMtx"][0].equals(camera.getProjectionMatrix())).toBe(true);
+        expect(matrices["invVPMtx"][0].asArray().every((v, i) => Math.abs(v - Matrix.Invert(camera.getTransformationMatrix()).m[i]) < 1e-5)).toBe(true);
+        expect(scissors).toEqual([]);
     });
 
     it("jitters both eyes with the same sample, sized to their viewport", async () => {
