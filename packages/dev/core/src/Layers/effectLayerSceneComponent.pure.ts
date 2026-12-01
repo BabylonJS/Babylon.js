@@ -150,37 +150,6 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         return true;
     }
 
-    private _rendersForCamera(effectLayer: EffectLayer, camera: Camera): boolean {
-        return (
-            effectLayer.shouldRender() &&
-            (!effectLayer.camera ||
-                (effectLayer.camera.cameraRigMode === Camera.RIG_MODE_NONE && camera === effectLayer.camera) ||
-                (effectLayer.camera.cameraRigMode !== Camera.RIG_MODE_NONE && effectLayer.camera._rigCameras.indexOf(camera) > -1))
-        );
-    }
-
-    /**
-     * @internal
-     * Whether the hooks of the layers' main textures that run while they are not bound (a highlight layer's blur observers) may draw
-     * into the camera's target: the main texture of a layer rendering for the camera may render
-     * @param camera the camera
-     * @param targetsRendered whether a render target rendered already for the camera
-     * @returns true if a hook may draw
-     */
-    public _stepMayDrawIntoCameraTarget(camera: Camera, targetsRendered: boolean): boolean {
-        const layers = this.scene.effectLayers;
-        for (let index = 0; index < layers.length; index++) {
-            const effectLayer = layers[index];
-            if (this._rendersForCamera(effectLayer, camera)) {
-                const renderTarget = <RenderTargetTexture>(<any>effectLayer)._mainTexture;
-                if (renderTarget && this.scene._renderTargetMayDrawIntoCameraTarget(camera, renderTarget, targetsRendered)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private _renderMainTexture(camera: Camera): boolean {
         this._renderEffects = false;
         this._needStencil = false;
@@ -191,12 +160,20 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
         if (layers && layers.length > 0) {
             this._previousStencilState = this._engine.getStencilBuffer();
             for (const effectLayer of layers) {
-                if (this._rendersForCamera(effectLayer, camera)) {
+                if (
+                    effectLayer.shouldRender() &&
+                    (!effectLayer.camera ||
+                        (effectLayer.camera.cameraRigMode === Camera.RIG_MODE_NONE && camera === effectLayer.camera) ||
+                        (effectLayer.camera.cameraRigMode !== Camera.RIG_MODE_NONE && effectLayer.camera._rigCameras.indexOf(camera) > -1))
+                ) {
                     this._renderEffects = true;
                     this._needStencil = this._needStencil || effectLayer.needStencil();
 
                     const renderTarget = <RenderTargetTexture>(<any>effectLayer)._mainTexture;
                     if (renderTarget._shouldRender()) {
+                        // The texture's hooks (a highlight layer's blur observers) may draw into the camera's target, whose clear may be
+                        // deferred: checked right before it renders, as an earlier layer may have changed them
+                        this.scene._clearCameraFrameBufferBeforeRenderTarget(renderTarget, needRebind);
                         this.scene.incrementRenderId();
                         renderTarget.render(false, false);
                         needRebind = true;

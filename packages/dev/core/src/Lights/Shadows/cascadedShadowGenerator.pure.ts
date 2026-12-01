@@ -1030,10 +1030,29 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 this._updateCascadesUbo();
             }
         });
-        // does not draw into the camera's target
-        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
+        // does not draw into the camera's target, but computes the matrices of the cameras the cascades cover
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => this._cascadeCamerasMatrixObserversMayDraw());
 
         this._splitFrustum();
+    }
+
+    // Whether the matrix observers of the cameras whose matrices the cascades are computed from may draw (into the target of the
+    // camera rendering): the generator's camera, or each eye of its stereo rig, whichever eye renders
+    private _cascadeCamerasMatrixObserversMayDraw(): boolean {
+        const camera = this._getCamera();
+        if (!camera) {
+            return false;
+        }
+        const rig = camera.rigParent ?? camera;
+        if (rig._rigCameras.length > 1) {
+            for (let eyeIndex = 0; eyeIndex < rig._rigCameras.length; ++eyeIndex) {
+                if (this._scene._cameraMatrixObserversMayDraw(rig._rigCameras[eyeIndex])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return this._scene._cameraMatrixObserversMayDraw(camera);
     }
 
     protected override _bindCustomEffectForRenderSubMeshForShadowMap(subMesh: SubMesh, effect: Effect): void {

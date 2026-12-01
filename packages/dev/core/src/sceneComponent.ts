@@ -137,14 +137,6 @@ export interface ISceneComponent {
      * Disposes the component and the associated resources.
      */
     dispose(): void;
-
-    /**
-     * @internal
-     * For a component with a step in the scene's camera draw render target stage: whether the hooks the step runs while none of its
-     * render targets is bound may draw into the camera's target, not cleared yet (see Scene._renderTargetMayDrawIntoCameraTarget).
-     * A component without it runs no such hooks.
-     */
-    _stepMayDrawIntoCameraTarget?(camera: Camera, targetsRendered: boolean): boolean;
 }
 
 /**

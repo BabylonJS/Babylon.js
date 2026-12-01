@@ -343,12 +343,23 @@ export class PerfCollectionStrategy {
                 timeTaken = PrecisionDate.Now - startTime;
             });
 
+            // ... and before a render target with a hook that may draw into it: that clear is left out
+            let clearStartTime = 0;
+            const onCameraClearObserver = scene._onCameraClearInRenderTargetsObservable.add((starts) => {
+                if (starts) {
+                    clearStartTime = PrecisionDate.Now;
+                } else {
+                    startTime += PrecisionDate.Now - clearStartTime;
+                }
+            });
+
             return {
                 id: "Render Targets",
                 getData: () => timeTaken,
                 dispose: () => {
                     scene.onBeforeRenderTargetsRenderObservable.remove(onBeforeRenderTargetsObserver);
                     scene._onRenderTargetsRenderedObservable.remove(onRenderTargetsRenderedObserver);
+                    scene._onCameraClearInRenderTargetsObservable.remove(onCameraClearObserver);
                 },
             };
         };
