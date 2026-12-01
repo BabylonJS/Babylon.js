@@ -29,8 +29,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         "projection",
         "near",
         "texelSize",
-        "xViewport",
-        "yViewport",
+        "inverseProjection",
         "viewport",
         "maxZ",
         "minZAspect",
@@ -131,6 +130,7 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
     private _sampleSphere: number[];
     private readonly _normalWorldToViewMatrix = new Matrix();
     private readonly _normalWorldToView = new Float32Array(9);
+    private readonly _inverseProjection = new Matrix();
 
     constructor(name: string, scene: Scene, options?: EffectWrapperCreationOptions) {
         super({
@@ -178,14 +178,11 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         effect.setFloat("near", camera.minZ);
         if (camera.mode === Camera.PERSPECTIVE_CAMERA) {
             effect.setMatrix3x3("depthProjection", ThinSSAO2PostProcess.PERSPECTIVE_DEPTH_PROJECTION);
-            const viewportSize = Math.tan(camera.fov / 2);
-            if (camera.fovMode === Camera.FOVMODE_VERTICAL_FIXED) {
-                effect.setFloat("xViewport", viewportSize * this._scene.getEngine().getAspectRatio(camera, true));
-                effect.setFloat("yViewport", viewportSize);
-            } else {
-                effect.setFloat("xViewport", viewportSize);
-                effect.setFloat("yViewport", viewportSize / this._scene.getEngine().getAspectRatio(camera, true));
-            }
+            // The view rays of the pixels are unprojected with the inverse of the projection the samples are projected with, rather than built
+            // from the field of view and the aspect ratio: they are also right for off-axis (asymmetric) projections, like the ones of the eyes
+            // of XR headsets, and for tilted projection planes
+            projectionMatrix.invertToRef(this._inverseProjection);
+            effect.setMatrix("inverseProjection", this._inverseProjection);
         } else {
             const halfWidth = this._scene.getEngine().getRenderWidth() / 2.0;
             const halfHeight = this._scene.getEngine().getRenderHeight() / 2.0;
