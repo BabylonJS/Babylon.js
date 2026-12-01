@@ -887,6 +887,8 @@ export class ShadowGenerator implements IShadowGenerator {
     // Whether the shadow map alpha tests _opacityTexture as the material's own alpha test: in its channel, times the
     // material's alpha test factor (see Material._alphaTestsAllPassesAlike())
     private _usesMaterialAlphaTest = false;
+    // Whether the shadow map reads the alpha of _opacityTexture from its red channel (see Material._getRedChannelAlphaTestTexture())
+    private _alphaFromRed = false;
 
     /**
      * @internal
@@ -1520,8 +1522,8 @@ export class ShadowGenerator implements IShadowGenerator {
             effect.setFloat2("depthValuesSM", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera));
 
             if (isTransparent && this.enableSoftTransparentShadow) {
-                // A material's own alpha test keeps its channel, rather than the luminance
-                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest;
+                // A material's own alpha test, or a texture whose red channel holds the alpha, keeps its channel rather than the luminance
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !this._usesMaterialAlphaTest && !this._alphaFromRed;
                 effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
@@ -1754,6 +1756,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
         this._opacityTexture = null;
         this._usesMaterialAlphaTest = false;
+        this._alphaFromRed = false;
 
         if (!material) {
             return false;
@@ -1796,12 +1799,11 @@ export class ShadowGenerator implements IShadowGenerator {
             const needAlphaTesting = material.needAlphaTestingForMesh(mesh);
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
-                let alphaFromRed = false;
                 const alphaTestsAllPassesAlike = material._alphaTestsAllPassesAlike();
                 if (needAlphaTesting && alphaTestsAllPassesAlike) {
                     // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow
                     const redChannelTexture = material._getRedChannelAlphaTestTexture();
-                    alphaFromRed = !!redChannelTexture;
+                    this._alphaFromRed = !!redChannelTexture;
                     this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
                     this._usesMaterialAlphaTest = true;
                 } else if (!alphaTestsAllPassesAlike || (isTransparent && this.enableSoftTransparentShadow) || this.customShaderOptions) {
@@ -1810,7 +1812,10 @@ export class ShadowGenerator implements IShadowGenerator {
                     // testing: a hard transparent shadow is solid, and does not wait for the texture. A custom shadow map shader can
                     // read it in any case.
                     if (this.useOpacityTextureForTransparentShadow) {
-                        this._opacityTexture = (material as any).opacityTexture;
+                        // A texture whose red channel holds the alpha that the material tests is its opacity texture
+                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                        this._alphaFromRed = !!redChannelTexture;
+                        this._opacityTexture = redChannelTexture ?? (material as any).opacityTexture;
                     } else {
                         this._opacityTexture = material.getAlphaTestTexture();
                     }
@@ -1823,7 +1828,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     const alphaCutOff = (material as any).alphaCutOff ?? ShadowGenerator.DEFAULT_ALPHA_CUTOFF;
 
                     defines.push("#define ALPHATEXTURE");
-                    if (alphaFromRed) {
+                    if (this._alphaFromRed) {
                         defines.push("#define ALPHAFROMRED");
                     }
                     if (needAlphaTesting) {

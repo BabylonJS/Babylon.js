@@ -1551,7 +1551,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
      * Gets the texture whose red channel holds the alpha that the material alpha tests. getAlphaTestTexture() does not
      * return such a texture, because the passes that use it read the alpha channel. The depth renderer and the geometry
      * buffer renderer can read the red channel, and use this texture first. The shadow generator uses it to alpha test a
-     * material that alpha tests all passes alike (see _alphaTestsAllPassesAlike()), as a material that returns one should.
+     * material that alpha tests all passes alike (see _alphaTestsAllPassesAlike()), as a material that returns one should,
+     * and as the material's opacity texture when useOpacityTextureForTransparentShadow is set.
      * @returns the texture whose red channel the alpha test reads, or null if the alpha test does not read a red channel
      * @internal
      */

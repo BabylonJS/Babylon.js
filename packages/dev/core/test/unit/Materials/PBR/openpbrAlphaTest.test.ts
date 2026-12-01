@@ -363,6 +363,23 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(await shadowDefinesAsync({ ...options, enableSoftTransparentShadow: true })).not.toContain("#define ALPHATEXTURE");
         });
 
+        it("dither the soft shadow of a blended caster with the red channel of the geometry opacity texture when the shadow generator uses the opacity texture", async () => {
+            material.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            withBaseColorAlpha(material);
+            const texture = (material.geometryOpacityTexture = createTexture(false));
+
+            const shadowDefines = await shadowDefinesAsync({ useOpacityTextureForTransparentShadow: true, enableSoftTransparentShadow: true });
+            expect(shadowDefines).toContain("#define ALPHATEXTURE");
+            expect(shadowDefines).toContain("#define ALPHAFROMRED");
+            expect(shadowDefines).not.toContain("#define ALPHATESTVALUE");
+            expect(shadowDefines).not.toContain("#define ALPHATESTFACTOR");
+            expect((generator as unknown as { _opacityTexture: unknown })._opacityTexture).toBe(texture);
+
+            // As for the opacity texture of any material, the shadow map waits for it.
+            vi.mocked(texture.isReady).mockReturnValue(false);
+            expect(generator.isReady(mesh.subMeshes[0], false, true)).toBe(false);
+        });
+
         it("dither the soft shadow of a blended caster with the luminance of a texture that gets its alpha from RGB", async () => {
             material.transparencyMode = Material.MATERIAL_ALPHABLEND;
             withBaseColorAlpha(material).getAlphaFromRGB = true;
