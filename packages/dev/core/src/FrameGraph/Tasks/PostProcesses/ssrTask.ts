@@ -1,5 +1,6 @@
-import { type FrameGraph, type FrameGraphRenderPass, type Camera, type FrameGraphTextureHandle } from "core/index";
+import { type FrameGraph, type FrameGraphRenderPass, type Camera, type FrameGraphTextureHandle, type Nullable } from "core/index";
 import { Constants } from "core/Engines/constants";
+import { GetCameraEyes } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 import { ThinSSRPostProcess } from "core/PostProcesses/thinSSRPostProcess";
 
@@ -27,6 +28,11 @@ export class FrameGraphSSRTask extends FrameGraphPostProcessTask {
         return "FrameGraphSSRTask";
     }
 
+    protected override _getEyes(): Nullable<Camera[]> {
+        // the eyes of a stereo or XR camera reflect with their own views and projections
+        return GetCameraEyes(this.camera);
+    }
+
     public override record(skipCreationOfDisabledPasses = false): FrameGraphRenderPass {
         if (
             this.sourceTexture === undefined ||
@@ -51,6 +57,9 @@ export class FrameGraphSSRTask extends FrameGraphPostProcessTask {
                 }
             },
             (context) => {
+                this.postProcess.camera = this._currentEye ?? this.camera;
+                this.postProcess._clipToTarget = this._currentEye ? this._currentEyeClipToTarget : null;
+
                 context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "normalSampler", this.normalTexture);
                 context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "depthSampler", this.depthTexture);
                 context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "reflectivitySampler", this.reflectivityTexture);

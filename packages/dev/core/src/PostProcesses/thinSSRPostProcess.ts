@@ -331,6 +331,13 @@ export class ThinSSRPostProcess extends EffectWrapper {
 
     public camera: Nullable<Camera> = null;
 
+    /**
+     * The transformation from the clip space of the camera to the clip space of the textures, when the camera renders in a viewport of
+     * the textures (an eye of a stereo or XR camera rendering side by side with the other eye). Null when the camera renders to the whole textures.
+     * @internal
+     */
+    public _clipToTarget: Nullable<Matrix> = null;
+
     private _useScreenspaceDepth = false;
 
     public get useScreenspaceDepth() {
@@ -406,7 +413,11 @@ export class ThinSSRPostProcess extends EffectWrapper {
         }
 
         const viewMatrix = camera.getViewMatrix();
-        const projectionMatrix = camera.getProjectionMatrix();
+        let projectionMatrix = camera.getProjectionMatrix();
+        if (this._clipToTarget) {
+            // project to the coordinates of the whole textures, and reconstruct from them
+            projectionMatrix = projectionMatrix.multiplyToRef(this._clipToTarget, TmpVectors.Matrix[5]);
+        }
 
         projectionMatrix.invertToRef(TmpVectors.Matrix[0]);
         viewMatrix.invertToRef(TmpVectors.Matrix[1]);

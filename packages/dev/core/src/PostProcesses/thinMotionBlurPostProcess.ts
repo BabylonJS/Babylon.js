@@ -121,6 +121,19 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
      */
     public textureHeight: number = 0;
 
+    /**
+     * The eye (rig camera) to blur, with its matrices, when the eyes of a stereo or XR camera render side by side in the textures (null to
+     * blur the view of the active camera of the scene)
+     * @internal
+     */
+    public _eye: Nullable<Camera> = null;
+
+    /**
+     * The transformation from the clip space of the eye (_eye) to the clip space of the textures, which the eye renders in a viewport of
+     * @internal
+     */
+    public _clipToTarget: Nullable<Matrix> = null;
+
     public override bind(noDefaultBindings = false) {
         super.bind(noDefaultBindings);
 
@@ -131,17 +144,28 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
         effect.setFloat("motionStrength", this.motionStrength);
 
         if (!this.isObjectBased) {
+            const eye = this._eye;
             const viewProjection = TmpVectors.Matrix[0];
-            viewProjection.copyFrom(this._scene.getTransformMatrix());
+            let projection = this._scene.getProjectionMatrix();
+            if (eye) {
+                // project to the coordinates of the whole textures, and reconstruct from them
+                projection = eye.getProjectionMatrix();
+                if (this._clipToTarget) {
+                    projection = projection.multiplyToRef(this._clipToTarget, TmpVectors.Matrix[1]);
+                }
+                eye.getViewMatrix().multiplyToRef(projection, viewProjection);
+            } else {
+                viewProjection.copyFrom(this._scene.getTransformMatrix());
+            }
 
             viewProjection.invertToRef(this._invViewProjection);
             effect.setMatrix("inverseViewProjection", this._invViewProjection);
 
-            const previousViewProjection = this._getPreviousViewProjection(this._scene.activeCamera);
+            const previousViewProjection = this._getPreviousViewProjection(eye ?? this._scene.activeCamera);
             effect.setMatrix("prevViewProjection", previousViewProjection);
             previousViewProjection.copyFrom(viewProjection);
 
-            effect.setMatrix("projection", this._scene.getProjectionMatrix());
+            effect.setMatrix("projection", projection);
         }
     }
 

@@ -73,6 +73,9 @@ export class FrameGraphSSRRenderingPipelineTask extends FrameGraphTask {
         if (this._ssr) {
             this._ssr.camera = camera;
         }
+        if (this._ssrBlurCombiner) {
+            this._ssrBlurCombiner._eyesCamera = camera;
+        }
     }
 
     /**
@@ -235,7 +238,12 @@ export class FrameGraphSSRRenderingPipelineTask extends FrameGraphTask {
             this._ssrBlurCombiner.sourceTexture = this.sourceTexture;
             this._ssrBlurCombiner.sourceSamplingMode = this.sourceSamplingMode;
             this._ssrBlurCombiner.targetTexture = this.outputTexture;
+            this._ssrBlurCombiner._eyesCamera = this.camera;
             const combinerPass = this._ssrBlurCombiner.record(true, undefined, (context) => {
+                // the eyes of a stereo or XR camera are combined with their own matrices (Fresnel)
+                const combiner = this.ssr._ssrBlurCombinerPostProcess;
+                combiner.camera = this._ssrBlurCombiner._currentEye ?? this.camera;
+                combiner._clipToTarget = this._ssrBlurCombiner._currentEye ? this._ssrBlurCombiner._currentEyeClipToTarget : null;
                 context.bindTextureHandle(this._ssrBlurCombiner.drawWrapper.effect!, "mainSampler", this.sourceTexture);
                 context.bindTextureHandle(this._ssrBlurCombiner.drawWrapper.effect!, "textureSampler", blurYTextureHandle);
                 context.bindTextureHandle(this._ssrBlurCombiner.drawWrapper.effect!, "reflectivitySampler", this.reflectivityTexture);

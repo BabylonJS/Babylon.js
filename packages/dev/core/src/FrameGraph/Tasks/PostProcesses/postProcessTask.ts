@@ -8,8 +8,11 @@ import {
     type IViewportLike,
     type Nullable,
     type IStencilStateProperties,
+    type Camera,
 } from "core/index";
 import { Constants } from "core/Engines/constants";
+import { Matrix } from "core/Maths/math.vector.pure";
+import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphTask } from "../../frameGraphTask";
 
 /**
@@ -126,6 +129,37 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
     protected _outputHeight: number;
 
     /**
+     * The camera whose eyes (rig cameras) the post process is applied for, one at a time (see _getEyes), if the post process depends on the camera
+     * @internal
+     */
+    public _eyesCamera: Nullable<Camera> = null;
+
+    /**
+     * The eye (rig camera) the post process is applied for in the current draw, when the task applies it for each eye (see _getEyes)
+     * @internal
+     */
+    public _currentEye: Nullable<Camera> = null;
+
+    /**
+     * The transformation from the clip space of the viewport of the current eye to the clip space of the output texture (identity without eye).
+     * The projections of the eye followed by this transformation project to the coordinates of the output texture (uv, gl_FragCoord / size)
+     * @internal
+     */
+    public readonly _currentEyeClipToTarget = Matrix.Identity();
+
+    private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * Gets the eyes (rig cameras) to apply the post process for, one at a time, each one in its viewport of the output texture (the eyes of a
+     * stereo or XR camera render their views side by side in the textures of the frame graph). Returns null to apply the post process once
+     * to the whole output texture (no camera, a camera without rig, or rendering to a multiview texture).
+     * @returns the eyes, or null
+     */
+    protected _getEyes(): Nullable<Camera[]> {
+        return GetCameraEyes(this._eyesCamera);
+    }
+
+    /**
      * Constructs a new post process task.
      * @param name Name of the task.
      * @param frameGraph The frame graph this task is associated with.
@@ -198,21 +232,38 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
             if (this.viewport) {
                 context.setViewport(this.viewport);
             }
-            context.applyFullScreenEffect(
-                this._postProcessDrawWrapper,
-                () => {
-                    if (this.sourceTexture !== undefined) {
-                        context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
-                    }
-                    additionalBindings?.(context);
-                    this.postProcess.bind();
-                },
-                this.stencilState,
-                this.disableColorWrite,
-                this.drawBackFace,
-                this.depthTest,
-                this.viewport !== undefined
-            );
+            const apply = () =>
+                context.applyFullScreenEffect(
+                    this._postProcessDrawWrapper,
+                    () => {
+                        if (this.sourceTexture !== undefined) {
+                            context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "textureSampler", this.sourceTexture);
+                        }
+                        additionalBindings?.(context);
+                        this.postProcess.bind();
+                    },
+                    this.stencilState,
+                    this.disableColorWrite,
+                    this.drawBackFace,
+                    this.depthTest,
+                    this.viewport !== undefined
+                );
+            const eyes = this._getEyes();
+            if (eyes) {
+                // one draw per eye, with the matrices of the eye, restricted to its viewport: the texture coordinates still address the
+                // whole textures, and the matrices project to them (_currentEyeClipToTarget)
+                for (const eye of eyes) {
+                    this._currentEye = eye;
+                    ComputeViewportClipToTargetClipToRef(eye.viewport, this._outputWidth, this._outputHeight, this._currentEyeClipToTarget);
+                    context._setScissor(GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._eyeRect));
+                    apply();
+                }
+                context._setScissor(null);
+                this._currentEye = null;
+                Matrix.IdentityToRef(this._currentEyeClipToTarget);
+            } else {
+                apply();
+            }
             context.restoreDefaultFramebuffer();
             context.popDebugGroup();
         });

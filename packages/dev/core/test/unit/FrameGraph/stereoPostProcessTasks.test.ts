@@ -1,0 +1,365 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "core/Engines/Extensions/engine.multiRender";
+import "core/Shaders/postprocess.vertex";
+import "core/Shaders/pass.fragment";
+import "core/Shaders/screenSpaceReflection2.fragment";
+import "core/Shaders/motionBlur.fragment";
+import "core/Shaders/taa.fragment";
+import "core/Shaders/volumetricLightingBlendVolume.fragment";
+import "core/Shaders/volumetricLightingRenderVolume.vertex";
+import "core/Shaders/volumetricLightingRenderVolume.fragment";
+import { type Camera } from "core/Cameras/camera";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine";
+import { FrameGraph } from "core/FrameGraph/frameGraph";
+import { FrameGraphRenderContext } from "core/FrameGraph/frameGraphRenderContext";
+import { type FrameGraphTextureCreationOptions, type FrameGraphTextureHandle } from "core/FrameGraph/frameGraphTypes";
+import { FrameGraphMotionBlurTask } from "core/FrameGraph/Tasks/PostProcesses/motionBlurTask";
+import { type FrameGraphPostProcessTask } from "core/FrameGraph/Tasks/PostProcesses/postProcessTask";
+import { FrameGraphSSRTask } from "core/FrameGraph/Tasks/PostProcesses/ssrTask";
+import { FrameGraphTAATask } from "core/FrameGraph/Tasks/PostProcesses/taaTask";
+import { FrameGraphVolumetricLightingBlendVolumeTask } from "core/FrameGraph/Tasks/PostProcesses/volumetricLightingBlendVolumeTask";
+import { FrameGraphVolumetricLightingTask } from "core/FrameGraph/Tasks/PostProcesses/volumetricLightingTask";
+import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
+import { type IViewportLike } from "core/Maths/math.like";
+import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector";
+import { Viewport } from "core/Maths/math.viewport";
+import { Scene } from "core/scene";
+import { CreateOffAxisStereoCamera } from "../PostProcesses/helpers/stereoCameras";
+
+const Width = 256;
+const Height = 128;
+
+/** A view-space point (left handed) projected by a projection, to the normalized device coordinates */
+function project(point: Vector4, projection: Matrix): Vector4 {
+    const clip = Vector4.TransformCoordinates(new Vector3(point.x, point.y, point.z), projection);
+    return new Vector4(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w, 1);
+}
+
+/** The normalized device coordinates of the whole target where an eye renders a point of its view */
+function ndcInTarget(eye: Camera, viewPoint: Vector4): { x: number; y: number } {
+    const ndc = project(viewPoint, eye.getProjectionMatrix());
+    const vp = eye.viewport;
+    return { x: ((ndc.x * 0.5 + 0.5) * vp.width + vp.x) * 2 - 1, y: ((ndc.y * 0.5 + 0.5) * vp.height + vp.y) * 2 - 1 };
+}
+
+/** The eyes of a stereo camera rendering side by side, as the eyes of an XR camera rendering to the framebuffer of a WebXR layer */
+function CreateSideBySideStereoCamera(scene: Scene) {
+    const stereo = CreateOffAxisStereoCamera(scene);
+    stereo.left.viewport = new Viewport(0, 0, 0.5, 1);
+    stereo.right.viewport = new Viewport(0.5, 0, 0.5, 1);
+    return stereo;
+}
+
+function recordingEffect() {
+    const matrices: Record<string, Matrix[]> = {};
+    const effect = new Proxy({} as Record<string | symbol, unknown>, {
+        get: (target, property) => {
+            if (property === "setMatrix") {
+                return (name: string, matrix: Matrix) => {
+                    (matrices[name] ??= []).push(matrix.clone());
+                };
+            }
+            if (property === "isReady") {
+                return () => true;
+            }
+            if (!(property in target)) {
+                target[property] = vi.fn();
+            }
+            return target[property];
+        },
+    });
+    return { effect, matrices };
+}
+
+describe("Camera eyes helpers", () => {
+    it("map the clip space of a viewport to the clip space of the whole target", () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const { left, right } = CreateSideBySideStereoCamera(scene);
+        const viewPoint = new Vector4(0.3, -0.2, 2, 1);
+
+        for (const eye of [left, right]) {
+            const clipToTarget = ComputeViewportClipToTargetClipToRef(eye.viewport, Width, Height, new Matrix());
+            const ndc = project(viewPoint, eye.getProjectionMatrix().multiply(clipToTarget));
+            const expected = ndcInTarget(eye, viewPoint);
+            expect(ndc.x).toBeCloseTo(expected.x, 5);
+            expect(ndc.y).toBeCloseTo(expected.y, 5);
+            // the depth is unchanged
+            expect(ndc.z).toBeCloseTo(project(viewPoint, eye.getProjectionMatrix()).z, 6);
+        }
+
+        expect(ComputeViewportClipToTargetClipToRef(new Viewport(0, 0, 1, 1), Width, Height, new Matrix()).isIdentity()).toBe(true);
+        expect(GetViewportRectToRef(right.viewport, 257, Height, { x: 0, y: 0, width: 0, height: 0 })).toEqual({ x: 128, y: 0, width: 128, height: Height });
+
+        scene.dispose();
+        engine.dispose();
+    });
+
+    it("give the eyes rendered one at a time only", () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        const mono = new FreeCamera("mono", Vector3.Zero(), scene);
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+
+        expect(GetCameraEyes(mono)).toBeNull();
+        expect(GetCameraEyes(null)).toBeNull();
+        expect(GetCameraEyes(camera)).toEqual([left, right]);
+        camera._renderingMultiview = true;
+        expect(GetCameraEyes(camera)).toBeNull();
+        camera._renderingMultiview = false;
+
+        scene.dispose();
+        engine.dispose();
+    });
+});
+
+describe("Frame graph post-process tasks with the eyes of a stereo camera", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let frameGraph: FrameGraph;
+    let scissors: Array<IViewportLike | null>;
+
+    beforeEach(() => {
+        engine = new NullEngine({ renderWidth: Width, renderHeight: Height, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        engine.getCaps().drawBuffersExtension = true;
+        engine.getCaps().dualSourceBlending = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        scene = new Scene(engine);
+        frameGraph = new FrameGraph(scene);
+        scissors = [];
+        vi.spyOn(FrameGraphRenderContext.prototype, "_setScissor").mockImplementation((rect) => {
+            scissors.push(rect ? { ...rect } : null);
+        });
+        vi.spyOn(FrameGraphRenderContext.prototype, "applyFullScreenEffect").mockImplementation((_drawWrapper, customBindings) => {
+            customBindings?.();
+            return true;
+        });
+        vi.spyOn(FrameGraphRenderContext.prototype, "bindTextureHandle").mockImplementation(() => {});
+        vi.spyOn(FrameGraphRenderContext.prototype, "setTextureSamplingMode").mockImplementation(() => {});
+        vi.spyOn(FrameGraphRenderContext.prototype, "bindRenderTarget").mockImplementation(() => {});
+        vi.spyOn(FrameGraphRenderContext.prototype, "restoreDefaultFramebuffer").mockImplementation(() => {});
+        // the null engine does not create the textures of the frame graph
+        vi.spyOn(frameGraph.textureManager, "_allocateTextures").mockImplementation(() => {});
+        vi.spyOn(FrameGraphRenderContext.prototype, "createRenderTarget").mockImplementation(() => ({ renderTargetWrapper: undefined, dispose: () => {} }) as never);
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        frameGraph.dispose();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    function createTexture(name: string, type = Constants.TEXTURETYPE_UNSIGNED_BYTE): FrameGraphTextureHandle {
+        const options: FrameGraphTextureCreationOptions = {
+            size: { width: Width, height: Height },
+            options: {
+                createMipMaps: false,
+                types: [type],
+                formats: [Constants.TEXTUREFORMAT_RGBA],
+                samples: 1,
+                useSRGBBuffers: [false],
+                creationFlags: [0],
+                labels: [name],
+            },
+            sizeIsPercentage: false,
+        };
+        return frameGraph.textureManager.createRenderTargetTexture(name, options);
+    }
+
+    async function executeWithEffect(task: FrameGraphPostProcessTask) {
+        frameGraph.addTask(task);
+        await frameGraph.buildAsync(false);
+        const recording = recordingEffect();
+        task.drawWrapper.effect = recording.effect as never;
+        frameGraph.execute();
+        return recording.matrices;
+    }
+
+    function createSSRTask(camera: Camera) {
+        const task = new FrameGraphSSRTask("ssr", frameGraph);
+        task.sourceTexture = createTexture("source");
+        task.normalTexture = createTexture("normal");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.reflectivityTexture = createTexture("reflectivity");
+        task.camera = camera;
+        return task;
+    }
+
+    it("reflects each eye with its matrices, projecting to the coordinates of the whole textures, in its viewport", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        const task = createSSRTask(camera);
+
+        const matrices = await executeWithEffect(task);
+
+        expect(matrices["projection"]).toHaveLength(2);
+        expect(matrices["view"][0].equals(left.getViewMatrix())).toBe(true);
+        expect(matrices["view"][1].equals(right.getViewMatrix())).toBe(true);
+        const viewPoint = new Vector4(0.3, -0.2, 2, 1);
+        [left, right].forEach((eye, index) => {
+            const ndc = project(viewPoint, matrices["projection"][index]);
+            const expected = ndcInTarget(eye, viewPoint);
+            expect(ndc.x).toBeCloseTo(expected.x, 5);
+            expect(ndc.y).toBeCloseTo(expected.y, 5);
+            // the inverse reconstructs the view position from the coordinates of the whole textures
+            const back = Vector3.TransformCoordinates(new Vector3(ndc.x, ndc.y, ndc.z), matrices["invProjectionMatrix"][index]);
+            expect(back.x).toBeCloseTo(viewPoint.x, 4);
+            expect(back.z).toBeCloseTo(viewPoint.z, 4);
+        });
+        expect(scissors).toEqual([{ x: 0, y: 0, width: 128, height: Height }, { x: 128, y: 0, width: 128, height: Height }, null]);
+        // the post-process is left without eye transformation for its other users
+        expect(task._currentEye).toBeNull();
+    });
+
+    it("applies the screen space reflections of a camera without rig once, as before", async () => {
+        const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        const task = createSSRTask(camera);
+
+        const matrices = await executeWithEffect(task);
+
+        expect(matrices["projection"]).toHaveLength(1);
+        expect(matrices["projection"][0].equals(camera.getProjectionMatrix())).toBe(true);
+        expect(scissors).toEqual([]);
+        expect(task.postProcess._clipToTarget).toBeNull();
+    });
+
+    it("blurs the motion of each eye with its matrices and its own previous view-projection (screen based)", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        const task = new FrameGraphMotionBlurTask("motionBlur", frameGraph);
+        task.postProcess.isObjectBased = false;
+        task.sourceTexture = createTexture("source");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.camera = camera;
+
+        const matrices = await executeWithEffect(task);
+
+        expect(matrices["inverseViewProjection"]).toHaveLength(2);
+        const world = new Vector3(0.4, 1.5, 1);
+        [left, right].forEach((eye, index) => {
+            const viewPoint = Vector3.TransformCoordinates(world, eye.getViewMatrix());
+            const expected = ndcInTarget(eye, new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1));
+            const ndcDepth = project(new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1), eye.getProjectionMatrix()).z;
+            const back = Vector3.TransformCoordinates(new Vector3(expected.x, expected.y, ndcDepth), matrices["inverseViewProjection"][index]);
+            expect(back.x).toBeCloseTo(world.x, 3);
+            expect(back.y).toBeCloseTo(world.y, 3);
+            expect(back.z).toBeCloseTo(world.z, 3);
+        });
+
+        // in the next frame, each eye reprojects with its own previous view-projection
+        frameGraph.execute();
+        const leftViewProjection = Matrix.Invert(matrices["inverseViewProjection"][0]);
+        const rightViewProjection = Matrix.Invert(matrices["inverseViewProjection"][1]);
+        expect(matrices["prevViewProjection"][2].asArray().every((v, i) => Math.abs(v - leftViewProjection.m[i]) < 1e-4)).toBe(true);
+        expect(matrices["prevViewProjection"][3].asArray().every((v, i) => Math.abs(v - rightViewProjection.m[i]) < 1e-4)).toBe(true);
+    });
+
+    it("computes the extinction of the volumetric lighting of each eye with its projection", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        const task = new FrameGraphVolumetricLightingBlendVolumeTask("blend", frameGraph, true);
+        task.sourceTexture = createTexture("volume");
+        task.targetTexture = createTexture("target");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.camera = camera;
+
+        const matrices = await executeWithEffect(task);
+
+        expect(matrices["invProjection"]).toHaveLength(2);
+        const viewPoint = new Vector4(-0.5, 0.2, 3, 1);
+        [left, right].forEach((eye, index) => {
+            const expected = ndcInTarget(eye, viewPoint);
+            const ndcDepth = project(viewPoint, eye.getProjectionMatrix()).z;
+            const back = Vector3.TransformCoordinates(new Vector3(expected.x, expected.y, ndcDepth), matrices["invProjection"][index]);
+            expect(back.x).toBeCloseTo(viewPoint.x, 4);
+            expect(back.y).toBeCloseTo(viewPoint.y, 4);
+            expect(back.z).toBeCloseTo(viewPoint.z, 4);
+        });
+    });
+
+    it("blends the volumetric lighting without extinction once", async () => {
+        const { camera } = CreateSideBySideStereoCamera(scene);
+        const task = new FrameGraphVolumetricLightingBlendVolumeTask("blend", frameGraph, false);
+        task.sourceTexture = createTexture("volume");
+        task.targetTexture = createTexture("target");
+        task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        task.camera = camera;
+
+        await executeWithEffect(task);
+
+        expect(scissors).toEqual([]);
+    });
+
+    it("reconstructs the positions of the lighting volume of each eye with its view-projection, in its viewport", () => {
+        const { left, right } = CreateSideBySideStereoCamera(scene);
+        const task = new FrameGraphVolumetricLightingTask("volumetric", frameGraph);
+        const internals = task as unknown as {
+            _volumeTextureWidth: number;
+            _volumeTextureHeight: number;
+            _bindInverseViewProjection: (effect: unknown) => void;
+        };
+        internals._volumeTextureWidth = Width;
+        internals._volumeTextureHeight = Height;
+        const world = new Vector3(0.4, 1.5, 1);
+
+        for (const eye of [left, right]) {
+            // as the object renderer task renders an eye: detached from its camera, active, with its transformation
+            const rigParent = eye.rigParent;
+            eye.rigParent = undefined;
+            scene._activeCamera = eye;
+            scene.setTransformMatrix(eye.getViewMatrix(), eye.getProjectionMatrix());
+            const { effect, matrices } = recordingEffect();
+
+            internals._bindInverseViewProjection(effect);
+
+            eye.rigParent = rigParent;
+            const viewPoint = Vector3.TransformCoordinates(world, eye.getViewMatrix());
+            const expected = ndcInTarget(eye, new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1));
+            const ndcDepth = project(new Vector4(viewPoint.x, viewPoint.y, viewPoint.z, 1), eye.getProjectionMatrix()).z;
+            const back = Vector3.TransformCoordinates(new Vector3(expected.x, expected.y, ndcDepth), matrices["invViewProjection"][0]);
+            expect(back.x).toBeCloseTo(world.x, 3);
+            expect(back.y).toBeCloseTo(world.y, 3);
+            expect(back.z).toBeCloseTo(world.z, 3);
+        }
+
+        task.dispose();
+    });
+
+    it("jitters both eyes with the same sample, sized to their viewport", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const unjittered = [left.getProjectionMatrix().clone(), right.getProjectionMatrix().clone()];
+        const objectRendererTask = new FrameGraphObjectRendererTask("objects", frameGraph, scene);
+        objectRendererTask.targetTexture = createTexture("color");
+        objectRendererTask.camera = camera;
+        objectRendererTask.objectList = { meshes: [], particleSystems: [] };
+        const taaTask = new FrameGraphTAATask("taa", frameGraph);
+        taaTask.sourceTexture = objectRendererTask.outputTexture;
+        taaTask.objectRendererTask = objectRendererTask;
+        frameGraph.addTask(objectRendererTask);
+        frameGraph.addTask(taaTask);
+        await frameGraph.buildAsync(false);
+        taaTask.drawWrapper.effect = recordingEffect().effect as never;
+        const jitters: number[][] = [];
+        objectRendererTask.objectRenderer.onBeforeRenderObservable.add(() => {
+            const eye = objectRendererTask.objectRenderer.activeCamera!;
+            const index = eye === left ? 0 : 1;
+            const m = eye.getProjectionMatrix().m;
+            jitters.push([m[8] - unjittered[index].m[8], m[9] - unjittered[index].m[9]]);
+        });
+
+        frameGraph.execute();
+
+        expect(jitters).toHaveLength(2);
+        expect(jitters[0][0]).toBeCloseTo(jitters[1][0], 6);
+        expect(jitters[0][1]).toBeCloseTo(jitters[1][1], 6);
+        expect(Math.abs(jitters[0][0]) + Math.abs(jitters[0][1])).toBeGreaterThan(0);
+        // the eyes render in halves of the texture: the jitter spans their pixels
+        expect(taaTask.postProcess.textureWidth).toBe(Width / 2);
+        expect(taaTask.postProcess.textureHeight).toBe(Height);
+        // the eyes are attached to their camera again
+        expect(left.rigParent).toBe(camera);
+        expect(right.rigParent).toBe(camera);
+    });
+});
