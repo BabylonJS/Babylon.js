@@ -12,6 +12,7 @@ import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
 import { type SubMesh } from "../../Meshes/subMesh.pure";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { Texture } from "../../Materials/Textures/texture.pure";
+import { ThinTexture } from "./thinTexture";
 import { PostProcessManager } from "../../PostProcesses/postProcessManager";
 import { type PostProcess } from "../../PostProcesses/postProcess.pure";
 import { Constants } from "../../Engines/constants";
@@ -434,6 +435,27 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     private _currentUseCameraPostProcess: boolean;
     private _currentDumpForDebug: boolean;
     private _dontDisposeObjectRenderer = false;
+    private _eyeLayers: Nullable<{ renderTarget: RenderTargetWrapper; texture: ThinTexture }> = null;
+
+    // the eye layers are being rendered: their mipmaps are generated once, after the last eye
+    private _renderingEyeLayers = false;
+
+    /**
+     * @internal
+     * Set by the owner of a capture that materials sample in screen space for each eye (the opaque background of transmission), when
+     * nothing else uses the texture itself: when a camera renders both eyes at once (multiview), the texture then renders each eye's
+     * view in a layer of _eyeLayersTexture instead of rendering itself, which keeps the image it rendered last.
+     */
+    public _renderEyeLayersInMultiview = false;
+
+    /**
+     * @internal
+     * The views of the eyes of the multiview camera that rendered this texture last, one per layer, if it rendered them (see
+     * _renderEyeLayersInMultiview): null once it renders without them. Each eye's view is rendered with the matrices of that eye.
+     */
+    public get _eyeLayersTexture(): Nullable<ThinTexture> {
+        return this._eyeLayers?.texture ?? null;
+    }
 
     /**
      * Current render pass id of the render target texture. Note it can change over the rendering as there's a separate id for each face of a cube / each layer of an array layer!
@@ -1028,6 +1050,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._renderTarget?.dispose();
         this._renderTarget = null;
+        this._disposeEyeLayers();
 
         const scene = this.getScene();
 
@@ -1086,6 +1109,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this.onBeforeBindObservable.notifyObservers(this);
 
+        // the passes of the eyes are alike: the first one tells if they are ready
+        const eyes = this._getMultiviewEyes();
+        if (eyes) {
+            this._objectRenderer.activeCamera = eyes[0];
+        }
+
         this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
 
         const isReady = this._objectRenderer._checkReadiness();
@@ -1093,6 +1122,10 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this.onAfterUnbindObservable.notifyObservers(this);
 
         this._objectRenderer.finishRender();
+
+        if (eyes) {
+            this._objectRenderer.activeCamera = null;
+        }
 
         scene._viewHistoryIsReadOnly = viewHistoryIsReadOnly;
 
@@ -1120,6 +1153,22 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this.onBeforeBindObservable.notifyObservers(this);
 
+        const eyes = this._getMultiviewEyes();
+        if (eyes && this._canRenderEyeLayers(useCameraPostProcess)) {
+            this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
+            this.onAfterUnbindObservable.notifyObservers(this);
+            if (engine._debugPopGroup) {
+                engine._debugPopGroup();
+            }
+            return;
+        }
+
+        // without eye layers, the texture holds the view of the left eye; the materials stop sampling layers rendered before
+        this._disposeEyeLayers();
+        if (eyes) {
+            this._objectRenderer.activeCamera = eyes[0];
+        }
+
         this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
 
         // a fresh render id before each pass: a submesh skips its draw when its render id is the scene's (so that a pass draws it
@@ -1145,8 +1194,108 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._objectRenderer.finishRender();
 
+        if (eyes) {
+            this._objectRenderer.activeCamera = null;
+        }
+
         if (engine._debugPopGroup) {
             engine._debugPopGroup();
+        }
+    }
+
+    /**
+     * Gets the eyes of the scene's camera when it renders both eyes at once (multiview) and this texture renders its view (it has no
+     * camera of its own). This texture is not a multiview target: it renders the view of each eye, or of the left eye, separately.
+     * @returns the cameras of the eyes, or null
+     */
+    private _getMultiviewEyes(): Nullable<Camera[]> {
+        const camera = this.getScene()?.activeCamera;
+        if (this.activeCamera || !camera || this.getViewCount() > 1) {
+            return null;
+        }
+        const output = camera.outputRenderTarget;
+        return output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
+    }
+
+    // The post processes of a texture or of a camera render to the texture itself: they have no eye layers
+    private _canRenderEyeLayers(useCameraPostProcess: boolean): boolean {
+        return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager && !useCameraPostProcess;
+    }
+
+    private _renderEyeLayers(eyes: Camera[], useCameraPostProcess: boolean, dumpForDebug: boolean): void {
+        const scene = this.getScene()!;
+        const eyeLayers = this._getEyeLayersRenderTarget(eyes.length);
+        const renderTarget = this._renderTarget;
+        this._renderingEyeLayers = true;
+        try {
+            for (let eye = 0; eye < eyes.length; eye++) {
+                this._objectRenderer.activeCamera = eyes[eye];
+                this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+                scene.incrementRenderId();
+                this._renderTarget = eyeLayers;
+                // each eye is a layer of the same pass
+                this._renderToTarget(0, useCameraPostProcess, dumpForDebug, eye, 0);
+                this._renderTarget = renderTarget;
+                scene.resetCachedMaterial();
+                this._objectRenderer.finishRender();
+            }
+        } finally {
+            this._renderTarget = renderTarget;
+            this._objectRenderer.activeCamera = null;
+            this._renderingEyeLayers = false;
+        }
+
+        // once for all the layers
+        if (eyeLayers.texture?.generateMipMaps) {
+            scene.getEngine().generateMipmaps(eyeLayers.texture);
+        }
+    }
+
+    private _getEyeLayersRenderTarget(layers: number): RenderTargetWrapper {
+        const width = this.getRenderWidth();
+        const height = this.getRenderHeight();
+        // the samples of the texture, which can change after it is created
+        const samples = this.samples;
+        const current = this._eyeLayers?.renderTarget;
+        if (current && (current.width !== width || current.height !== height || current.layers !== layers)) {
+            this._disposeEyeLayers();
+        }
+        if (!this._eyeLayers) {
+            // a texture array of its own, never an attachment supplied for the texture
+            const { colorAttachment: _colorAttachment, noColorAttachment: _noColorAttachment, ...options } = this._renderTargetOptions;
+            const renderTarget = this.getScene()!
+                .getEngine()
+                .createRenderTargetTexture({ width, height, layers }, { ...options, samples, label: `${this.name} (eyes)` });
+            const texture = new ThinTexture(renderTarget.texture);
+            texture.wrapU = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+            texture.wrapV = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+            this._eyeLayers = { renderTarget, texture };
+            this._markMaterialsDirty();
+        } else if (this._eyeLayers.renderTarget.samples !== samples) {
+            this._eyeLayers.renderTarget.setSamples(samples);
+        }
+        return this._eyeLayers.renderTarget;
+    }
+
+    private _disposeEyeLayers(): void {
+        if (!this._eyeLayers) {
+            return;
+        }
+        this._eyeLayers.renderTarget.dispose();
+        this._eyeLayers = null;
+        this._markMaterialsDirty();
+    }
+
+    // The materials sampling this texture compile and bind another sampler when the eye layers appear or go, frozen or not
+    private _markMaterialsDirty(): void {
+        const materials = this.getScene()?.materials;
+        if (!materials) {
+            return;
+        }
+        for (const material of materials) {
+            if (material.hasTexture(this)) {
+                material.markDirty(true);
+            }
         }
     }
 
@@ -1180,7 +1329,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         if (!this._renderTarget) {
             return;
         }
-        engine.unBindFramebuffer(this._renderTarget, this.isCube, () => {
+        engine.unBindFramebuffer(this._renderTarget, this.isCube || this._renderingEyeLayers, () => {
             this.onAfterRenderObservable.notifyObservers(faceIndex);
         });
     }
@@ -1200,7 +1349,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         }
     }
 
-    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0): void {
+    private _renderToTarget(faceIndex: number, useCameraPostProcess: boolean, dumpForDebug: boolean, layer = 0, passIndex = faceIndex + layer): void {
         const scene = this.getScene();
 
         if (!scene) {
@@ -1216,7 +1365,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
 
-        this._objectRenderer.render(faceIndex + layer, true); // only faceIndex or layer (if any) will be different from 0 (we don't support array of cubes), so it's safe to add them to get the pass index
+        this._objectRenderer.render(passIndex, true); // only faceIndex or layer (if any) will be different from 0 (we don't support array of cubes), so it's safe to add them to get the pass index
 
         this._unbindFrameBuffer(engine, faceIndex);
 
@@ -1384,6 +1533,7 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._renderTarget?.dispose();
         this._renderTarget = null;
         this._texture = null;
+        this._disposeEyeLayers();
 
         super.dispose();
     }
@@ -1391,6 +1541,8 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public override _rebuild(): void {
         this._objectRenderer._rebuild();
+        // created again by the next multiview render
+        this._disposeEyeLayers();
 
         if (this._postProcessManager) {
             this._postProcessManager._rebuild();

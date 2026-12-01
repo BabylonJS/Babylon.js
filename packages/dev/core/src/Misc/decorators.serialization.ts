@@ -20,6 +20,11 @@ export interface ICopySourceOptions {
      * only clone it once and reuse it on the other channels. Default false
      */
     cloneTexturesOnlyOnce?: boolean;
+
+    /**
+     * names of the properties not to copy
+     */
+    excludedProperties?: readonly string[];
 }
 
 const CopySource = function <T>(creationFunction: () => T, source: T, instanciate: boolean, options: ICopySourceOptions = {}): T {
@@ -37,6 +42,10 @@ const CopySource = function <T>(creationFunction: () => T, source: T, instanciat
 
     // Properties
     for (const property in classStore) {
+        if (options.excludedProperties?.includes(property)) {
+            continue;
+        }
+
         const propertyDescriptor = classStore[property];
         const sourceProperty = (<any>source)[property];
         const propertyType = propertyDescriptor.type;

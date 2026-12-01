@@ -41,6 +41,9 @@ import {
     PrepareDefinesForMergedUV,
     PrepareDefinesForMisc,
     PrepareDefinesForMultiview,
+    GetMultiviewEyeLayers,
+    EffectHasDefine,
+    EyeLayersNeedHighPrecision,
     PrepareDefinesForOIT,
     PrepareDefinesForPrePass,
     PrepareUniformsAndSamplersList,
@@ -396,6 +399,16 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public REFRACTED_BACKGROUND = false;
 
     /**
+     * The background texture holds the view of each eye in a layer (multiview).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS = false;
+
+    /**
+     * The layers of the background are sampled in high precision (a full float capture).
+     */
+    public REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = false;
+
+    /**
      * Refraction of direct lights.
      */
     public REFRACTED_LIGHTS = false;
@@ -451,6 +464,7 @@ export class OpenPBRMaterialDefines extends ImageProcessingDefinesMixin(OpenPBRM
     public POINTSIZE = false;
     public FOG = false;
     public LOGARITHMICDEPTH = false;
+    public MULTIVIEW = false;
     public CAMERA_ORTHOGRAPHIC = false;
     public CAMERA_PERSPECTIVE = false;
     public AREALIGHTSUPPORTED = true;
@@ -594,10 +608,10 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     private _specularWeight: Property<number> = new Property<number>("specular_weight", 1, "vReflectanceInfo", 4, 3);
 
     /**
-     * Weight texture of the specular lobe.
+     * Weight texture of the specular lobe, read from its red channel.
      * See OpenPBR's specs for specular_weight
      */
-    @addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")
+    @addAccessorsForMaterialProperty("_onSpecularWeightTextureChanged")
     accessor specularWeightTexture: Nullable<BaseTexture>;
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     private _specularWeightTexture: Sampler = new Sampler("specular_weight", "specularWeight", "SPECULAR_WEIGHT");
@@ -1572,13 +1586,26 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * Specifies that the specular weight will be read from the alpha channel.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * It applies to the current specular weight texture only: assigning another one resets it.
      * @internal
      */
     public _useSpecularWeightFromAlpha = false;
 
     /**
+     * Called when specularWeightTexture changes. The channel choices belong to the textures they were made for,
+     * so a newly assigned texture is read from its own red channel until its loader selects otherwise.
+     * @internal
+     */
+    public _onSpecularWeightTextureChanged(): void {
+        this._useSpecularWeightFromAlpha = false;
+        this._useSpecularWeightFromSpecularColorTexture = false;
+        this._markAllSubMeshesAsTexturesDirty();
+    }
+
+    /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
+     * Assigning a specular weight texture resets it.
      * @internal
      */
     public _useSpecularWeightFromSpecularColorTexture = false;
@@ -2667,7 +2694,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                 }
 
                 if (defines.REFRACTED_BACKGROUND) {
-                    ubo.setTexture("backgroundRefractionSampler", this._backgroundRefractionTexture);
+                    // the sampler of the effect drawing, which can be the previous variant while the next one compiles
+                    ubo.setTexture(
+                        "backgroundRefractionSampler",
+                        (defines.MULTIVIEW || defines.REFRACTED_BACKGROUND_EYE_LAYERS) && EffectHasDefine(effect, "REFRACTED_BACKGROUND_EYE_LAYERS")
+                            ? (this._backgroundRefractionTexture as RenderTargetTexture)._eyeLayersTexture
+                            : this._backgroundRefractionTexture
+                    );
                     ubo.updateMatrix("backgroundRefractionMatrix", this._backgroundRefractionTexture!.getReflectionTextureMatrix());
                     TmpVectors.Vector3[1].set(Math.log2(this._backgroundRefractionTexture!.getSize().width), 0, 0);
                     ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
@@ -2802,7 +2835,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             }
         }
 
-        if (this._radianceTexture === texture) {
+        if (this._radianceTexture === texture || this._backgroundRefractionTexture === texture) {
             return true;
         }
 
@@ -3392,6 +3425,15 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
+
+        // In multiview, a background rendered for the scene's camera holds the view of each eye in a layer
+        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND ? GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW) : null;
+        const backgroundEyeLayersHighp = EyeLayersNeedHighPrecision(backgroundEyeLayers);
+        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers || defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP !== backgroundEyeLayersHighp) {
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS = !!backgroundEyeLayers;
+            defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = backgroundEyeLayersHighp;
+            defines.markAsUnprocessed();
+        }
 
         // External config
         this._eventInfo.defines = defines;
