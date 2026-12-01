@@ -433,8 +433,10 @@ jobs:
           - script: |
                 set -euo pipefail
                 # A release-triggered run checks out the latest version tag, which can
-                # predate the standalone MCP packages. Skip only in that case.
-                if [[ ! -f packages/public/@babylonjs/mcp-servers/scripts/verifyMcpServerPackages.mjs ]] && \
+                # predate the standalone MCP packages. Skip only when none exist.
+                shopt -s nullglob
+                standalonePackages=(packages/public/@babylonjs/*-mcp-server/package.json)
+                if (( ${#standalonePackages[@]} == 0 )) && \
                     [[ "$BUILD_REASON" == "ResourceTrigger" || "$BUILD_REASON" == "BuildCompletion" ]]; then
                     echo "This release checkout predates the standalone MCP server packages; nothing to verify."
                     exit 0
