@@ -1,4 +1,4 @@
-// Selected entries from the schema-v1 bundle output in BabylonJS/Babylon.js#19290 (dfc266a137).
+// Selected entries from the schema-v1 bundle output in BabylonJS/Babylon.js#19290 (8a631e5516).
 export const FrameworkManifestFixture = {
     schemaVersion: 1,
     bundles: [
@@ -18,7 +18,7 @@ export const FrameworkManifestFixture = {
                     RegisterGLTF1Loader: "RegisterGLTF1Loader",
                 },
                 "glTF/2.0/glTFLoader": {
-                    GLTFFileLoader: "GLTFFileLoader__glTF_2_0_glTFLoader_pure_eb486dd1",
+                    GLTFFileLoader: "GLTFFileLoader",
                     ArrayItem: "ArrayItem",
                     LoadBoundingInfoFromPositionAccessor: "LoadBoundingInfoFromPositionAccessor",
                     GLTFLoader: "GLTFLoader__glTF_2_0_glTFLoader_pure_eb486dd1",

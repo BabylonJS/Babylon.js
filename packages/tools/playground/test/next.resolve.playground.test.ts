@@ -78,7 +78,7 @@ test("Playground deep-import shims execute in an isolated frame with a single bu
                 export const GLTF1 = { GLTFLoader: GLTFLoader__glTF_1_0_glTFLoader_pure_da24f649 };
                 export const GLTF2 = { GLTFLoader: GLTFLoader__glTF_2_0_glTFLoader_pure_eb486dd1 };
                 export const GLTFLoaderBase = 1, GLTFLoaderExtension = 2, RegisterGLTF1Loader = 3;
-                export const GLTFFileLoader__glTF_2_0_glTFLoader_pure_eb486dd1 = 4;
+                export const GLTFFileLoader = 4;
                 export const ArrayItem = 5, LoadBoundingInfoFromPositionAccessor = 6, RegisterGLTF2Loader = 7;`,
         })
     );
