@@ -3554,6 +3554,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Begin a new frame
      */
     public override beginFrame(): void {
+        this._timestampQuery.startFrame(this._uploadEncoder);
         this._measureFps();
         if (this._snapshotRecordAgain) {
             this._snapshotRecordAgain = false;
@@ -3688,8 +3689,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         } else {
             this._debugPushAfterStartOfEncoder();
         }
-
-        this._timestampQuery.startFrame(this._uploadEncoder);
 
         this._textureHelper.setCommandEncoder(this._uploadEncoder);
 

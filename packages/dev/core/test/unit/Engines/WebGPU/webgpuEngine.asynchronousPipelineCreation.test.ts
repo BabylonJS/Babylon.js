@@ -188,7 +188,7 @@ function CreateEngine(compatibilityMode: boolean) {
         _scratchNonIndexedDrawCommand: CreateWebGPURenderPassNonIndexedDrawCommand(),
         // the draws of the compatibility mode reach their pass in order
         _renderPassDrawBatcher: { submit: (command: IWebGPURenderPassDrawCommand) => ApplyWebGPURenderPassDrawCommand(command) },
-        _timestampQuery: { endPass: () => {}, endFrame: () => {} },
+        _timestampQuery: { startFrame: () => {}, endPass: () => {}, endFrame: () => {} },
         _timestampIndex: 0,
         _internalFrameCounter: 0,
         _textureHelper: { destroyDeferredTextures: () => {} },

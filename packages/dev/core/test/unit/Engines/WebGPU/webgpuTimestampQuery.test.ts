@@ -45,7 +45,78 @@ function encoder() {
 const measure = (t: ReturnType<typeof setup>, count = 2) => new WebGPUDurationMeasure(t.engine as any, t.device as any, t.bufferManager as any, count);
 const tick = async () => await new Promise((resolve) => setTimeout(resolve, 0));
 
+function frameEngine(order: string[] = []): WebGPUEngine {
+    return Object.assign(Object.create(WebGPUEngine.prototype), {
+        _measureFps: () => {},
+        onBeginFrameObservable: new Observable(),
+        _submitted: null,
+        _resolveSubmitted: null,
+        _commandBuffers: [null, null],
+        _uploadEncoder: encoder(),
+        _renderEncoder: encoder(),
+        _uploadEncoderDescriptor: {},
+        _renderEncoderDescriptor: {},
+        _internalFrameCounter: 0,
+        _frameId: 3,
+        _device: { queue: { submit: () => order.push("submit") }, createCommandEncoder: encoder },
+        _endCurrentRenderPass: () => {},
+        _debugPopBeforeEndOfEncoder: () => {},
+        _debugPushAfterStartOfEncoder: () => {},
+        _debugMarkersEncoderGroups: [],
+        _debugMarkersPassGroups: [],
+        _timestampQuery: { startFrame: () => {} },
+        _textureHelper: { setCommandEncoder: () => {} },
+        _bundleList: { reset: () => {} },
+    }) as WebGPUEngine;
+}
+
 describe("WebGPU frame timestamps", () => {
+    it("timestamps the first upload encoder before begin-frame observers even when they flush", () => {
+        const engine = frameEngine();
+        const start = vi.fn();
+        (engine as any)._timestampQuery = { startFrame: start };
+        const first = (engine as any)._uploadEncoder;
+        engine.onBeginFrameObservable.addOnce(() => {
+            expect(start).toHaveBeenCalledWith(first);
+            engine.flushFramebuffer();
+        });
+        engine.beginFrame();
+        engine.flushFramebuffer();
+        engine.flushFramebuffer(true);
+        expect(start).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips a busy frame rather than measuring just the work after an intermediate submit", async () => {
+        const t = setup();
+        const engine = frameEngine();
+        let finishReadback!: () => void;
+        t.mapAsync.mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    finishReadback = resolve;
+                })
+        );
+        const query = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any);
+        (engine as any)._timestampQuery = query;
+        query.enable = true;
+        query.startFrame((engine as any)._uploadEncoder);
+        query.endFrame((engine as any)._renderEncoder);
+        engine.flushFramebuffer(true);
+        await tick();
+
+        engine.beginFrame(); // Previous readback is still pending.
+        finishReadback();
+        await tick();
+        engine.flushFramebuffer();
+        expect((engine as any)._uploadEncoder.passes).toHaveLength(0);
+        query.endFrame((engine as any)._renderEncoder);
+        expect((engine as any)._renderEncoder.passes).toHaveLength(0);
+        engine.flushFramebuffer(true);
+
+        engine.beginFrame();
+        expect((engine as any)._uploadEncoder.passes[0].timestampWrites.beginningOfPassWriteIndex).toBe(0);
+    });
+
     it("stamps the frame with empty compute passes, not with the encoder's writeTimestamp", () => {
         const t = setup();
         const e = encoder();
@@ -154,27 +225,7 @@ describe("WebGPU frame timestamps", () => {
 
     it("is released by flushFramebuffer right after the queue submit, and a later wait is for the next submit", async () => {
         const order: string[] = [];
-        const commandEncoder = () => ({ finish: () => ({}) });
-        const engine = Object.assign(Object.create(WebGPUEngine.prototype), {
-            _submitted: null,
-            _resolveSubmitted: null,
-            _commandBuffers: [null, null],
-            _uploadEncoder: commandEncoder(),
-            _renderEncoder: commandEncoder(),
-            _uploadEncoderDescriptor: {},
-            _renderEncoderDescriptor: {},
-            _internalFrameCounter: 0,
-            _frameId: 3,
-            _device: { queue: { submit: () => order.push("submit") }, createCommandEncoder: commandEncoder },
-            _endCurrentRenderPass: () => {},
-            _debugPopBeforeEndOfEncoder: () => {},
-            _debugPushAfterStartOfEncoder: () => {},
-            _debugMarkersEncoderGroups: [],
-            _debugMarkersPassGroups: [],
-            _timestampQuery: { startFrame: () => {} },
-            _textureHelper: { setCommandEncoder: () => {} },
-            _bundleList: { reset: () => {} },
-        }) as WebGPUEngine;
+        const engine = frameEngine(order);
 
         const before = engine._whenSubmittedAsync();
         // eslint-disable-next-line github/no-then
