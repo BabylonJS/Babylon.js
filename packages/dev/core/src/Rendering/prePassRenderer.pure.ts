@@ -399,7 +399,7 @@ export class PrePassRenderer {
     }
 
     /**
-     * Removes a render target, and its requirement from those of the last update.
+     * Removes a render target. The prepass is updated before it is used again if the render target needed something from it at the last update.
      * @internal
      * @param prePassRenderTarget The render target
      */
@@ -409,10 +409,12 @@ export class PrePassRenderer {
             return;
         }
 
-        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise it stays, so that
-        // the next check updates the prepass, which may no longer need the attachments of that render target.
+        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the prepass is
+        // updated before it is used again, also for the same cameras, as it may no longer need the attachments of that render target.
         if (this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === PrePassRenderer._NoRequirement) {
             this._cameraRequirements.splice(index, 1);
+        } else {
+            this._isDirty = true;
         }
         this.renderTargets.splice(index, 1);
     }
