@@ -319,7 +319,8 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
             // Selects alpha together with the texture, so observers of the property already see it read from alpha.
             this._material._setSpecularWeightTextureFromAlpha(value);
         } else {
-            this._material.specularWeightTexture = null;
+            // An explicit clear, which cancels a pending packing, even from a setter wrapper that runs before it.
+            this._material._clearSpecularWeightTexture();
         }
     }
 

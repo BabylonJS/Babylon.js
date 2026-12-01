@@ -1667,8 +1667,20 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * Set while specularWeightTexture is cleared to read the weight from the alpha channel of the specular color
      * texture, so the weight is read from there by the time the observers of the property run. The first assignment
      * of null clears it, so any later one, such as an observer clearing the texture, clears the weight as documented.
+     * _clearSpecularWeightTexture cancels it.
      */
     private _packingSpecularWeight = false;
+
+    /**
+     * Clears specularWeightTexture and a weight read from the alpha channel of the specular color texture, even when
+     * called while _packSpecularWeightInSpecularColorTexture is packing that weight. The explicit clear cancels that
+     * packing, so the assignment of null it was made for clears the weight too.
+     * @internal
+     */
+    public _clearSpecularWeightTexture(): void {
+        this._packingSpecularWeight = false;
+        this.specularWeightTexture = null;
+    }
 
     /**
      * Reads the specular weight from the alpha channel of the specular color texture and clears
