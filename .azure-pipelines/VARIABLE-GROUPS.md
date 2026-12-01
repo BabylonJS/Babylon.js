@@ -180,7 +180,8 @@ a manual emergency fallback.
 
 The internal release pipeline runs on a network-isolated machine and cannot
 reach the MCP Registry, so Registry publication runs in `cd-mcp-registry` on a
-public agent. For each stable tag `X` it:
+public agent. The job timeout (150 minutes) covers both readiness waits. For
+each stable tag `X` it:
 
 1. Checks out the exact tag commit and confirms the tag is on master.
 2. Waits (up to 60 minutes) until the GitHub release `X` is published, not a

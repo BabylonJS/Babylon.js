@@ -60,7 +60,8 @@ pool:
 jobs:
     - job: PublishMcpRegistry
       displayName: "Publish MCP Registry entries"
-      timeoutInMinutes: 90
+      # Both readiness waits can take up to 60 minutes each; leave time for setup and publication.
+      timeoutInMinutes: 150
       steps:
           - checkout: self
             clean: true
