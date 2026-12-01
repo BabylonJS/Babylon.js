@@ -84,6 +84,7 @@ describe("Playground next run service", () => {
         expect(current.post.mock.calls).toEqual([[{ ...current.envelope, type: "run", snapshot }, "*"]]);
         current.send({ type: "state", state: "running" });
         await latest;
+        expect(service.backend).toBeUndefined();
         const stop = service.stopAsync();
         current.send({ type: "disposed" });
         await stop;
@@ -91,15 +92,17 @@ describe("Playground next run service", () => {
 
     it("stops a running frame once and ignores telemetry while waiting for disposal", async () => {
         const { service, container } = Setup();
-        const start = service.runAsync(Snapshot);
+        const start = service.runAsync({ ...Snapshot, runtime: "babylon-esm", backend: "webgpu" });
         await Promise.resolve();
         const frame = GetFrame(container);
+        expect(service.backend).toBeUndefined();
         expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
         frame.send({ type: "ready" }, { origin: location.origin });
         expect(frame.post).not.toHaveBeenCalled();
         frame.send({ type: "ready" });
-        frame.send({ type: "state", state: "running" });
+        frame.send({ type: "state", state: "running", backend: "webgl2" });
         await start;
+        expect(service.backend).toBe("webgl2");
         await service.setInspectorVisibleAsync(true);
         expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "setInspectorVisible", visible: true }, "*");
 
@@ -107,10 +110,11 @@ describe("Playground next run service", () => {
         expect(service.fps).toBe(60);
         const stop = service.stopAsync();
         const stopAgain = service.stopAsync();
-        frame.send({ type: "state", state: "running" });
+        frame.send({ type: "state", state: "running", backend: "webgpu" });
         frame.send({ type: "stats", fps: 30 });
         expect(service.state).toBe("stopped");
         expect(service.fps).toBeUndefined();
+        expect(service.backend).toBeUndefined();
         expect(frame.post.mock.calls.filter(([message]) => message.type === "stop")).toHaveLength(1);
         frame.send({ type: "disposed" });
         await Promise.all([stop, stopAgain]);

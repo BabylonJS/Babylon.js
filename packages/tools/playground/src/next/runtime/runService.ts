@@ -2,6 +2,7 @@ import { type IDisposable } from "core/index";
 import { Deferred } from "core/Misc/deferred";
 import { Observable } from "core/Misc/observable";
 
+import { type EffectiveBackend } from "../contracts/document";
 import { type HostToRunnerMessage, type IExecutionSnapshot, type IRunError, type RunnerToHostMessage, type RunState } from "../contracts/runner";
 import { type IConsoleEntry, type IRunService } from "../contracts/services";
 import { CreateHostRunnerBridge, type IRunnerBridge } from "./bridge";
@@ -36,6 +37,7 @@ export class RunService implements IRunService, IDisposable {
     private _errors: readonly IRunError[] = [];
     private _console: readonly IConsoleEntry[] = [];
     private _fps?: number;
+    private _backend?: EffectiveBackend;
 
     /**
      * Creates a run service without mounting a frame.
@@ -62,6 +64,11 @@ export class RunService implements IRunService, IDisposable {
     /** {@inheritDoc IRunService.fps} */
     public get fps() {
         return this._fps;
+    }
+
+    /** {@inheritDoc IRunService.backend} */
+    public get backend() {
+        return this._backend;
     }
 
     /** {@inheritDoc IRunService.onChanged} */
@@ -209,6 +216,7 @@ export class RunService implements IRunService, IDisposable {
                 if (message.state === "running" && this._state === "preparing") {
                     clearTimeout(run.startupTimer);
                     run.startup.resolve();
+                    this._backend = message.backend;
                     this._setState("running");
                 } else if (message.state === "failed" || message.state === "stopped") {
                     this._retire(run);
@@ -285,6 +293,7 @@ export class RunService implements IRunService, IDisposable {
         this._state = state;
         if (state !== "running") {
             this._fps = undefined;
+            this._backend = undefined;
         }
         this._onChanged.notifyObservers();
     }
