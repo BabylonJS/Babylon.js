@@ -242,7 +242,7 @@ describe("Effect shader preparation", () => {
     it("records the includes and index parameters its sources used only while a fallback rank remains", async () => {
         const includes = ShaderStore.GetIncludesShadersStore();
         includes["fallbackRecordedWeight"] = "uniform float weight{X};";
-        const recordedInputs = (effect: Effect) => effect as unknown as { _preparedSourcesIncludes: unknown; _preparedSourcesIndexParameters: unknown };
+        const recordedInputs = (effect: Effect) => effect._preparedSources!.options;
         const createEffectWithFallbacks = (effectFallbacks: EffectFallbacks) =>
             new Effect(
                 {
@@ -265,10 +265,10 @@ describe("Effect shader preparation", () => {
             const withRanks = createEffectWithFallbacks(fallbacks);
             await vi.waitFor(() => expect(withoutRanks.isReady() && withRanks.isReady()).toBe(true));
 
-            expect(recordedInputs(withoutRanks)._preparedSourcesIncludes).toBeNull();
-            expect(recordedInputs(withoutRanks)._preparedSourcesIndexParameters).toBeNull();
-            expect(recordedInputs(withRanks)._preparedSourcesIncludes).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
-            expect(recordedInputs(withRanks)._preparedSourcesIndexParameters).toEqual({ vertex: {}, fragment: { weightCount: 2 } });
+            expect(recordedInputs(withoutRanks).includesUsed).toBeUndefined();
+            expect(recordedInputs(withoutRanks).indexParametersUsed).toBeUndefined();
+            expect(recordedInputs(withRanks).includesUsed).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
+            expect(recordedInputs(withRanks).indexParametersUsed).toEqual({ vertex: {}, fragment: { weightCount: 2 } });
         } finally {
             delete includes["fallbackRecordedWeight"];
         }

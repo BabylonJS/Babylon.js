@@ -20,6 +20,16 @@ export interface _IStageIndexParameters {
     fragment: { [key: string]: any };
 }
 
+/** @internal What the prepared sources of an effect were prepared with. */
+export interface _IPreparedSources {
+    /** The defines they were prepared with. */
+    defines: string;
+    /** The options they were prepared with, with what preparing them recorded. */
+    options: _IProcessingOptions;
+    /** The integer vertex inputs they were prepared for. */
+    integerVertexInputs?: { [kind: string]: number };
+}
+
 /** @internal */
 export interface _IProcessingOptions {
     defines: string[];

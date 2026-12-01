@@ -1,8 +1,10 @@
 import { type Nullable } from "../types";
 import { type IEffectFallbacks } from "./iEffectFallbacks";
+import { type _IProcessingOptions } from "../Engines/Processors/shaderProcessingOptions";
 
 import { type Effect } from "./effect";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { ShaderStore } from "../Engines/shaderStore";
 
 /** Matches a #define directive and captures the name of the macro it defines. */
 const DefineDirectiveRegex = /^\s*#define\s+([A-Za-z_]\w*)/;
@@ -195,5 +197,53 @@ export class EffectFallbacks implements IEffectFallbacks {
         }
 
         return currentDefines;
+    }
+
+    /**
+     * The prepared sources of an effect have the preprocessor resolved with the defines they were prepared with, so a define
+     * fallback only takes effect once the sources are prepared again. This prepares the sources and includes the effect
+     * already loaded, with its current defines and the integer vertex inputs and index parameters it was prepared for. It
+     * loads none of them again, and fails on an include it no longer has, so the preparation completes, or fails, before this returns.
+     * @param effect defines the effect whose defines a fallback reduced
+     * @returns false if the prepared sources already have these defines, or leave their conditionals to the driver, or the effect
+     * was restored from a cached pipeline and has no sources to prepare again
+     * @internal
+     */
+    public _prepareSourcesAgain(effect: Effect): boolean {
+        const prepared = effect._preparedSources;
+        if (!prepared?.options.conditionalsEvaluated || effect.defines === prepared.defines || !effect._rawVertexSourceCode || !effect._rawFragmentSourceCode) {
+            return false;
+        }
+        const name = typeof effect.name === "string" ? { spectorName: effect.name } : effect.name;
+        const loadedSources = { ...name, vertexSource: effect._rawVertexSourceCode, fragmentSource: effect._rawFragmentSourceCode };
+        const processingContext = effect.getEngine()._getShaderProcessingContext(effect.shaderLanguage, false);
+        if (processingContext && prepared.integerVertexInputs) {
+            processingContext.vertexBufferKindToNumberOfComponents = { ...prepared.integerVertexInputs };
+        }
+        // The includes the sources expanded take precedence over the registered ones, which may have changed or gone since.
+        // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
+        // This does not cover the includes a material plugin with `resolveIncludes` expands in its `processCodeAfterIncludes`
+        // hook: that hook resolves them from the includes store, and with the index parameters, as they are when it runs again.
+        const options: Partial<_IProcessingOptions> = {
+            includesShadersStore: { ...ShaderStore.GetIncludesShadersStore(effect.shaderLanguage), ...prepared.options.includesUsed },
+            failOnMissingInclude: true,
+            // Likewise for the index parameters each stage expanded its indexed includes with, which the caller may have changed since.
+            // Any other is read from the caller's index parameters, and an effect created without any expands no copies of a range it did not record.
+            recordedIndexParameters: prepared.options.indexParametersUsed,
+            indexParameters: effect.getIndexParameters() ?? {},
+        };
+        // The previous pipeline is gone: the effect is ready again once the retry compiles.
+        effect._isReady = false;
+        effect._isShaderCodeProcessingPending = true;
+        // eslint-disable-next-line github/no-then
+        void effect._processShaderCodeAsync(null, false, processingContext, undefined, loadedSources, options).catch((error) => {
+            effect._isShaderCodeProcessingPending = false;
+            if (effect.isDisposed) {
+                return;
+            }
+            // Preparing the sources can depend on the defines, so the remaining fallbacks may still produce a variant that prepares.
+            effect._processCompilationErrors(error, null, true, true);
+        });
+        return true;
     }
 }
