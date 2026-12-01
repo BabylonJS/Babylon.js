@@ -14,6 +14,7 @@ import { PostProcessRenderPipeline } from "core/PostProcesses/RenderPipeline/pos
 import { PostProcessRenderEffect } from "core/PostProcesses/RenderPipeline/postProcessRenderEffect";
 import { PostProcessRenderPipelineManager } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManager";
 import { RegisterPostProcessRenderPipelineManagerSceneComponent } from "core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.pure";
+import { MultiviewPostProcessing } from "core/PostProcesses/multiviewPostProcessing";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 
 describe("WebXRCamera", () => {
@@ -212,6 +213,17 @@ describe("WebXRCamera", () => {
             for (const rigCamera of xrCamera.rigCameras) {
                 expect(rigCamera._getFirstPostProcess()).toBeNull();
             }
+        });
+
+        it("releases the targets in which the eyes rendered at once ran their post-processes when the session ends", () => {
+            const postProcessing = new MultiviewPostProcessing(xrCamera);
+            xrCamera._multiviewPostProcessing = postProcessing;
+            const dispose = vi.spyOn(postProcessing, "dispose");
+
+            sessionManager.onXRSessionEnded.notifyObservers(null);
+
+            expect(dispose).toHaveBeenCalledTimes(1);
+            expect(xrCamera._multiviewPostProcessing).toBeNull();
         });
 
         it("keeps the post-processes of the camera when the session removes a view", () => {

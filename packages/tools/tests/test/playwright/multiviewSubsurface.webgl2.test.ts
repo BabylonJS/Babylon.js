@@ -230,14 +230,11 @@ for (const layout of Cases) {
         if ("skipped" in result) {
             return;
         }
-        const { images, ...numbers } = result;
-        console.log(layout, JSON.stringify(numbers));
-        if (process.env.MULTIVIEW_IMAGES_DIR) {
-            const { writeFileSync } = await import("fs");
-            images.forEach((url, index) => {
-                writeFileSync(`${process.env.MULTIVIEW_IMAGES_DIR}/sss-${layout.replace(/[^a-z0-9]+/gi, "-")}-${index}.png`, Buffer.from(url.split(",")[1], "base64"));
-            });
-        }
+        const { images } = result;
+        await test.info().attach("alone0, alone1, rig0, rig1, without scattering", {
+            body: `<html><body style="background:#888">${images.map((url) => `<img src="${url}" width="256" style="image-rendering:pixelated;margin:4px">`).join("")}</body></html>`,
+            contentType: "text/html",
+        });
         expect(result.error).toBe(0);
         // the scattering changes the image, and the eyes see different views
         expect(result.scatteringVsNone).toBeGreaterThan(0.02);

@@ -180,6 +180,9 @@ export function RegisterEngineMultiview(): void {
             gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target._hardwareTexture!.underlyingResource, 0);
             gl.blitFramebuffer(0, 0, source.width, source.height, 0, 0, target.width, target.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
         }
+        // the framebuffers do not keep the textures
+        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0);
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
         // the framebuffer bound for the engine
         gl.bindFramebuffer(gl.FRAMEBUFFER, this._currentFramebuffer);
     };
