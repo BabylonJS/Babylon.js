@@ -479,7 +479,8 @@ export class Effect implements IDisposable {
 
         const processorOptions: _IProcessingOptions = {
             defines: defines.split("\n"),
-            indexParameters: this._indexParameters,
+            // An effect created without index parameters expands no copies of a named range it did not record on a retry.
+            indexParameters: fallbackInputs ? (this._indexParameters ?? {}) : this._indexParameters,
             recordedIndexParameters: fallbackInputs?.indexParameters ?? undefined,
             isFragment: false,
             shouldUseHighPrecisionShader: this._engine._shouldUseHighPrecisionShader,

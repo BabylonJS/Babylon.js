@@ -352,9 +352,11 @@ describe("Effect shader preparation", () => {
     }
 
     it.each([
-        ["a plain object", () => ({ weightCount: 2 })],
-        ["a class getter", () => new WeightCounts()],
-    ])("expands an include a retry no longer has recorded with the caller's index parameters, given by %s", async (_, createIndexParameters) => {
+        ["a plain object", () => ({ weightCount: 2 }), 2],
+        ["a class getter", () => new WeightCounts(), 2],
+        // Without index parameters, a named range expands no copies, as it did before the retry read them by name.
+        ["none", () => undefined, 0],
+    ])("expands an include a retry no longer has recorded with the caller's index parameters, given by %s", async (_, createIndexParameters, expandedWeights) => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();
         includes["fallbackReplacedWeights"] = "uniform float weight;";
@@ -384,7 +386,13 @@ describe("Effect shader preparation", () => {
             effect._prepareEffect();
             await vi.waitFor(() => expect(effect.isReady()).toBe(true));
 
-            expect(effect.fragmentSourceCode).toContain("uniform float weight1");
+            for (let i = 0; i < 2; i++) {
+                if (i < expandedWeights) {
+                    expect(effect.fragmentSourceCode).toContain(`uniform float weight${i}`);
+                } else {
+                    expect(effect.fragmentSourceCode).not.toContain(`uniform float weight${i}`);
+                }
+            }
         } finally {
             delete includes["fallbackReplacedWeights"];
             delete includes["fallbackReplacedWeight"];
