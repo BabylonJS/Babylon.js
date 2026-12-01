@@ -173,6 +173,11 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
             }
         } else if (texture._source === InternalTextureSource.Raw) {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, texture.mipLevelCount, 0, commandEncoder);
+        } else if (texture.is2DArray) {
+            // each layer of a render target texture array (the view of each eye, one per layer, for instance)
+            for (let layer = 0; layer < texture.depth; ++layer) {
+                this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, layer, commandEncoder);
+            }
         } else {
             this._textureHelper.generateMipmaps(gpuHardwareTexture, mipmapCount, 0, commandEncoder);
         }
