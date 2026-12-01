@@ -1,15 +1,15 @@
 # Playground next: ESM delivery spike
 
-Status: recommendation awaiting product sign-off. No CDN, snapshot, CI, or legacy Playground publishing change is included.
+Status: approved for publishing. Stream F owns implementation and deployment of the self-hosted bundles; this spike changes no publishing infrastructure or legacy Playground code.
 
-## Decision to approve
+## Delivery decision
 
 Use two delivery paths:
 
 1. **Babylon framework packages:** self-hosted, versioned, module-shaped bundles for stable, preview, snapshot, and local builds. Secondary bundles must consume the same core instance as the core bundle.
 2. **Other browser ESM packages:** exact-pinned esm.sh URLs, with raw jsDelivr ESM as the fallback. This includes `@babylonjs/lite-gl`.
 
-Prototype these URLs behind the opt-in preview. Keep the local bundle base configurable, with port `1374` as the default. Publishing the framework bundles remains a separate approval and PR.
+Use these URLs behind the opt-in preview. Keep the local bundle base configurable, with port `1374` as the default. Stream F will publish the framework bundles separately from the resolver.
 
 ## Measurements
 
@@ -46,9 +46,9 @@ BabylonJS/Babylon-Lite#944 independently reduced the self-hosted Lite engine's e
 - Explicit URL mappings are preserved but marked mutable.
 - Node builtins, unresolved local imports, absolute local paths, and mixed stable Babylon versions are rejected before execution.
 
-## Publishing follow-up
+## Publishing follow-up (Stream F)
 
-After approval, prototype module-shaped bundles locally and validate:
+Prototype module-shaped bundles locally and validate:
 
 - loaders/glTF registration;
 - shared class/singleton identity across core, GUI, materials, loaders, and Inspector;
@@ -56,4 +56,4 @@ After approval, prototype module-shaped bundles locally and validate:
 - declaration profile alignment;
 - cold and warm browser measurements against the local port `1374` server.
 
-Only then should a separate PR propose production build and CDN publishing changes.
+After local validation, Stream F will propose the build, snapshot, and CDN publishing changes in a separate PR.
