@@ -729,7 +729,10 @@ export class ShadowGenerator implements IShadowGenerator {
     public enableSoftTransparentShadow: boolean = false;
 
     /**
-     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one
+     * If this is true, use the opacity texture's alpha channel for transparent shadows instead of the diffuse one.
+     * For an OpenPBR material, the opacity texture is the geometry opacity texture, and the shadow reads its red channel.
+     * This option only applies while an OpenPBR material blends without alpha testing: when it alpha tests, the shadow
+     * map alpha tests the texture and channel of the material's own alpha test, regardless of this option.
      */
     public useOpacityTextureForTransparentShadow: boolean = false;
 

@@ -48,6 +48,8 @@ describe("OpenPBRMaterial alpha test texture", () => {
     });
 
     afterEach(() => {
+        // Some tests spy on Effect.prototype, which every effect shares.
+        vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
     });
