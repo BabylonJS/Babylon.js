@@ -1,0 +1,310 @@
+/** @vitest-environment jsdom */
+
+import { FluentProvider, webLightTheme } from "@fluentui/react-components";
+import { Observable } from "core/Misc/observable";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { SettingsStoreContext } from "shared-ui-components/modularTool/contexts/settingsContext";
+import { SettingsStore } from "shared-ui-components/modularTool/services/settingsStore";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+import { type IPlaygroundDocument, DocumentFormatVersion, ExecutionContractVersion } from "../../src/next/contracts/document";
+import { PlaygroundEditorService } from "../../src/next/editor/editorService";
+import { type IDocumentService } from "../../src/next/contracts/services";
+
+type ModelMock = {
+    language: string;
+    path: string;
+    value: string;
+    change: (() => void) | undefined;
+    dispose: ReturnType<typeof vi.fn>;
+    getLanguageId: () => string;
+    getValue: ReturnType<typeof vi.fn<() => string>>;
+    setValue: ReturnType<typeof vi.fn<(value: string) => void>>;
+    onDidChangeContent: (callback: () => void) => void;
+};
+
+const models: ModelMock[] = [];
+const setModel = vi.fn();
+const setPosition = vi.fn();
+const revealPositionInCenter = vi.fn();
+const restoreViewState = vi.fn();
+const disposeEditor = vi.fn();
+const updateOptions = vi.fn();
+const viewState = { cursorState: [] };
+const createEditor = vi.fn((_host: HTMLElement, _options: { ariaLabel: string; model: ModelMock | null }) => ({
+    dispose: disposeEditor,
+    focus: vi.fn(),
+    getAction: vi.fn(),
+    revealPositionInCenter,
+    restoreViewState,
+    saveViewState: () => viewState,
+    setModel,
+    setPosition,
+    updateOptions,
+}));
+const registerLanguage = vi.fn();
+
+vi.mock("monaco-editor/editor/editor.main", () => ({}));
+vi.mock("monaco-editor/editor/editor.api", () => ({
+    Uri: {
+        from: ({ path }: { path: string }) => ({ path }),
+    },
+    languages: {
+        getLanguages: () => [],
+        register: (...args: unknown[]) => registerLanguage(...args),
+        setMonarchTokensProvider: vi.fn(),
+        setLanguageConfiguration: vi.fn(),
+    },
+    editor: {
+        createModel: (value: string, language: string, uri: { path: string }) => {
+            const model: ModelMock = {
+                language,
+                path: uri.path,
+                value,
+                change: undefined,
+                dispose: vi.fn(),
+                getLanguageId: () => model.language,
+                getValue: vi.fn(() => model.value),
+                setValue: vi.fn((nextValue: string) => {
+                    model.value = nextValue;
+                    model.change?.();
+                }),
+                onDidChangeContent: (callback) => {
+                    model.change = callback;
+                },
+            };
+            models.push(model);
+            return model;
+        },
+        create: (host: HTMLElement, options: { ariaLabel: string; model: ModelMock | null }) => createEditor(host, options),
+        setModelLanguage: (model: ModelMock, language: string) => {
+            model.language = language;
+        },
+        setTheme: vi.fn(),
+    },
+}));
+
+type DocumentServiceMock = IDocumentService & {
+    replaceDocument(document: IPlaygroundDocument): void;
+    updateDocument(document: IPlaygroundDocument): void;
+};
+
+function createDocumentService(): DocumentServiceMock {
+    const onChanged = new Observable<void>();
+    let documentGeneration = 0;
+    let document: IPlaygroundDocument = {
+        formatVersion: DocumentFormatVersion,
+        executionContract: ExecutionContractVersion,
+        runtime: "babylon-esm",
+        language: "TS",
+        entry: "index.ts",
+        files: {
+            "index.ts": "export const value = helper;",
+            "helper.ts": "export const helper = 1;",
+        },
+        backend: "auto",
+        framework: { channel: "stable", version: "9.0.0" },
+        imports: {},
+    };
+
+    return {
+        get document() {
+            return document;
+        },
+        get documentGeneration() {
+            return documentGeneration;
+        },
+        metadata: { name: "", description: "", tags: "" },
+        origin: { kind: "new" },
+        isDirty: false,
+        onChanged,
+        newDocument: vi.fn(),
+        loadSnippetAsync: vi.fn(),
+        setFileContent: vi.fn((path: string, content: string) => {
+            document = { ...document, files: { ...document.files, [path]: content } };
+            onChanged.notifyObservers();
+        }),
+        setMetadata: vi.fn(),
+        saveAsync: vi.fn(),
+        forkAsync: vi.fn(),
+        replaceDocument: (nextDocument) => {
+            documentGeneration++;
+            document = nextDocument;
+            onChanged.notifyObservers();
+        },
+        updateDocument: (nextDocument) => {
+            document = nextDocument;
+            onChanged.notifyObservers();
+        },
+    };
+}
+
+describe("PlaygroundEditorService", () => {
+    beforeEach(() => {
+        models.length = 0;
+        vi.clearAllMocks();
+    });
+
+    test("creates one model per document file and navigates between them", () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(models.map((model) => model.path.split("/").pop())).toEqual(["index.ts", "helper.ts"]);
+        expect(service.activeFile).toBe("index.ts");
+
+        service.attach(document.createElement("div"));
+        service.reveal("helper.ts");
+        expect(setPosition).not.toHaveBeenCalled();
+
+        service.reveal("helper.ts", 2, 3);
+
+        expect(service.activeFile).toBe("helper.ts");
+        expect(setModel).toHaveBeenLastCalledWith(models[1]);
+        expect(setPosition).toHaveBeenLastCalledWith({ lineNumber: 2, column: 3 });
+        expect(revealPositionInCenter).toHaveBeenLastCalledWith({ lineNumber: 2, column: 3 });
+
+        models[1].value = "export const helper = 2;";
+        models[1].change?.();
+        expect(documentService.setFileContent).toHaveBeenCalledWith("helper.ts", "export const helper = 2;");
+
+        service.dispose();
+        expect(models.every((model) => model.dispose.mock.calls.length === 1)).toBe(true);
+    });
+
+    test("replaces removed models and follows the new document entry", () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        const initialModels = [...models];
+
+        documentService.replaceDocument({
+            ...documentService.document,
+            language: "JS",
+            entry: "replacement.js",
+            files: { "replacement.js": "export const replacement = true;" },
+        });
+
+        expect(initialModels.every((model) => model.dispose.mock.calls.length === 1)).toBe(true);
+        expect(models[2]).toMatchObject({
+            language: "javascript",
+            path: expect.stringMatching(/\/replacement\.js$/),
+        });
+        expect(service.activeFile).toBe("replacement.js");
+
+        service.dispose();
+    });
+
+    test("replaces identical files with fresh undo and view state while ordinary changes retain their models", () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        const initialDocument = documentService.document;
+        const initialModel = models[0];
+        const detach = service.attach(document.createElement("div"));
+
+        initialModel.setValue("edited");
+        initialModel.setValue(initialDocument.files["index.ts"]);
+        documentService.updateDocument(documentService.document);
+        expect(initialModel.dispose).not.toHaveBeenCalled();
+        expect(models).toHaveLength(2);
+        expect(setModel).not.toHaveBeenCalled();
+        expect(models[1].getValue).not.toHaveBeenCalled();
+        expect(initialModel.getValue).toHaveBeenCalledTimes(2);
+        detach();
+
+        documentService.replaceDocument(initialDocument);
+
+        expect(initialModel.dispose).toHaveBeenCalledOnce();
+        expect(models[2].value).toBe(initialModel.value);
+        expect(models[2].path).not.toBe(initialModel.path);
+        service.attach(document.createElement("div"));
+        expect(createEditor).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ model: models[2] }));
+        expect(restoreViewState).not.toHaveBeenCalled();
+        service.dispose();
+    });
+
+    test("restores the current file's view on reattach and ignores stale detach functions", () => {
+        const service = new PlaygroundEditorService(createDocumentService());
+        const detachFirst = service.attach(document.createElement("div"));
+        const detachSecond = service.attach(document.createElement("div"));
+        expect(restoreViewState).toHaveBeenCalledWith(viewState);
+
+        detachFirst();
+        expect(disposeEditor).toHaveBeenCalledOnce();
+        detachSecond();
+        expect(disposeEditor).toHaveBeenCalledTimes(2);
+        service.dispose();
+    });
+
+    test("drops an inherited file name and falls back to the first own file", () => {
+        const documentService = createDocumentService();
+        documentService.updateDocument({ ...documentService.document, entry: "constructor", files: { constructor: "export {};" } });
+        const service = new PlaygroundEditorService(documentService);
+        service.attach(document.createElement("div"));
+
+        documentService.updateDocument({ ...documentService.document, files: { "index.ts": "export {};" } });
+
+        expect(models[0].dispose).toHaveBeenCalledOnce();
+        expect(service.activeFile).toBe("index.ts");
+        expect(setModel).toHaveBeenLastCalledWith(models[1]);
+        service.dispose();
+    });
+
+    test("uses each file's language and updates retained fallback and FX models", () => {
+        const documentService = createDocumentService();
+        documentService.updateDocument({
+            ...documentService.document,
+            entry: "main",
+            files: { main: "export {};", "helper.js": "", "shader.wgsl": "", "effect.fx": "fn main() {}" },
+        });
+        const service = new PlaygroundEditorService(documentService);
+        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl"]);
+
+        documentService.updateDocument({ ...documentService.document, language: "JS" });
+        models[3].setValue("void main() {}");
+
+        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl"]);
+        expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
+        service.dispose();
+    });
+
+    test("mounts, associates the tabs with the editor, and detaches on unmount", () => {
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+        const host = document.createElement("div");
+        document.body.appendChild(host);
+        const root = createRoot(host);
+        const service = new PlaygroundEditorService(createDocumentService());
+        const Editor = service.component;
+
+        try {
+            act(() =>
+                root.render(
+                    <FluentProvider theme={webLightTheme}>
+                        <SettingsStoreContext.Provider value={new SettingsStore("playground-editor-test")}>
+                            <Editor />
+                        </SettingsStoreContext.Provider>
+                    </FluentProvider>
+                )
+            );
+            const panel = host.querySelector<HTMLElement>('[role="tabpanel"]')!;
+            const tabs = host.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+            expect(createEditor).toHaveBeenCalledExactlyOnceWith(panel, expect.objectContaining({ ariaLabel: "Code editor: index.ts" }));
+            expect([...tabs].map((tab) => tab.getAttribute("aria-controls"))).toEqual([panel.id, panel.id]);
+            expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+            act(() => tabs[1].click());
+
+            expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+            expect(panel.getAttribute("aria-labelledby")).toBe(tabs[1].id);
+            expect(updateOptions).toHaveBeenLastCalledWith({ ariaLabel: "Code editor: helper.ts" });
+            expect(setModel).toHaveBeenLastCalledWith(models[1]);
+            expect(disposeEditor).not.toHaveBeenCalled();
+        } finally {
+            act(() => root.unmount());
+            host.remove();
+            service.dispose();
+            vi.unstubAllGlobals();
+        }
+        expect(disposeEditor).toHaveBeenCalledOnce();
+    });
+});

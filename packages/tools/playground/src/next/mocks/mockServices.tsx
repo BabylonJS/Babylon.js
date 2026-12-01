@@ -92,6 +92,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
     factory: () => {
         const onChanged = new Observable<void>();
         let document = CreateMockDocument("babylon-esm");
+        let documentGeneration = 0;
         let metadata: IDocumentMetadata = { ...EmptyMetadata };
         let origin: DocumentOrigin = { kind: "new" };
         let isDirty = false;
@@ -110,6 +111,9 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             get document() {
                 return document;
             },
+            get documentGeneration() {
+                return documentGeneration;
+            },
             get metadata() {
                 return metadata;
             },
@@ -122,6 +126,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             onChanged,
             newDocument: (runtime) => {
                 document = CreateMockDocument(runtime);
+                documentGeneration++;
                 metadata = { ...EmptyMetadata };
                 origin = { kind: "new" };
                 isDirty = false;
@@ -130,6 +135,7 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
             loadSnippetAsync: async (id) => {
                 const [snippetId, revision = "0"] = id.split("#");
                 document = CreateMockDocument("babylon-esm");
+                documentGeneration++;
                 metadata = { ...EmptyMetadata, name: `Mock snippet ${snippetId}` };
                 origin = { kind: "snippet", id: snippetId, revision, legacyFormat: false };
                 isDirty = false;

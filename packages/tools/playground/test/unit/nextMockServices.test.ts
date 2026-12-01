@@ -31,6 +31,23 @@ describe("Playground next mock services", () => {
         expect(documentService.isDirty).toBe(false);
     });
 
+    it("only increments document generation when replacing the document", async () => {
+        const { documentService } = CreateDocumentAndEditor();
+        const initialGeneration = documentService.documentGeneration;
+        const observed: number[] = [];
+        documentService.onChanged.add(() => observed.push(documentService.documentGeneration));
+
+        documentService.setFileContent("index.js", "edited");
+        documentService.setMetadata({ name: "Title" });
+        await documentService.saveAsync();
+        await documentService.forkAsync();
+        documentService.newDocument("babylon-esm");
+        await documentService.loadSnippetAsync("mock#0");
+        await documentService.loadSnippetAsync("mock#0");
+
+        expect(observed).toEqual([initialGeneration, initialGeneration, initialGeneration, initialGeneration, initialGeneration + 1, initialGeneration + 2, initialGeneration + 3]);
+    });
+
     it("keeps console history for the latest run only and reports the effective backend", async () => {
         const runService = MockRunServiceDefinition.factory() as IRunService;
         const snapshot = { framework: { channel: "stable" }, importMap: {}, resolution: { policyVersion: 0, dependencies: {} } } as const;
