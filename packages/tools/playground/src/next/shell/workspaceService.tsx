@@ -4,22 +4,28 @@ import { type IDisposable } from "core/index";
 import { Observable } from "core/Misc/observable";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 import { type IShellService, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
+import { type IToastService, ToastServiceIdentity } from "shared-ui-components/modularTool/services/toastService";
 
 import { type NarrowWorkspaceView, type IWorkspaceController, type WorkspaceView, Workspace } from "../components/workspace";
-import { WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
+import { CurrentPlaygroundLink, WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
 import { type IDocumentService, type IEditorService, type IRunService, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity } from "../contracts/services";
 
-export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IRunService]> = {
+/**
+ * Creates the workspace shell service for the root containing both the toolbar and the panes.
+ * @param root Playground root and fullscreen target.
+ * @returns The workspace service definition.
+ */
+export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IRunService, IToastService]> => ({
     friendlyName: "Playground Workspace",
-    consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity],
-    factory: (shellService, documentService, editorService, runService) => {
+    consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity, ToastServiceIdentity],
+    factory: (shellService, documentService, editorService, runService, toastService) => {
         const onChanged = new Observable<void>();
         let view: WorkspaceView = "split";
         let narrowView: NarrowWorkspaceView = "code";
-        let fullscreenHost: HTMLElement | null = null;
-        let fullscreenDocument: Document | null = null;
+        const fullscreenDocument = root.ownerDocument;
 
         const onFullscreenChanged = () => onChanged.notifyObservers();
+        fullscreenDocument.addEventListener("fullscreenchange", onFullscreenChanged);
         const controller: IWorkspaceController = {
             get view() {
                 return view;
@@ -28,10 +34,10 @@ export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, I
                 return narrowView;
             },
             get isFullscreen() {
-                return fullscreenDocument?.fullscreenElement === fullscreenHost;
+                return fullscreenDocument.fullscreenElement === root;
             },
             get canFullscreen() {
-                return fullscreenDocument?.fullscreenEnabled ?? false;
+                return fullscreenDocument.fullscreenEnabled;
             },
             onChanged,
             setView: (nextView) => {
@@ -46,21 +52,15 @@ export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, I
                     onChanged.notifyObservers();
                 }
             },
-            setFullscreenHost: (host) => {
-                fullscreenDocument?.removeEventListener("fullscreenchange", onFullscreenChanged);
-                fullscreenHost = host;
-                fullscreenDocument = host?.ownerDocument ?? null;
-                fullscreenDocument?.addEventListener("fullscreenchange", onFullscreenChanged);
-                onChanged.notifyObservers();
-            },
             toggleFullscreenAsync: async () => {
-                if (!fullscreenHost || !fullscreenDocument?.fullscreenEnabled) {
-                    return;
-                }
-                if (fullscreenDocument.fullscreenElement === fullscreenHost) {
-                    await fullscreenDocument.exitFullscreen();
-                } else {
-                    await fullscreenHost.requestFullscreen();
+                try {
+                    if (fullscreenDocument.fullscreenElement === root) {
+                        await fullscreenDocument.exitFullscreen();
+                    } else {
+                        await root.requestFullscreen();
+                    }
+                } catch (error) {
+                    toastService.showToast(`Could not change fullscreen mode: ${error instanceof Error ? error.message : String(error)}`, { intent: "error" });
                 }
             },
         };
@@ -73,6 +73,14 @@ export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, I
             shellService.addCentralContent({
                 key: "PlaygroundWorkspace",
                 component: workspaceContent,
+            }),
+            shellService.addToolbarItem({
+                key: "CurrentPlayground",
+                horizontalLocation: "right",
+                verticalLocation: "top",
+                order: -100,
+                teachingMoment: false,
+                component: CurrentPlaygroundLink,
             }),
             shellService.addToolbarItem({
                 key: "PlaygroundIdentity",
@@ -94,7 +102,7 @@ export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, I
 
         return {
             dispose: () => {
-                fullscreenDocument?.removeEventListener("fullscreenchange", onFullscreenChanged);
+                fullscreenDocument.removeEventListener("fullscreenchange", onFullscreenChanged);
                 onChanged.clear();
                 for (const registration of registrations) {
                     registration.dispose();
@@ -102,4 +110,4 @@ export const WorkspaceServiceDefinition: ServiceDefinition<[], [IShellService, I
             },
         } satisfies IDisposable;
     },
-};
+});

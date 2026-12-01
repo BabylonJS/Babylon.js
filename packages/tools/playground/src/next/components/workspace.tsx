@@ -10,15 +10,23 @@ import { type IEditorService, type IRunService } from "../contracts/services";
 export type WorkspaceView = "split" | "code" | "preview";
 export type NarrowWorkspaceView = Exclude<WorkspaceView, "split">;
 
+/** Shares the workspace view state between the shell toolbar and the panes. */
 export interface IWorkspaceController {
+    /** Desktop pane arrangement. */
     readonly view: WorkspaceView;
+    /** Selected pane on narrow screens. */
     readonly narrowView: NarrowWorkspaceView;
+    /** Whether the Playground root is fullscreen. */
     readonly isFullscreen: boolean;
+    /** Whether fullscreen is available for this document. */
     readonly canFullscreen: boolean;
+    /** Fires when the view or fullscreen state changes. */
     readonly onChanged: IReadonlyObservable<void>;
+    /** Sets the desktop pane arrangement. */
     setView(view: WorkspaceView): void;
+    /** Selects a pane for narrow screens. */
     setNarrowView(view: NarrowWorkspaceView): void;
-    setFullscreenHost(host: HTMLElement | null): void;
+    /** Enters or exits fullscreen. */
     toggleFullscreenAsync(): Promise<void>;
 }
 
@@ -117,10 +125,16 @@ const useStyles = makeStyles({
 
 const ClampPanePercent = (value: number) => Math.min(MaximumPanePercent, Math.max(MinimumPanePercent, value));
 
+/**
+ * Hosts both services while switching which panes are visible.
+ * @param props The editor, runner, and view controller.
+ * @returns The peer-pane workspace.
+ */
 export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
     const { editorService, runService, controller } = props;
     const classes = useStyles();
     const rootRef = useRef<HTMLDivElement>(null);
+    const panesRef = useRef<HTMLDivElement>(null);
     const previewHostRef = useRef<HTMLDivElement>(null);
     const [codePercent, setCodePercent] = useState(50);
     const [isNarrow, setIsNarrow] = useState(false);
@@ -135,11 +149,6 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         return runService.attach(previewHost);
     }, [runService]);
 
-    useLayoutEffect(() => {
-        controller.setFullscreenHost(rootRef.current);
-        return () => controller.setFullscreenHost(null);
-    }, [controller]);
-
     useEffect(() => {
         const mediaQuery = rootRef.current?.ownerDocument.defaultView?.matchMedia(NarrowMediaQuery);
         if (!mediaQuery) {
@@ -153,25 +162,15 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
 
     const updateCodePercent = useCallback((value: number) => setCodePercent(ClampPanePercent(value)), []);
 
-    const onResizePointerDown = useCallback(
+    const onResizePointerMove = useCallback(
         (event: PointerEvent<HTMLDivElement>) => {
-            const workspace = rootRef.current?.querySelector<HTMLElement>('[data-testid="playground-next-workspace-panes"]');
-            if (!workspace) {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
                 return;
             }
-            const separator = event.currentTarget;
-            const ownerDocument = separator.ownerDocument;
-            separator.setPointerCapture(event.pointerId);
-            const bounds = workspace.getBoundingClientRect();
-            const onPointerMove = (moveEvent: globalThis.PointerEvent) => {
-                updateCodePercent(((moveEvent.clientX - bounds.left) / bounds.width) * 100);
-            };
-            const onPointerUp = () => {
-                ownerDocument.removeEventListener("pointermove", onPointerMove);
-                ownerDocument.removeEventListener("pointerup", onPointerUp);
-            };
-            ownerDocument.addEventListener("pointermove", onPointerMove);
-            ownerDocument.addEventListener("pointerup", onPointerUp, { once: true });
+            const bounds = panesRef.current?.getBoundingClientRect();
+            if (bounds?.width) {
+                updateCodePercent(((event.clientX - bounds.left) / bounds.width) * 100);
+            }
         },
         [updateCodePercent]
     );
@@ -204,7 +203,7 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
 
     return (
         <div ref={rootRef} className={classes.root} data-testid="playground-next-workspace">
-            <div className={classes.workspace} data-testid="playground-next-workspace-panes" style={{ gridTemplateColumns }}>
+            <div ref={panesRef} className={classes.workspace} style={{ gridTemplateColumns }}>
                 <div className={mergeClasses(classes.pane, !showCode && classes.hidden)} data-testid="playground-next-code-pane" aria-hidden={!showCode}>
                     <div className={classes.editorHost} data-testid="playground-next-editor-host">
                         <Editor />
@@ -221,7 +220,12 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
                     tabIndex={view === "split" ? 0 : -1}
                     onDoubleClick={() => updateCodePercent(50)}
                     onKeyDown={onResizeKeyDown}
-                    onPointerDown={onResizePointerDown}
+                    onPointerDown={(event) => {
+                        if (event.isPrimary && event.button === 0) {
+                            event.currentTarget.setPointerCapture(event.pointerId);
+                        }
+                    }}
+                    onPointerMove={onResizePointerMove}
                 />
                 <div className={mergeClasses(classes.pane, !showPreview && classes.hidden)} data-testid="playground-next-preview-pane" aria-hidden={!showPreview}>
                     <div ref={previewHostRef} className={classes.previewHost} data-testid="playground-next-preview-host" />

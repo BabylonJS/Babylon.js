@@ -3,7 +3,7 @@ import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
 import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockRunServiceDefinition } from "./mocks/mockServices";
 import { MakeReadyServiceDefinition } from "./readyService";
 import { ResolverServiceDefinition } from "./resolve/resolverService";
-import { WorkspaceServiceDefinition } from "./shell/workspaceService";
+import { MakeWorkspaceServiceDefinition } from "./shell/workspaceService";
 
 const RootElement = document.getElementById("root")!;
 
@@ -16,7 +16,7 @@ MakeModularTool({
         MockEditorServiceDefinition,
         ResolverServiceDefinition,
         MockRunServiceDefinition,
-        WorkspaceServiceDefinition,
+        MakeWorkspaceServiceDefinition(RootElement),
         MakeReadyServiceDefinition(RootElement),
     ],
     toolbarMode: "full",

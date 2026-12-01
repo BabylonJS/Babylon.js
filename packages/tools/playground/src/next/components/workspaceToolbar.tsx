@@ -4,6 +4,7 @@ import { Caption1, Subtitle2Stronger, makeStyles, tokens } from "@fluentui/react
 import { CodeRegular, FullScreenMaximizeRegular, FullScreenMinimizeRegular, LayoutColumnTwoRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
 
 import { Button } from "shared-ui-components/fluent/primitives/button";
+import { Link } from "shared-ui-components/fluent/primitives/link";
 import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
@@ -21,6 +22,7 @@ type WorkspaceViewControlsProps = {
 
 const NarrowMediaQuery = "(max-width: 700px)";
 const NarrowStylesMediaQuery = `@media ${NarrowMediaQuery}`;
+const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
 
 const useStyles = makeStyles({
     identity: {
@@ -57,6 +59,11 @@ const useStyles = makeStyles({
     },
 });
 
+/**
+ * Displays the Playground brand and current snippet title.
+ * @param props The document service supplying the title.
+ * @returns The toolbar identity.
+ */
 export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (props) => {
     const { documentService } = props;
     const classes = useStyles();
@@ -73,6 +80,17 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
     );
 };
 
+/**
+ * Keeps the legacy Playground one click away.
+ * @returns The link to the current Playground.
+ */
+export const CurrentPlaygroundLink: FunctionComponent = () => <Link url={CurrentPlaygroundUrl} target="current" size="small" value="Classic" title="Open the current Playground" />;
+
+/**
+ * Renders the layout and fullscreen controls in the shared toolbar.
+ * @param props The view controller.
+ * @returns The workspace view controls.
+ */
 export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps> = (props) => {
     const { controller } = props;
     const classes = useStyles();
