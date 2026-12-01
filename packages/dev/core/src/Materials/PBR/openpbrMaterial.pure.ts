@@ -1598,31 +1598,55 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
      * Specifies that the specular weight will be read from the alpha channel.
      * This is for compatibility with glTF's KHR_materials_specular extension.
      * It applies to the current specular weight texture only: assigning another one resets it.
+     * Setting it does not mark the material dirty: use _setSpecularWeightTextureFromAlpha to select it.
      * @internal
      */
     public _useSpecularWeightFromAlpha = false;
 
     /**
      * Called when specularWeightTexture is assigned. The channel choices belong to the textures they were made for,
-     * so a newly assigned texture is read from its own red channel until its loader selects otherwise. A weight moved
-     * from the specular color texture stays in alpha.
+     * so a newly assigned texture is read from its own red channel unless it is assigned with
+     * _setSpecularWeightTextureFromAlpha, as a loader or a weight moved from the specular color texture does.
      * @internal
      */
     public _onSpecularWeightTextureChanged(): void {
         const texture = this._specularWeightTexture.value;
         const packing = !texture && this._packingSpecularWeight;
-        this._useSpecularWeightFromAlpha = packing || (!!texture && texture === this._movingSpecularWeightTexture);
+        this._useSpecularWeightFromAlpha = packing || (!!texture && texture === this._specularWeightTextureFromAlpha);
         this._useSpecularWeightFromSpecularColorTexture = packing;
-        this._movingSpecularWeightTexture = null;
+        this._specularWeightTextureFromAlpha = null;
         this._packingSpecularWeight = false;
         this._markAllSubMeshesAsTexturesDirty();
     }
 
     /**
-     * The texture whose packed specular weight moves from specularColorTexture to specularWeightTexture, so it is
-     * read from alpha by the time the observers of the property run. Any other texture is read from red.
+     * The texture being assigned to specularWeightTexture by _setSpecularWeightTextureFromAlpha, so it is read from
+     * alpha by the time the observers of the property run. Any other texture is read from red.
      */
-    private _movingSpecularWeightTexture: Nullable<BaseTexture> = null;
+    private _specularWeightTextureFromAlpha: Nullable<BaseTexture> = null;
+
+    /**
+     * Assigns specularWeightTexture and reads the weight from its alpha channel, as glTF's KHR_materials_specular
+     * stores it. Whatever observes specularWeightTexture sees the texture already read from alpha.
+     * @param texture the specular weight texture
+     * @internal
+     */
+    public _setSpecularWeightTextureFromAlpha(texture: BaseTexture): void {
+        if (this._specularWeightTexture.value === texture && !this._useSpecularWeightFromSpecularColorTexture) {
+            // The texture is already assigned, so there is no change of the property to report.
+            if (!this._useSpecularWeightFromAlpha) {
+                this._useSpecularWeightFromAlpha = true;
+                this._markAllSubMeshesAsTexturesDirty();
+            }
+            return;
+        }
+        this._specularWeightTextureFromAlpha = texture;
+        try {
+            this.specularWeightTexture = texture;
+        } finally {
+            this._specularWeightTextureFromAlpha = null;
+        }
+    }
 
     /**
      * Set while specularWeightTexture is cleared to read the weight from the alpha channel of the specular color
@@ -1672,12 +1696,7 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         if (this._useSpecularWeightFromSpecularColorTexture && previous) {
             // Through the public property, so whatever observes it sees the new weight texture. The assignment
             // clears the color-alpha flag and marks the submeshes dirty.
-            this._movingSpecularWeightTexture = previous;
-            try {
-                this.specularWeightTexture = previous;
-            } finally {
-                this._movingSpecularWeightTexture = null;
-            }
+            this._setSpecularWeightTextureFromAlpha(previous);
             return;
         }
         this._useSpecularWeightFromSpecularColorTexture = false;

@@ -168,6 +168,39 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         expect(defines["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]).toBe(false);
     });
 
+    // Prepares the material from within each assignment of specularWeightTexture, as a synchronous property observer
+    // can, and records the given define as seen there.
+    function prepareDefinesOnWeightTextureAssignment(define: string) {
+        const property = Object.getOwnPropertyDescriptor(OpenPBRMaterial.prototype, "specularWeightTexture")!;
+        const seen: unknown[] = [];
+        Object.defineProperty(material, "specularWeightTexture", {
+            configurable: true,
+            get: property.get,
+            set(value) {
+                property.set!.call(this, value);
+                seen.push(prepareDefines()[define]);
+            },
+        });
+        return seen;
+    }
+
+    it("reads a distinct specular texture from alpha when an observer prepares the material during the assignment", () => {
+        const previous = new Texture(null, scene);
+        const weight = new Texture(null, scene);
+        material.specularWeightTexture = previous;
+        expect(prepareDefines(previous, weight)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
+        const inAlphaDuringAssignment = prepareDefinesOnWeightTextureAssignment("SPECULAR_WEIGHT_IN_ALPHA");
+
+        adapter.specularWeightTexture = weight;
+
+        expect(material.specularWeightTexture).toBe(weight);
+        expect(inAlphaDuringAssignment).toEqual([true]);
+        // On a later frame, as well as during the assignment.
+        const defines = prepareDefines();
+        expect(defines["SPECULAR_WEIGHT"]).toBe(true);
+        expect(defines["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
+    });
+
     it("reads the weight from a restored shared texture's alpha when an observer prepares the material during the restore", () => {
         const shared = new Texture(null, scene);
         const replacement = new Texture(null, scene);
@@ -175,17 +208,7 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         adapter.specularWeightTexture = shared;
         adapter.specularColorTexture = replacement;
         expect(prepareDefines(shared, replacement)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
-        const property = Object.getOwnPropertyDescriptor(OpenPBRMaterial.prototype, "specularWeightTexture")!;
-        const fromColorDuringRestore: unknown[] = [];
-        // Prepares the material from within the assignment, as a synchronous property observer can.
-        Object.defineProperty(material, "specularWeightTexture", {
-            configurable: true,
-            get: property.get,
-            set(value) {
-                property.set!.call(this, value);
-                fromColorDuringRestore.push(prepareDefines()["SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE"]);
-            },
-        });
+        const fromColorDuringRestore = prepareDefinesOnWeightTextureAssignment("SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE");
 
         adapter.specularColorTexture = shared;
 
