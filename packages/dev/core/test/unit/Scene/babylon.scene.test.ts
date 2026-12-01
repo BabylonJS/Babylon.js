@@ -3,6 +3,9 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { Mesh } from "core/Meshes";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Scene } from "core/scene";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { Vector3 } from "core/Maths/math.vector";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Tags } from "core/Misc";
 
 describe("Babylon Scene", () => {
@@ -18,6 +21,23 @@ describe("Babylon Scene", () => {
             lockstepMaxSteps: 1,
         });
         scene = new Scene(subject);
+    });
+
+    it("sizes the first post-process from each camera output and falls back to the canvas", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const postProcess = new PassPostProcess("half", 0.5, camera);
+        const output = new RenderTargetTexture("camera output", { width: 96, height: 128 }, scene);
+        camera.outputRenderTarget = output;
+        scene.render();
+        expect([postProcess.width, postProcess.height]).toEqual([48, 64]);
+
+        output.resize({ width: 160, height: 192 });
+        scene.render();
+        expect([postProcess.width, postProcess.height]).toEqual([80, 96]);
+
+        camera.outputRenderTarget = null;
+        scene.render();
+        expect([postProcess.width, postProcess.height]).toEqual([128, 128]);
     });
 
     it("Tags", () => {
