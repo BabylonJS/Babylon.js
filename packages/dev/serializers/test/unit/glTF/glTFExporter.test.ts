@@ -421,6 +421,18 @@ describe("glTF exporter", () => {
             expect(materialIndex).toBeUndefined();
         });
 
+        it("gives the material the index of its copy when no primitive has the UV set", async () => {
+            createBox("first", false);
+            createBox("second", false);
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            const meshes = gltf.meshes as { primitives: { material: number }[] }[];
+            expect(meshes.map((mesh) => mesh.primitives[0].material)).toEqual([1, 1]);
+            expect((gltf.materials as IMaterial[])[1].extensions!.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
+            expect(materialIndex).toBe(1);
+        });
+
         it("keeps one material, and its index, when every primitive has the UV set", async () => {
             createBox("first", true);
             createBox("second", true);

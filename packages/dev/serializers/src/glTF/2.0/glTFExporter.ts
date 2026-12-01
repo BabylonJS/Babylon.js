@@ -280,6 +280,9 @@ export class GLTFExporter {
     // that primitives lacking their UV sets cannot sample, by the missing UV sets
     private readonly _openPBRSpecularMaterialCopies = new Map<number, Map<string, number>>();
 
+    // Babylon material -> the glTF materials its primitives use: the exported material, or copies of it
+    private readonly _materialPrimitiveIndices = new Map<Material, Set<number>>();
+
     // A material in this set requires UVs
     public readonly _materialNeedsUVsSet = new Set<Material>();
 
@@ -996,9 +999,13 @@ export class GLTFExporter {
 
     /** @internal */
     public _getMaterialIndex(material: Material): number | undefined {
-        const index = this._materialMap.get(material);
-        // A material split into copies for primitives without the UV sets of its specular maps has no unique index.
-        return index !== undefined && this._openPBRSpecularMaterialCopies.has(index) ? undefined : index;
+        // A material whose primitives use different glTF materials, as copies made for primitives without the UV sets
+        // of its specular maps, has no unique index.
+        const indices = this._materialPrimitiveIndices.get(material);
+        if (!indices) {
+            return this._materialMap.get(material);
+        }
+        return indices.size === 1 ? indices.values().next().value : undefined;
     }
 
     /** @internal */
@@ -1603,6 +1610,12 @@ export class GLTFExporter {
             materialIndex = this._getOpenPBRSpecularMaterialForPrimitive(materialIndex, vertexBuffers);
         }
         primitive.material = materialIndex;
+        let indices = this._materialPrimitiveIndices.get(babylonMaterial);
+        if (!indices) {
+            indices = new Set();
+            this._materialPrimitiveIndices.set(babylonMaterial, indices);
+        }
+        indices.add(materialIndex);
     }
 
     /**
