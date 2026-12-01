@@ -552,9 +552,13 @@ export function ProcessIncludes(sourceCode: string, options: _IProcessingOptions
                     includeContent = "";
 
                     if (isNaN(maxIndex)) {
-                        maxIndex = options.indexParameters[indexSplits[1]];
+                        const parameterName = indexSplits[1];
+                        const stage = options.isFragment ? "fragment" : "vertex";
+                        // A value recorded for this stage takes precedence, and any other is read from the index parameters themselves.
+                        const recorded = options.recordedIndexParameters?.[stage];
+                        maxIndex = recorded && Object.prototype.hasOwnProperty.call(recorded, parameterName) ? recorded[parameterName] : options.indexParameters[parameterName];
                         if (options.indexParametersUsed) {
-                            options.indexParametersUsed[indexSplits[1]] = maxIndex;
+                            options.indexParametersUsed[stage][parameterName] = maxIndex;
                         }
                     }
 

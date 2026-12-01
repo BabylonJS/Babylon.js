@@ -268,7 +268,7 @@ describe("Effect shader preparation", () => {
             expect(recordedInputs(withoutRanks)._preparedSourcesIncludes).toBeNull();
             expect(recordedInputs(withoutRanks)._preparedSourcesIndexParameters).toBeNull();
             expect(recordedInputs(withRanks)._preparedSourcesIncludes).toEqual({ fallbackRecordedWeight: includes["fallbackRecordedWeight"] });
-            expect(recordedInputs(withRanks)._preparedSourcesIndexParameters).toEqual({ weightCount: 2 });
+            expect(recordedInputs(withRanks)._preparedSourcesIndexParameters).toEqual({ vertex: {}, fragment: { weightCount: 2 } });
         } finally {
             delete includes["fallbackRecordedWeight"];
         }
@@ -345,13 +345,29 @@ describe("Effect shader preparation", () => {
         }
     });
 
-    it("expands an include a retry no longer has recorded with the caller's index parameters", async () => {
+    class WeightCounts {
+        public get weightCount() {
+            return 2;
+        }
+    }
+
+    it.each([
+        ["a plain object", () => ({ weightCount: 2 })],
+        ["a class getter", () => new WeightCounts()],
+    ])("expands an include a retry no longer has recorded with the caller's index parameters, given by %s", async (_, createIndexParameters) => {
         vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
         const includes = ShaderStore.GetIncludesShadersStore();
         includes["fallbackReplacedWeights"] = "uniform float weight;";
         const effect = new Effect(
             { vertexSource: "void main() { gl_Position = vec4(0.0); }", fragmentSource: "#include<fallbackReplacedWeights>\nvoid main() { gl_FragColor = vec4(1.0); }" },
-            { attributes: [], uniformsNames: [], samplers: [], defines: "#define OPTIONAL", fallbacks, indexParameters: { weightCount: 2 } } as unknown as IEffectCreationOptions,
+            {
+                attributes: [],
+                uniformsNames: [],
+                samplers: [],
+                defines: "#define OPTIONAL",
+                fallbacks,
+                indexParameters: createIndexParameters(),
+            } as unknown as IEffectCreationOptions,
             engine
         );
 
@@ -372,6 +388,49 @@ describe("Effect shader preparation", () => {
         } finally {
             delete includes["fallbackReplacedWeights"];
             delete includes["fallbackReplacedWeight"];
+        }
+    });
+
+    it("prepares a fallback with the index parameters each stage was first prepared with", async () => {
+        vi.spyOn(engine, "_getShaderProcessor").mockReturnValue(new WebGL2ShaderProcessor());
+        const includes = ShaderStore.GetIncludesShadersStore();
+        includes["fallbackStageWeight"] = "uniform float weight{X};";
+        const indexParameters = { weightCount: 1 };
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementationOnce(() => {
+            throw new Error("Optional shader feature is unsupported");
+        });
+
+        try {
+            const effect = new Effect(
+                {
+                    vertexSource: "#include<fallbackStageWeight>[0..weightCount]\nvoid main() { gl_Position = vec4(weight0); }",
+                    fragmentSource: "#include<fallbackStageWeight>[0..weightCount]\nvoid main() { gl_FragColor = vec4(weight1); }",
+                },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "#define OPTIONAL",
+                    fallbacks,
+                    indexParameters,
+                    // The vertex stage expands one weight, then sets the count to two for the fragment stage.
+                    processCodeAfterIncludes: (shaderType: string, code: string) => {
+                        if (shaderType === "vertex") {
+                            indexParameters.weightCount = 2;
+                        }
+                        return code;
+                    },
+                } as unknown as IEffectCreationOptions,
+                engine
+            );
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            // The retry expands each stage with the count that stage used, not the one the other stage left.
+            expect(effect.vertexSourceCode).toContain("uniform float weight0");
+            expect(effect.vertexSourceCode).not.toContain("uniform float weight1");
+            expect(effect.fragmentSourceCode).toContain("uniform float weight1");
+        } finally {
+            delete includes["fallbackStageWeight"];
         }
     });
 

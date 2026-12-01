@@ -8,7 +8,12 @@ import { type IDisposable } from "../scene.pure";
 import { type IPipelineContext } from "../Engines/IPipelineContext";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type IShaderProcessor } from "../Engines/Processors/iShaderProcessor";
-import { type _IProcessingOptions, type ShaderCustomProcessingFunction, type _IShaderProcessingContext } from "../Engines/Processors/shaderProcessingOptions";
+import {
+    type _IProcessingOptions,
+    type ShaderCustomProcessingFunction,
+    type _IShaderProcessingContext,
+    type _IStageIndexParameters,
+} from "../Engines/Processors/shaderProcessingOptions";
 import { type IMatrixLike, type IVector2Like, type IVector3Like, type IVector4Like, type IColor3Like, type IColor4Like, type IQuaternionLike } from "../Maths/math.like";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type IEffectFallbacks } from "./iEffectFallbacks";
@@ -309,8 +314,8 @@ export class Effect implements IDisposable {
     private _preparedSourcesEvaluatedDefines = false;
     /** The includes the current prepared sources expanded, by name, so that preparing them again does not load any. */
     private _preparedSourcesIncludes: Nullable<{ [name: string]: string }> = null;
-    /** The index parameters the current prepared sources expanded their indexed includes with, by name, so that preparing them again expands the same ones. */
-    private _preparedSourcesIndexParameters: Nullable<{ [name: string]: any }> = null;
+    /** The index parameters each stage of the current prepared sources expanded its indexed includes with, by name, so that preparing them again expands the same ones. */
+    private _preparedSourcesIndexParameters: Nullable<_IStageIndexParameters> = null;
 
     private _processCodeAfterIncludes: ShaderCustomProcessingFunction | undefined = undefined;
     private _processFinalCode: Nullable<ShaderCustomProcessingFunction> = null;
@@ -457,7 +462,7 @@ export class Effect implements IDisposable {
         shaderProcessingContext: Nullable<_IShaderProcessingContext> = null,
         extraInitializationsAsync?: () => Promise<void>,
         shaderSources: IShaderPath | string = this.name,
-        fallbackInputs?: { includes: { [name: string]: string }; indexParameters: { [name: string]: any } }
+        fallbackInputs?: { includes: { [name: string]: string }; indexParameters: Nullable<_IStageIndexParameters> }
     ) {
         if (extraInitializationsAsync) {
             await extraInitializationsAsync();
@@ -474,7 +479,8 @@ export class Effect implements IDisposable {
 
         const processorOptions: _IProcessingOptions = {
             defines: defines.split("\n"),
-            indexParameters: fallbackInputs?.indexParameters ?? this._indexParameters,
+            indexParameters: this._indexParameters,
+            recordedIndexParameters: fallbackInputs?.indexParameters ?? undefined,
             isFragment: false,
             shouldUseHighPrecisionShader: this._engine._shouldUseHighPrecisionShader,
             processor: shaderProcessor ?? this._engine._getShaderProcessor(this._shaderLanguage),
@@ -483,7 +489,7 @@ export class Effect implements IDisposable {
             includesShadersStore: fallbackInputs?.includes ?? EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
             // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
             includesUsed: recordUsedInputs ? {} : undefined,
-            indexParametersUsed: recordUsedInputs ? {} : undefined,
+            indexParametersUsed: recordUsedInputs ? { vertex: {}, fragment: {} } : undefined,
             // Loading an include could not report a failure to the fallbacks, so preparing the sources again fails instead.
             failOnMissingInclude: !!fallbackInputs,
             version: (this._engine.version * 100).toString(),
@@ -966,8 +972,9 @@ export class Effect implements IDisposable {
         }
         // The includes the sources expanded take precedence over the registered ones, which may have changed or gone since.
         const includes = { ...EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage), ...this._preparedSourcesIncludes };
-        // Likewise for the index parameters the sources expanded their indexed includes with, which the caller may have changed since.
-        const indexParameters = { ...this._indexParameters, ...this._preparedSourcesIndexParameters };
+        // Likewise for the index parameters each stage expanded its indexed includes with, which the caller may have changed since.
+        // Any other is read from the caller's index parameters while the sources are prepared.
+        const indexParameters = this._preparedSourcesIndexParameters;
         // The previous pipeline is gone: the effect is ready again once the retry compiles.
         this._isReady = false;
         this._isShaderCodeProcessingPending = true;
