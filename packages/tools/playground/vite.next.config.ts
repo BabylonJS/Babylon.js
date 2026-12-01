@@ -33,4 +33,8 @@ export default defineConfig({
         ...base.server,
         open: "/next/",
     },
+    define: {
+        // Lets the standalone preview link to the legacy dev server, which follows PLAYGROUND_PORT.
+        "import.meta.env.PLAYGROUND_LEGACY_PORT": JSON.stringify(process.env.PLAYGROUND_PORT ?? "1338"),
+    },
 });

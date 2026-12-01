@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { type IDocumentService, type IEditorService, type IRunService } from "../../src/next/contracts/services";
-import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
+import { type IDocumentService, type IEditorService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
+import { MockDocumentServiceDefinition, MockEditorServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
 
 function CreateDocumentAndEditor() {
     const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
@@ -41,5 +41,15 @@ describe("Playground next mock services", () => {
         await runService.runAsync({ ...snapshot, runtime: "esm-module", backend: "auto", entry: "second.js", modules: {} });
         expect(runService.console.map((entry) => entry.text)).toEqual(["Mock run of second.js"]);
         expect(runService.backend).toBeUndefined();
+    });
+
+    it("copies the framework pin into the execution snapshot", async () => {
+        const { documentService } = CreateDocumentAndEditor();
+        const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
+
+        const snapshot = await resolverService.createSnapshotAsync(documentService.document);
+        snapshot.framework.version = "changed";
+
+        expect(documentService.document.framework.version).toBe("0.0.0-mock");
     });
 });

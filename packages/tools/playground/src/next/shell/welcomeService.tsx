@@ -20,8 +20,9 @@ const useStyles = makeStyles({
 });
 
 // Deployed builds sit beside the legacy Playground. The standalone preview dev server does not serve
-// the legacy bootstrap, so in development link to the legacy dev server instead.
-const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:1338/` : "../index.html";
+// the legacy bootstrap, so in development link to the legacy dev server instead. Its port defaults to
+// 1338 and follows PLAYGROUND_PORT, the variable the legacy server uses (exposed by vite.next.config.ts).
+const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
 
 const Welcome: FunctionComponent = () => {
     const classes = useStyles();

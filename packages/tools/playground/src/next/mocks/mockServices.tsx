@@ -46,7 +46,6 @@ const MockTemplates: Record<RuntimeProfile, string> = {
     BABYLON.MeshBuilder.CreateSphere("sphere", { diameter: 2 }, scene);
     return scene;
 };
-/* eslint-enable @typescript-eslint/naming-convention */
 `,
     "babylon-esm": `import { ArcRotateCamera, HemisphericLight, MeshBuilder, Scene, Vector3 } from "@babylonjs/core";
 
@@ -68,6 +67,7 @@ export const createScene = (engine, canvas) => {
 }
 `,
 };
+/* eslint-enable @typescript-eslint/naming-convention */
 
 const EmptyMetadata: IDocumentMetadata = { name: "", description: "", tags: "" };
 
@@ -214,7 +214,7 @@ export const MockResolverServiceDefinition: ServiceDefinition<[IResolverService]
                 return {
                     runtime: document.runtime,
                     backend: document.backend,
-                    framework: document.framework,
+                    framework: { ...document.framework },
                     entry: document.entry,
                     modules: { ...document.files },
                     importMap: { ...document.imports },

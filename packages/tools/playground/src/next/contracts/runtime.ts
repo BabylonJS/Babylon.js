@@ -28,7 +28,11 @@ export interface IRuntimeRunContext {
     signal: AbortSignal;
 }
 
-/** A live run, returned once the first frame is ready to render. */
+/**
+ * A live run, returned when the adapter starts successfully. For runtimes that own rendering, that is
+ * when the first frame is ready; for `esm-module`, when the entry finishes initializing, whether or not
+ * it renders. The runner reports the `running` state at this point.
+ */
 export interface IRuntimeRunHandle {
     /**
      * Backend actually in use, after any fallback (for example WebGPU requested, WebGL2 used).

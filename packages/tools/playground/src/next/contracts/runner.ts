@@ -80,8 +80,10 @@ export type HostToRunnerMessage = IRunnerEnvelope &
 
 /**
  * Messages from the runner to the host. Payloads are bounded by the runner before sending.
- * The `running` state is sent once the first frame is ready; its `backend` is the effective
- * backend after any fallback, omitted when the runtime does not own rendering (`esm-module`).
+ * The `running` state is sent once the adapter starts successfully (see {@link IRuntimeRunHandle}): for
+ * runtimes that own rendering, when the first frame is ready; for `esm-module`, when the entry finishes
+ * initializing, whether or not it renders. Its `backend` is the effective backend after any fallback,
+ * omitted when the runtime does not own rendering.
  */
 export type RunnerToHostMessage = IRunnerEnvelope &
     (
