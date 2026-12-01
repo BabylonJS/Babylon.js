@@ -525,19 +525,25 @@ function _CreateProcessorTexture(
 /**
  * @internal
  * Wait for a procedural texture's shader to compile then render it. Uniforms must be set
- * on the texture before calling this.
+ * on the texture before calling this. If rendering fails, the texture is disposed, since the
+ * caller never receives it, and the returned promise rejects.
  */
 async function _RenderAsync(pt: ProceduralTexture): Promise<void> {
-    return await new Promise<void>((resolve, reject) => {
-        pt.executeWhenReady(() => {
-            try {
-                pt.render();
-                resolve();
-            } catch (error) {
-                reject(error instanceof Error ? error : new Error(String(error)));
-            }
+    try {
+        await new Promise<void>((resolve, reject) => {
+            pt.executeWhenReady(() => {
+                try {
+                    pt.render();
+                    resolve();
+                } catch (error) {
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                }
+            });
         });
-    });
+    } catch (error) {
+        pt.dispose();
+        throw error;
+    }
 }
 
 /**

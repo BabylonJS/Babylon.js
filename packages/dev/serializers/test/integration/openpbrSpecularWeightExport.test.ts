@@ -618,6 +618,67 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // Which bake fails once it has made its texture: the sRGB copy of a color that stores linear RGB, or the repacked
+    // weight read from red.
+    for (const bake of ["SpecularColorTexture", "SpecularWeightTexture"] as const) {
+        test(`releases a specular texture whose bake fails (${bake})`, async () => {
+            const result = await page.evaluate(
+                async ({ bake, weightTexels, colorTexels }) => {
+                    const scene = window.scene!;
+                    const engine = scene.getEngine();
+                    const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+                    const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+                    box.material = mat;
+                    const createTexture = (name: string, texels: number[][]) => {
+                        const texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false);
+                        texture.name = name;
+                        return texture;
+                    };
+                    if (bake === "SpecularColorTexture") {
+                        mat.specularColorTexture = createTexture("color", colorTexels);
+                        mat.specularColorTexture.gammaSpace = false;
+                    } else {
+                        mat.specularWeightTexture = createTexture("weight", weightTexels);
+                    }
+
+                    // The scene makes textures of its own once its materials are ready, before the export starts.
+                    await scene.whenReadyAsync();
+                    // Make the bake fail when it renders the texture it has made.
+                    const render = BABYLON.ProceduralTexture.prototype.render;
+                    let baked = false;
+                    BABYLON.ProceduralTexture.prototype.render = function (this: InstanceType<typeof BABYLON.ProceduralTexture>, ...args: Parameters<typeof render>) {
+                        if (this.name === bake) {
+                            baked = true;
+                            throw new Error("Forced bake failure");
+                        }
+                        return render.apply(this, args);
+                    };
+                    const textureCount = engine.getLoadedTexturesCache().length;
+                    let error: string | null = null;
+                    try {
+                        await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+                    } catch (e) {
+                        error = String(e);
+                    }
+                    BABYLON.ProceduralTexture.prototype.render = render;
+                    return {
+                        error,
+                        baked,
+                        bakesLeft: scene.textures.filter((texture) => texture.name === bake).length,
+                        textureCount,
+                        textureCountAfter: engine.getLoadedTexturesCache().length,
+                    };
+                },
+                { bake, weightTexels: WeightTexels, colorTexels: ColorTexels }
+            );
+
+            expect(result.baked, "the bake made its texture").toBe(true);
+            expect(result.error, "the export fails as forced").toContain("Forced bake failure");
+            expect(result.bakesLeft, "the texture of the failed bake is not left in the scene").toBe(0);
+            expect(result.textureCountAfter, "no texture made for the export is left behind").toBe(result.textureCount);
+        });
+    }
+
     // How the material changes while its specular color is baked: the color slot is cleared, with the weight packed
     // in its alpha, or the separate weight map is assigned to the color slot.
     for (const change of ["clearColor", "weightAsColor"] as const) {

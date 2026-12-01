@@ -84,7 +84,8 @@ function IsConstantInput(input: ChannelInput): input is IConstantChannelInput {
 
 /**
  * @internal
- * Merge multiple texture channels into a single texture
+ * Merge multiple texture channels into a single texture. If rendering fails, the texture is
+ * disposed and the returned promise rejects.
  * @param name Name for the resulting texture
  * @param config Merge configuration
  * @param scene Scene to create the texture in
@@ -249,17 +250,23 @@ export async function MergeTexturesAsync(name: string, config: ITextureMergeConf
         }
     }
 
-    return await new Promise<ProceduralTexture>((resolve, reject) => {
-        // Compile and render
-        proceduralTexture.executeWhenReady(() => {
-            try {
-                proceduralTexture.render();
-                resolve(proceduralTexture);
-            } catch (error) {
-                reject(error instanceof Error ? error : new Error(String(error)));
-            }
+    try {
+        return await new Promise<ProceduralTexture>((resolve, reject) => {
+            // Compile and render
+            proceduralTexture.executeWhenReady(() => {
+                try {
+                    proceduralTexture.render();
+                    resolve(proceduralTexture);
+                } catch (error) {
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                }
+            });
         });
-    });
+    } catch (error) {
+        // The caller never receives the texture, so release it.
+        proceduralTexture.dispose();
+        throw error;
+    }
 }
 
 /**

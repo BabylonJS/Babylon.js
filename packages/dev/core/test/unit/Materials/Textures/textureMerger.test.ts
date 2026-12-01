@@ -5,6 +5,8 @@ import { Matrix } from "core/Maths/math.vector.pure";
 import { CreateConstantInput, CreateRGBAConfiguration, CreateTextureInput, MergeTexturesAsync } from "core/Materials/Textures/textureMerger";
 
 const _capturedPTs = vi.hoisted(() => [] as any[]);
+// The error the next render throws, if any.
+const _renderFailure = vi.hoisted(() => ({ error: null as Error | null }));
 
 vi.mock("core/Materials/Textures/Procedurals/proceduralTexture.pure", () => {
     class FakeProceduralTexture {
@@ -24,6 +26,7 @@ vi.mock("core/Materials/Textures/Procedurals/proceduralTexture.pure", () => {
         vRotationCenter = 0.5;
         wRotationCenter = 0.5;
         matrices: Record<string, unknown> = {};
+        disposed = false;
 
         constructor() {
             _capturedPTs.push(this);
@@ -32,7 +35,14 @@ vi.mock("core/Materials/Textures/Procedurals/proceduralTexture.pure", () => {
         executeWhenReady(func: () => void) {
             func();
         }
-        render() {}
+        render() {
+            if (_renderFailure.error) {
+                throw _renderFailure.error;
+            }
+        }
+        dispose() {
+            this.disposed = true;
+        }
         setTexture() {}
         setInt() {}
         setFloat() {}
@@ -71,6 +81,7 @@ function makeFakeTexture(props: Record<string, number>, matrix = Matrix.Identity
 describe("TextureMerger", () => {
     beforeEach(() => {
         _capturedPTs.length = 0;
+        _renderFailure.error = null;
     });
 
     it("copies the UV set, wrap modes and texture transform from the input texture with shared sampling", async () => {
@@ -164,5 +175,15 @@ describe("TextureMerger", () => {
         expect(result.defines).not.toContain("TEXTURE1_MATRIX");
         expect(result.matrices["inputTexture0Matrix"]).toBe(scaled);
         expect(result.uScale).toBe(1);
+    });
+
+    it("disposes the merged texture when rendering it fails", async () => {
+        _renderFailure.error = new Error("Forced render failure");
+        const input = makeFakeTexture({});
+
+        await expect(MergeTexturesAsync("merged", CreateRGBAConfiguration(CreateTextureInput(input, 0)), makeFakeScene())).rejects.toThrow("Forced render failure");
+
+        expect(_capturedPTs).toHaveLength(1);
+        expect(_capturedPTs[0].disposed).toBe(true);
     });
 });
