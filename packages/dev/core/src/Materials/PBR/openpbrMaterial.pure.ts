@@ -1685,6 +1685,21 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
+     * Clears specularWeightTexture and a weight read from the alpha channel of the specular color texture, even when
+     * called while _packSpecularWeightInSpecularColorTexture is packing that weight.
+     * @internal
+     */
+    public _clearSpecularWeightTexture(): void {
+        const pending = this._packingSpecularWeight;
+        this._packingSpecularWeight = false;
+        try {
+            this.specularWeightTexture = null;
+        } finally {
+            this._packingSpecularWeight = pending;
+        }
+    }
+
+    /**
      * Specifies that the specular weight will be read from the alpha channel of the specular color texture.
      * This is for compatibility with glTF's KHR_materials_specular extension.
      * Assigning a specular weight texture, even null, resets it (except from _packSpecularWeightInSpecularColorTexture),
