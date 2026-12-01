@@ -1,7 +1,7 @@
 import { init, parse } from "es-module-lexer";
 
 import { type DeepReadonly, type IFrameworkPin, type IPlaygroundDocument, type IResolutionSnapshot, type IResolvedDependency } from "../contracts";
-import { CreateFrameworkShimUrlAsync } from "./frameworkManifest";
+import { CreateFrameworkShimUrl, LoadFrameworkManifestAsync } from "./frameworkManifest";
 import { IsRelativeImport, ResolveLocalSpecifier } from "./localModules";
 
 /** Current resolver policy. Increment when generated URLs or pinning rules change. */
@@ -224,6 +224,7 @@ export async function ResolveDependenciesAsync(
     const dependencies: Record<string, IResolvedDependency> = Object.create(null);
     const framework = document.runtime === "babylon-esm" ? FrameworkBaseUrl(document.framework, options) : undefined;
     const { active, unused } = SavedPackageVersions(document, specifiers);
+    let manifest: Awaited<ReturnType<typeof LoadFrameworkManifestAsync>> | undefined;
 
     for (const specifier of specifiers) {
         signal?.throwIfAborted();
@@ -238,11 +239,17 @@ export async function ResolveDependenciesAsync(
             AssertCompatibleBabylonMapping(specifier, urlOverride, framework, frameworkBundle);
         }
         if (framework && frameworkBundle) {
+            if (specifier.endsWith("/")) {
+                throw new Error(`Babylon.js import '${specifier}' must not end with '/'. Remove the trailing slash.`);
+            }
             const bundleUrl = urlOverride?.href ?? new URL(frameworkBundle, framework.baseUrl).href;
-            importMap[specifier] = PackageSubpath(specifier, packageName)
-                ? // eslint-disable-next-line no-await-in-loop
-                  await CreateFrameworkShimUrlAsync(new URL("manifest.json", framework.baseUrl).href, packageName, specifier, bundleUrl, signal)
-                : bundleUrl;
+            if (PackageSubpath(specifier, packageName)) {
+                // eslint-disable-next-line no-await-in-loop
+                manifest ??= await LoadFrameworkManifestAsync(new URL("manifest.json", framework.baseUrl).href, framework.immutable, signal);
+                importMap[specifier] = CreateFrameworkShimUrl(manifest, packageName, specifier, bundleUrl);
+            } else {
+                importMap[specifier] = bundleUrl;
+            }
             dependencies[specifier] = urlOverride
                 ? { specifier, url: bundleUrl, immutable: false }
                 : { specifier, url: bundleUrl, version: framework.version, immutable: framework.immutable };

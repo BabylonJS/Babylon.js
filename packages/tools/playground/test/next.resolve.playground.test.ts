@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { CreateFrameworkShimUrlAsync } from "../src/next/resolve/frameworkManifest";
+import { CreateFrameworkShimUrl, LoadFrameworkManifestAsync } from "../src/next/resolve/frameworkManifest";
 import { FrameworkManifestFixture } from "./fixtures/frameworkManifest";
 
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
@@ -60,12 +60,11 @@ test("Playground deep-import shims execute in an isolated frame with a single bu
     const bundleUrl = "https://bundle.example.test/esm/babylonjs.loaders.esm.js";
     const manifestUrl = `data:application/json,${encodeURIComponent(JSON.stringify(FrameworkManifestFixture))}`;
     const paths = ["glTF/1.0/glTFLoader.js", "glTF/2.0/glTFLoader", "BVH/bvhFileLoader.types"];
-    const entries = await Promise.all(
-        paths.map(async (path) => {
-            const specifier = `${packageName}/${path}`;
-            return [specifier, await CreateFrameworkShimUrlAsync(manifestUrl, packageName, specifier, bundleUrl)];
-        })
-    );
+    const manifest = await LoadFrameworkManifestAsync(manifestUrl, false);
+    const entries = paths.map((path) => {
+        const specifier = `${packageName}/${path}`;
+        return [specifier, CreateFrameworkShimUrl(manifest, packageName, specifier, bundleUrl)];
+    });
     const imports = Object.fromEntries([[packageName, bundleUrl], ...entries]);
     await page.route(bundleUrl, (route) =>
         route.fulfill({

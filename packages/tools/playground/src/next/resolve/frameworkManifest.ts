@@ -23,20 +23,29 @@ function ParseFrameworkManifest(data: unknown): FrameworkManifest {
     return packages;
 }
 
-async function LoadFrameworkManifestAsync(url: string, signal?: AbortSignal): Promise<FrameworkManifest> {
+/**
+ * Loads the bundle manifest, revalidating mutable builds on each resolution.
+ * @param url Manifest URL for the selected framework build.
+ * @param immutable Whether the build is pinned to an immutable version.
+ * @param signal Optional cancellation signal.
+ * @returns The parsed manifest.
+ */
+export async function LoadFrameworkManifestAsync(url: string, immutable: boolean, signal?: AbortSignal): Promise<FrameworkManifest> {
     signal?.throwIfAborted();
-    const cached = Manifests.get(url);
+    const cached = immutable ? Manifests.get(url) : undefined;
     if (cached) {
         return cached;
     }
     try {
-        const response = await fetch(url, { credentials: "omit", signal });
+        const response = await fetch(url, { cache: immutable ? "default" : "no-cache", credentials: "omit", signal });
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
         const manifest = ParseFrameworkManifest(await response.json());
         signal?.throwIfAborted();
-        Manifests.set(url, manifest);
+        if (immutable) {
+            Manifests.set(url, manifest);
+        }
         return manifest;
     } catch (error) {
         signal?.throwIfAborted();
@@ -46,20 +55,18 @@ async function LoadFrameworkManifestAsync(url: string, signal?: AbortSignal): Pr
 
 /**
  * Creates a module that exposes the public exports of one framework subpath.
- * @param manifestUrl Manifest for the selected framework build.
+ * @param manifest Manifest for the selected framework build.
  * @param packageName Package the snippet imports.
  * @param specifier Deep import as authored in the snippet.
  * @param bundleUrl Canonical URL of the shared package bundle.
- * @param signal Optional cancellation signal.
  * @returns A module URL that the isolated runner can import.
  */
-export async function CreateFrameworkShimUrlAsync(manifestUrl: string, packageName: string, specifier: string, bundleUrl: string, signal?: AbortSignal): Promise<string> {
-    const manifest = await LoadFrameworkManifestAsync(manifestUrl, signal);
+export function CreateFrameworkShimUrl(manifest: FrameworkManifest, packageName: string, specifier: string, bundleUrl: string): string {
     const table = manifest.get(packageName);
     if (!table) {
         throw new Error(`Babylon.js bundle manifest does not describe '${packageName}'.`);
     }
-    const path = specifier.slice(packageName.length + 1).replace(/(?:\.js|\/)$/, "");
+    const path = specifier.slice(packageName.length + 1).replace(/\.js$/, "");
     if (!Object.prototype.hasOwnProperty.call(table, path)) {
         throw new Error(`Unresolved Babylon.js deep import '${specifier}' in the pinned bundle manifest.`);
     }

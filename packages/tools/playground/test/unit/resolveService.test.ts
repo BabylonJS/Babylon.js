@@ -52,7 +52,42 @@ describe("Playground resolver", () => {
             immutable: true,
             url: "https://cdn.babylonjs.com/v9.38.0/esm/babylonjs.materials.esm.js",
         });
-        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("https://cdn.babylonjs.com/v9.38.0/esm/manifest.json", { credentials: "omit", signal: undefined });
+        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("https://cdn.babylonjs.com/v9.38.0/esm/manifest.json", {
+            cache: "default",
+            credentials: "omit",
+            signal: undefined,
+        });
+    });
+
+    it("revalidates mutable manifests once per snapshot and uses updated bindings", async () => {
+        const files = { "index.ts": 'import "@babylonjs/loaders/glTF"; import "@babylonjs/materials/grid";' };
+        const manifestWithAlias = (alias: string) =>
+            Response.json({
+                schemaVersion: 1,
+                bundles: [
+                    { packageName: "@babylonjs/loaders", subpathExports: { glTF: { GLTF2: alias } } },
+                    FrameworkManifestFixture.bundles.find(({ packageName }) => packageName === "@babylonjs/materials"),
+                ],
+            });
+        const fetchManifest = vi.fn().mockResolvedValueOnce(manifestWithAlias("firstAlias")).mockResolvedValueOnce(manifestWithAlias("secondAlias"));
+        vi.stubGlobal("fetch", fetchManifest);
+        const doc = document({ files, framework: { channel: "local" } });
+        const resolve = () => ResolveDependenciesAsync(doc, files, async () => "1.0.0");
+
+        const first = await resolve();
+        const second = await resolve();
+        expect(decodeURIComponent(first.importMap["@babylonjs/loaders/glTF"])).toContain('"firstAlias" as "GLTF2"');
+        expect(decodeURIComponent(second.importMap["@babylonjs/loaders/glTF"])).toContain('"secondAlias" as "GLTF2"');
+        const request = ["http://127.0.0.1:1374/esm/manifest.json", { cache: "no-cache", credentials: "omit", signal: undefined }];
+        expect(fetchManifest.mock.calls).toEqual([request, request]);
+    });
+
+    it("rejects a trailing slash in a framework import before fetching a manifest", async () => {
+        const fetchManifest = vi.fn();
+        vi.stubGlobal("fetch", fetchManifest);
+        const files = { "index.ts": 'import "@babylonjs/loaders/glTF/";' };
+        await expect(ResolveDependenciesAsync(document({ files }), files, async () => "1.0.0")).rejects.toThrow("must not end with '/'");
+        expect(fetchManifest).not.toHaveBeenCalled();
     });
 
     it("does not fetch manifest, bundles, or Inspector for a root-only import", async () => {
@@ -83,7 +118,7 @@ describe("Playground resolver", () => {
             phase: "resolve",
             message: expect.stringContaining(message),
         });
-        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("http://127.0.0.1:1374/esm/manifest.json", { credentials: "omit", signal: undefined });
+        expect(fetchManifest).toHaveBeenCalledExactlyOnceWith("http://127.0.0.1:1374/esm/manifest.json", { cache: "no-cache", credentials: "omit", signal: undefined });
     });
 
     it.each([
