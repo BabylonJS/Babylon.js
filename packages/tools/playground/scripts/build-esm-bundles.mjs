@@ -148,11 +148,20 @@ function indexSubpathAlias(subpath) {
     return subpath.endsWith("/index") ? subpath.slice(0, -"/index".length) : undefined;
 }
 
-function bindingAlias(name, origin, distDirectory) {
-    const originPath = relative(distDirectory, origin).split(sep).join("/");
+function bindingAlias(name, binding, distDirectory) {
+    const originPath = relative(distDirectory, binding.origin).split(sep).join("/");
     const suffix = originPath.replace(/\.js$/, "").replace(/[^A-Za-z0-9_$]+/g, "_");
-    const hash = createHash("sha256").update(originPath).digest("hex").slice(0, 8);
+    const identity = binding.sourceName === name ? originPath : `${originPath}:${binding.sourceName}`;
+    const hash = createHash("sha256").update(identity).digest("hex").slice(0, 8);
     return `${name}__${suffix}_${hash}`;
+}
+
+function bindingKey(binding) {
+    return `${binding.origin}\0${binding.sourceName}`;
+}
+
+function bindingsAreEqual(left, right) {
+    return left.origin === right.origin && left.sourceName === right.sourceName;
 }
 
 function findWorkspacePackage(specifier) {
@@ -198,19 +207,31 @@ async function resolveModuleFile(fromFile, specifier) {
     return undefined;
 }
 
-async function readModuleExports(file, cache) {
+async function readModuleExports(file, cache, visiting = new Map()) {
     const cached = cache.get(file);
     if (cached) {
         return cached;
     }
+    if (visiting.has(file)) {
+        return { exports: visiting.get(file), complete: false };
+    }
 
     const result = new Map();
-    cache.set(file, result);
+    visiting.set(file, result);
     const source = await readFile(file, "utf8");
     const [imports, exports] = parse(source);
     const ambiguousStarExports = new Set();
     const explicitExportNames = new Set();
     const importedBindings = new Map();
+    const reexportFor = (exported) =>
+        imports.find((imported) => imported.n && exported.s >= imported.ss && exported.e <= imported.se && source.slice(imported.ss, imported.se).match(/^export\s+\{/));
+    const localExportNames = new Set(
+        exports
+            .filter((exported) => !reexportFor(exported))
+            .map((exported) => exported.ln)
+            .filter(Boolean)
+    );
+    let complete = true;
 
     for (const imported of imports) {
         if (!imported.n) {
@@ -224,33 +245,38 @@ async function readModuleExports(file, cache) {
         if (!declaration) {
             continue;
         }
-        const targetExports = await readModuleExports(targetFile, cache);
         for (const part of declaration.split(",")) {
             const [importedName, localName = importedName] = part.trim().split(/\s+as\s+/);
-            importedBindings.set(localName, targetExports.get(importedName) ?? targetFile);
+            if (!localExportNames.has(localName)) {
+                continue;
+            }
+            const target = await readModuleExports(targetFile, cache, visiting);
+            complete &&= target.complete;
+            importedBindings.set(localName, target.exports.get(importedName) ?? { sourceName: importedName, origin: targetFile });
         }
     }
 
     for (const exported of exports) {
         explicitExportNames.add(exported.n);
-        const reexport = imports.find((imported) => imported.ss === exported.ss);
+        const reexport = reexportFor(exported);
         if (!reexport?.n) {
-            result.set(exported.n, importedBindings.get(exported.ln) ?? file);
+            result.set(exported.n, importedBindings.get(exported.ln) ?? { sourceName: exported.n, origin: file });
             continue;
         }
         const targetFile = await resolveModuleFile(file, reexport.n);
         if (!targetFile) {
             continue;
         }
-        const targetExports = await readModuleExports(targetFile, cache);
-        const statement = source.slice(exported.ss, reexport.se);
+        const target = await readModuleExports(targetFile, cache, visiting);
+        complete &&= target.complete;
+        const statement = source.slice(reexport.ss, reexport.se);
         const declaration = statement.match(/\{([^}]+)\}/)?.[1];
         const importedName =
             declaration
                 ?.split(",")
                 .map((part) => part.trim().split(/\s+as\s+/))
                 .find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ?? exported.n;
-        result.set(exported.n, targetExports.get(importedName) ?? targetFile);
+        result.set(exported.n, target.exports.get(importedName) ?? { sourceName: importedName, origin: targetFile });
     }
 
     for (const imported of imports) {
@@ -261,23 +287,29 @@ async function readModuleExports(file, cache) {
         if (!targetFile) {
             continue;
         }
-        const nested = await readModuleExports(targetFile, cache);
-        for (const [name, origin] of nested) {
+        const nested = await readModuleExports(targetFile, cache, visiting);
+        complete &&= nested.complete;
+        for (const [name, binding] of nested.exports) {
             if (name === "default" || ambiguousStarExports.has(name)) {
                 continue;
             }
             if (!result.has(name)) {
-                result.set(name, origin);
+                result.set(name, binding);
             } else if (explicitExportNames.has(name)) {
                 continue;
-            } else if (result.get(name) !== origin) {
+            } else if (!bindingsAreEqual(result.get(name), binding)) {
                 result.delete(name);
                 ambiguousStarExports.add(name);
             }
         }
     }
 
-    return result;
+    visiting.delete(file);
+    const moduleExports = { exports: result, complete };
+    if (complete) {
+        cache.set(file, moduleExports);
+    }
+    return moduleExports;
 }
 
 async function createEntry(bundle) {
@@ -291,44 +323,46 @@ async function createEntry(bundle) {
     const exportCache = new Map();
     const exportsByName = new Map();
     const exportsByFile = new Map();
-    const rootExports = await readModuleExports(resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js"), exportCache);
+    const rootExports = (await readModuleExports(resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js"), exportCache)).exports;
     for (const file of publicFiles) {
-        const moduleExports = await readModuleExports(file, exportCache);
+        const moduleExports = (await readModuleExports(file, exportCache)).exports;
         exportsByFile.set(file, moduleExports);
-        for (const [name, origin] of moduleExports) {
+        for (const [name, binding] of moduleExports) {
             const candidates = exportsByName.get(name) ?? new Map();
-            const modules = candidates.get(origin) ?? [];
+            const key = bindingKey(binding);
+            const candidate = candidates.get(key) ?? { binding, modules: [] };
+            const modules = candidate.modules;
             modules.push(relative(distDirectory, file).split(sep).join("/"));
-            candidates.set(origin, modules);
+            candidates.set(key, candidate);
             exportsByName.set(name, candidates);
         }
     }
 
     const exportBindings = new Map();
     const subpathExports = Object.create(null);
-    const addExportBinding = (bundleExportName, sourceName, origin) => {
+    const addExportBinding = (bundleExportName, binding) => {
         const existing = exportBindings.get(bundleExportName);
-        if (existing && (existing.sourceName !== sourceName || existing.origin !== origin)) {
+        if (existing && !bindingsAreEqual(existing, binding)) {
             throw new Error(
                 `${bundle.packageName} generated the duplicate bundle export ${bundleExportName} for both ${relative(distDirectory, existing.origin)} and ${relative(
                     distDirectory,
-                    origin
+                    binding.origin
                 )}.`
             );
         }
-        exportBindings.set(bundleExportName, { sourceName, origin });
+        exportBindings.set(bundleExportName, binding);
     };
 
     if (bundle.supportedExports) {
         const rootTable = Object.create(null);
         for (const declaration of bundle.supportedExports) {
             const origin = resolve(distDirectory, declaration.module);
-            const available = await readModuleExports(origin, exportCache);
+            const available = (await readModuleExports(origin, exportCache)).exports;
             for (const name of declaration.names) {
                 if (!available.has(name)) {
                     throw new Error(`${bundle.packageName} no longer exports ${name} from ${declaration.module}.`);
                 }
-                addExportBinding(name, name, available.get(name));
+                addExportBinding(name, available.get(name));
                 rootTable[name] = name;
             }
         }
@@ -340,10 +374,10 @@ async function createEntry(bundle) {
                 throw new Error(`${bundle.packageName} has more than one public module for the normalized subpath ${subpath}.`);
             }
             const table = Object.create(null);
-            for (const [name, origin] of exportsByFile.get(file)) {
+            for (const [name, binding] of exportsByFile.get(file)) {
                 const candidates = exportsByName.get(name);
-                const bundleExportName = candidates.size > 1 ? bindingAlias(name, origin, distDirectory) : name;
-                addExportBinding(bundleExportName, name, origin);
+                const bundleExportName = candidates.size > 1 ? bindingAlias(name, binding, distDirectory) : name;
+                addExportBinding(bundleExportName, binding);
                 table[name] = bundleExportName;
             }
             subpathExports[subpath] = table;
@@ -356,8 +390,8 @@ async function createEntry(bundle) {
         }
 
         const rootTable = subpathExports["."] ?? Object.create(null);
-        for (const [name, origin] of rootExports) {
-            addExportBinding(name, name, origin);
+        for (const [name, binding] of rootExports) {
+            addExportBinding(name, binding);
             rootTable[name] = name;
         }
         subpathExports["."] = rootTable;
@@ -367,10 +401,10 @@ async function createEntry(bundle) {
     if (!bundle.supportedExports) {
         for (const file of publicFiles) {
             const subpath = publicSubpath(distDirectory, file);
-            for (const [name, origin] of exportsByFile.get(file)) {
+            for (const [name, binding] of exportsByFile.get(file)) {
                 const bundleExportName = subpathExports[subpath][name];
-                const binding = exportBindings.get(bundleExportName);
-                if (binding?.sourceName !== name || binding?.origin !== origin) {
+                const exportedBinding = exportBindings.get(bundleExportName);
+                if (!exportedBinding || !bindingsAreEqual(exportedBinding, binding)) {
                     bindingIdentityGaps.push(`${subpath}:${name}`);
                 }
             }
@@ -389,10 +423,10 @@ async function createEntry(bundle) {
         }
         conflicts.push({
             name,
-            supportedOrigin: rootExports.has(name) ? relative(distDirectory, rootExports.get(name)).split(sep).join("/") : undefined,
-            origins: [...candidates].map(([origin, modules]) => ({
-                origin: relative(distDirectory, origin).split(sep).join("/"),
-                bundleExportName: bindingAlias(name, origin, distDirectory),
+            supportedOrigin: rootExports.has(name) ? relative(distDirectory, rootExports.get(name).origin).split(sep).join("/") : undefined,
+            origins: [...candidates.values()].map(({ binding, modules }) => ({
+                origin: relative(distDirectory, binding.origin).split(sep).join("/"),
+                bundleExportName: bindingAlias(name, binding, distDirectory),
                 modules: modules.sort(),
             })),
         });
@@ -504,6 +538,23 @@ function formatBytes(bytes) {
 }
 
 await init;
+const inspectModuleIndex = process.argv.indexOf("--inspect-module-exports");
+if (inspectModuleIndex !== -1) {
+    const modulePath = process.argv[inspectModuleIndex + 1];
+    if (!modulePath) {
+        throw new Error("--inspect-module-exports requires a path.");
+    }
+    const inspected = (await readModuleExports(resolve(process.cwd(), modulePath), new Map())).exports;
+    console.log(
+        JSON.stringify(
+            Object.fromEntries(
+                [...inspected].map(([name, binding]) => [name, { sourceName: binding.sourceName, origin: relative(process.cwd(), binding.origin).split(sep).join("/") }])
+            )
+        )
+    );
+    process.exit(0);
+}
+
 await mkdir(outputRoot, { recursive: true });
 const stagingDirectory = await mkdtemp(resolve(outputRoot, ".esm-build-"));
 const startedAt = performance.now();

@@ -44,8 +44,30 @@ async function loadFiles(directory) {
     return files;
 }
 
+async function loadGeneration(directory) {
+    const manifestPath = resolve(directory, "manifest.json");
+    let lastError;
+    for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+            const before = await readFile(manifestPath);
+            const files = await loadFiles(directory);
+            const after = await readFile(manifestPath);
+            if (before.equals(after) && before.equals(files.get(manifestPath))) {
+                return files;
+            }
+        } catch (error) {
+            if (error?.code !== "ENOENT") {
+                throw error;
+            }
+            lastError = error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw lastError ?? new Error(`Unable to load one complete ESM generation from ${directory}.`);
+}
+
 const esmRoot = resolve(root, "esm");
-const files = new Map([...(await loadFiles(esmRoot))].map(([path, contents]) => [`/esm/${relative(esmRoot, path).split(sep).join("/")}`, { path, contents }]));
+const files = new Map([...(await loadGeneration(esmRoot))].map(([path, contents]) => [`/esm/${relative(esmRoot, path).split(sep).join("/")}`, { path, contents }]));
 
 const server = createServer((request, response) => {
     let pathname;

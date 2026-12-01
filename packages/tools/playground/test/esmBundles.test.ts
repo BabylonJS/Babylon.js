@@ -1,14 +1,22 @@
 import { expect, test } from "@playwright/test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { rename } from "node:fs/promises";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 
 const baseUrl = "http://127.0.0.1:1374/esm/";
+const buildScript = resolve(__dirname, "../scripts/build-esm-bundles.mjs");
 const serverScript = resolve(__dirname, "../scripts/serve-esm-bundles.mjs");
+const execFileAsync = promisify(execFile);
 let server: ChildProcess;
+let testRoot: string;
 
 test.beforeAll(async () => {
-    server = spawn(process.execPath, [serverScript, "--host", "127.0.0.1", "--port", "1374"], {
+    testRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-test-"));
+    await cp(resolve(__dirname, "../.temp/esm"), resolve(testRoot, "esm"), { recursive: true });
+    server = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
     });
@@ -44,6 +52,17 @@ test.afterAll(async () => {
         server.kill("SIGTERM");
         await new Promise((resolve) => server.once("exit", resolve));
     }
+    await rm(testRoot, { recursive: true, force: true });
+});
+
+test("module export inspection preserves aliases through a cyclic barrel", async () => {
+    const fixture = resolve(__dirname, "fixtures/esm-export-cycle/entry.js");
+    const { stdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", fixture], { cwd: process.cwd() });
+    const exports = JSON.parse(stdout);
+    expect(exports.Bar.sourceName).toBe("Foo");
+    expect(exports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
+    expect(exports.Entry.sourceName).toBe("Entry");
+    expect(exports.Entry.origin).toMatch(/fixtures\/esm-export-cycle\/entry\.js$/);
 });
 
 test("module-shaped Babylon bundles share one core and preserve registrations", async ({ page }) => {
@@ -55,13 +74,15 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     const gltf2LoaderOrigin = gltfLoaderConflict.origins.find((origin: { origin: string }) => origin.origin === "glTF/2.0/glTFLoader.pure.js");
     const gltf1LoaderExport = loaderManifest.subpathExports["glTF/1.0"].GLTFLoader;
     const gltf2LoaderExport = loaderManifest.subpathExports["glTF/2.0"].GLTFLoader;
+    const gltfFileLoaderExport = loaderManifest.subpathExports["glTF/2.0"].GLTFFileLoader;
     expect(manifest.schemaVersion).toBe(1);
     expect(gltfLoaderConflict.origins).toHaveLength(2);
     expect(gltfFileLoaderConflict).toBeUndefined();
+    expect(gltfFileLoaderExport).toBeDefined();
     expect(gltf1LoaderExport).not.toBe(gltf2LoaderExport);
     expect(gltf2LoaderOrigin.bundleExportName).toBe(gltf2LoaderExport);
     expect(loaderManifest.subpathExports["glTF/2.0/glTFLoader.pure"].GLTFLoader).toBe(gltf2LoaderExport);
-    expect(loaderManifest.subpathExports["glTF/2.0"].GLTFFileLoader).toBe(loaderManifest.subpathExports["glTF/glTFFileLoader.pure"].GLTFFileLoader);
+    expect(gltfFileLoaderExport).toBe(loaderManifest.subpathExports["glTF/glTFFileLoader.pure"].GLTFFileLoader);
     expect(Object.keys(loaderManifest.subpathExports).length).toBeGreaterThanOrEqual(loaderManifest.publicModules);
     expect(loaderManifest.bindingIdentityGaps).toBe(0);
 
@@ -77,7 +98,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
 
     await page.goto(`${baseUrl}manifest.json`);
     const result = await page.evaluate(
-        async ({ url, gltf1LoaderExport, gltf2LoaderExport }) => {
+        async ({ url, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }) => {
             const core = await import(`${url}babylon.esm.js`);
             const coreDebugLayerGetter = Object.getOwnPropertyDescriptor(core.Scene.prototype, "debugLayer")?.get;
             const gui = await import(`${url}babylon.gui.esm.js`);
@@ -92,6 +113,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
             const inspectorDebugLayerGetter = Object.getOwnPropertyDescriptor(core.Scene.prototype, "debugLayer")?.get;
             const gltf1Loader = Object.entries(loaders).find(([name]) => name === gltf1LoaderExport)?.[1];
             const gltf2Loader = Object.entries(loaders).find(([name]) => name === gltf2LoaderExport)?.[1];
+            const gltfFileLoader = Object.entries(loaders).find(([name]) => name === gltfFileLoaderExport)?.[1];
 
             return {
                 coreExports: Object.keys(core).length,
@@ -100,13 +122,14 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
                 gltfLoaderAliasesAreFunctions: typeof gltf1Loader === "function" && typeof gltf2Loader === "function",
                 gltfLoaderAliasesAreDistinct: gltf1Loader !== gltf2Loader,
+                gltfFileLoaderIsFunction: typeof gltfFileLoader === "function",
                 coreDebugLayerRegistered: typeof coreDebugLayerGetter === "function",
                 inspectorReplacedDebugLayer: typeof inspectorDebugLayerGetter === "function" && inspectorDebugLayerGetter !== coreDebugLayerGetter,
                 inspectorExports: Object.keys(inspector).length,
                 inspectorUsesCoreObservable: inspector.Inspector.OnSelectionChangeObservable instanceof core.Observable,
             };
         },
-        { url: baseUrl, gltf1LoaderExport, gltf2LoaderExport }
+        { url: baseUrl, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }
     );
 
     expect(result.coreExports).toBeGreaterThan(0);
@@ -115,20 +138,25 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.gltfRegistered).toBe(true);
     expect(result.gltfLoaderAliasesAreFunctions).toBe(true);
     expect(result.gltfLoaderAliasesAreDistinct).toBe(true);
+    expect(result.gltfFileLoaderIsFunction).toBe(true);
     expect(result.coreDebugLayerRegistered).toBe(true);
     expect(result.inspectorReplacedDebugLayer).toBe(true);
     expect(result.inspectorExports).toBeGreaterThan(0);
     expect(result.inspectorUsesCoreObservable).toBe(true);
     expect(requests.size).toBe(9);
 
-    const esmDirectory = resolve(process.cwd(), ".temp/esm");
-    const backupDirectory = resolve(process.cwd(), ".temp/esm-test-backup");
+    const originalManifest = await (await fetch(`${baseUrl}manifest.json`)).text();
+    const originalCore = Buffer.from(await (await fetch(`${baseUrl}babylon.esm.js`)).arrayBuffer());
+    const replacementDirectory = resolve(testRoot, "esm-next");
+    await mkdir(replacementDirectory);
+    await writeFile(resolve(replacementDirectory, "manifest.json"), '{"schemaVersion":999}\n');
+    await writeFile(resolve(replacementDirectory, "babylon.esm.js"), "export const replacement = true;\n");
+    const esmDirectory = resolve(testRoot, "esm");
+    const backupDirectory = resolve(testRoot, "esm-previous");
     await rename(esmDirectory, backupDirectory);
-    try {
-        const pinnedManifestResponse = await fetch(`${baseUrl}manifest.json`);
-        expect(pinnedManifestResponse.ok).toBe(true);
-        expect((await pinnedManifestResponse.json()).schemaVersion).toBe(1);
-    } finally {
-        await rename(backupDirectory, esmDirectory);
-    }
+    await rename(replacementDirectory, esmDirectory);
+
+    expect(await (await fetch(`${baseUrl}manifest.json`)).text()).toBe(originalManifest);
+    const pinnedCore = Buffer.from(await (await fetch(`${baseUrl}babylon.esm.js`)).arrayBuffer());
+    expect(createHash("sha256").update(pinnedCore).digest("hex")).toBe(createHash("sha256").update(originalCore).digest("hex"));
 });
