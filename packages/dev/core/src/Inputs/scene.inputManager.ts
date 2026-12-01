@@ -538,9 +538,33 @@ export class InputManager {
         this._processPointerUp(pickResult, evt, clickInfo);
     }
 
-    private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo): void {
+    /**
+     * Ends a simulated press without completing it, e.g. because its input went away while it was still held. Observers
+     * are notified of the pointer up, with the pick, and the pressed mesh of the pointer leaving it (OnPickOutTrigger),
+     * but nothing is picked or clicked: no POINTERPICK, POINTERTAP, OnPickUpTrigger or OnPickTrigger follows.
+     * @param pickResult the last pick of the pointer, delivered with the pointer up
+     * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
+     * @internal
+     */
+    public _simulatePointerCancel(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        const evt = new PointerEvent("pointerup", pointerEventInit);
+        evt.inputIndex = PointerInput.Move;
+
+        if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERUP)) {
+            return;
+        }
+
+        // Neither a single nor a double click: no POINTERPICK or tap.
+        this._processPointerUp(pickResult, evt, new _ClickInfo(), true);
+    }
+
+    private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo, canceled = false): void {
         const scene = this._scene;
-        if (pickResult?.pickedMesh) {
+        if (canceled) {
+            // A canceled press is released over nothing: no pick, pick-up or pick action, and the pressed mesh hears that the
+            // pointer left it.
+            this._pickedUpMesh = null;
+        } else if (pickResult?.pickedMesh) {
             this._pickedUpMesh = pickResult.pickedMesh;
             if (this._pickedDownMesh === this._pickedUpMesh) {
                 if (scene.onPointerPick) {

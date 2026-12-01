@@ -69,7 +69,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
      * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
-     * asynchronous exit and clears those before it completes. Observers release what they hold for the session.
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session; every
+     * observer is notified even if an earlier one throws.
      * @internal
      */
     public readonly _onSessionCleanupObservable = new Observable<void>();
@@ -424,11 +425,29 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
+                let failed = false;
+                let firstError: unknown;
                 try {
                     // Notify frame observers
                     this.onXRSessionEnded.notifyObservers(null);
-                } finally {
-                    this._onSessionCleanupObservable.notifyObservers();
+                } catch (error) {
+                    failed = true;
+                    firstError = error;
+                }
+                // Every cleanup observer runs, even after one throws: each releases what it holds for the session, and the
+                // ones after it would otherwise hold theirs. The first error, from an end observer if any, surfaces.
+                for (const observer of this._onSessionCleanupObservable.observers.slice()) {
+                    try {
+                        this._onSessionCleanupObservable.notifyObserver(observer, undefined);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
+                }
+                if (failed) {
+                    throw firstError;
                 }
             } finally {
                 try {

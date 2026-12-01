@@ -2,13 +2,18 @@
  * @vitest-environment jsdom
  */
 
+import { ActionManager, ExecuteCodeAction } from "core/Actions";
+import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines";
 import { type Material } from "core/Materials/material";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { TransformNode } from "core/Meshes/transformNode";
+import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { PointerEventTypes } from "core/Events/pointerEvents";
+import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
 
@@ -385,19 +390,26 @@ describe("WebXRControllerPointerSelection", () => {
          */
         async function startSession(endFiresEvent = true) {
             let endListener: (() => void) | undefined;
+            // The last listener added for each type, and every listener of each type (a session dispatches to all of them).
             const sessionListeners = new Map<string, (event: any) => void>();
+            const allSessionListeners = new Map<string, Set<(event: any) => void>>();
             const session = {
                 addEventListener: (type: string, listener: any) => {
                     if (type === "end") {
                         endListener = listener;
                     } else {
                         sessionListeners.set(type, listener);
+                        if (!allSessionListeners.has(type)) {
+                            allSessionListeners.set(type, new Set());
+                        }
+                        allSessionListeners.get(type)!.add(listener);
                     }
                 },
                 removeEventListener: (type: string, listener: any) => {
                     if (sessionListeners.get(type) === listener) {
                         sessionListeners.delete(type);
                     }
+                    allSessionListeners.get(type)?.delete(listener);
                 },
                 // A runtime delivers the end event later, not from inside end().
                 end: vi.fn(async () => {
@@ -409,7 +421,12 @@ describe("WebXRControllerPointerSelection", () => {
             };
             (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
             await sessionManager.initializeSessionAsync("immersive-vr", {});
-            return { sessionListeners, fireEnd: () => endListener!() };
+            const dispatchSessionEvent = (type: string, event: any) => {
+                for (const listener of [...(allSessionListeners.get(type) ?? [])]) {
+                    listener(event);
+                }
+            };
+            return { sessionListeners, dispatchSessionEvent, fireEnd: () => endListener!() };
         }
 
         /** Spies on the disposal of a controller's two meshes. */
@@ -716,29 +733,60 @@ describe("WebXRControllerPointerSelection", () => {
             /** Pointer events the scene delivered to application observers, and whether each arrived inside another one. */
             type DeliveredEvent = { type: number; pointerId: number; nested: boolean };
 
+            /** Aims an input source's ray along +z from z = -5, through the origin. */
+            const aimThroughOrigin = (ray: Ray) => {
+                ray.origin.set(0, 0, -5);
+                ray.direction.set(0, 0, 1);
+            };
+
             /**
-             * A feature attached in a running session with one input source of the given kind. Input arrives the way the
+             * A feature attached in a running session with input sources of the given kind. Input arrives the way the
              * runtime delivers it: frames and button changes inside the XR frame loop, select events and input-source
              * changes between frames. Pointer events go through the real scene to an application pointer observer.
+             * @param path the kind of input; "gaze dwell" selects by holding a gaze-mode pointer still on a hit
+             * @param overrides feature options
+             * @param extra inputCount: the number of input sources (all active); aim: sets each input's ray (by default it
+             * hits nothing); deferProfile: the gamepad's motion controller initializes only when loadProfile() is called
              */
-            async function setUpInput(path: InputPath, overrides?: Partial<IWebXRControllerPointerSelectionOptions>) {
-                const { sessionListeners, fireEnd } = await startSession();
-                const { feature, xrInput } = createAttachedFeature(overrides);
-                const inputSource = createInputSource("input-0", "right");
-                inputSource.getWorldPointerRayToRef = vi.fn();
-                inputSource.onDisposeObservable = new Observable();
-                const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
-                if (path === "gamepad button") {
-                    inputSource.motionController = { getComponent: () => null, getMainComponent: () => component };
-                } else {
-                    inputSource.inputSource.gamepad = undefined;
-                    if (path === "screen touch") {
-                        inputSource.inputSource.targetRayMode = "screen";
-                    }
+            async function setUpInput(
+                path: InputPath | "gaze dwell",
+                overrides?: Partial<IWebXRControllerPointerSelectionOptions>,
+                extra: { inputCount?: number; aim?: (ray: Ray) => void; deferProfile?: boolean } = {}
+            ) {
+                const inputCount = extra.inputCount ?? 1;
+                const { dispatchSessionEvent, fireEnd } = await startSession();
+                const { feature, xrInput } = createAttachedFeature(inputCount > 1 ? { enablePointerSelectionOnAllControllers: true, ...overrides } : overrides);
+                if (path === "gaze dwell") {
+                    // Every frame the gaze holds still counts as a full dwell.
+                    vi.spyOn(engine, "getDeltaTime").mockReturnValue(1000000);
                 }
-                xrInput.controllers.push(inputSource);
-                xrInput.onControllerAddedObservable.notifyObservers(inputSource);
-                const pointerId: number = (feature as any)._controllers["input-0"].id;
+                const inputs = Array.from({ length: inputCount }, (_, index) => {
+                    const inputSource = createInputSource(`input-${index}`, index % 2 ? "left" : "right");
+                    inputSource.getWorldPointerRayToRef = extra.aim ?? vi.fn();
+                    inputSource.onDisposeObservable = new Observable();
+                    const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                    const motionController = { getComponent: () => null, getMainComponent: () => component };
+                    if (path === "gamepad button") {
+                        inputSource.motionController = extra.deferProfile ? null : motionController;
+                    } else {
+                        inputSource.inputSource.gamepad = undefined;
+                        if (path === "screen touch") {
+                            inputSource.inputSource.targetRayMode = "screen";
+                        } else if (path === "gaze dwell") {
+                            inputSource.inputSource.targetRayMode = "gaze";
+                        }
+                    }
+                    xrInput.controllers.push(inputSource);
+                    xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+                    const pointerId: number = (feature as any)._controllers[`input-${index}`].id;
+                    /** The profile finishes loading: the motion controller initializes. */
+                    const loadProfile = () => {
+                        inputSource.motionController = motionController;
+                        inputSource.onMotionControllerInitObservable.notifyObservers(motionController);
+                    };
+                    return { inputSource, component, pointerId, loadProfile };
+                });
+                const { inputSource, component, pointerId } = inputs[0];
 
                 const inFrameLoop = (callback: () => void) => {
                     sessionManager.inXRFrameLoop = true;
@@ -749,49 +797,53 @@ describe("WebXRControllerPointerSelection", () => {
                     }
                 };
                 const frame = () => inFrameLoop(() => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame));
-                const button = (pressed: boolean) =>
+                const button = (pressed: boolean, index = 0) =>
                     inFrameLoop(() => {
-                        component.changes = { pressed: { current: pressed, previous: !pressed } };
-                        component.onButtonStateChangedObservable.notifyObservers(component);
+                        const inputComponent = inputs[index].component;
+                        inputComponent.changes = { pressed: { current: pressed, previous: !pressed } };
+                        inputComponent.onButtonStateChangedObservable.notifyObservers(inputComponent);
                     });
-                const select = (type: string) => sessionListeners.get(type)?.({ inputSource: inputSource.inputSource });
+                const select = (type: string, index = 0) => dispatchSessionEvent(type, { inputSource: inputs[index].inputSource.inputSource });
                 /** Removes the input source the way WebXRInput does: removed notification, then disposal. */
-                const removeInput = () => {
-                    const index = xrInput.controllers.indexOf(inputSource);
-                    if (index === -1) {
+                const removeInput = (index = 0) => {
+                    const removed = inputs[index].inputSource;
+                    const controllerIndex = xrInput.controllers.indexOf(removed);
+                    if (controllerIndex === -1) {
                         return;
                     }
-                    xrInput.controllers.splice(index, 1);
-                    xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
-                    inputSource.onDisposeObservable.notifyObservers(inputSource);
+                    xrInput.controllers.splice(controllerIndex, 1);
+                    xrInput.onControllerRemovedObservable.notifyObservers(removed);
+                    removed.onDisposeObservable.notifyObservers(removed);
                 };
 
                 if (path !== "screen touch") {
-                    // A first frame computes the pick that a button press or select uses.
+                    // A first frame computes the pick that a button press or select uses (and starts a gaze's dwell).
                     frame();
                 }
-                const press = () => {
+                const press = (index = 0) => {
                     switch (path) {
                         case "gamepad button":
-                            return button(true);
+                            return button(true, index);
                         case "select events":
-                            select("selectstart");
+                            select("selectstart", index);
                             return frame();
                         case "screen touch":
-                            // A touch is down from its first frame.
+                        case "gaze dwell":
+                            // A touch is down from its first frame; a gaze held still is down after a dwell.
                             return frame();
                     }
                 };
-                const release = () => {
+                const release = (index = 0) => {
                     switch (path) {
                         case "gamepad button":
-                            return button(false);
+                            return button(false, index);
                         case "select events":
-                            select("selectend");
+                            select("selectend", index);
                             return frame();
                         case "screen touch":
+                        case "gaze dwell":
                             // The touch ends: the input source goes away.
-                            removeInput();
+                            removeInput(index);
                             return frame();
                     }
                 };
@@ -821,9 +873,10 @@ describe("WebXRControllerPointerSelection", () => {
                         }
                     };
                 };
-                const count = (type: number) => delivered.filter((event) => event.pointerId === pointerId && event.type === type).length;
+                const countFor = (id: number, type: number) => delivered.filter((event) => event.pointerId === id && event.type === type).length;
+                const count = (type: number, index = 0) => countFor(inputs[index].pointerId, type);
 
-                return { feature, fireEnd, frame, select, press, release, removeInput, onNext, count, delivered, inputSource, pointerId };
+                return { feature, fireEnd, frame, select, press, release, removeInput, onNext, count, countFor, delivered, inputs, inputSource, component, pointerId };
             }
 
             type Setup = Awaited<ReturnType<typeof setUpInput>>;
@@ -1011,6 +1064,454 @@ describe("WebXRControllerPointerSelection", () => {
                 setup.fireEnd();
                 expect(pointerUp).not.toHaveBeenCalled();
             });
+
+            /** Ends the session without another frame in the two ways the feature's own session cleanup releases held pointers. */
+            const cleanupEnds: Array<[string, (setup: Setup) => Promise<void>]> = [
+                ["the session ends", async (setup) => setup.fireEnd()],
+                [
+                    "XR is disposed",
+                    async () => {
+                        sessionManager.dispose();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                ],
+            ];
+
+            it.each(inputPaths.flatMap((path) => cleanupEnds.map(([name, end]) => [path, name, end] as const)))(
+                "%s: when %s with two pointers held and the first release's observer detaches the feature, both are released once and later cleanup still runs",
+                async (path, _, end) => {
+                    const setup = await setUpInput(path, undefined, { inputCount: 2 });
+                    setup.press(0);
+                    setup.press(1);
+                    const laterCleanup = vi.fn();
+                    sessionManager._onSessionCleanupObservable.add(laterCleanup);
+                    setup.onNext(PointerEventTypes.POINTERUP, () => setup.feature.detach());
+
+                    await end(setup);
+
+                    expect(laterCleanup).toHaveBeenCalledTimes(1);
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                    for (const index of [0, 1]) {
+                        expect(setup.count(PointerEventTypes.POINTERDOWN, index)).toBe(1);
+                        expect(setup.count(PointerEventTypes.POINTERUP, index)).toBe(1);
+                    }
+                    // The session is over, so the detach released every controller's meshes without waiting for a frame.
+                    expect(Object.keys((setup.feature as any)._controllers)).toEqual([]);
+                }
+            );
+
+            it.each(inputPaths.flatMap((path) => sessionEndOrders.map(([name, end]) => [path, name, end] as const)))(
+                "%s: when %s, the release's observers can still find the controller by its pointer id",
+                async (path, _, end) => {
+                    const setup = await setUpInput(path);
+                    setup.press();
+                    let found: unknown = "not released";
+                    setup.onNext(PointerEventTypes.POINTERUP, () => {
+                        found = setup.feature.getXRControllerByPointerId(setup.pointerId);
+                    });
+
+                    await end(setup);
+
+                    expect(found).toBe(setup.inputSource);
+                }
+            );
+
+            /** Returns what the callback throws, or undefined. */
+            function captureError(callback: () => void): unknown {
+                try {
+                    callback();
+                } catch (error) {
+                    return error;
+                }
+                return undefined;
+            }
+
+            const applicationError = new Error("application pointer-up observer failed");
+            /**
+             * Ways the session ends, first, while two pointers are held. Each returns the error the application sees, and says
+             * which controllers it tears down.
+             */
+            const throwingEnds: Array<[string, (setup: Setup) => Promise<unknown>, { tornDown: number[] }]> = [
+                [
+                    "the session ends and its end observers detach the feature",
+                    async (setup) => {
+                        sessionManager.onXRSessionEnded.add(() => setup.feature.detach());
+                        return captureError(() => setup.fireEnd());
+                    },
+                    { tornDown: [0, 1] },
+                ],
+                [
+                    "the session ends and its end observers remove the input sources, then detach the feature",
+                    async (setup) => {
+                        // As WebXRInput and the features manager do. The throwing release interrupts this observer itself.
+                        sessionManager.onXRSessionEnded.add(() => {
+                            setup.removeInput(0);
+                            setup.removeInput(1);
+                            setup.feature.detach();
+                        });
+                        return captureError(() => setup.fireEnd());
+                    },
+                    { tornDown: [0] },
+                ],
+                [
+                    "the feature is detached, then the session ends",
+                    async (setup) => {
+                        setup.feature.detach();
+                        return captureError(() => setup.fireEnd());
+                    },
+                    { tornDown: [0, 1] },
+                ],
+                [
+                    "XR is disposed while the feature is attached",
+                    async () => {
+                        // exitXRAsync catches the failed session end and reports it as a warning.
+                        const warn = vi.spyOn(Logger, "Warn");
+                        sessionManager.dispose();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                        return warn.mock.calls.some(([message]) => message === "Could not end XR session.") ? applicationError : undefined;
+                    },
+                    { tornDown: [] },
+                ],
+            ];
+
+            it.each(inputPaths.flatMap((path) => throwingEnds.map(([name, end, expected]) => [path, name, end, expected] as const)))(
+                "%s: when %s and the first release's observer throws, the other pointer is still released, teardown completes and the error surfaces",
+                async (path, _, end, expected) => {
+                    const setup = await setUpInput(path, undefined, { inputCount: 2 });
+                    setup.press(0);
+                    setup.press(1);
+                    const records = [0, 1].map((index) => (setup.feature as any)._controllers[`input-${index}`]);
+                    setup.onNext(PointerEventTypes.POINTERUP, () => {
+                        throw applicationError;
+                    });
+
+                    const surfaced = await end(setup);
+
+                    expect(surfaced).toBe(applicationError);
+                    for (const index of [0, 1]) {
+                        expect(setup.count(PointerEventTypes.POINTERUP, index)).toBe(1);
+                    }
+                    for (const index of expected.tornDown) {
+                        expect(records[index].laserPointer.isDisposed()).toBe(true);
+                        expect(records[index].selectionMesh.isDisposed()).toBe(true);
+                        expect((setup.feature as any)._controllers[`input-${index}`]).not.toBe(records[index]);
+                    }
+                    // The scene is kept, and no frame is needed to finish: later frames release nothing again.
+                    expect(scene.isDisposed).toBe(false);
+                    setup.frame();
+                    setup.frame();
+                    for (const index of [0, 1]) {
+                        expect(setup.count(PointerEventTypes.POINTERDOWN, index)).toBe(1);
+                        expect(setup.count(PointerEventTypes.POINTERUP, index)).toBe(1);
+                    }
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                }
+            );
+
+            /** Counts the button observers that will still be notified. */
+            const liveObserverCount = (observable: Observable<any>) => observable.observers.filter((observer) => !observer._willBeUnregistered).length;
+
+            it.each([
+                ["detached and attached again", 1],
+                ["detached and attached again twice", 2],
+            ])("gamepad button: a feature %s before the input's profile loads selects once, with the live pointer", async (_, reattachments) => {
+                const setup = await setUpInput("gamepad button", undefined, { deferProfile: true });
+                for (let i = 0; i < reattachments; i++) {
+                    setup.feature.detach();
+                    setup.feature.attach();
+                }
+                setup.inputs[0].loadProfile();
+                setup.frame();
+                const live = (setup.feature as any)._controllers["input-0"];
+
+                expect(liveObserverCount(setup.component.onButtonStateChangedObservable)).toBe(1);
+                setup.press();
+                const downs = setup.delivered.filter((event) => event.type === PointerEventTypes.POINTERDOWN);
+                expect(downs.map((event) => event.pointerId)).toEqual([live.id]);
+            });
+
+            it("gamepad button: a feature detached before the input's profile loads does not subscribe to the button", async () => {
+                const setup = await setUpInput("gamepad button", undefined, { deferProfile: true });
+                setup.feature.detach();
+                setup.inputs[0].loadProfile();
+
+                expect(liveObserverCount(setup.component.onButtonStateChangedObservable)).toBe(0);
+                setup.press();
+                expect(setup.delivered.filter((event) => event.type === PointerEventTypes.POINTERDOWN)).toEqual([]);
+            });
+
+            /** A mesh the inputs' rays hit, with an OnPick action, and the picks and taps the scene delivers. */
+            function setUpHitTarget() {
+                const target = MeshBuilder.CreateBox("target", { size: 1 }, scene);
+                // With a material, a pick hits a triangle and has a picked point (a gaze dwells on that point).
+                target.material = new StandardMaterial("targetMaterial", scene);
+                target.computeWorldMatrix(true);
+                const onPick = vi.fn();
+                target.actionManager = new ActionManager(scene);
+                target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, onPick));
+                const picks = vi.fn();
+                const taps = vi.fn();
+                scene.onPointerObservable.add(picks, PointerEventTypes.POINTERPICK);
+                scene.onPointerObservable.add(taps, PointerEventTypes.POINTERTAP);
+                return { target, onPick, picks, taps };
+            }
+
+            it.each(inputPaths.flatMap((path) => sessionEndOrders.map(([name, end]) => [path, name, end] as const)))(
+                "%s: a press still held on a hit when %s is canceled: released once, without an OnPick action, POINTERPICK or POINTERTAP",
+                async (path, _, end) => {
+                    const hit = setUpHitTarget();
+                    const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
+                    setup.press();
+                    expect((setup.feature as any)._controllers["input-0"].pick.pickedMesh).toBe(hit.target);
+
+                    await end(setup);
+
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).not.toHaveBeenCalled();
+                    expect(hit.picks).not.toHaveBeenCalled();
+                    expect(hit.taps).not.toHaveBeenCalled();
+                }
+            );
+
+            it.each(
+                inputPaths.flatMap((path) =>
+                    teardowns
+                        // A screen touch whose input source is removed has ended: its release completes the press (see below).
+                        .filter(([name]) => !(path === "screen touch" && name === "the input source is removed"))
+                        .map(([name, teardown]) => [path, name, teardown] as const)
+                )
+            )(
+                "%s: a press still held on a hit when %s during the session is canceled: released once, without an OnPick action, POINTERPICK or POINTERTAP",
+                async (path, _, teardown) => {
+                    const hit = setUpHitTarget();
+                    const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
+                    setup.press();
+
+                    teardown(setup);
+                    setup.frame();
+
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).not.toHaveBeenCalled();
+                    expect(hit.picks).not.toHaveBeenCalled();
+                    expect(hit.taps).not.toHaveBeenCalled();
+                }
+            );
+
+            const completedReleases: Array<[string, InputPath, (setup: Setup) => Promise<void>]> = [
+                ["the button is released", "gamepad button", async (setup) => setup.release()],
+                [
+                    "a selectend waits for a frame when the feature is detached and the session ends",
+                    "select events",
+                    async (setup) => {
+                        setup.select("selectend");
+                        setup.feature.detach();
+                        setup.fireEnd();
+                    },
+                ],
+                [
+                    "a selectend and a new selectstart wait for a frame when the feature is detached and the session ends",
+                    "select events",
+                    async (setup) => {
+                        setup.select("selectend");
+                        setup.select("selectstart");
+                        setup.feature.detach();
+                        setup.fireEnd();
+                    },
+                ],
+                [
+                    "a selectend waits for a frame when XR is disposed",
+                    "select events",
+                    async (setup) => {
+                        setup.select("selectend");
+                        sessionManager.dispose();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                ],
+                ["the touch ends", "screen touch", async (setup) => setup.release()],
+                [
+                    "the touch ends and the session ends before another frame",
+                    "screen touch",
+                    async (setup) => {
+                        setup.removeInput();
+                        setup.fireEnd();
+                    },
+                ],
+            ];
+
+            it.each(completedReleases)("a release the input made completes the press when %s (%s): one OnPick action, POINTERPICK and POINTERTAP", async (_, path, finish) => {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
+                setup.press();
+
+                await finish(setup);
+
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).toHaveBeenCalledTimes(1);
+                expect(hit.picks).toHaveBeenCalledTimes(1);
+                expect(hit.taps).toHaveBeenCalledTimes(1);
+            });
+
+            const { POINTERDOWN: DOWN, POINTERUP: UP, POINTERMOVE: MOVE } = PointerEventTypes;
+            /** Each step, then the events delivered for the gaze pointer so far (before any further frame). */
+            type GazeStep = [(setup: Setup) => void, number[]];
+            const gazeDisposals: Array<[string, Partial<IWebXRControllerPointerSelectionOptions>, GazeStep[]]> = [
+                [
+                    "the dwell-down's observer removes the input source",
+                    {},
+                    [
+                        [
+                            (setup) => {
+                                setup.onNext(DOWN, () => setup.removeInput());
+                                setup.press();
+                            },
+                            [DOWN, UP],
+                        ],
+                    ],
+                ],
+                [
+                    "the dwell-down's observer disposes the input source",
+                    {},
+                    [
+                        [
+                            (setup) => {
+                                setup.onNext(DOWN, () => setup.inputSource.onDisposeObservable.notifyObservers(setup.inputSource));
+                                setup.press();
+                            },
+                            [DOWN, UP],
+                        ],
+                    ],
+                ],
+                [
+                    "the dwell-down's observer removes the input source, with the pointer up right after the down",
+                    { disablePointerUpOnTouchOut: true },
+                    [
+                        [
+                            (setup) => {
+                                setup.onNext(DOWN, () => setup.removeInput());
+                                setup.press();
+                            },
+                            [DOWN, UP],
+                        ],
+                    ],
+                ],
+                [
+                    // Released at once, as before: the gaze's release does not wait for a frame.
+                    "the input source is removed between frames after the dwell-down",
+                    {},
+                    [
+                        [(setup) => setup.press(), [DOWN, MOVE]],
+                        [(setup) => setup.removeInput(), [DOWN, MOVE, UP]],
+                    ],
+                ],
+                [
+                    // Detaching does not release a gaze pointer; its input source's disposal still does.
+                    "the dwell-down's observer detaches the feature, then the input source is removed",
+                    {},
+                    [
+                        [
+                            (setup) => {
+                                setup.onNext(DOWN, () => setup.feature.detach());
+                                setup.press();
+                            },
+                            [DOWN],
+                        ],
+                        [(setup) => setup.removeInput(), [DOWN, UP]],
+                    ],
+                ],
+            ];
+
+            it.each(gazeDisposals)("gaze dwell: when %s, the pointer up follows the down, never inside it", async (_, options, steps) => {
+                setUpHitTarget();
+                const setup = await setUpInput("gaze dwell", { timeToSelect: 100, ...options }, { aim: aimThroughOrigin });
+                const start = setup.delivered.length;
+                const eventsSoFar = () => setup.delivered.slice(start).filter((event) => event.pointerId === setup.pointerId);
+
+                for (const [step, expected] of steps) {
+                    step(setup);
+                    expect(eventsSoFar().map((event) => event.type)).toEqual(expected);
+                }
+                // Later frames deliver nothing more for the input source.
+                setup.frame();
+                setup.frame();
+                expect(eventsSoFar().map((event) => event.type)).toEqual(steps[steps.length - 1][1]);
+                expect(eventsSoFar().filter((event) => event.nested)).toEqual([]);
+            });
+        });
+
+        it.each([
+            ["an end observer throws", true, false],
+            ["a cleanup observer throws", false, true],
+            ["an end observer and a cleanup observer throw", true, true],
+        ])("runs every session cleanup observer when %s, and surfaces the first error", async (_, endThrows, cleanupThrows) => {
+            const { fireEnd } = await startSession();
+            const endError = new Error("end observer failed");
+            const cleanupError = new Error("cleanup observer failed");
+            if (endThrows) {
+                sessionManager.onXRSessionEnded.add(() => {
+                    throw endError;
+                });
+            }
+            if (cleanupThrows) {
+                sessionManager._onSessionCleanupObservable.add(() => {
+                    throw cleanupError;
+                });
+            }
+            const laterCleanup = vi.fn();
+            sessionManager._onSessionCleanupObservable.add(laterCleanup);
+
+            let surfaced: unknown;
+            try {
+                fireEnd();
+            } catch (error) {
+                surfaced = error;
+            }
+
+            expect(surfaced).toBe(endThrows ? endError : cleanupError);
+            expect(laterCleanup).toHaveBeenCalledTimes(1);
+            expect(sessionManager.inXRSession).toBe(false);
+            // Once only: the observers registered with addOnce are gone.
+            fireEnd();
+            expect(laterCleanup).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    describe("a canceled press", () => {
+        it.each([
+            ["a pointer up completes it", false, { onPickUp: 1, onPick: 1, onPickOut: 0, picks: 1, taps: 1 }],
+            ["a cancel ends it", true, { onPickUp: 0, onPick: 0, onPickOut: 1, picks: 0, taps: 0 }],
+        ])("on a hit: %s", (_, canceled, expected) => {
+            const target = MeshBuilder.CreateBox("target", { size: 1 }, scene);
+            target.computeWorldMatrix(true);
+            const triggers = { onPickUp: vi.fn(), onPick: vi.fn(), onPickOut: vi.fn() };
+            target.actionManager = new ActionManager(scene);
+            target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, triggers.onPickUp));
+            target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, triggers.onPick));
+            target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickOutTrigger, triggers.onPickOut));
+            const ups = vi.fn();
+            const picks = vi.fn();
+            const taps = vi.fn();
+            scene.onPointerObservable.add(ups, PointerEventTypes.POINTERUP);
+            scene.onPointerObservable.add(picks, PointerEventTypes.POINTERPICK);
+            scene.onPointerObservable.add(taps, PointerEventTypes.POINTERTAP);
+            const hit = scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1)))!;
+            expect(hit.pickedMesh).toBe(target);
+            const pointerEventInit = { pointerId: 7, pointerType: "xr" };
+
+            scene.simulatePointerDown(hit, pointerEventInit);
+            if (canceled) {
+                scene._inputManager._simulatePointerCancel(hit, pointerEventInit);
+            } else {
+                scene.simulatePointerUp(hit, pointerEventInit);
+            }
+
+            // Observers always hear that the pointer is up, with the pick.
+            expect(ups).toHaveBeenCalledTimes(1);
+            expect(ups.mock.calls[0][0].pickInfo).toBe(hit);
+            expect(triggers.onPickUp).toHaveBeenCalledTimes(expected.onPickUp);
+            expect(triggers.onPick).toHaveBeenCalledTimes(expected.onPick);
+            expect(triggers.onPickOut).toHaveBeenCalledTimes(expected.onPickOut);
+            expect(picks).toHaveBeenCalledTimes(expected.picks);
+            expect(taps).toHaveBeenCalledTimes(expected.taps);
         });
     });
 });
