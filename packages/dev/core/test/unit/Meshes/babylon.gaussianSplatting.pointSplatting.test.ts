@@ -236,7 +236,9 @@ describe("GaussianSplattingMesh point-splatting settings", () => {
         expect(mesh["_forcedSortPending"]).toBe(false);
         mesh["_readyToDisplay"] = false;
         expect(mesh.isReady(false)).toBe(false);
-        await vi.waitFor(() => expect(depth["_shadersLoaded"]).toBe(true));
+        // Shader loading is cleanup, not a one-second performance requirement on busy CI workers.
+        await vi.dynamicImportSettled();
+        expect(depth["_shadersLoaded"]).toBe(true);
         controller["_renderer"] = null;
         scene.dispose();
         engine.dispose();
