@@ -8,12 +8,22 @@ import {
     IsRunnerToHostMessage,
     ParseRunnerBootstrap,
     RunnerConsoleTextLimit,
+    RunnerErrorTextLimit,
     type RunnerBridgeContext,
 } from "../../src/next/runtime/bridge";
-import { RunnerChannel, RunnerProtocolVersion } from "../../src/next/contracts/runner";
+import { type IExecutionSnapshot, RunnerChannel, RunnerProtocolVersion } from "../../src/next/contracts/runner";
 
 const Context: RunnerBridgeContext = { runId: "run-1", nonce: "nonce-1" };
 const Envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, ...Context } as const;
+const Snapshot: IExecutionSnapshot = {
+    runtime: "babylon-esm",
+    backend: "webgl1",
+    framework: { channel: "snapshot", snapshot: "refs/pull/1/merge" },
+    entry: "index.js",
+    modules: { "index.js": "export {}" },
+    importMap: {},
+    resolution: { policyVersion: 1, dependencies: {} },
+};
 
 function CreateMessageWindow() {
     let listener: ((event: MessageEvent<unknown>) => void) | undefined;
@@ -36,24 +46,23 @@ describe("next runner bridge validation", () => {
         expect(IsHostToRunnerMessage({ ...Envelope, protocol: 2, type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, channel: "other", type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, type: "setInspectorVisible", visible: "yes" }, Context)).toBe(false);
-        expect(
-            IsHostToRunnerMessage(
-                {
-                    ...Envelope,
-                    type: "run",
-                    snapshot: {
-                        runtime: "babylon-esm",
-                        backend: "webgl1",
-                        framework: { channel: "snapshot", snapshot: "refs/pull/1/merge" },
-                        entry: "index.js",
-                        modules: { "index.js": "export {}" },
-                        importMap: {},
-                        resolution: { policyVersion: 1, dependencies: {} },
-                    },
-                },
-                Context
-            )
-        ).toBe(true);
+    });
+
+    it("requires the entry to be an own compiled module", () => {
+        expect(IsHostToRunnerMessage({ ...Envelope, type: "run", snapshot: Snapshot }, Context)).toBe(true);
+        for (const entry of ["missing.js", "toString"]) {
+            expect(IsHostToRunnerMessage({ ...Envelope, type: "run", snapshot: { ...Snapshot, entry } }, Context)).toBe(false);
+        }
+    });
+
+    it("allows plain dictionaries but rejects structured-cloned collections and dates", () => {
+        const importMap: Record<string, string> = Object.create(null);
+        importMap["fixture"] = "https://example.invalid/fixture.js";
+        const isRun = (snapshot: object) => IsHostToRunnerMessage({ ...Envelope, type: "run", snapshot }, Context);
+        expect(isRun({ ...Snapshot, importMap })).toBe(true);
+        expect(isRun(structuredClone({ ...Snapshot, importMap: new Map([["fixture", 123]]) }))).toBe(false);
+        expect(isRun(structuredClone({ ...Snapshot, sourceMaps: new Date() }))).toBe(false);
+        expect(isRun(structuredClone({ ...Snapshot, resolution: { ...Snapshot.resolution, dependencies: new Set() } }))).toBe(false);
     });
 
     it("accepts only effective backends and only after successful startup", () => {
@@ -71,6 +80,33 @@ describe("next runner bridge validation", () => {
         const bounded = BoundRunnerConsoleText("x".repeat(RunnerConsoleTextLimit + 1));
         expect(bounded).toHaveLength(RunnerConsoleTextLimit);
         expect(bounded.endsWith("…")).toBe(true);
+    });
+
+    it("accepts error diagnostics at the limit and rejects an oversized field", () => {
+        const text = "x".repeat(RunnerErrorTextLimit);
+        const error = { phase: "runtime", message: text, stack: text, file: text };
+        expect(IsRunnerToHostMessage({ ...Envelope, type: "error", error }, Context)).toBe(true);
+        for (const field of ["message", "stack", "file"]) {
+            expect(IsRunnerToHostMessage({ ...Envelope, type: "error", error: { ...error, [field]: `${text}x` } }, Context)).toBe(false);
+        }
+    });
+
+    it("bounds outgoing diagnostics and preserves source coordinates", () => {
+        const hostWindow = { postMessage: vi.fn() } as unknown as Window;
+        const bridge = CreateRunnerHostBridge({
+            ...Context,
+            eventWindow: CreateMessageWindow().window,
+            hostWindow,
+            hostOrigin: "https://playground.babylonjs.com",
+            onMessage: vi.fn(),
+        });
+        const text = "x".repeat(RunnerErrorTextLimit + 1);
+        const bounded = `${text.slice(0, RunnerErrorTextLimit - 1)}…`;
+        bridge.post({ type: "error", error: { phase: "runtime", message: text, stack: text, file: text, line: 2, column: 3 } });
+        expect(hostWindow.postMessage).toHaveBeenCalledWith(
+            { ...Envelope, type: "error", error: { phase: "runtime", message: bounded, stack: bounded, file: bounded, line: 2, column: 3 } },
+            "https://playground.babylonjs.com"
+        );
     });
 
     it("rejects malformed runner bootstraps", () => {

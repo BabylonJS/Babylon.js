@@ -14,7 +14,13 @@ if (Bootstrap) {
         },
     });
 
-    window.addEventListener("pagehide", () => bridge.dispose(), { once: true });
+    const onPageHide = (event: PageTransitionEvent) => {
+        if (!event.persisted) {
+            bridge.dispose();
+            window.removeEventListener("pagehide", onPageHide);
+        }
+    };
+    window.addEventListener("pagehide", onPageHide);
     bridge.post({ type: "ready" });
     document.body.dataset.runnerState = "ready";
 } else {

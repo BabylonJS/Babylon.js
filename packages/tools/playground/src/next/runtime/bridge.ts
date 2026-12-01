@@ -13,6 +13,9 @@ import { type BackendPreference, type EffectiveBackend, type IFrameworkPin, type
 /** Maximum console text accepted by either side of the runner bridge. */
 export const RunnerConsoleTextLimit = 16_384;
 
+/** Maximum length of each error diagnostic string on the bridge. */
+export const RunnerErrorTextLimit = 16_384;
+
 /** Per-run values that authenticate bridge messages. */
 export type RunnerBridgeContext = Pick<IRunnerEnvelope, "runId" | "nonce">;
 
@@ -50,7 +53,11 @@ const RunStates = new Set(["idle", "preparing", "running", "stopped", "failed"])
 const RunErrorPhases = new Set(["compile", "resolve", "load", "engine", "scene", "runtime", "dispose"]);
 
 function IsRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
+    if (typeof value !== "object" || value === null) {
+        return false;
+    }
+    const prototype: unknown = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
 }
 
 function IsStringRecord(value: unknown): value is Record<string, string> {
@@ -99,6 +106,7 @@ function IsExecutionSnapshot(value: unknown): value is IExecutionSnapshot {
         IsFrameworkPin(value.framework) &&
         typeof value.entry === "string" &&
         IsStringRecord(value.modules) &&
+        Object.prototype.hasOwnProperty.call(value.modules, value.entry) &&
         IsStringRecord(value.importMap) &&
         IsResolutionSnapshot(value.resolution) &&
         (value.sourceMaps === undefined || IsStringRecord(value.sourceMaps)) &&
@@ -115,6 +123,14 @@ function IsRunError(value: unknown): value is IRunError {
         (value.line === undefined || (Number.isInteger(value.line) && (value.line as number) > 0)) &&
         (value.column === undefined || (Number.isInteger(value.column) && (value.column as number) > 0)) &&
         (value.stack === undefined || typeof value.stack === "string")
+    );
+}
+
+function HasBoundedErrorText(error: IRunError): boolean {
+    return (
+        error.message.length <= RunnerErrorTextLimit &&
+        (error.file === undefined || error.file.length <= RunnerErrorTextLimit) &&
+        (error.stack === undefined || error.stack.length <= RunnerErrorTextLimit)
     );
 }
 
@@ -162,7 +178,7 @@ export function IsRunnerToHostMessage(value: unknown, context: RunnerBridgeConte
         case "console":
             return ConsoleLevels.has(value.level as ConsoleLevel) && typeof value.text === "string" && value.text.length <= RunnerConsoleTextLimit;
         case "error":
-            return IsRunError(value.error);
+            return IsRunError(value.error) && HasBoundedErrorText(value.error);
         case "stats":
             return typeof value.fps === "number" && Number.isFinite(value.fps) && value.fps >= 0;
         default:
@@ -176,10 +192,14 @@ export function IsRunnerToHostMessage(value: unknown, context: RunnerBridgeConte
  * @returns Text that fits within the bridge limit.
  */
 export function BoundRunnerConsoleText(text: string): string {
-    if (text.length <= RunnerConsoleTextLimit) {
+    return BoundText(text, RunnerConsoleTextLimit);
+}
+
+function BoundText(text: string, limit: number): string {
+    if (text.length <= limit) {
         return text;
     }
-    return `${text.slice(0, RunnerConsoleTextLimit - 1)}…`;
+    return `${text.slice(0, limit - 1)}…`;
 }
 
 /**
@@ -280,6 +300,25 @@ export function CreateRunnerHostBridge(
     });
     return {
         ...bridge,
-        post: (message) => bridge.post(message.type === "console" ? { ...message, text: BoundRunnerConsoleText(message.text) } : message),
+        post: (message) => {
+            if (message.type === "console" && message.text.length > RunnerConsoleTextLimit) {
+                bridge.post({ ...message, text: BoundRunnerConsoleText(message.text) });
+            } else if (message.type === "error") {
+                const { phase, message: text, stack, file, line, column } = message.error;
+                bridge.post({
+                    type: "error",
+                    error: {
+                        phase,
+                        message: BoundText(text, RunnerErrorTextLimit),
+                        ...(stack !== undefined && { stack: BoundText(stack, RunnerErrorTextLimit) }),
+                        ...(file !== undefined && { file: BoundText(file, RunnerErrorTextLimit) }),
+                        ...(line !== undefined && { line }),
+                        ...(column !== undefined && { column }),
+                    },
+                });
+            } else {
+                bridge.post(message);
+            }
+        },
     };
 }

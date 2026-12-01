@@ -16,67 +16,104 @@ test("Playground runner authenticates its host across an opaque sandbox", async 
     expect(runnerResponse.ok()).toBe(true);
     expect(runnerResponse.headers()["set-cookie"]).toBeUndefined();
     const scriptOrigins = await page.evaluate(
-        ({ html, url }) => {
+        ({ html, url, allowDevScripts }) => {
             const runner = new DOMParser().parseFromString(html, "text/html");
             const base = new URL(runner.querySelector("base[href]")?.getAttribute("href") ?? url, url);
-            return Array.from(runner.scripts, (script) => {
-                const src = script.getAttribute("src");
-                return src ? new URL(src, base).origin : null;
-            });
+            const viteClient = new URL("/@vite/client", url).href;
+            const refreshPreamble = [
+                'import { injectIntoGlobalHook } from "/@react-refresh";',
+                "injectIntoGlobalHook(window);",
+                "window.$RefreshReg$ = () => {};",
+                "window.$RefreshSig$ = () => (type) => type;",
+            ].join("\n");
+            return Array.from(runner.scripts)
+                .filter((script) => {
+                    if (!allowDevScripts || base.origin !== new URL(url).origin || script.type !== "module") {
+                        return true;
+                    }
+                    const src = script.getAttribute("src");
+                    return src ? new URL(src, base).href !== viteClient : script.textContent.trim() !== refreshPreamble;
+                })
+                .map((script) => {
+                    const src = script.getAttribute("src");
+                    return src ? new URL(src, base).origin : null;
+                });
         },
-        { html: await runnerResponse.text(), url: runnerResponse.url() }
+        { html: await runnerResponse.text(), url: runnerResponse.url(), allowDevScripts: !!process.env.PLAYGROUND_NEXT_URL }
     );
     expect(scriptOrigins).toEqual([new URL(runnerUrl).origin]);
 
-    const result = await page.evaluate(
-        async ({ channel, protocol, runnerUrl }) => {
-            const runId = "browser-run";
-            const nonce = "browser-nonce";
-            const runner = document.createElement("iframe");
-            runner.name = "runner";
-            runner.sandbox.add("allow-scripts");
-            runner.src = `${runnerUrl}#${new URLSearchParams({ hostOrigin: location.origin, runId, nonce })}`;
-            document.body.appendChild(runner);
+    const { origin: hostOrigin } = new URL(page.url());
+    const envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, runId: "browser-run", nonce: "browser-nonce" };
+    const bootstrap = new URLSearchParams({ hostOrigin, runId: envelope.runId, nonce: envelope.nonce });
+    const received = await page.evaluateHandle((src) => {
+        const messages: { data: unknown; origin: string; fromRunner: boolean }[] = [];
+        const runner = document.createElement("iframe");
+        runner.name = "runner";
+        runner.sandbox.add("allow-scripts");
+        runner.src = src;
+        window.addEventListener("message", ({ data, origin, source }) => {
+            if (data?.type === "ready" || data?.type === "disposed" || data?.type === "probe-observed") {
+                messages.push({ data, origin, fromRunner: source === runner.contentWindow });
+            }
+        });
+        document.body.appendChild(runner);
+        const peer = document.createElement("iframe");
+        peer.name = "peer";
+        document.body.appendChild(peer);
+        return messages;
+    }, `${runnerUrl}#${bootstrap}`);
+    const runnerReply = (data: object) => ({ data, origin: "null", fromRunner: true });
+    const messages = [runnerReply({ ...envelope, type: "ready" })];
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
 
-            return await new Promise<{ readyOrigin: string; readySourceMatches: boolean; disposedCount: number }>((resolve, reject) => {
-                let readyOrigin = "";
-                let readySourceMatches = false;
-                let disposedCount = 0;
-                let validStopSent = false;
-                const timeout = window.setTimeout(() => reject(new Error("Runner bridge timed out")), 10_000);
-                const envelope = { channel, protocol, runId, nonce };
+    const runner = page.frame({ name: "runner" })!;
+    // A reply from the same frame after each probe drains any earlier bridge replies.
+    await runner.evaluate((origin) => {
+        window.addEventListener("message", (event) => {
+            if (typeof event.data?.probe === "string") {
+                parent.postMessage({ type: "probe-observed", probe: event.data.probe, origin: event.origin, fromHost: event.source === parent }, origin);
+            }
+        });
+    }, hostOrigin);
+    const stop = { ...envelope, type: "stop" };
+    const observed = (probe: string, origin: string, fromHost: boolean) => runnerReply({ type: "probe-observed", probe, origin, fromHost });
 
-                window.addEventListener("message", (event) => {
-                    if (event.data?.type === "ready") {
-                        readyOrigin = event.origin;
-                        readySourceMatches = event.source === runner.contentWindow;
-
-                        const attacker = document.createElement("iframe");
-                        attacker.sandbox.add("allow-scripts");
-                        attacker.srcdoc = `<script>parent.frames[0].postMessage(${JSON.stringify({ ...envelope, type: "stop" })}, "*")</script>`;
-                        document.body.appendChild(attacker);
-
-                        runner.contentWindow?.postMessage({ ...envelope, nonce: "wrong", type: "stop" }, "*");
-                        window.setTimeout(() => {
-                            validStopSent = true;
-                            runner.contentWindow?.postMessage({ ...envelope, type: "stop" }, "*");
-                        }, 200);
-                    } else if (event.data?.type === "disposed") {
-                        if (!validStopSent) {
-                            reject(new Error("Runner accepted an unauthenticated stop message"));
-                            return;
-                        }
-                        disposedCount++;
-                        window.setTimeout(() => {
-                            window.clearTimeout(timeout);
-                            resolve({ readyOrigin, readySourceMatches, disposedCount });
-                        }, 100);
-                    }
-                });
-            });
+    await page.frame({ name: "peer" })!.evaluate(
+        (data) => {
+            parent.document.querySelector<HTMLIFrameElement>('iframe[name="runner"]')!.contentWindow!.postMessage(data, "*");
         },
-        { channel: RunnerChannel, protocol: RunnerProtocolVersion, runnerUrl }
+        { ...stop, probe: "wrong-source" }
     );
+    messages.push(observed("wrong-source", hostOrigin, false));
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
 
-    expect(result).toEqual({ readyOrigin: "null", readySourceMatches: true, disposedCount: 1 });
+    const otherOrigin = "https://other.invalid";
+    // Override only origin: navigating the real parent would destroy the runner.
+    await runner.evaluate(
+        ({ data, origin }) => {
+            window.dispatchEvent(new MessageEvent("message", { data, origin, source: parent }));
+        },
+        { data: { ...stop, probe: "wrong-origin" }, origin: otherOrigin }
+    );
+    messages.push(observed("wrong-origin", otherOrigin, true));
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
+
+    const send = (data: object) =>
+        page.evaluate((message) => {
+            document.querySelector<HTMLIFrameElement>('iframe[name="runner"]')!.contentWindow!.postMessage(message, "*");
+        }, data);
+    await send({ ...stop, nonce: "wrong", probe: "wrong-nonce" });
+    messages.push(observed("wrong-nonce", hostOrigin, true));
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
+
+    await runner.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    await send({ ...stop, probe: "valid" });
+    messages.push(runnerReply({ ...envelope, type: "disposed" }), observed("valid", hostOrigin, true));
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
+
+    await runner.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+    await send({ ...stop, probe: "after-teardown" });
+    messages.push(observed("after-teardown", hostOrigin, true));
+    await expect.poll(() => received.jsonValue()).toEqual(messages);
 });
