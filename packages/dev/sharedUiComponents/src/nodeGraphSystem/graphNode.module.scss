@@ -104,6 +104,7 @@
     position: absolute;
     bottom: calc(100% + 5px);
     width: 200px;
+    white-space: pre-wrap;
     overflow-wrap: break-word;
     word-wrap: break-word;
     font-style: italic;

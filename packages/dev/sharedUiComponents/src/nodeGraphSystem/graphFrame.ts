@@ -455,7 +455,7 @@ export class GraphFrame {
 
     public set name(value: string) {
         this._name = value;
-        this._headerTextElement.innerHTML = value;
+        this._headerTextElement.textContent = value;
     }
 
     public get color() {
