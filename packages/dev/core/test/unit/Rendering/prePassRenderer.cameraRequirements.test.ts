@@ -184,6 +184,24 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).toBe(-1);
     });
 
+    it("keeps the attachments of a disposed render target that needed an effect until the next check before a clear", () => {
+        const effectCamera = new FreeCamera("effect", Vector3.Zero(), scene);
+        addEffect(effectCamera, "effect", [Constants.PREPASS_VELOCITY_TEXTURE_TYPE]);
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target.activeCamera = effectCamera;
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+        prePassRenderer.update();
+
+        // Disposed during a camera render, after the prepass was cleared: the draw that follows keeps the cleared attachments.
+        target.dispose();
+        prePassRenderer._beforeDraw();
+        expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).not.toBe(-1);
+
+        prePassRenderer.update();
+        expect(prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)).toBe(-1);
+    });
+
     it("updates the prepass for the same cameras when a render target whose post-process registers through a custom hook is disposed", () => {
         const hookCamera = new FreeCamera("hook", Vector3.Zero(), scene);
         // The hook enables velocity without an effect configuration on the post-process.
