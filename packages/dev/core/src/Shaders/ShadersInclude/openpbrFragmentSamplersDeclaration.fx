@@ -63,6 +63,11 @@
 #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
     uniform sampler2D sceneIrradianceSampler;
     uniform sampler2D sceneDepthSampler;
+    #if defined(MULTIVIEW) && defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS)
+        // the geometry buffer of the right eye
+        uniform sampler2D sceneIrradianceSamplerR;
+        uniform sampler2D sceneDepthSamplerR;
+    #endif
 #endif
 
 #if defined(ANISOTROPIC) || defined(FUZZ) || defined(REFRACTED_BACKGROUND) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING)

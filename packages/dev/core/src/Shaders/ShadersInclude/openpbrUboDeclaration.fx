@@ -7,6 +7,8 @@ uniform Material {
 
     vec2 vDebugMode;
     vec2 renderTargetSize;
+    vec4 sssFragmentViewport;
+    vec4 sssTextureViewport;
 
     vec4 cameraInfo;
     vec4 vTextureRepetitionHexTilingParams;
