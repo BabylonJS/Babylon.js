@@ -249,6 +249,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
+    // TODO: with both eyes in one draw (WebGPU has no multiview yet), the depth in the view of the eye (scene.viewR for the second)
     #ifdef RIGHT_HANDED
         vertexOutputs.vViewDepth = -(scene.view * worldPos).z;
     #else

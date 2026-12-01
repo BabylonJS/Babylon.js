@@ -1685,6 +1685,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /**
      * @internal
+     * The position builtin starts at the top of the framebuffer: the viewport is flipped vertically on the canvas (see _applyViewport)
+     */
+    protected override _getViewportFragmentY(y: number, height: number): number {
+        return this._currentRenderTarget ? y : this.getRenderHeight(true) - y - height;
+    }
+
+    /**
+     * @internal
      */
     public _viewport(x: number, y: number, width: number, height: number): void {
         this._viewportCached.x = x;

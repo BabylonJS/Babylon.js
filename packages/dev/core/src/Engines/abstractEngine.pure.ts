@@ -1621,6 +1621,48 @@ export abstract class AbstractEngine {
         return this._cachedViewport;
     }
 
+    private readonly _fragmentViewport = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * @internal
+     * Gets the current viewport in the coordinates the shaders give their fragments (gl_FragCoord in GLSL, the position builtin in WGSL), in
+     * pixels of the bound framebuffer. A viewport that does not start at the corner of the framebuffer (the eyes of a stereo rig side by side
+     * in one framebuffer) gets fragment coordinates that start at its origin: what is indexed by the position of a fragment on the screen
+     * (a tile of lights, a noise pattern) must be indexed relative to that origin and size to be the same in each viewport.
+     * The full framebuffer is returned until a viewport is set.
+     * @returns the origin and the size of the viewport (a shared object, read it right away)
+     */
+    public _getViewportInFragmentCoordinates(): Readonly<{ x: number; y: number; width: number; height: number }> {
+        const viewport = this._viewportCached;
+        const result = this._fragmentViewport;
+        // the viewport of the graphics API is made of integers
+        const width = Math.floor(viewport.z);
+        const height = Math.floor(viewport.w);
+        if (width <= 0 || height <= 0) {
+            result.x = 0;
+            result.y = 0;
+            result.width = this.getRenderWidth();
+            result.height = this.getRenderHeight();
+            return result;
+        }
+        result.x = Math.floor(viewport.x);
+        result.y = this._getViewportFragmentY(Math.floor(viewport.y), height);
+        result.width = width;
+        result.height = height;
+        return result;
+    }
+
+    /**
+     * @internal
+     * Gets the vertical origin of a viewport in fragment coordinates, from its origin in the coordinates of setViewport (from the bottom)
+     * @param y the vertical origin of the viewport, in pixels from the bottom of the framebuffer
+     * @param _height the height of the viewport, in pixels
+     * @returns the vertical origin of the viewport in fragment coordinates (gl_FragCoord starts at the bottom of the framebuffer)
+     */
+    protected _getViewportFragmentY(y: number, _height: number): number {
+        return y;
+    }
+
     /**
      * Set the WebGL's viewport
      * @param viewport defines the viewport element to be used

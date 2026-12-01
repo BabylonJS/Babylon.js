@@ -326,6 +326,13 @@ export class NullEngine extends Engine {
      */
     public override setViewport(viewport: IViewportLike, requiredWidth?: number, requiredHeight?: number): void {
         this._cachedViewport = viewport;
+        // the viewport in pixels, as a graphics API would set it
+        const width = requiredWidth || this.getRenderWidth();
+        const height = requiredHeight || this.getRenderHeight();
+        this._viewportCached.x = (viewport.x || 0) * width;
+        this._viewportCached.y = (viewport.y || 0) * height;
+        this._viewportCached.z = viewport.width * width;
+        this._viewportCached.w = viewport.height * height;
     }
 
     /**
@@ -1105,6 +1112,11 @@ export class NullEngine extends Engine {
         this._currentFramebuffer = null;
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
+        } else {
+            this._viewportCached.x = 0;
+            this._viewportCached.y = 0;
+            this._viewportCached.z = requiredWidth || rtWrapper.width;
+            this._viewportCached.w = requiredHeight || rtWrapper.height;
         }
     }
 
