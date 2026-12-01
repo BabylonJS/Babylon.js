@@ -607,6 +607,14 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     public set specularWeightTexture(value: Nullable<BaseTexture>) {
         // Assigning null also clears a weight read from the alpha channel of the specular color texture.
         if (this._specularWeightTexture.value === value && !this._useSpecularWeightFromSpecularColorTexture) {
+            // The texture is unchanged, but _setSpecularWeightTextureFromAlpha can still select its alpha channel.
+            if (value && value === this._specularWeightTextureFromAlpha) {
+                this._specularWeightTextureFromAlpha = null;
+                if (!this._useSpecularWeightFromAlpha) {
+                    this._useSpecularWeightFromAlpha = true;
+                    this._markAllSubMeshesAsTexturesDirty();
+                }
+            }
             return;
         }
         this._specularWeightTexture.value = value;
@@ -1636,19 +1644,12 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
 
     /**
      * Assigns specularWeightTexture and reads the weight from its alpha channel, as glTF's KHR_materials_specular
-     * stores it. Whatever observes specularWeightTexture sees the texture already read from alpha.
+     * stores it. Whatever observes specularWeightTexture sees the texture already read from alpha, including when the
+     * texture was already assigned and read from red.
      * @param texture the specular weight texture
      * @internal
      */
     public _setSpecularWeightTextureFromAlpha(texture: BaseTexture): void {
-        if (this._specularWeightTexture.value === texture && !this._useSpecularWeightFromSpecularColorTexture) {
-            // The texture is already assigned, so there is no change of the property to report.
-            if (!this._useSpecularWeightFromAlpha) {
-                this._useSpecularWeightFromAlpha = true;
-                this._markAllSubMeshesAsTexturesDirty();
-            }
-            return;
-        }
         const pending = this._specularWeightTextureFromAlpha;
         this._specularWeightTextureFromAlpha = texture;
         try {

@@ -365,9 +365,12 @@ describe("OpenPBRMaterialLoadingAdapter specular weight texture", () => {
         const texture = new Texture(null, scene);
         material.specularWeightTexture = texture;
         expect(prepareDefines(texture)["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(false);
+        const inAlphaDuringAssignment = prepareDefinesOnWeightTextureAssignment("SPECULAR_WEIGHT_IN_ALPHA");
 
         adapter.specularWeightTexture = texture;
 
+        // The texture is unchanged, but the assignment still goes through the property, which sees alpha.
+        expect(inAlphaDuringAssignment).toEqual([true]);
         expect(prepareDefines()["SPECULAR_WEIGHT_IN_ALPHA"]).toBe(true);
     });
 });
