@@ -525,6 +525,12 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 pending.isBlocking = false;
                 mat.specularWeightTexture = pending;
 
+                // Once the scene is idle, the export waits a bounded time for an application to give the texture its
+                // image; shorten it.
+                const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, Record<string, unknown>> } } }).GLTF2.Exporter.Extensions;
+                const waitTime = 300;
+                extensions.KHR_materials_specular._NoSourceTextureWaitTime = waitTime;
+
                 await scene.whenReadyAsync();
                 const loadingToken = {};
                 if (loading === "loadingEnds") {
@@ -532,6 +538,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 }
                 const dataLoadedObservers = scene.onDataLoadedObservable.observers.length;
                 let settled = false;
+                let settledAt = 0;
                 const exportAsync = async () => {
                     try {
                         await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true });
@@ -540,23 +547,33 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                         return { error: String(e) };
                     } finally {
                         settled = true;
+                        settledAt = performance.now();
                     }
                 };
+                let idleAt = performance.now();
                 const outcome = exportAsync();
                 let settledWhileLoading = false;
                 if (loading === "loadingEnds") {
                     await new Promise((resolve) => setTimeout(resolve, 200));
                     settledWhileLoading = settled;
+                    idleAt = performance.now();
                     scene.removePendingData(loadingToken);
                 }
                 const result = await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
                 // An observer removed while its observable notifies is removed after a timeout.
                 await new Promise((resolve) => setTimeout(resolve, 100));
-                return { ...result, settledWhileLoading, dataLoadedObserversLeft: scene.onDataLoadedObservable.observers.length - dataLoadedObservers };
+                return {
+                    ...result,
+                    settledWhileLoading,
+                    waitedAfterIdle: settledAt - idleAt >= waitTime - 5,
+                    dataLoadedObserversLeft: scene.onDataLoadedObservable.observers.length - dataLoadedObservers,
+                };
             }, loading);
 
-            // The export waits while something loading into the scene can still give the texture an image.
+            // The export waits while something loading into the scene can still give the texture an image, and for a
+            // bounded time once the scene is idle.
             expect(result.settledWhileLoading, "the export waits while the scene loads").toBe(false);
+            expect(result.waitedAfterIdle, "the export waits for the bound once the scene is idle").toBe(true);
             expect(result).toMatchObject({ error: expect.stringContaining("pending") });
             expect(result).toMatchObject({ error: expect.stringContaining("specularWeight") });
             expect(result).toMatchObject({ error: expect.stringContaining("no image") });
@@ -619,9 +636,10 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
-    // A nonblocking texture created without a URL that an application gives its image itself, from the callback of the
-    // export's warning, with the image already decoded and the scene's loading ending in the same callback.
-    for (const supplier of ["warningCallback"] as const) {
+    // A nonblocking texture created without a URL that an application gives its image itself, without loading anything
+    // into the scene: from the callback of the export's warning, with the image already decoded and the scene's
+    // loading ending in the same callback, or once the export waits, from bytes it fetched.
+    for (const supplier of ["warningCallback", "application"] as const) {
         test(`exports a specular map an application gives its image (${supplier})`, async () => {
             const result = await page.evaluate(
                 async ({ supplier, colorTexels }) => {

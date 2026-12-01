@@ -19,6 +19,12 @@ import { GetSampledTextureKey } from "../glTFUtilities";
 const NAME = "KHR_materials_specular";
 
 /**
+ * How long the export waits, once nothing is loading into its scene, for an application to give its image to a
+ * specular map that has nothing to load, in milliseconds.
+ */
+const NoSourceTextureWaitTime = 10000;
+
+/**
  * Gets the texture an OpenPBR material reads its specular weight from, as the renderer does: the alpha channel of
  * the specular color texture when the weight is packed there, or else the specular weight texture.
  * @param material The OpenPBR material
@@ -131,6 +137,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
 
     /** Defines whether this extension is required */
     public required = false;
+
+    /**
+     * How long the export waits, once nothing is loading into the scene, for an application to give its image to an
+     * OpenPBR specular map that has nothing to load, in milliseconds.
+     * @internal
+     */
+    public static _NoSourceTextureWaitTime = NoSourceTextureWaitTime;
 
     private _exporter: GLTFExporter;
 
@@ -331,9 +344,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * - With a scene, and known to have nothing to load (see HasNoSource), can still be given an image while
      *   something loads into the scene, as the glTF loader does once it has the image of a texture it created without
      *   one: the scene loader keeps the scene loading until the glTF loader has given its textures their images and
-     *   they have loaded. So the export waits, with a warning, until the texture loads or fails to, or the scene
-     *   finishes loading, and fails if the scene is not loading or finishes loading with the texture still without an
-     *   image.
+     *   they have loaded. An application can also give it an image without loading anything into the scene. So the
+     *   export waits, with a warning, until the texture loads or fails to, and fails if the texture still has no
+     *   image once the scene has been idle for a while (see _whenGivenImageAsync).
      * - With a scene, otherwise, makes its internal texture itself, as a video texture does, so the export waits for
      *   it to load.
      * A texture disposed since the export read it fails the export too. Every wait ends when the extension is disposed.
@@ -364,30 +377,33 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     /**
-     * Waits for a texture that has nothing to load to be given an image and load it, or fail to, while its scene is
-     * loading, and fails if the scene finishes loading first with the texture still without an image. A texture given
-     * an image keeps the scene loading until the image loads, but unrelated data can keep it loading longer. When the
-     * scene finishes loading, the outcome is decided once every observer has been notified, as one can give the
-     * texture its image or start loading more data into the scene.
+     * Waits for a texture that has nothing to load to be given an image and load it, or fail to. Something loading
+     * into the scene can give it one, and a texture given an image keeps the scene loading until the image loads, but
+     * unrelated data can keep it loading longer. When the scene finishes loading, the outcome is decided once every
+     * observer has been notified, as one can give the texture its image or start loading more data into the scene.
+     * An application can also give the texture an image without loading anything into the scene, so once the scene
+     * is idle, the export waits for it for a bounded time (_NoSourceTextureWaitTime), and fails if the texture still
+     * has no image then.
      * @param texture The texture, which has no source
      * @param scene The scene of the texture
      * @param description The description of the texture in errors and warnings
      */
     private async _whenGivenImageAsync(texture: Texture, scene: Scene, description: string): Promise<void> {
-        const noImage = () => new Error(`${NAME}: ${description} has no image, and nothing loading into the scene gave it one, so it cannot be exported.`);
-        if (!scene.isLoading) {
-            throw noImage();
-        }
+        const waitTime = KHR_materials_specular._NoSourceTextureWaitTime;
+        const noImage = () =>
+            new Error(`${NAME}: ${description} has no image, and nothing gave it one while the scene loaded or within ${waitTime} ms after, so it cannot be exported.`);
         const signal = this._disposal.signal;
         signal.throwIfAborted();
         // Once the texture loads or fails to, the caller reads the outcome from it.
         await new Promise<void>((resolve, reject) => {
             let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
             const settle = (error: Nullable<Error>) => {
                 if (settled) {
                     return;
                 }
                 settled = true;
+                clearTimeout(timer);
                 scene.onDataLoadedObservable.remove(onDataLoaded);
                 texture.onLoadObservable.remove(onLoad);
                 Texture.OnTextureLoadErrorObservable.remove(onError);
@@ -399,16 +415,27 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     resolve();
                 }
             };
+            // The texture has its image once it has an internal texture. Otherwise, once the scene is idle, wait for the
+            // bound, and fail if the scene is still idle then; a scene that loads again restarts the wait when it is done.
+            const decide = () => {
+                if (settled) {
+                    return;
+                }
+                if (texture.getInternalTexture()) {
+                    settle(null);
+                } else if (!scene.isLoading && timer === undefined) {
+                    timer = setTimeout(() => {
+                        timer = undefined;
+                        if (texture.getInternalTexture()) {
+                            settle(null);
+                        } else if (!scene.isLoading) {
+                            settle(noImage());
+                        }
+                    }, waitTime);
+                }
+            };
             // The scene notifies the observers synchronously, so decide once they have all run.
-            const onDataLoaded = scene.onDataLoadedObservable.add(() =>
-                queueMicrotask(() => {
-                    if (texture.getInternalTexture()) {
-                        settle(null);
-                    } else if (!scene.isLoading) {
-                        settle(noImage());
-                    }
-                })
-            );
+            const onDataLoaded = scene.onDataLoadedObservable.add(() => queueMicrotask(decide));
             const onLoad = texture.onLoadObservable.add(() => settle(null));
             const onError = Texture.OnTextureLoadErrorObservable.add((failed) => {
                 if (failed === texture) {
@@ -420,12 +447,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             signal.addEventListener("abort", onAbort, { once: true });
             // Warn once subscribed, as a logging callback runs synchronously and can give the texture its image or
             // finish loading the scene, then check what it did.
-            Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if the scene finishes loading first.`);
-            if (texture.getInternalTexture()) {
-                settle(null);
-            } else if (!scene.isLoading) {
-                settle(noImage());
-            }
+            Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if it has none ${waitTime} ms after the scene has finished loading.`);
+            decide();
         });
     }
 
