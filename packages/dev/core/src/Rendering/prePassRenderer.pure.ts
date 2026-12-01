@@ -501,8 +501,9 @@ export class PrePassRenderer {
         }
 
         // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the prepass is
-        // updated before it is used again, also for the same cameras, as it may no longer need the attachments of that render target.
-        if (this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
+        // updated before it is used again, also for the same cameras, as it may no longer need the attachments of that render target. A custom
+        // registration hook can have enabled attachments that the requirements do not show.
+        if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
             this._cameraRequirements.splice(index, 1);
         } else {
             this._isDirty = true;
