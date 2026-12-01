@@ -428,6 +428,11 @@ jobs:
                 npx nx run-many --target=prepublishOnly --all
             displayName: "Make sure es6 packages are ready"
 
+          # The internal release pipeline is network-isolated, so the standalone
+          # MCP server packages are verified here, on every PR and master commit.
+          - script: npm run verify:mcp-packages
+            displayName: "Verify standalone MCP server packages"
+
           - task: Npm@1
             displayName: "Test ES6 packages"
             inputs:

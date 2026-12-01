@@ -5,10 +5,12 @@
 # (packages/public/@babylonjs/*-mcp-server/server.json) to the official MCP
 # Registry (https://registry.modelcontextprotocol.io) for a stable release.
 #
-# The internal engine release pipeline publishes the npm packages and pushes
-# the stable tag X. That pipeline runs on a network-isolated machine, so it
-# cannot reach the MCP Registry. This pipeline runs on a public agent when tag X
-# is pushed, waits until all seven npm package versions are available, and then
+# The internal engine release pipeline publishes the npm packages, pushes the
+# stable tag X, and creates the GitHub release X. That pipeline runs on a
+# network-isolated machine, so it cannot reach the MCP Registry. This pipeline
+# runs on a public agent when tag X is pushed. It waits until the GitHub release
+# X is published with its uploaded cdnSnapshot.zip (the same readiness check as
+# cd-cdn-deploy) and until all seven npm package versions are available. Then it
 # publishes the matching server.json manifests from the exact tag commit.
 # Preview (prerelease) versions are rejected and never published.
 #
@@ -21,6 +23,10 @@
 # Triggers:
 #   - Stable semver tags (X.Y.Z, no "v" prefix, no prerelease suffix).
 #   - Manual run with the "version" parameter for retries and backfills.
+#
+# Optional secret variable (configure in pipeline UI):
+#   - GitHubReadToken: read-only GitHub token used to avoid anonymous API
+#     rate limits while waiting for the GitHub release.
 #
 # Secret variable (configure in pipeline UI, mark as secret):
 #   - MCP_PRIVATE_KEY: hex Ed25519 private key for
@@ -113,6 +119,55 @@ jobs:
                     echo "##vso[task.setvariable variable=MCP_REGISTRY_ENABLED]true"
                 fi
             displayName: "Check out the exact release tag"
+
+          # Registry entries are immutable, so publish only for a finished release.
+          # The tag is pushed before the GitHub release and its asset exist.
+          - script: |
+                set -euo pipefail
+
+                api="https://api.github.com/repos/BabylonJS/Babylon.js/releases/tags/${RELEASE_VERSION}"
+                headers=(-H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+                interval=60
+                # An undefined pipeline variable is passed through as the literal macro text.
+                if [[ -n "${GITHUB_TOKEN:-}" && "$GITHUB_TOKEN" != '$('* ]]; then
+                    headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+                    interval=30
+                else
+                    echo "GitHubReadToken is not set; using anonymous GitHub API requests every ${interval}s."
+                fi
+
+                releaseJson="$(Agent.TempDirectory)/release.json"
+                deadline=$((SECONDS + 3600))
+                while true; do
+                    status=$(curl --connect-timeout 10 --max-time 60 --silent --show-error \
+                        --output "$releaseJson" --write-out "%{http_code}" "${headers[@]}" "$api") || status="000"
+
+                    if [[ "$status" == "200" ]]; then
+                        if [[ "$(jq -r '.draft' "$releaseJson")" != "false" || "$(jq -r '.prerelease' "$releaseJson")" != "false" ]]; then
+                            echo "##vso[task.logissue type=error]GitHub release ${RELEASE_VERSION} is a draft or prerelease; refusing to publish."
+                            exit 1
+                        fi
+                        asset=$(jq -c '[.assets[] | select(.name == "cdnSnapshot.zip")] | first // empty' "$releaseJson")
+                        if [[ -n "$asset" && "$(jq -r '.state' <<< "$asset")" == "uploaded" ]]; then
+                            echo "GitHub release ${RELEASE_VERSION} is published with an uploaded cdnSnapshot.zip"
+                            break
+                        fi
+                        reason="release exists, cdnSnapshot.zip is not uploaded yet"
+                    else
+                        reason="HTTP ${status}"
+                    fi
+
+                    if (( SECONDS >= deadline )); then
+                        echo "##vso[task.logissue type=error]GitHub release ${RELEASE_VERSION} with an uploaded cdnSnapshot.zip was not available after 60 minutes (${reason})."
+                        exit 1
+                    fi
+                    echo "Waiting for GitHub release ${RELEASE_VERSION} (${reason})"
+                    sleep "$interval"
+                done
+            displayName: "Wait for the GitHub release"
+            condition: and(succeeded(), eq(variables['MCP_REGISTRY_ENABLED'], 'true'))
+            env:
+                GITHUB_TOKEN: $(GitHubReadToken)
 
           - task: UseNode@1
             displayName: "Use Node 24.x"

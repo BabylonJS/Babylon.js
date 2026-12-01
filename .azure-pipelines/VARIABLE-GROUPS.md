@@ -132,12 +132,12 @@ releases are published by the internal engine release pipeline, so
 These must be configured as **secret variables** on each pipeline (not in the
 variable group) because they contain credentials:
 
-| Variable          | Used By                  | Description                                                                      |
-| ----------------- | ------------------------ | -------------------------------------------------------------------------------- |
-| `GitHubPAT`       | cd-publish (retired)     | GitHub Personal Access Token for git push and version scripts                    |
-| `GitHubReadToken` | cd-cdn-deploy (optional) | Read-only GitHub token for polling the release API without anonymous rate limits |
-| `MCP_PRIVATE_KEY` | cd-mcp-registry          | Hex Ed25519 private key for MCP Registry DNS authentication of `babylonjs.com`   |
-| `SEARCH_KEY`      | ci-documentation         | Search API key for documentation builds                                          |
+| Variable          | Used By                                   | Description                                                                      |
+| ----------------- | ----------------------------------------- | -------------------------------------------------------------------------------- |
+| `GitHubPAT`       | cd-publish (retired)                      | GitHub Personal Access Token for git push and version scripts                    |
+| `GitHubReadToken` | cd-cdn-deploy, cd-mcp-registry (optional) | Read-only GitHub token for polling the release API without anonymous rate limits |
+| `MCP_PRIVATE_KEY` | cd-mcp-registry                           | Hex Ed25519 private key for MCP Registry DNS authentication of `babylonjs.com`   |
+| `SEARCH_KEY`      | ci-documentation                          | Search API key for documentation builds                                          |
 
 ### Manual YAML Configuration
 
@@ -183,11 +183,15 @@ reach the MCP Registry, so Registry publication runs in `cd-mcp-registry` on a
 public agent. For each stable tag `X` it:
 
 1. Checks out the exact tag commit and confirms the tag is on master.
-2. Installs dependencies with `npm ci --ignore-scripts`. The key is not
+2. Waits (up to 60 minutes) until the GitHub release `X` is published, not a
+   draft or prerelease, with an uploaded `cdnSnapshot.zip`. This is the same
+   readiness check as `cd-cdn-deploy`, so an unfinished release is never
+   published to the Registry.
+3. Installs dependencies with `npm ci --ignore-scripts`. The key is not
    available to this step.
-3. Waits (up to 60 minutes) until all seven `@babylonjs/*-mcp-server@X`
+4. Waits (up to 60 minutes) until all seven `@babylonjs/*-mcp-server@X`
    versions are available on npm.
-4. Re-checks the checkout and runs the publisher directly with Node. Only this
+5. Re-checks the checkout and runs the publisher directly with Node. Only this
    step receives `MCP_PRIVATE_KEY`, and the publisher passes it only to its
    `mcp-publisher login dns --domain babylonjs.com` process.
 
@@ -210,10 +214,13 @@ One-time setup:
 - Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
   `cd-mcp-registry` only. Never store it in the repository.
 
-`npm run verify:mcp-packages` is an optional local check. It validates the
-manifests, packs each standalone package, and completes an MCP `initialize`
-handshake with each packed entry point. Run it before a release to catch a
-broken package before it reaches npm.
+`npm run verify:mcp-packages` is a required check that runs in Monorepo CI
+(`ci-monorepo`, job "ES6 tools") on every PR and master commit, because the
+network-isolated release pipeline cannot run extra steps. It validates the
+manifests, packs each standalone package, checks the packed `server.json`,
+`mcpName`, bin, and Node shebang, and completes an MCP `initialize` handshake
+with each packed entry point. A release is cut from master, so a broken package
+fails CI before it can be released.
 
 ## Linking the Variable Group
 
