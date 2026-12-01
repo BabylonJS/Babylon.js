@@ -1,6 +1,8 @@
 import { type EffectWrapperCreationOptions, type Scene } from "core/index";
 import { EffectWrapper } from "../Materials/effectRenderer.pure";
 import { Matrix, TmpVectors } from "../Maths/math.vector.pure";
+import { type Camera } from "../Cameras/camera.pure";
+import { type Nullable } from "../types";
 
 /**
  * Post process used to apply a motion blur post process
@@ -38,6 +40,9 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
     private _scene: Scene;
     private _invViewProjection = Matrix.Identity();
     private _previousViewProjection = Matrix.Identity();
+    // the view-projection of the previous frame of each camera: the eyes of a rig (stereo or XR camera) are post-processed in turn in each frame,
+    // and so are the cameras a post-process is shared by
+    private _previousViewProjections = new WeakMap<Camera, Matrix>();
 
     /**
      * Constructs a new motion blur post process
@@ -132,8 +137,9 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
             viewProjection.invertToRef(this._invViewProjection);
             effect.setMatrix("inverseViewProjection", this._invViewProjection);
 
-            effect.setMatrix("prevViewProjection", this._previousViewProjection);
-            this._previousViewProjection.copyFrom(viewProjection);
+            const previousViewProjection = this._getPreviousViewProjection(this._scene.activeCamera);
+            effect.setMatrix("prevViewProjection", previousViewProjection);
+            previousViewProjection.copyFrom(viewProjection);
 
             effect.setMatrix("projection", this._scene.getProjectionMatrix());
         }
@@ -149,8 +155,22 @@ export class ThinMotionBlurPostProcess extends EffectWrapper {
         this.updateEffect(defines.join("\n"));
     }
 
+    private _getPreviousViewProjection(camera: Nullable<Camera>): Matrix {
+        if (!camera) {
+            return this._previousViewProjection;
+        }
+        let previousViewProjection = this._previousViewProjections.get(camera);
+        if (!previousViewProjection) {
+            // a camera starts from the view-projection of the last mode change, as the first camera always did
+            previousViewProjection = this._previousViewProjection.clone();
+            this._previousViewProjections.set(camera, previousViewProjection);
+        }
+        return previousViewProjection;
+    }
+
     private _applyMode() {
         this._updateEffect();
         this._previousViewProjection.copyFrom(this._scene.getTransformMatrix());
+        this._previousViewProjections = new WeakMap<Camera, Matrix>();
     }
 }
