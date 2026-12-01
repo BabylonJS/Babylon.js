@@ -38,7 +38,7 @@ class PrePassTargetRequirement {
     public readonly effectNames: string[] = [];
     /** The textures of effect i are those of `textures` from `textureStarts[i]` to `textureStarts[i + 1]`. */
     public readonly textureStarts: number[] = [0];
-    /** The textures of the effects, one effect after the other */
+    /** The textures of the effects, one effect after the other, of which the first `textureStarts[effectCount]` are used */
     public readonly textures: number[] = [];
 
     /**
@@ -49,19 +49,20 @@ class PrePassTargetRequirement {
     public set(postProcesses: Nullable<Nullable<PostProcess>[]>): boolean {
         this.hasImageProcessing = false;
         this.effectCount = 0;
-        this.textures.length = 0;
         if (postProcesses) {
             for (let i = 0; i < postProcesses.length; i++) {
                 const postProcess = postProcesses[i];
                 const configuration = postProcess?._prePassEffectConfiguration;
                 if (configuration) {
                     if (!this.hasEffect(configuration.name, configuration.texturesRequired)) {
+                        // The arrays are overwritten rather than emptied, to keep their storage.
+                        let textureCount = this.textureStarts[this.effectCount];
                         this.effectNames[this.effectCount] = configuration.name;
                         for (let j = 0; j < configuration.texturesRequired.length; j++) {
-                            this.textures.push(configuration.texturesRequired[j]);
+                            this.textures[textureCount++] = configuration.texturesRequired[j];
                         }
                         this.effectCount++;
-                        this.textureStarts[this.effectCount] = this.textures.length;
+                        this.textureStarts[this.effectCount] = textureCount;
                     }
                 } else if (postProcess?.getClassName() === "ImageProcessingPostProcess") {
                     this.hasImageProcessing = true;
