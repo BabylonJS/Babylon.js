@@ -32,6 +32,11 @@ export function RegisterEngineMultiview(): void {
         ubo.addUniform("projection", 16);
         ubo.addUniform("vEyePosition", 4);
         ubo.addUniform("inverseProjection", 16);
+        // the temporal data of the view, declared by the WGSL scene UBO (see Scene.finalizeSceneUbo): the layouts must match
+        if (engine.isWebGPU) {
+            ubo.addUniform("previousViewProjection", 16);
+            ubo.addUniform("taaJitter", 2);
+        }
         return ubo;
     }
 
@@ -147,6 +152,9 @@ export function RegisterEngineMultiview(): void {
     Scene.prototype._createMultiviewUbo = function () {
         this._multiviewSceneUbo = CreateMultiviewUbo(this.getEngine(), "scene_multiview");
         this._multiviewSceneUboIsActive = true;
+        // the new UBO holds no matrices yet
+        this._viewUpdateFlagR = -1;
+        this._projectionUpdateFlagR = -1;
     };
 
     Scene.prototype.createSceneUniformBuffer = function (name?: string, trackUBOsInFrameOrOptions?: boolean | ICreateSceneUboOptions): UniformBuffer {

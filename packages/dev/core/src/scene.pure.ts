@@ -1878,6 +1878,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _viewUpdateFlag = -1;
     private _projectionUpdateFlag = -1;
+    /** @internal The update flags of the right eye's matrices last written to the multiview scene UBO (-1: not written yet) */
+    public _viewUpdateFlagR = -1;
+    /** @internal */
+    public _projectionUpdateFlagR = -1;
+    /** @internal Whether the last matrices set (setTransformMatrix) were those of two views (multiview) */
+    public _transformIsStereo = false;
 
     /** @internal */
     public _toBeDisposed = new Array<Nullable<IDisposable>>(256);
@@ -2992,10 +2998,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // Toggle the multiview flag based on whether stereo matrices are provided.
         // The multiview UBO itself is kept alive for the XR session lifetime to avoid per-frame GPU alloc/dealloc.
         this._multiviewSceneUboIsActive = !!(viewR && projectionR && this._multiviewSceneUbo);
-        if (this._viewUpdateFlag === viewL.updateFlag && this._projectionUpdateFlag === projectionL.updateFlag) {
+        // A change between one view and two writes another UBO and changes the frustum (the right plane is the right eye's), even with
+        // the same matrices. In multiview, the right eye's matrices can change on their own, and the multiview UBO can be created after
+        // both eyes were set.
+        const stereo = this._multiviewSceneUboIsActive;
+        if (
+            this._transformIsStereo === stereo &&
+            this._viewUpdateFlag === viewL.updateFlag &&
+            this._projectionUpdateFlag === projectionL.updateFlag &&
+            (!stereo || (this._viewUpdateFlagR === viewR!.updateFlag && this._projectionUpdateFlagR === projectionR!.updateFlag))
+        ) {
             return;
         }
 
+        this._transformIsStereo = stereo;
         this._viewUpdateFlag = viewL.updateFlag;
         this._projectionUpdateFlag = projectionL.updateFlag;
         this._viewMatrix = viewL;
@@ -3016,6 +3032,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         if (this._multiviewSceneUboIsActive && this._multiviewSceneUbo!.useUbo) {
+            this._viewUpdateFlagR = viewR!.updateFlag;
+            this._projectionUpdateFlagR = projectionR!.updateFlag;
             this._updateMultiviewUbo(viewR, projectionR);
         } else if (this._sceneUbo.useUbo) {
             this._sceneUbo.updateMatrix("viewProjection", this._transformMatrix);
@@ -3031,6 +3049,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public getSceneUniformBuffer(): UniformBuffer {
         return this._multiviewSceneUboIsActive && this._multiviewSceneUbo ? this._multiviewSceneUbo : this._sceneUbo;
+    }
+
+    /**
+     * @internal
+     * The scene UBO of the views of a single eye (the one setSceneUniformBuffer sets), even while the multiview scene UBO is active
+     */
+    public get _singleViewSceneUbo(): UniformBuffer {
+        return this._sceneUbo;
     }
 
     /**
