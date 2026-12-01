@@ -315,11 +315,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
                 // Already read from the alpha channel of this texture.
                 return;
             }
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
-            // The weight texture may already have been null, so the material may not have marked itself dirty.
-            this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+            this._material._packSpecularWeightInSpecularColorTexture();
         } else {
             // Assigning a new texture resets the material to red and marks it dirty, so select alpha afterwards.
             const alreadyAssigned = this._material.specularWeightTexture === value;
@@ -371,9 +367,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
         const colorTexture = this._material.specularColorTexture;
         // Only a weight texture read from alpha, as glTF stores it, can be read from the color sample.
         if (colorTexture && this._material.specularWeightTexture === colorTexture && this._material._useSpecularWeightFromAlpha) {
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
+            this._material._packSpecularWeightInSpecularColorTexture();
         }
     }
 
