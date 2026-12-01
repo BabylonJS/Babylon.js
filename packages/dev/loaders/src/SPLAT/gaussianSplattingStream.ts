@@ -20,6 +20,7 @@ import { GaussianSplattingWorkBuffer } from "./gaussianSplattingWorkBuffer";
 import { GaussianSplattingDownloadManager } from "./gaussianSplattingDownloadManager";
 import { GaussianSplattingResidencyController } from "./gaussianSplattingResidencyController";
 import { type ISogTexturePack } from "./splatDefs";
+import { type GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { BuildSplatResidencyPages } from "./gaussianSplattingResidencyPages";
 
 /**
@@ -259,6 +260,10 @@ export interface IGaussianSplattingStreamOptions {
     rangePack?: (source: Readonly<IGaussianSplattingStreamSourceRange>, sourceData: SOGRootData) => Nullable<IGaussianSplattingStreamRangePack>;
 }
 
+// Antialiasing settings applied by streams to a (possibly shared) material: the original values are restored once the last stream using them is disposed.
+const AntialiasedKernelSize = 0.1;
+const AntialiasedMaterialStates = new WeakMap<object, { users: number; kernelSize: number; compensation: boolean }>();
+
 // tan(22.5deg): reference half-FOV for a 45-degree vertical FOV, used for FOV compensation (matches PlayCanvas).
 const RefTanHalfFov = Math.tan((22.5 * Math.PI) / 180);
 
@@ -448,6 +453,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
     private _environmentRange: Nullable<{ offset: number; count: number }> = null;
     // Unzipped environment bundle contents, retained between count-gathering and decode.
     private _environmentFiles: Nullable<Map<string, Uint8Array>> = null;
+    private _antialiasingMaterial: Nullable<GaussianSplattingMaterial> = null;
 
     // Per-frame LOD streaming loop; installed once the base layer is ready.
     private _lodObserver: Nullable<Observer<Scene>> = null;
@@ -1147,6 +1153,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
             return;
         }
         this._disposed = true;
+        this._releaseAntialiasing();
         this._rejectPartReady("GaussianSplattingStream: disposed before the part was ready.");
         this._unsubBeforeRebuild?.();
         this._unsubAfterRebuild?.();
@@ -1181,6 +1188,49 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         this._workBuffer?.dispose();
         this._workBuffer = null;
         super.dispose(doNotRecurse);
+    }
+
+    /**
+     * Applies the antialiased-training kernel size and opacity compensation (as SPLATFileLoader does) to the material that
+     * renders this stream: its own material, or the host compound's shared material when hosted. Splats are drawn with a
+     * single material, so one antialiased file (once successfully published) enables it for every splat sharing that material,
+     * including non-antialiased ones; this cannot be avoided without per-splat material state. It is reverted when the last
+     * stream that enabled it is disposed, unless the user changed the values in the meantime.
+     */
+    private _applyAntialiasing(): void {
+        if (this._antialiasingMaterial || this._disposed) {
+            return;
+        }
+        const material = (this._hostCompound ?? this).material as Nullable<GaussianSplattingMaterial>;
+        if (!material || !("kernelSize" in material)) {
+            return;
+        }
+        let state = AntialiasedMaterialStates.get(material);
+        if (!state) {
+            state = { users: 0, kernelSize: material.kernelSize, compensation: material.compensation };
+            AntialiasedMaterialStates.set(material, state);
+            material.kernelSize = AntialiasedKernelSize;
+            material.compensation = true;
+        }
+        state.users++;
+        this._antialiasingMaterial = material;
+    }
+
+    private _releaseAntialiasing(): void {
+        const material = this._antialiasingMaterial;
+        this._antialiasingMaterial = null;
+        const state = material && AntialiasedMaterialStates.get(material);
+        if (!material || !state || --state.users > 0) {
+            return;
+        }
+        AntialiasedMaterialStates.delete(material);
+        // Only revert what is still our value: a user change made while the stream lived must not be overwritten.
+        if (material.kernelSize === AntialiasedKernelSize) {
+            material.kernelSize = state.kernelSize;
+        }
+        if (material.compensation) {
+            material.compensation = state.compensation;
+        }
     }
 
     /**
@@ -2450,6 +2500,9 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                     throw new Error("GaussianSplattingStream: decoded environment could not be pinned.");
                 }
                 decoded = true;
+                if (parsed.trainedWithAntialiasing) {
+                    this._applyAntialiasing();
+                }
                 this._refreshActiveRanges();
             } finally {
                 // Always release the GPU source textures (the decode pass is the only consumer).
@@ -2573,6 +2626,10 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
                     }
                 }
                 this._decodedFiles.add(fileId);
+                // Use the metadata of the pack actually decoded: a split page carries its own, which may differ from its source's.
+                if ((split?.sogData ?? meta.sogData).model === "antialiased") {
+                    this._applyAntialiasing();
+                }
                 // Promote any nodes that can now reach their desired LOD via this newly decoded file.
                 if (this._applyDesiredLods()) {
                     this._refreshActiveRanges();

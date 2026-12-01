@@ -190,6 +190,163 @@ describe("GaussianSplattingStream coarse-first startup", () => {
         expect(rangesSpy).toHaveBeenCalledTimes(1);
     });
 
+    describe("antialiased SOG models", () => {
+        const setupDecode = (stream: any, model?: "antialiased" | "2dgs") => {
+            stream._residency = new GaussianSplattingResidencyController(100, 0, vi.fn());
+            stream._workBuffer = { decodeAsync: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() };
+            stream._splatPositions = new Float32Array(400);
+            stream._fileCounts.set(1, 10);
+            stream._fileMeta.set(1, { sogData: { count: 10, model }, subRootUrl: "" });
+            vi.spyOn(Sog, "ParseSogMetaAsTextures").mockResolvedValue({ sogTextures: makePack() } as any);
+            vi.spyOn(stream, "_applyDecodedPositionsAsync").mockResolvedValue(true);
+        };
+
+        it("applies kernel size and compensation to the stream material, and restores them on dispose", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize, compensation } = material;
+            setupDecode(stream, "antialiased");
+
+            await expect(stream._decodeFileAsync(1)).resolves.toBe(true);
+
+            expect(material.kernelSize).toBe(0.1);
+            expect(material.compensation).toBe(true);
+            stream.dispose();
+            expect(material.kernelSize).toBe(kernelSize);
+            expect(material.compensation).toBe(compensation);
+        });
+
+        it("leaves the material untouched for files not marked antialiased", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize, compensation } = material;
+            setupDecode(stream, "2dgs");
+
+            await expect(stream._decodeFileAsync(1)).resolves.toBe(true);
+
+            expect(material.kernelSize).toBe(kernelSize);
+            expect(material.compensation).toBe(compensation);
+        });
+
+        it("uses the split pack's own metadata rather than its source's", async () => {
+            const aa = makeDormantStream();
+            const aaMaterial = aa.material;
+            setupDecode(aa, "2dgs");
+            aa._splitPacks.set(1, { sogData: { count: 10, model: "antialiased" }, subRootUrl: "" });
+            vi.spyOn(aa, "_loadPrefetchedPackAsync").mockResolvedValue(makePack());
+            await expect(aa._decodeFileAsync(1)).resolves.toBe(true);
+            expect(aaMaterial.kernelSize).toBe(0.1);
+            expect(aaMaterial.compensation).toBe(true);
+
+            startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+            const plain = makeDormantStream();
+            const plainMaterial = plain.material;
+            const { kernelSize } = plainMaterial;
+            setupDecode(plain, "antialiased");
+            plain._splitPacks.set(1, { sogData: { count: 10, model: "2dgs" }, subRootUrl: "" });
+            vi.spyOn(plain, "_loadPrefetchedPackAsync").mockResolvedValue(makePack());
+            await expect(plain._decodeFileAsync(1)).resolves.toBe(true);
+            expect(plainMaterial.kernelSize).toBe(kernelSize);
+        });
+
+        it("does not apply it when positions cannot be applied", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize, compensation } = material;
+            setupDecode(stream, "antialiased");
+            vi.spyOn(stream, "_applyDecodedPositionsAsync").mockResolvedValue(false);
+
+            await expect(stream._decodeFileAsync(1)).resolves.toBe(false);
+
+            expect(material.kernelSize).toBe(kernelSize);
+            expect(material.compensation).toBe(compensation);
+        });
+
+        it("does not apply it when the decode is cancelled", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize, compensation } = material;
+            setupDecode(stream, "antialiased");
+            vi.spyOn(stream, "_applyDecodedPositionsAsync").mockImplementation(async () => {
+                stream._cancelledDecodes.add(1);
+                return true;
+            });
+
+            await expect(stream._decodeFileAsync(1)).resolves.toBe(false);
+
+            expect(material.kernelSize).toBe(kernelSize);
+            expect(material.compensation).toBe(compensation);
+        });
+
+        it("does not overwrite user changes made while the stream lived", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            setupDecode(stream, "antialiased");
+            await stream._decodeFileAsync(1);
+
+            material.kernelSize = 0.5;
+            stream.dispose();
+
+            expect(material.kernelSize).toBe(0.5);
+        });
+        it("applies it to the environment bundle", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            stream._environmentRange = { offset: 1, count: 4 };
+            stream._environmentFiles = new Map();
+            stream._residency = new GaussianSplattingResidencyController(100, 0, vi.fn());
+            vi.spyOn(stream._residency, "pin").mockReturnValue(1);
+            stream._workBuffer = { decodeAsync: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() };
+            vi.spyOn(Sog, "ParseSogMetaAsTextures").mockResolvedValue({ sogTextures: makePack(), trainedWithAntialiasing: true } as any);
+            vi.spyOn(stream, "_applyDecodedPositionsAsync").mockResolvedValue(true);
+
+            await stream._decodeEnvironmentAsync();
+
+            expect(material.kernelSize).toBe(0.1);
+            expect(material.compensation).toBe(true);
+        });
+
+        it("does not apply it for an environment that could not be pinned", async () => {
+            const stream = makeDormantStream();
+            const material = stream.material;
+            const { kernelSize } = material;
+            stream._environmentRange = { offset: 1, count: 4 };
+            stream._environmentFiles = new Map();
+            stream._residency = new GaussianSplattingResidencyController(100, 0, vi.fn());
+            vi.spyOn(stream._residency, "pin").mockReturnValue(null);
+            stream._workBuffer = { decodeAsync: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() };
+            vi.spyOn(Sog, "ParseSogMetaAsTextures").mockResolvedValue({ sogTextures: makePack(), trainedWithAntialiasing: true } as any);
+            vi.spyOn(stream, "_applyDecodedPositionsAsync").mockResolvedValue(true);
+
+            await stream._decodeEnvironmentAsync();
+
+            expect(material.kernelSize).toBe(kernelSize);
+        });
+
+        it("applies it to the host compound's material and keeps it until the last hosted stream is disposed", async () => {
+            const hostMaterial = { kernelSize: 0.3, compensation: false };
+            const makeHosted = () => {
+                startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                const stream = makeDormantStream();
+                stream._partReadySettled = true;
+                stream._hostCompound = { material: hostMaterial, isDisposed: () => true };
+                setupDecode(stream, "antialiased");
+                return stream;
+            };
+            const a = makeHosted();
+            const b = makeHosted();
+
+            await a._decodeFileAsync(1);
+            await b._decodeFileAsync(1);
+            expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+            a.dispose();
+            expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+            b.dispose();
+            expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+        });
+    });
+
     it("does not publish a file whose decoded positions could not be applied", async () => {
         const stream = makeDormantStream(makeMetadata());
         const residency = new GaussianSplattingResidencyController(100, 0, vi.fn());
