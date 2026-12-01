@@ -455,10 +455,10 @@ export class ComputeShader {
             }
         }
 
-        if (this._contextIsDirty) {
+        if (this._contextIsDirty || this.triggerContextRebuild) {
+            this._context.clear(!this.triggerContextRebuild);
             this.triggerContextRebuild = false;
             this._contextIsDirty = false;
-            this._context.clear();
         }
         return true;
     }

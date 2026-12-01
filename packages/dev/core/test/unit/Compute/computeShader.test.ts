@@ -20,6 +20,26 @@ const createComputeShader = (dispatch: () => boolean, getCompilationError: () =>
     return { computeShader, dispatchSpy };
 };
 
+describe("ComputeShader context invalidation", () => {
+    it("honors an explicit rebuild even with clean bindings in fast mode", () => {
+        const computeShader = Object.create(ComputeShader.prototype) as ComputeShader;
+        const clear = vi.fn();
+        Object.assign(computeShader, {
+            fastMode: true,
+            triggerContextRebuild: true,
+            _bindings: {},
+            _context: { clear },
+            _options: { bindingsMapping: {} },
+            _engine: { computeDispatch: vi.fn() },
+            isReady: () => true,
+        });
+        expect(computeShader.dispatch(1)).toBe(true);
+        expect(computeShader.dispatch(1)).toBe(true);
+        expect(clear).toHaveBeenCalledExactlyOnceWith(false);
+        expect(computeShader.triggerContextRebuild).toBe(false);
+    });
+});
+
 describe("ComputeShader.dispatchWhenReady", () => {
     afterEach(() => {
         vi.useRealTimers();

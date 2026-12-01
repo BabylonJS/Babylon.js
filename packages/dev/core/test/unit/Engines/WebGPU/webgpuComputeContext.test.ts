@@ -1,0 +1,83 @@
+import { describe, expect, it, vi } from "vitest";
+import { ComputeBindingType } from "core/Engines/Extensions/engine.computeShader.pure";
+import { WebGPUComputeContext } from "core/Engines/WebGPU/webgpuComputeContext";
+import { type WebGPUCacheSampler } from "core/Engines/WebGPU/webgpuCacheSampler";
+
+function setup() {
+    const createBindGroup = vi.fn(() => ({}));
+    const importExternalTexture = vi.fn(() => ({}));
+    const device = { createBindGroup, importExternalTexture } as unknown as GPUDevice;
+    const context = new WebGPUComputeContext(device, {} as WebGPUCacheSampler);
+    const pipeline = { getBindGroupLayout: vi.fn(() => ({})) } as unknown as GPUComputePipeline;
+    return { context, pipeline, createBindGroup, importExternalTexture };
+}
+
+describe("WebGPU compute binding reuse", () => {
+    it("reuses both ping-pong states without changing the other group", () => {
+        const { context, pipeline, createBindGroup } = setup();
+        const a = {},
+            b = {};
+        const input = { underlyingResource: a, capacity: 16 };
+        const output = { underlyingResource: b, capacity: 16 };
+        const view = {};
+        const bindings = {
+            input: { type: ComputeBindingType.DataBuffer, object: input },
+            output: { type: ComputeBindingType.DataBuffer, object: output },
+            tex: { type: ComputeBindingType.TextureWithoutSampler, object: { _texture: { _hardwareTexture: { view } } } },
+        };
+        const mapping = { input: { group: 0, binding: 1 }, output: { group: 0, binding: 0 }, tex: { group: 2, binding: 0 } };
+        const get = () => context.getBindGroups(bindings, pipeline, mapping);
+        get(); // Stable dispatches never allocate a signature cache.
+        context.clear(true);
+        const first = get();
+        createBindGroup.mockClear();
+        expect(first[1]).toBeUndefined();
+        expect(get()).toBe(first);
+        input.underlyingResource = b;
+        output.underlyingResource = a;
+        context.clear(true);
+        const second = get();
+        expect(second[0]).not.toBe(first[0]);
+        expect(second[2]).toBe(first[2]);
+        input.underlyingResource = a;
+        output.underlyingResource = b;
+        context.clear(true);
+        expect(get()[0]).toBe(first[0]);
+        expect(createBindGroup).toHaveBeenCalledTimes(1);
+        bindings.tex.object._texture._hardwareTexture.view = {};
+        context.clear(true);
+        expect(get()[2]).not.toBe(first[2]);
+    });
+
+    it("bounds retained signatures, detects buffer range changes, and honors full invalidation", () => {
+        const { context, pipeline } = setup();
+        const data = { underlyingResource: {}, capacity: 16 };
+        const bindings = { data: { type: ComputeBindingType.DataBuffer, object: data } };
+        const mapping = { data: { group: 0, binding: 0 } };
+        const get = (p = pipeline) => context.getBindGroups(bindings, p, mapping)[0];
+        get();
+        context.clear(true);
+        const first = get();
+        for (const size of [32, 64, 16]) {
+            data.capacity = size;
+            context.clear(true);
+            expect(get()).not.toBe(first);
+        }
+        const beforeClear = get();
+        context.clear();
+        const afterClear = get();
+        expect(afterClear).not.toBe(beforeClear);
+        expect(get(setup().pipeline)).not.toBe(afterClear);
+    });
+
+    it("imports external textures again and never returns a retained group for them", () => {
+        const { context, pipeline, importExternalTexture } = setup();
+        importExternalTexture.mockReturnValue({});
+        const bindings = { video: { type: ComputeBindingType.ExternalTexture, object: { underlyingResource: {} } } };
+        const mapping = { video: { group: 0, binding: 0 } };
+        const first = context.getBindGroups(bindings, pipeline, mapping)[0];
+        context.clear(true);
+        expect(context.getBindGroups(bindings, pipeline, mapping)[0]).not.toBe(first);
+        expect(importExternalTexture).toHaveBeenCalledTimes(2);
+    });
+});
