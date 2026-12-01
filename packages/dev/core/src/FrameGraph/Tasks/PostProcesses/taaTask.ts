@@ -7,8 +7,11 @@ import {
     type ObjectRenderer,
     type FrameGraphTextureHandle,
     type Scene,
+    type Camera,
+    type Nullable,
 } from "core/index";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
+import { GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 import { Constants } from "core/Engines/constants";
 
@@ -56,6 +59,7 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
             if (this.postProcess.reprojectHistory && !this.disabled) {
                 // the jitter is written for the camera the object renderer draws in this frame
                 this.postProcess.camera = this.objectRendererTask.objectRenderer.activeCamera;
+                this._updateJitterSize(this.postProcess.camera);
                 this.postProcess._updateJitter();
             }
         });
@@ -65,7 +69,20 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         objectRenderer.onInitRenderingObservable.remove(this._initRenderingObserver);
         this._initRenderingObserver = objectRenderer.onInitRenderingObservable.add(() => {
             if (!this.postProcess.reprojectHistory && !this.disabled) {
+                // the camera being rendered: each eye of a stereo or XR camera jitters its own (off-axis) projection, with the same sample
+                const renderedCamera = objectRenderer.activeCamera;
+                const head = this.objectRendererTask.camera;
+                // the object renderer task detaches the eyes from their camera while they render: the TAA takes the sample of the eyes of a rig from it
+                const isDetachedEye = !!renderedCamera && !!head && renderedCamera !== head && !renderedCamera.rigParent && head._rigCameras.indexOf(renderedCamera) !== -1;
+                if (isDetachedEye) {
+                    renderedCamera.rigParent = head;
+                }
+                this.postProcess.camera = renderedCamera;
+                this._updateJitterSize(renderedCamera);
                 this.postProcess._updateJitter();
+                if (isDetachedEye) {
+                    renderedCamera.rigParent = undefined;
+                }
 
                 // We pass false to this.camera.getProjectionMatrix() when TAA is enabled to avoid overwriting the projection matrix calculated by the call to this.postProcess.updateJitter()
                 const camera = objectRenderer.activeCamera!;
@@ -81,6 +98,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
         const renderTextureSize = textureManager.getTextureAbsoluteDimensions(this.objectRendererTask.outputTexture);
 
+        this._renderTextureWidth = renderTextureSize.width;
+        this._renderTextureHeight = renderTextureSize.height;
         this.postProcess.textureWidth = renderTextureSize.width;
         this.postProcess.textureHeight = renderTextureSize.height;
 
@@ -156,6 +175,25 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         });
 
         return pass;
+    }
+
+    private _renderTextureWidth = 0;
+    private _renderTextureHeight = 0;
+    private readonly _viewportRect = { x: 0, y: 0, width: 0, height: 0 };
+
+    /**
+     * Sizes the jitter to the pixels of the viewport the camera renders in: the eyes of a stereo or XR camera render side by side in the texture
+     * @param camera defines the camera being rendered (an eye, or the camera of the eyes)
+     */
+    private _updateJitterSize(camera: Nullable<Camera>): void {
+        const eyes = GetCameraEyes(camera);
+        const viewportCamera = eyes ? eyes[0] : camera;
+        if (!viewportCamera) {
+            return;
+        }
+        const rect = GetViewportRectToRef(viewportCamera.viewport, this._renderTextureWidth, this._renderTextureHeight, this._viewportRect);
+        this.postProcess.textureWidth = rect.width;
+        this.postProcess.textureHeight = rect.height;
     }
 
     public override dispose() {

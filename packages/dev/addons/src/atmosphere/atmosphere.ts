@@ -105,6 +105,12 @@ export class Atmosphere implements IDisposable {
     private _aerialPerspectiveCompositorEffectWrapper: Nullable<EffectWrapper> = null;
     private _skyCompositorEffectWrapper: Nullable<EffectWrapper> = null;
     private _globeAtmosphereCompositorEffectWrapper: Nullable<EffectWrapper> = null;
+    // the compositors drawing both eyes of a camera rendering them at once (multiview)
+    private _skyCompositorMultiviewEffectWrapper: Nullable<EffectWrapper> = null;
+    private _globeAtmosphereCompositorMultiviewEffectWrapper: Nullable<EffectWrapper> = null;
+    // the frame and the camera of the eyes (rig cameras) the sky view LUT was last rendered for: the eyes of a camera share it
+    private _skyViewLutFrameId = -1;
+    private _skyViewLutRigParent: Nullable<Camera> = null;
 
     private _onBeforeCameraRenderObserver: Nullable<Observer<Camera>> = null;
     private _onBeforeRenderObserver: Nullable<Observer<Scene>> = null;
@@ -646,6 +652,10 @@ export class Atmosphere implements IDisposable {
             atmosphereUbo.addUniform("multiScatteringInclinationSampleCount", 1);
             // 16-byte boundary
             atmosphereUbo.addUniform("diffuseSkyIrradianceLutSampleCount", 1);
+            // 16-byte boundary
+            atmosphereUbo.addUniform("inverseViewProjectionWithoutTranslationR", 16);
+            // 16-byte boundary
+            atmosphereUbo.addUniform("viewProjectionWithoutTranslation", 16);
             atmosphereUbo.create();
         }
         return this._atmosphereUbo;
@@ -763,8 +773,14 @@ export class Atmosphere implements IDisposable {
 
         // Before rendering, make sure the per-camera variables have been updated.
         this._onBeforeCameraRenderObserver = scene.onBeforeCameraRenderObservable.add((x) => {
+            // A camera whose eyes (rig cameras) render its views one at a time does not render itself: its eyes do, and each one renders
+            // the LUTs of its view.
+            if (x.cameraRigMode !== Constants.RIG_MODE_NONE && !x._renderingMultiview && x._rigCameras.length > 0) {
+                return;
+            }
             this._updatePerCameraVariables(x);
             this._renderLutsForCamera(x);
+            this._bindCameraFramebuffer(x);
         });
 
         {
@@ -893,6 +909,10 @@ export class Atmosphere implements IDisposable {
         this._globeAtmosphereCompositorEffectWrapper = null;
         this._skyCompositorEffectWrapper?.dispose();
         this._skyCompositorEffectWrapper = null;
+        this._skyCompositorMultiviewEffectWrapper?.dispose();
+        this._skyCompositorMultiviewEffectWrapper = null;
+        this._globeAtmosphereCompositorMultiviewEffectWrapper?.dispose();
+        this._globeAtmosphereCompositorMultiviewEffectWrapper = null;
         this._aerialPerspectiveCompositorEffectWrapper?.dispose();
         this._aerialPerspectiveCompositorEffectWrapper = null;
         this._skyViewLutRenderTarget?.dispose();
@@ -1104,6 +1124,12 @@ export class Atmosphere implements IDisposable {
             return;
         }
 
+        // Both eyes of a camera rendering them at once (multiview) would composite the depth texture of one view: the aerial perspective
+        // needs the depth of each eye. The aerial perspective of the materials (without depth texture) is applied per eye.
+        if (this._isRenderingMultiview()) {
+            return;
+        }
+
         const skyViewLut = this._isSkyViewLutEnabled ? this.skyViewLutRenderTarget : null;
         const multiScatteringLut = this._multiScatteringLutRenderTarget!;
         const transmittanceLut = this._transmittanceLut!.renderTarget;
@@ -1160,13 +1186,24 @@ export class Atmosphere implements IDisposable {
         }
 
         const engine = this._engine;
-        const effectWrapper = (this._skyCompositorEffectWrapper ??= CreateSkyCompositorEffectWrapper(
-            engine,
-            this.uniformBuffer,
-            this._isSkyViewLutEnabled,
-            this._isLinearSpaceComposition,
-            this._applyApproximateTransmittance
-        ));
+        // both eyes of a camera rendering them at once (multiview) are composited in one draw, each eye with its own view and projection
+        const isMultiview = this._isRenderingMultiview();
+        const effectWrapper = isMultiview
+            ? (this._skyCompositorMultiviewEffectWrapper ??= CreateSkyCompositorEffectWrapper(
+                  engine,
+                  this.uniformBuffer,
+                  this._isSkyViewLutEnabled,
+                  this._isLinearSpaceComposition,
+                  this._applyApproximateTransmittance,
+                  true
+              ))
+            : (this._skyCompositorEffectWrapper ??= CreateSkyCompositorEffectWrapper(
+                  engine,
+                  this.uniformBuffer,
+                  this._isSkyViewLutEnabled,
+                  this._isLinearSpaceComposition,
+                  this._applyApproximateTransmittance
+              ));
 
         if (!this._isGlobalLutsReady) {
             return;
@@ -1223,16 +1260,34 @@ export class Atmosphere implements IDisposable {
         }
 
         const engine = this._engine;
-        const effectWrapper = (this._globeAtmosphereCompositorEffectWrapper ??= CreateGlobeAtmosphereCompositorEffectWrapper(
-            engine,
-            this.uniformBuffer,
-            this._isSkyViewLutEnabled,
-            this._isLinearSpaceComposition,
-            this._applyApproximateTransmittance,
-            this._aerialPerspectiveIntensity,
-            this._aerialPerspectiveRadianceBias,
-            this.depthTexture !== null
-        ));
+        // both eyes of a camera rendering them at once (multiview) are composited in one draw, each eye with its own view and projection.
+        // With a depth texture (one view), each eye would be occluded by the depth of one view: it needs the depth of each eye.
+        const isMultiview = this._isRenderingMultiview();
+        if (isMultiview && this.depthTexture !== null) {
+            return;
+        }
+        const effectWrapper = isMultiview
+            ? (this._globeAtmosphereCompositorMultiviewEffectWrapper ??= CreateGlobeAtmosphereCompositorEffectWrapper(
+                  engine,
+                  this.uniformBuffer,
+                  this._isSkyViewLutEnabled,
+                  this._isLinearSpaceComposition,
+                  this._applyApproximateTransmittance,
+                  this._aerialPerspectiveIntensity,
+                  this._aerialPerspectiveRadianceBias,
+                  false,
+                  true
+              ))
+            : (this._globeAtmosphereCompositorEffectWrapper ??= CreateGlobeAtmosphereCompositorEffectWrapper(
+                  engine,
+                  this.uniformBuffer,
+                  this._isSkyViewLutEnabled,
+                  this._isLinearSpaceComposition,
+                  this._applyApproximateTransmittance,
+                  this._aerialPerspectiveIntensity,
+                  this._aerialPerspectiveRadianceBias,
+                  this.depthTexture !== null
+              ));
 
         if (!this._isGlobalLutsReady) {
             return;
@@ -1285,6 +1340,36 @@ export class Atmosphere implements IDisposable {
     private _disposeSkyCompositor(): void {
         this._skyCompositorEffectWrapper?.dispose();
         this._skyCompositorEffectWrapper = null;
+        this._skyCompositorMultiviewEffectWrapper?.dispose();
+        this._skyCompositorMultiviewEffectWrapper = null;
+    }
+
+    /**
+     * Binds the framebuffer and the viewport of a camera about to render again, as the scene bound them: the per-camera LUTs render to
+     * their own render targets, then restore the default framebuffer with a full viewport. A camera rendering to its output render target
+     * (the layers of a WebXR session, a multiview target), or in a viewport (the eyes of a stereo or XR camera rendering side by side in one
+     * framebuffer), would render to the default framebuffer, or over the whole framebuffer.
+     * @param camera - The camera about to render.
+     */
+    private _bindCameraFramebuffer(camera: Camera): void {
+        const engine = this._engine;
+        if (camera._multiviewTexture) {
+            camera._multiviewTexture._bindFrameBuffer();
+        } else if (camera.outputRenderTarget) {
+            camera.outputRenderTarget._bindFrameBuffer();
+        } else {
+            engine.restoreDefaultFramebuffer();
+        }
+        engine.setViewport(camera.viewport);
+    }
+
+    /**
+     * Whether the active camera renders both eyes at once (multiview), as the materials render them (MULTIVIEW)
+     * @returns true if the active camera renders to a multiview render target
+     */
+    private _isRenderingMultiview(): boolean {
+        const camera = this.scene.activeCamera;
+        return !!camera && camera.outputRenderTarget !== null && camera.outputRenderTarget.getViewCount() > 1;
     }
 
     private _disposeAerialPerspectiveCompositor(): void {
@@ -1295,6 +1380,8 @@ export class Atmosphere implements IDisposable {
     private _disposeGlobeAtmosphereCompositor(): void {
         this._globeAtmosphereCompositorEffectWrapper?.dispose();
         this._globeAtmosphereCompositorEffectWrapper = null;
+        this._globeAtmosphereCompositorMultiviewEffectWrapper?.dispose();
+        this._globeAtmosphereCompositorMultiviewEffectWrapper = null;
     }
 
     private get _isGlobalLutsReady(): boolean {
@@ -1315,7 +1402,20 @@ export class Atmosphere implements IDisposable {
 
         const properties = this._physicalProperties;
         const cameraAtmosphereVariables = this._cameraAtmosphereVariables;
-        cameraAtmosphereVariables.update(camera, properties.planetRadius, properties.planetRadiusWithOffset, properties.atmosphereRadius, directionToLight, this.originHeight);
+        // A camera rendering both eyes at once (multiview) renders the views of its eyes (the scene UBO holds the matrices of its rig
+        // cameras): the left eye gives the variables of the camera, and the right eye its own view and projection.
+        const isMultiview = camera._renderingMultiview && camera._rigCameras.length > 1;
+        const view = isMultiview ? camera._rigCameras[0] : camera;
+        const rightEye = isMultiview ? camera._rigCameras[1] : null;
+        cameraAtmosphereVariables.update(
+            view,
+            properties.planetRadius,
+            properties.planetRadiusWithOffset,
+            properties.atmosphereRadius,
+            directionToLight,
+            this.originHeight,
+            rightEye
+        );
 
         this._transmittanceLut!.updateLightParameters(light, cameraAtmosphereVariables.clampedCameraRadius, cameraAtmosphereVariables.cameraGeocentricNormal);
         this._linearLightColor.copyFrom(light.diffuse);
@@ -1359,7 +1459,15 @@ export class Atmosphere implements IDisposable {
             // If atmosphere is enabled, render the per-camera LUTs (sky view and aerial perspective).
             if (isEnabled && !this._transmittanceLut!.isDirty && this._hasRenderedMultiScatteringLut) {
                 if (this._isSkyViewLutEnabled) {
-                    this._drawSkyViewLut();
+                    // The sky view LUT depends on the position of the camera, not on its view: the eyes of a camera (rendering one at a
+                    // time) share the LUT of the first eye in each frame, as they are at the same height (within the eye separation).
+                    const frameId = this._engine.frameId;
+                    const rigParent = camera.rigParent ?? null;
+                    if (!rigParent || this._skyViewLutFrameId !== frameId || this._skyViewLutRigParent !== rigParent) {
+                        this._drawSkyViewLut();
+                        this._skyViewLutFrameId = frameId;
+                        this._skyViewLutRigParent = rigParent;
+                    }
                 }
 
                 if (this._isAerialPerspectiveLutEnabled) {
@@ -1446,6 +1554,8 @@ export class Atmosphere implements IDisposable {
         ubo.updateFloat("inverseAtmosphereThickness", 1 / physicalProperties.atmosphereThickness);
         ubo.updateFloat("aerialPerspectiveTransmittanceScale", this._aerialPerspectiveTransmittanceScale);
         ubo.updateMatrix("inverseViewProjectionWithoutTranslation", cameraAtmosphereVariables.inverseViewProjectionMatrixWithoutTranslation);
+        ubo.updateMatrix("inverseViewProjectionWithoutTranslationR", cameraAtmosphereVariables.inverseViewProjectionMatrixWithoutTranslationR);
+        ubo.updateMatrix("viewProjectionWithoutTranslation", cameraAtmosphereVariables.viewProjectionMatrixWithoutTranslation);
         ubo.updateVector3("directionToLight", this._directionToLight);
         ubo.updateFloat("multiScatteringIntensity", this.multiScatteringIntensity);
         ubo.updateVector3("directionToLightRelativeToCameraGeocentricNormal", cameraAtmosphereVariables.directionToLightRelativeToCameraGeocentricNormal);
@@ -1686,7 +1796,11 @@ const DrawEffect = (
 
     const currentCull = engine.depthCullingState.cull;
 
-    effectRenderer.setViewport();
+    if (renderTarget !== null) {
+        effectRenderer.setViewport();
+    }
+    // Without render target, draw in the current viewport of the current buffer: the viewport of the camera being rendered (the eyes of a
+    // stereo or XR camera render side by side in the viewports of one framebuffer).
     effectRenderer.applyEffectWrapper(effectWrapper, depthTest); // Note, stencil is false by default.
 
     engine.depthCullingState.cull = false;
@@ -1722,6 +1836,7 @@ const DrawEffect = (
  * @param isSkyViewLutEnabled - Whether the sky view LUT is enabled.
  * @param isLinearSpaceComposition - Whether composition is in linear space.
  * @param applyApproximateTransmittance - Whether to apply approximate transmittance.
+ * @param isMultiview - Whether the compositor draws both eyes of a camera rendering them at once (multiview).
  * @returns The created EffectWrapper.
  */
 const CreateSkyCompositorEffectWrapper = (
@@ -1729,7 +1844,8 @@ const CreateSkyCompositorEffectWrapper = (
     uniformBuffer: UniformBuffer,
     isSkyViewLutEnabled: boolean,
     isLinearSpaceComposition: boolean,
-    applyApproximateTransmittance: boolean
+    applyApproximateTransmittance: boolean,
+    isMultiview = false
 ): EffectWrapper => {
     const useUbo = uniformBuffer.useUbo;
     const useWebGPU = engine.isWebGPU && !EffectWrapper.ForceGLSL;
@@ -1743,6 +1859,9 @@ const CreateSkyCompositorEffectWrapper = (
     }
     if (applyApproximateTransmittance) {
         defines.push("APPLY_TRANSMITTANCE_BLENDING");
+    }
+    if (isMultiview) {
+        defines.push("MULTIVIEW");
     }
     const textures = isSkyViewLutEnabled ? ["skyViewLut"] : ["transmittanceLut", "multiScatteringLut"];
     return CreateEffectWrapper(
@@ -1874,6 +1993,7 @@ const CreateAerialPerspectiveCompositorEffectWrapper = (
  * @param aerialPerspectiveIntensity - The aerial perspective intensity.
  * @param aerialPerspectiveRadianceBias - The aerial perspective radiance bias.
  * @param hasDepthTexture - Whether a depth texture is available.
+ * @param isMultiview - Whether the compositor draws both eyes of a camera rendering them at once (multiview).
  * @returns The created EffectWrapper.
  */
 const CreateGlobeAtmosphereCompositorEffectWrapper = (
@@ -1884,7 +2004,8 @@ const CreateGlobeAtmosphereCompositorEffectWrapper = (
     applyApproximateTransmittance: boolean,
     aerialPerspectiveIntensity: number,
     aerialPerspectiveRadianceBias: number,
-    hasDepthTexture: boolean
+    hasDepthTexture: boolean,
+    isMultiview = false
 ): EffectWrapper => {
     const useUbo = uniformBuffer.useUbo;
     const useWebGPU = engine.isWebGPU && !EffectWrapper.ForceGLSL;
@@ -1907,6 +2028,9 @@ const CreateGlobeAtmosphereCompositorEffectWrapper = (
     }
     if (aerialPerspectiveRadianceBias !== 0.0) {
         defines.push("APPLY_AERIAL_PERSPECTIVE_RADIANCE_BIAS");
+    }
+    if (isMultiview) {
+        defines.push("MULTIVIEW");
     }
 
     const samplers = ["transmittanceLut", "multiScatteringLut"];

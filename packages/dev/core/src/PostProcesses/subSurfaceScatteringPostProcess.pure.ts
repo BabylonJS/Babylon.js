@@ -75,11 +75,11 @@ export class SubSurfaceScatteringPostProcess extends PostProcess {
             );
             effect.setTexture("depthSampler", scene.prePassRenderer.getRenderTarget().textures[scene.prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)]);
             effect.setTexture("albedoSampler", scene.prePassRenderer.getRenderTarget().textures[scene.prePassRenderer.getIndex(Constants.PREPASS_ALBEDO_SQRT_TEXTURE_TYPE)]);
-            effect.setFloat2(
-                "viewportSize",
-                Math.tan(scene.activeCamera!.fov / 2) * scene.getEngine().getAspectRatio(scene.activeCamera!, true),
-                Math.tan(scene.activeCamera!.fov / 2)
-            );
+            // the half size of the view frustum at the distance 1, from the projection: the fov of the camera does not describe the off-axis
+            // (asymmetric) projections of the eyes of XR headsets, nor the horizontal fov mode. A symmetric projection with a vertical fov gives
+            // (tan(fov / 2) * aspect, tan(fov / 2))
+            const projection = scene.activeCamera!.getProjectionMatrix().m;
+            effect.setFloat2("viewportSize", 1 / Math.abs(projection[0]), 1 / Math.abs(projection[5]));
             effect.setArray3("diffusionS", scene.subSurfaceConfiguration.ssDiffusionS);
             effect.setArray("diffusionD", scene.subSurfaceConfiguration.ssDiffusionD);
             effect.setArray("filterRadii", scene.subSurfaceConfiguration.ssFilterRadii);
