@@ -534,6 +534,8 @@ export class DepthRenderer {
                 uv1 = true;
             }
             // The vertex shader reads the second UV set when it is defined, so leave it out when the texture uses the mesh's first UV set.
+            // Only the first two UV sets are available: a texture on a later set is sampled with the second set if the mesh has one, or
+            // else the first, as for every material.
             if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind) && (alphaTexture.coordinatesIndex !== 0 || !uv1)) {
                 attribs.push(VertexBuffer.UV2Kind);
                 defines.push("#define UV2");

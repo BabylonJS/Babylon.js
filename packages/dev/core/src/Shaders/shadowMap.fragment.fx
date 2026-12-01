@@ -5,6 +5,10 @@ varying vec2 vUV;
 uniform sampler2D diffuseSampler;
 #endif
 
+#ifdef ALPHATESTFACTOR
+uniform float alphaTestFactor;
+#endif
+
 #include<clipPlaneFragmentDeclaration>
 
 
@@ -23,7 +27,7 @@ void main(void)
         float alphaFromAlphaTexture = opacityMap.a;
     #endif
 
-    #if SM_SOFTTRANSPARENTSHADOW == 1 && !defined(ALPHAFROMRED)
+    #if SM_SOFTTRANSPARENTSHADOW == 1
         if (softTransparentShadowSM.y == 1.0) {
             opacityMap.rgb = opacityMap.rgb * vec3(0.3, 0.59, 0.11);
             alphaFromAlphaTexture = opacityMap.x + opacityMap.y + opacityMap.z;
@@ -31,8 +35,13 @@ void main(void)
     #endif
 
     #ifdef ALPHATESTVALUE
-        if (alphaFromAlphaTexture < ALPHATESTVALUE)
-            discard;
+        #ifdef ALPHATESTFACTOR
+            if (alphaFromAlphaTexture * alphaTestFactor < ALPHATESTVALUE)
+                discard;
+        #else
+            if (alphaFromAlphaTexture < ALPHATESTVALUE)
+                discard;
+        #endif
     #endif
 #endif
 

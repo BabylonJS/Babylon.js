@@ -68,6 +68,9 @@ uniform vTangentSpaceParams: vec2f;
 var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
 uniform alphaCutOff: f32;
+#ifdef ALPHATESTFACTOR
+uniform alphaTestFactor: f32;
+#endif
 #endif
 
 #ifdef OBJECT_ID
@@ -125,14 +128,16 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 
     #ifdef ALPHATEST
         #ifdef ALPHAFROMRED
-            if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r < uniforms.alphaCutOff) {
-                discard;
-            }
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).r;
         #else
-            if (textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a < uniforms.alphaCutOff) {
-                discard;
-            }
+            var alphaTestValue: f32 = textureSample(diffuseSampler, diffuseSamplerSampler, input.vUV).a;
         #endif
+        #ifdef ALPHATESTFACTOR
+            alphaTestValue *= uniforms.alphaTestFactor;
+        #endif
+        if (alphaTestValue < uniforms.alphaCutOff) {
+            discard;
+        }
     #endif
 
     var normalOutput: vec3f;

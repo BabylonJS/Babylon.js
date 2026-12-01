@@ -16,6 +16,8 @@ type AlphaTestCase = {
     name: string;
     /** Whether the material alpha tests: an opaque material draws, and casts a shadow, over the whole plane. */
     alphaTested: boolean;
+    /** Whether the half of the plane that the material keeps blends with the floor in the color pass. */
+    translucent: boolean;
     /** The green channel of the color pass: the plane is red, and the white floor shows through where it is cut out. */
     color: HalfSamples;
     /** The brightness of the floor in the plane's shadow, and at a point the plane never shadows. */
@@ -168,6 +170,11 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 material.geometryOpacityTexture = texture;
                 return texture;
             };
+            // The alpha that the material tests is a constant times the texture: 0.5 at the opaque half and 0.4 at the
+            // cut-out half, with a cutoff of 0.45. A pass that tested the texture alone would keep both halves. The opaque
+            // half blends at an alpha of 0.5.
+            const halfTexels = [255, 204];
+            const halfCutOff = 0.45;
             // A second UV set that mirrors the first one.
             const addMirroredSecondUVs = (plane: Mesh) => {
                 const uvs = plane.getVerticesData(B.VertexBuffer.UVKind)!;
@@ -180,6 +187,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
             type Configuration = {
                 name: string;
                 alphaTested: boolean;
+                translucent?: boolean;
                 /** The side of the plane that the material keeps: -1 for x < 0, 1 for x > 0. */
                 opaqueSide: number;
                 configure: (material: OpenPBRMaterial, scene: Scene, plane: Mesh) => void;
@@ -246,12 +254,64 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                     },
                 },
                 {
+                    name: "base color alpha, with the shadow generator using opacity textures",
+                    alphaTested: true,
+                    opaqueSide: -1,
+                    configure: (material, scene) => {
+                        // OpenPBR has no opacity texture: its alpha test still reads the base color alpha.
+                        fromBaseColor(material, scene);
+                        alphaTested(material);
+                    },
+                    configureShadows: (generator) => {
+                        generator.useOpacityTextureForTransparentShadow = true;
+                    },
+                },
+                {
+                    name: "alpha test and blend, base color alpha, with soft transparent shadows",
+                    alphaTested: true,
+                    opaqueSide: -1,
+                    configure: (material, scene) => {
+                        // Soft transparent shadows take the luminance of a texture that gets its alpha from RGB, but OpenPBR
+                        // reads the base color alpha: the luminance of the opaque red texel is under the cutoff.
+                        fromBaseColor(material, scene).getAlphaFromRGB = true;
+                        alphaTested(material);
+                        material.transparencyMode = B.Material.MATERIAL_ALPHATESTANDBLEND;
+                    },
+                    configureShadows: (generator) => {
+                        generator.enableSoftTransparentShadow = true;
+                    },
+                },
+                {
+                    name: "base color alpha, under a geometry opacity of 0.5",
+                    alphaTested: true,
+                    translucent: true,
+                    opaqueSide: -1,
+                    configure: (material, scene) => {
+                        fromBaseColor(material, scene, [255, 0, 0, halfTexels[0], 255, 0, 0, halfTexels[1]]);
+                        material.geometryOpacity = 0.5;
+                        alphaTested(material, halfCutOff);
+                    },
+                },
+                {
                     name: "geometry opacity texture",
                     alphaTested: true,
                     opaqueSide: -1,
                     configure: (material, scene) => {
                         fromGeometryOpacity(material, scene);
                         alphaTested(material);
+                    },
+                },
+                {
+                    name: "geometry opacity texture, at a level of 0.5",
+                    alphaTested: true,
+                    translucent: true,
+                    opaqueSide: -1,
+                    configure: (material, scene) => {
+                        const texture = rawTexture(scene, [halfTexels[0], 0, 0, 0, halfTexels[1], 0, 0, 255]);
+                        texture.level = 0.5;
+                        material.baseColor = new B.Color3(1, 0, 0);
+                        material.geometryOpacityTexture = texture;
+                        alphaTested(material, halfCutOff);
                     },
                 },
                 {
@@ -304,7 +364,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 },
             ];
 
-            const renderCaseAsync = async ({ name, alphaTested: isAlphaTested, configure, configureShadows }: Configuration): Promise<AlphaTestCase> => {
+            const renderCaseAsync = async ({ name, alphaTested: isAlphaTested, translucent = false, configure, configureShadows }: Configuration): Promise<AlphaTestCase> => {
                 const scene = new B.Scene(engine);
                 scene.clearColor = new B.Color4(0, 0, 0, 1);
                 const camera = new B.FreeCamera("camera", new B.Vector3(0, 10, 0), scene);
@@ -374,6 +434,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                 return {
                     name,
                     alphaTested: isAlphaTested,
+                    translucent,
                     color: { opaque: left, cutOut: right },
                     shadow: { opaque: shadowLeft, cutOut: shadowRight, lit },
                     depth: { opaque: depthLeft, cutOut: depthRight, floor: depthFloor },
@@ -414,12 +475,17 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
 export const expectOpenPBRAlphaTest = ({ cases, gpuErrors }: OpenPBRAlphaTestResults) => {
     expect.soft(gpuErrors).toEqual([]);
     // Soft expectations report every case that fails, not just the first.
-    for (const { name, alphaTested, color, shadow, depth, geometryBufferDepth } of cases) {
+    for (const { name, alphaTested, translucent, color, shadow, depth, geometryBufferDepth } of cases) {
         // The camera is 10 units above the plane and 12 units above the floor.
         const planeDepth = 10;
         const floorDepth = 12;
 
-        expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
+        if (translucent) {
+            // About half as green as the floor seen through the cut-out half.
+            expect.soft(color.opaque, `${name}: color pass, translucent opaque half of the plane`).toBeLessThan(0.75 * color.cutOut);
+        } else {
+            expect.soft(color.opaque, `${name}: color pass, opaque half of the plane`).toBeLessThan(40);
+        }
         expect.soft(shadow.lit, `${name}: lit floor`).toBeGreaterThan(40);
         expect.soft(shadow.opaque / shadow.lit, `${name}: floor in the shadow of the opaque half`).toBeLessThan(0.5);
         expect.soft(depth.floor, `${name}: depth renderer, floor`).toBeCloseTo(floorDepth, 1);

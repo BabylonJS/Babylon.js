@@ -81,6 +81,7 @@ export const Uniforms = [
     "viewProjection",
     "diffuseMatrix",
     "alphaCutOff",
+    "alphaTestFactor",
     "view",
     "previousWorld",
     "previousViewProjection",
@@ -844,9 +845,14 @@ export class GeometryBufferRenderer {
             const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
             if (alphaTexture) {
                 defines.push("#define ALPHATEST");
+                // Only the first two UV sets are available: a texture on a later set is sampled, untransformed, with the second
+                // set if the mesh has one, or else the first, as for every material.
                 defines.push(`#define ALPHATEST_UV${alphaTexture.coordinatesIndex + 1}`);
                 if (redChannelAlphaTexture) {
                     defines.push("#define ALPHAFROMRED");
+                }
+                if (material._alphaTestsAllPassesAlike()) {
+                    defines.push("#define ALPHATESTFACTOR");
                 }
                 needUv = true;
             }
@@ -1547,6 +1553,9 @@ export class GeometryBufferRenderer {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
                         effect.setFloat("alphaCutOff", material.alphaCutOff ?? 0.4);
+                        if (material._alphaTestsAllPassesAlike()) {
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                        }
                     }
                 }
 

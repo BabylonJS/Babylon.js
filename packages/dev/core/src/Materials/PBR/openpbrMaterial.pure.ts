@@ -2222,6 +2222,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     /**
      * @internal
      */
+    public override _alphaTestsAllPassesAlike(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     */
     public override _getAlphaTestFactor(): number {
         // The color pass alpha tests the geometry opacity times the red channel of the geometry opacity texture and that
         // texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture

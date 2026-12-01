@@ -884,6 +884,8 @@ export class ShadowGenerator implements IShadowGenerator {
     protected _sceneUBOs: UniformBuffer[];
     protected _currentSceneUBO: UniformBuffer;
     protected _opacityTexture: Nullable<BaseTexture>;
+    // Whether the shadow map multiplies the alpha of _opacityTexture by the material's alpha test factor before its cutoff
+    private _usesAlphaTestFactor = false;
 
     /**
      * @internal
@@ -1517,7 +1519,9 @@ export class ShadowGenerator implements IShadowGenerator {
             effect.setFloat2("depthValuesSM", this.getLight().getDepthMinZ(camera), this.getLight().getDepthMinZ(camera) + this.getLight().getDepthMaxZ(camera));
 
             if (isTransparent && this.enableSoftTransparentShadow) {
-                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, this._opacityTexture?.getAlphaFromRGB ? 1 : 0);
+                // A material that alpha tests all passes alike keeps the channel of its alpha test, rather than the luminance
+                const alphaFromRGB = !!this._opacityTexture?.getAlphaFromRGB && !material._alphaTestsAllPassesAlike();
+                effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
             if (shadowDepthWrapper) {
@@ -1533,6 +1537,9 @@ export class ShadowGenerator implements IShadowGenerator {
                 if (this._opacityTexture) {
                     effect.setTexture("diffuseSampler", this._opacityTexture);
                     effect.setMatrix("diffuseMatrix", this._opacityTexture.getTextureMatrix() || this._defaultTextureMatrix);
+                    if (this._usesAlphaTestFactor) {
+                        effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                    }
                 }
 
                 // Bones
@@ -1745,6 +1752,7 @@ export class ShadowGenerator implements IShadowGenerator {
             shadowDepthWrapper = material?.shadowDepthWrapper;
 
         this._opacityTexture = null;
+        this._usesAlphaTestFactor = false;
 
         if (!material) {
             return false;
@@ -1787,11 +1795,17 @@ export class ShadowGenerator implements IShadowGenerator {
             const needAlphaTesting = material.needAlphaTestingForMesh(mesh);
 
             if (needAlphaTesting || material.needAlphaBlendingForMesh(mesh)) {
-                // A texture whose red channel the material alpha tests is its opacity texture, whatever useOpacityTextureForTransparentShadow
-                const redChannelTexture = material._getRedChannelAlphaTestTexture();
-                const alphaFromRed = !!redChannelTexture;
-                if (redChannelTexture) {
-                    this._opacityTexture = redChannelTexture;
+                let alphaFromRed = false;
+                if (material._alphaTestsAllPassesAlike()) {
+                    // The texture and channel of the material's own alpha test, whatever useOpacityTextureForTransparentShadow. The
+                    // shadow map only reads it to alpha test or to dither a soft transparent shadow: a hard transparent shadow is solid,
+                    // and does not wait for the texture.
+                    if (needAlphaTesting || (isTransparent && this.enableSoftTransparentShadow)) {
+                        const redChannelTexture = material._getRedChannelAlphaTestTexture();
+                        alphaFromRed = !!redChannelTexture;
+                        this._opacityTexture = redChannelTexture ?? material.getAlphaTestTexture();
+                        this._usesAlphaTestFactor = needAlphaTesting;
+                    }
                 } else if (this.useOpacityTextureForTransparentShadow) {
                     this._opacityTexture = (material as any).opacityTexture;
                 } else {
@@ -1811,6 +1825,10 @@ export class ShadowGenerator implements IShadowGenerator {
                     if (needAlphaTesting) {
                         defines.push(`#define ALPHATESTVALUE ${alphaCutOff}${alphaCutOff % 1 === 0 ? "." : ""}`);
                     }
+                    if (this._usesAlphaTestFactor) {
+                        defines.push("#define ALPHATESTFACTOR");
+                    }
+                    // Only the first two UV sets are available: a texture on a later set is sampled with the first one, as for every material.
                     if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
                         attribs.push(VertexBuffer.UVKind);
                         defines.push("#define UV1");
@@ -1915,6 +1933,7 @@ export class ShadowGenerator implements IShadowGenerator {
                     "morphTargetCount",
                     "boneTextureInfo",
                     "softTransparentShadowSM",
+                    "alphaTestFactor",
                     "morphTargetTextureInfo",
                     "morphTargetTextureIndices",
                     "bakedVertexAnimationSettings",
