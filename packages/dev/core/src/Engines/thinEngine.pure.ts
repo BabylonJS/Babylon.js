@@ -187,10 +187,42 @@ export class ThinEngine extends AbstractEngine {
     /** Gets or sets a boolean indicating if the engine should validate programs after compilation */
     public validateShaderPrograms = false;
 
+    private _disableUniformBuffers = false;
+    private _multiviewCapsWithoutUniformBuffers: Nullable<{ multiview: any; oculusMultiview: any }> = null;
+
     /**
      * Gets or sets a boolean indicating that uniform buffers must be disabled even if they are supported
      */
-    public disableUniformBuffers = false;
+    public get disableUniformBuffers(): boolean {
+        return this._disableUniformBuffers;
+    }
+
+    public set disableUniformBuffers(value: boolean) {
+        this._disableUniformBuffers = value;
+        this._syncMultiviewCaps();
+    }
+
+    /**
+     * The right eye's view-projection is only carried by the multiview scene UBO: the multiview capabilities are reported only while
+     * uniform buffers are used, and hidden while they are disabled.
+     */
+    private _syncMultiviewCaps(): void {
+        const caps = this._caps;
+        if (!caps) {
+            return;
+        }
+        if (this.supportsUniformBuffers) {
+            if (this._multiviewCapsWithoutUniformBuffers) {
+                caps.multiview = this._multiviewCapsWithoutUniformBuffers.multiview;
+                caps.oculusMultiview = this._multiviewCapsWithoutUniformBuffers.oculusMultiview;
+                this._multiviewCapsWithoutUniformBuffers = null;
+            }
+        } else if (caps.multiview || caps.oculusMultiview) {
+            this._multiviewCapsWithoutUniformBuffers = { multiview: caps.multiview, oculusMultiview: caps.oculusMultiview };
+            caps.multiview = null;
+            caps.oculusMultiview = null;
+        }
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
@@ -600,6 +632,7 @@ export class ThinEngine extends AbstractEngine {
 
         this._caps.supportFloatTexturesResolve = this._caps.colorBufferFloat;
         this._caps.rg11b10ufColorRenderable = this._caps.colorBufferFloat;
+        this._syncMultiviewCaps();
 
         // Infos
         this._glVersion = this._gl.getParameter(this._gl.VERSION);

@@ -22,7 +22,7 @@ import { WebGPUShaderProcessorWGSL } from "./WebGPU/webgpuShaderProcessorsWGSL.p
 import { type _IShaderProcessingContext } from "./Processors/shaderProcessingOptions";
 import { WebGPUShaderProcessingContext } from "./WebGPU/webgpuShaderProcessingContext";
 import { Tools } from "../Misc/tools.pure";
-import { WebGPUTextureHelper } from "./WebGPU/webgpuTextureHelper";
+import { type IDecodedPixels, WebGPUTextureHelper } from "./WebGPU/webgpuTextureHelper";
 import { WebGPUTextureManager } from "./WebGPU/webgpuTextureManager";
 import { AbstractEngine, type ISceneLike, type AbstractEngineOptions } from "./abstractEngine.pure";
 import { EngineStore } from "./engineStore";
@@ -801,14 +801,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @param options Defines the options passed to the engine to create the GPU context dependencies
      * @returns a promise that resolves with the created engine
      */
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    public static CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
+    public static async CreateAsync(canvas: HTMLCanvasElement, options: WebGPUEngineOptions = {}): Promise<WebGPUEngine> {
         const engine = new WebGPUEngine(canvas, options);
 
-        return new Promise((resolve) => {
-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            engine.initAsync(options.glslangOptions, options.twgslOptions).then(() => resolve(engine));
-        });
+        try {
+            await engine.initAsync(options.glslangOptions, options.twgslOptions);
+            return engine;
+        } catch (error) {
+            engine.dispose();
+            throw error;
+        }
     }
 
     /**
@@ -895,7 +897,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
-     * Initializes the WebGPU context and dependencies.
+     * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
      * @param glslangOptions Defines the GLSLang compiler options if necessary
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
@@ -906,10 +908,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         return (
-            navigator
-                .gpu!.requestAdapter(this._options)
+            // The pure import path does not register the clear shaders until they are explicitly loaded.
+            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
                 // eslint-disable-next-line github/no-then
-                .then(async (adapter: GPUAdapter | null | undefined) => {
+                .then(async ([adapter]) => {
                     if (!adapter) {
                         // eslint-disable-next-line no-throw-literal
                         throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
@@ -1010,7 +1012,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     }
                 })
                 // eslint-disable-next-line github/no-then
-                .then(() => {
+                .then(async () => {
                     this._initializeLimits();
 
                     this._bufferManager = new WebGPUBufferManager(this, this._device);
@@ -1068,6 +1070,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._textureHelper.setCommandEncoder(this._uploadEncoder);
 
                     this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
+                    await this._clearQuad.whenReadyAsync();
                     this._defaultDrawContext = this.createDrawContext()!;
                     this._currentDrawContext = this._defaultDrawContext;
                     this._defaultMaterialContext = this.createMaterialContext()!;
@@ -2811,6 +2814,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     /**
+     * Checks whether a texture buffer holds decoded pixels, which createTexture uploads as it does an ImageBitmap.
+     * @param buffer the buffer given to create a texture
+     * @returns true if the buffer is a platform ImageData or a decoder record shaped like one, which the upload validates
+     * @internal
+     */
+    protected override _isUploadableDecodedPixels(buffer: unknown): boolean {
+        return WebGPUTextureHelper.IsDecodedPixels(buffer);
+    }
+
+    /**
      * Usually called from Texture.ts.
      * Passed information to create a hardware texture
      * @param url defines a value which contains one of the following:
@@ -2875,7 +2888,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     continuationCallback: () => void
                 ) => boolean
             ) => {
-                const imageBitmap = img as ImageBitmap | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
+                const imageBitmap = img as ImageBitmap | IDecodedPixels | { width: number; height: number }; // we will never get an HTMLImageElement in WebGPU
+
+                const isDecodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap);
+                if (isDecodedPixels) {
+                    // before the GPU texture is allocated with the size of the pixels
+                    WebGPUTextureHelper.ValidateDecodedPixels(imageBitmap);
+                }
 
                 texture.baseWidth = imageBitmap.width;
                 texture.baseHeight = imageBitmap.height;
@@ -2885,27 +2904,46 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 texture.type = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
                 texture._creationFlags = creationFlags ?? 0;
 
+                if (
+                    isDecodedPixels &&
+                    !noMipmap &&
+                    (texture.format === Constants.TEXTUREFORMAT_RED_INTEGER ||
+                        texture.format === Constants.TEXTUREFORMAT_RG_INTEGER ||
+                        texture.format === Constants.TEXTUREFORMAT_RGB_INTEGER ||
+                        texture.format === Constants.TEXTUREFORMAT_RGBA_INTEGER)
+                ) {
+                    // before the GPU texture is allocated: the mipmaps are generated by rendering, which can't sample an integer texture
+                    throw new Error("WebGPU engine: can't generate mipmaps for an integer texture. Load decoded pixels into it with noMipmap set to true.");
+                }
+
                 processFunction(texture.width, texture.height, imageBitmap, extension, texture, () => {});
 
                 if (!texture._hardwareTexture?.underlyingResource) {
                     // the texture could have been created before reaching this point so don't recreate it if already existing
                     const gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, imageBitmap.width, imageBitmap.height, undefined, creationFlags);
 
-                    if (WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
-                        this._textureHelper.updateTexture(
-                            imageBitmap,
-                            texture,
-                            imageBitmap.width,
-                            imageBitmap.height,
-                            texture.depth,
-                            gpuTextureWrapper.format,
-                            0,
-                            0,
-                            invertY,
-                            false,
-                            0,
-                            0
-                        );
+                    if (isDecodedPixels || WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
+                        try {
+                            this._textureHelper.updateTexture(
+                                imageBitmap,
+                                texture,
+                                imageBitmap.width,
+                                imageBitmap.height,
+                                texture.depth,
+                                gpuTextureWrapper.format,
+                                0,
+                                0,
+                                invertY,
+                                false,
+                                0,
+                                0
+                            );
+                        } catch (e) {
+                            // A fallback load reuses this internal texture and only uploads into a GPU texture it creates itself.
+                            texture._hardwareTexture = null;
+                            this._textureHelper.releaseHardwareTexture(gpuTextureWrapper);
+                            throw e;
+                        }
                         if (!noMipmap && !isCompressed) {
                             this._generateMipmaps(texture, this._uploadEncoder);
                         }
@@ -2937,10 +2975,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     /**
      * Wraps an external web gpu texture in a Babylon texture.
      * @param texture defines the external texture
+     * @param ownsTexture defines whether disposing the Babylon texture destroys the external texture (default: true). Pass false for a
+     * texture that someone else owns and destroys, such as a texture provided by an XR compositor. It also applies to the textures
+     * later passed to {@link updateWrappedWebGPUTexture}.
      * @returns the babylon internal texture
      */
-    public wrapWebGPUTexture(texture: GPUTexture): InternalTexture {
-        const hardwareTexture = new WebGPUHardwareTexture(this, texture);
+    public wrapWebGPUTexture(texture: GPUTexture, ownsTexture = true): InternalTexture {
+        const hardwareTexture = new WebGPUHardwareTexture(this, texture, ownsTexture);
         // Report the real format of the wrapped texture. The hardware texture otherwise keeps its
         // default (RGBA8Unorm); the render-pass color attachment view + pipeline color target are
         // built from hardwareTexture.format (see _setColorFormat / bindFramebuffer), so an external
@@ -2968,6 +3009,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      *
      * The new GPUTexture must have the same dimensions as the original. To change dimensions, dispose the wrapped
      * texture and call {@link wrapWebGPUTexture} again.
+     *
+     * Ownership is fixed when the texture is wrapped (the `ownsTexture` parameter of {@link wrapWebGPUTexture}) and applies to
+     * every GPUTexture passed here: if the wrapper owns its texture, disposing it destroys the texture passed last. To change
+     * ownership, dispose the wrapped texture and wrap the new GPUTexture again.
      *
      * Throws if the target was not produced by {@link wrapWebGPUTexture}, or if the new GPUTexture's dimensions don't
      * match.
@@ -3421,7 +3466,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
         }
 
-        if (image instanceof HTMLImageElement) {
+        if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
             // eslint-disable-next-line no-throw-literal
             throw "WebGPU engine: HTMLImageElement not supported in _uploadImageToTexture!";
         }

@@ -69,9 +69,17 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
     public textureUsages = 0;
     public textureAdditionalUsages = 0;
 
+    /**
+     * Creates a hardware texture wrapper
+     * @param _engine the WebGPU engine
+     * @param existingTexture the GPU texture to wrap, if any
+     * @param _ownsTexture whether the wrapper destroys the GPU texture when it is released. A texture owned by someone else,
+     * such as an XR compositor, must not be destroyed by Babylon.
+     */
     constructor(
         private _engine: WebGPUEngine,
-        existingTexture: Nullable<GPUTexture> = null
+        existingTexture: Nullable<GPUTexture> = null,
+        private readonly _ownsTexture = true
     ) {
         this._webgpuTexture = existingTexture;
         this._webgpuMSAATexture = [];
@@ -134,7 +142,9 @@ export class WebGPUHardwareTexture implements IHardwareTextureWrapper {
     }
 
     public release(): void {
-        this._webgpuTexture?.destroy();
+        if (this._ownsTexture) {
+            this._webgpuTexture?.destroy();
+        }
         this.releaseMSAATextures();
         this._copyInvertYTempTexture?.destroy();
         this.reset();

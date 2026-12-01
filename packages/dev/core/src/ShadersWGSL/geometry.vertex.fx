@@ -142,8 +142,8 @@ fn main(input : VertexInputs) -> FragmentInputs {
 
 	#if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
 	// Compute velocity before bones computation
-	vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
-	vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld *  vec4f(positionUpdated, 1.0);
+	vertexOutputs.vCurrentPosition = scene.viewProjection * finalWorld * vec4f(positionUpdated, 1.0);
+	vertexOutputs.vPreviousPosition = uniforms.previousViewProjection * finalPreviousWorld * vec4f(positionUpdated, 1.0);
 	#endif
 
 #include<bonesVertex>
@@ -246,7 +246,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV2
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
-			#else
+			#elif !defined(UV1) || !defined(ALPHATEST_UV1)
 			vertexOutputs.vUV = uv2Updated;
 			#endif
 
