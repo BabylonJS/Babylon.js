@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";

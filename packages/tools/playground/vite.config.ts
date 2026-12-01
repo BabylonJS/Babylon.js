@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import path from "path";
-import svgr from "vite-plugin-svgr";
+import { InlineSvgComponentsPlugin } from "./inlineSvgComponentsPlugin";
 // @ts-ignore -- untyped JS helper
 import { commonDevViteConfiguration, babylonDevExternalsPlugin } from "../../public/viteToolsHelper.mjs";
 
@@ -133,15 +133,7 @@ export default defineConfig({
         // `const { X } = globalThis.BABYLON ?? {}` so no ESM requests are made for those
         // packages. sharedUiComponents/src also imports from "core/..." so both must be mapped.
         babylonDevExternalsPlugin({ "@dev/core": "BABYLON", core: "BABYLON" }),
-        svgr({
-            include: "**/*.svg",
-            svgrOptions: {
-                plugins: ["@svgr/plugin-svgo", "@svgr/plugin-jsx"],
-                svgoConfig: {
-                    plugins: [{ name: "prefixIds" }],
-                },
-            },
-        }),
+        InlineSvgComponentsPlugin(),
         {
             // Bundles the Monaco main-thread library into a single ESM virtual module.
             // Without this, Vite serves each of the ~1100 monaco-editor/esm/* files

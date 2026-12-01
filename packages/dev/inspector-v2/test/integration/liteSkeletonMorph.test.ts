@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { type Mesh, type SceneContext, type Skeleton } from "@babylonjs/lite";
-import sharp from "sharp";
+import { DecodePng, RemoveAlpha } from "./png";
 
 type LiteTestWindow = Window &
     typeof globalThis & {
@@ -32,10 +32,7 @@ async function OpenSkeletons(page: Page) {
 }
 
 async function CountGreenPixels(page: Page): Promise<number> {
-    const pixels = await sharp(await page.locator("#canvas").screenshot())
-        .removeAlpha()
-        .raw()
-        .toBuffer();
+    const pixels = RemoveAlpha(DecodePng(await page.locator("#canvas").screenshot()).data);
     let count = 0;
     for (let index = 0; index < pixels.length; index += 3) {
         if (pixels[index + 1] > 80 && pixels[index + 1] > pixels[index] * 1.5 && pixels[index + 1] > pixels[index + 2] * 1.5) {

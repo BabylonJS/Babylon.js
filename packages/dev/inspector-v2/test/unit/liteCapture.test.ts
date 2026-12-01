@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type EngineContext, type Screenshot, type SurfaceContext } from "@babylonjs/lite";
@@ -25,6 +25,15 @@ function Deferred<T>() {
 
 const Shot: Screenshot = { width: 2, height: 1, data: new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 255]) };
 
+/**
+ * Lists the elements a spied createElement produced, ignoring the html/head/body skeleton the DOM
+ * implementation rebuilds when a frame is detached.
+ * @param createElement The createElement spy.
+ * @returns The tag names created.
+ */
+function CreatedElements(createElement: ReturnType<typeof vi.spyOn>): string[] {
+    return createElement.mock.calls.map(([tag]) => tag as string).filter((tag) => !["html", "head", "body"].includes(tag));
+}
 describe("Babylon Lite capture controller", () => {
     let controller: CaptureController;
     let engine: EngineContext;
@@ -73,7 +82,8 @@ describe("Babylon Lite capture controller", () => {
         stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
         Object.assign(canvas, { captureStream: vi.fn(() => stream) });
         vi.stubGlobal("MediaRecorder", TestRecorder);
-        vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:screenshot"), revokeObjectURL: vi.fn() });
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:screenshot");
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
         drawPixels = vi.fn();
         createImage = vi.fn(() => ({ data: new Uint8ClampedArray(8) }));
         vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ putImageData: drawPixels, createImageData: createImage } as unknown as CanvasRenderingContext2D);
@@ -209,7 +219,7 @@ describe("Babylon Lite capture controller", () => {
         frame.remove();
         controller.stopRecording();
         recorder?.finish();
-        expect(createElement).not.toHaveBeenCalled();
+        expect(CreatedElements(createElement)).toEqual([]);
         expect(click.mock.instances[0]).toHaveProperty("ownerDocument", document);
         expect(click.mock.instances[0]).toHaveProperty("download", "recording.webm");
         expect(stopTrack).toHaveBeenCalledTimes(1);
@@ -229,7 +239,7 @@ describe("Babylon Lite capture controller", () => {
         frame.remove();
         deferred.resolve(Shot);
         await capture;
-        expect(createElement).not.toHaveBeenCalled();
+        expect(CreatedElements(createElement)).toEqual([]);
         expect(click.mock.instances[0]).toHaveProperty("ownerDocument", document);
         expect(controller.pending).toBe(false);
         expect(controller.error).toBeUndefined();
@@ -248,7 +258,7 @@ describe("Babylon Lite capture controller", () => {
         frame.remove();
         encodingCallback(new Blob(["png"], { type: "image/png" }));
         await capture;
-        expect(createElement).not.toHaveBeenCalled();
+        expect(CreatedElements(createElement)).toEqual([]);
         expect(click.mock.instances[0]).toHaveProperty("ownerDocument", document);
         expect(controller.pending).toBe(false);
         expect(controller.error).toBeUndefined();

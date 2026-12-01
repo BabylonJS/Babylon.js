@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 import { type ParticleSystem, type SceneContext } from "@babylonjs/lite";
 import { act } from "react";

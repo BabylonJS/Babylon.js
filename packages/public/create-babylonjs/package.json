@@ -16,8 +16,8 @@
         "prompts": "^2.4.2"
     },
     "devDependencies": {
-        "@types/prompts": "^2.4.9",
-        "typescript": "^5.9.3"
+        "@types/node": "^26.6.5",
+        "@types/prompts": "^2.4.9"
     },
     "keywords": [
         "babylonjs",

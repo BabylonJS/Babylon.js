@@ -57,8 +57,7 @@
         "@fluentui/react-motion-components-preview": "^0.15.2",
         "@fluentui/react-utilities": "^9.26.2",
         "react": ">=16.14.0 <20.0.0",
-        "react-dom": ">=16.14.0 <20.0.0",
-        "usehooks-ts": "^3.1.1"
+        "react-dom": ">=16.14.0 <20.0.0"
     },
     "peerDependenciesMeta": {
         "@babylonjs/lite": {
@@ -74,7 +73,6 @@
         "@rollup/plugin-node-resolve": "^16.0.3",
         "@rollup/plugin-typescript": "^12.3.1",
         "@types/ws": "^8.18.2",
-        "chalk": "^6.0.1",
         "rollup": "^4.65.1",
         "rollup-plugin-dts": "^6.5.1",
         "ws": "^8.22.0"
