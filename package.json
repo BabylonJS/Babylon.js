@@ -7,7 +7,7 @@
         "url": "https://github.com/BabylonJS/bjs-monorepo"
     },
     "devDependencies": {
-        "@babylonjs/lite": "1.39.3",
+        "@babylonjs/lite": "1.40.2",
         "@dev/build-tools": "^1.0.0",
         "@eslint/js": "^10.0.1",
         "@playwright/test": "1.63.0",
