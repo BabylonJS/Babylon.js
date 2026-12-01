@@ -6,13 +6,13 @@ import { type ServiceDefinition } from "shared-ui-components/modularTool/modular
 import { type IShellService, ShellServiceIdentity } from "shared-ui-components/modularTool/services/shellService";
 import { type IToastService, ToastServiceIdentity } from "shared-ui-components/modularTool/services/toastService";
 
-import { type NarrowWorkspaceView, type IWorkspaceController, type WorkspaceView, Workspace } from "../components/workspace";
+import { type NarrowWorkspaceView, type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery, Workspace } from "../components/workspace";
 import { CurrentPlaygroundLink, WorkspaceIdentity, WorkspaceViewControls } from "../components/workspaceToolbar";
 import { type IDocumentService, type IEditorService, type IRunService, DocumentServiceIdentity, EditorServiceIdentity, RunServiceIdentity } from "../contracts/services";
 
 /**
  * Creates the workspace shell service for the root containing both the toolbar and the panes.
- * @param root Playground root and fullscreen target.
+ * @param root Playground root.
  * @returns The workspace service definition.
  */
 export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IRunService, IToastService]> => ({
@@ -23,9 +23,13 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
         let view: WorkspaceView = "split";
         let narrowView: NarrowWorkspaceView = "code";
         const fullscreenDocument = root.ownerDocument;
+        // Fluent menus portal to the document body rather than the Playground root.
+        const fullscreenTarget = fullscreenDocument.documentElement;
+        const narrowQuery = fullscreenDocument.defaultView?.matchMedia(NarrowWorkspaceQuery);
 
-        const onFullscreenChanged = () => onChanged.notifyObservers();
-        fullscreenDocument.addEventListener("fullscreenchange", onFullscreenChanged);
+        const notifyViewChanged = () => onChanged.notifyObservers();
+        fullscreenDocument.addEventListener("fullscreenchange", notifyViewChanged);
+        narrowQuery?.addEventListener("change", notifyViewChanged);
         const controller: IWorkspaceController = {
             get view() {
                 return view;
@@ -33,8 +37,11 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
             get narrowView() {
                 return narrowView;
             },
+            get isNarrow() {
+                return narrowQuery?.matches ?? false;
+            },
             get isFullscreen() {
-                return fullscreenDocument.fullscreenElement === root;
+                return fullscreenDocument.fullscreenElement === fullscreenTarget;
             },
             get canFullscreen() {
                 return fullscreenDocument.fullscreenEnabled;
@@ -54,10 +61,10 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
             },
             toggleFullscreenAsync: async () => {
                 try {
-                    if (fullscreenDocument.fullscreenElement === root) {
+                    if (fullscreenDocument.fullscreenElement === fullscreenTarget) {
                         await fullscreenDocument.exitFullscreen();
                     } else {
-                        await root.requestFullscreen();
+                        await fullscreenTarget.requestFullscreen();
                     }
                 } catch (error) {
                     toastService.showToast(`Could not change fullscreen mode: ${error instanceof Error ? error.message : String(error)}`, { intent: "error" });
@@ -102,7 +109,8 @@ export const MakeWorkspaceServiceDefinition = (root: HTMLElement): ServiceDefini
 
         return {
             dispose: () => {
-                fullscreenDocument.removeEventListener("fullscreenchange", onFullscreenChanged);
+                fullscreenDocument.removeEventListener("fullscreenchange", notifyViewChanged);
+                narrowQuery?.removeEventListener("change", notifyViewChanged);
                 onChanged.clear();
                 for (const registration of registrations) {
                     registration.dispose();

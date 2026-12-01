@@ -1,4 +1,4 @@
-import { type FunctionComponent, type KeyboardEvent, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentType, type FunctionComponent, type KeyboardEvent, type PointerEvent, memo, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 
@@ -16,7 +16,9 @@ export interface IWorkspaceController {
     readonly view: WorkspaceView;
     /** Selected pane on narrow screens. */
     readonly narrowView: NarrowWorkspaceView;
-    /** Whether the Playground root is fullscreen. */
+    /** Whether only one pane fits at the current viewport width. */
+    readonly isNarrow: boolean;
+    /** Whether the Playground document is fullscreen. */
     readonly isFullscreen: boolean;
     /** Whether fullscreen is available for this document. */
     readonly canFullscreen: boolean;
@@ -39,8 +41,10 @@ type WorkspaceProps = {
 const MinimumPanePercent = 20;
 const MaximumPanePercent = 80;
 const KeyboardResizeStep = 5;
-const NarrowMediaQuery = "(max-width: 700px)";
-const NarrowStylesMediaQuery = `@media ${NarrowMediaQuery}`;
+/** The viewport breakpoint for the single-pane workspace. */
+export const NarrowWorkspaceQuery = "(max-width: 700px)";
+const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
+const CoarsePointerMediaQuery = "@media (pointer: coarse)";
 
 const useStyles = makeStyles({
     root: {
@@ -112,6 +116,9 @@ const useStyles = makeStyles({
         "&:focus-visible": {
             outline: `${tokens.strokeWidthThick} solid ${tokens.colorStrokeFocus2}`,
         },
+        [CoarsePointerMediaQuery]: {
+            width: "24px",
+        },
         [NarrowStylesMediaQuery]: {
             display: "none",
         },
@@ -125,6 +132,13 @@ const useStyles = makeStyles({
 
 const ClampPanePercent = (value: number) => Math.min(MaximumPanePercent, Math.max(MinimumPanePercent, value));
 
+const EditorContent: FunctionComponent<{ component: ComponentType }> = (props) => {
+    // eslint-disable-next-line @typescript-eslint/naming-convention
+    const { component: Editor } = props;
+    return <Editor />;
+};
+const MemoizedEditor = memo(EditorContent);
+
 /**
  * Hosts both services while switching which panes are visible.
  * @param props The editor, runner, and view controller.
@@ -133,13 +147,23 @@ const ClampPanePercent = (value: number) => Math.min(MaximumPanePercent, Math.ma
 export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
     const { editorService, runService, controller } = props;
     const classes = useStyles();
-    const rootRef = useRef<HTMLDivElement>(null);
     const panesRef = useRef<HTMLDivElement>(null);
     const previewHostRef = useRef<HTMLDivElement>(null);
+    const dragStart = useRef<{ clientX: number; percent: number; availableWidth: number } | null>(null);
+    const codePaneId = useId();
     const [codePercent, setCodePercent] = useState(50);
-    const [isNarrow, setIsNarrow] = useState(false);
-    const view = useObservableState(() => controller.view, controller.onChanged);
-    const narrowView = useObservableState(() => controller.narrowView, controller.onChanged);
+    const view = useObservableState(
+        useCallback(() => controller.view, [controller]),
+        controller.onChanged
+    );
+    const narrowView = useObservableState(
+        useCallback(() => controller.narrowView, [controller]),
+        controller.onChanged
+    );
+    const isNarrow = useObservableState(
+        useCallback(() => controller.isNarrow, [controller]),
+        controller.onChanged
+    );
 
     useLayoutEffect(() => {
         const previewHost = previewHostRef.current;
@@ -149,27 +173,21 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         return runService.attach(previewHost);
     }, [runService]);
 
-    useEffect(() => {
-        const mediaQuery = rootRef.current?.ownerDocument.defaultView?.matchMedia(NarrowMediaQuery);
-        if (!mediaQuery) {
-            return;
-        }
-        const onMediaQueryChanged = () => setIsNarrow(mediaQuery.matches);
-        onMediaQueryChanged();
-        mediaQuery.addEventListener("change", onMediaQueryChanged);
-        return () => mediaQuery.removeEventListener("change", onMediaQueryChanged);
-    }, []);
-
     const updateCodePercent = useCallback((value: number) => setCodePercent(ClampPanePercent(value)), []);
+
+    const onResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+        const availableWidth = (panesRef.current?.clientWidth ?? 0) - event.currentTarget.offsetWidth;
+        if (event.isPrimary && event.button === 0 && availableWidth > 0) {
+            dragStart.current = { clientX: event.clientX, percent: codePercent, availableWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+        }
+    };
 
     const onResizePointerMove = useCallback(
         (event: PointerEvent<HTMLDivElement>) => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
-                return;
-            }
-            const bounds = panesRef.current?.getBoundingClientRect();
-            if (bounds?.width) {
-                updateCodePercent(((event.clientX - bounds.left) / bounds.width) * 100);
+            const start = dragStart.current;
+            if (start && event.currentTarget.hasPointerCapture(event.pointerId)) {
+                updateCodePercent(start.percent + ((event.clientX - start.clientX) / start.availableWidth) * 100);
             }
         },
         [updateCodePercent]
@@ -195,37 +213,33 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         [codePercent, updateCodePercent]
     );
 
-    // eslint-disable-next-line @typescript-eslint/naming-convention
-    const Editor = editorService.component;
     const showCode = isNarrow ? narrowView === "code" : view !== "preview";
     const showPreview = isNarrow ? narrowView === "preview" : view !== "code";
-    const gridTemplateColumns = view === "split" ? `${codePercent}fr ${tokens.spacingHorizontalS} ${100 - codePercent}fr` : "1fr";
+    const gridTemplateColumns = view === "split" ? `${codePercent}fr auto ${100 - codePercent}fr` : "1fr";
 
     return (
-        <div ref={rootRef} className={classes.root} data-testid="playground-next-workspace">
+        <div className={classes.root} data-testid="playground-next-workspace">
             <div ref={panesRef} className={classes.workspace} style={{ gridTemplateColumns }}>
-                <div className={mergeClasses(classes.pane, !showCode && classes.hidden)} data-testid="playground-next-code-pane" aria-hidden={!showCode}>
+                <div id={codePaneId} className={mergeClasses(classes.pane, !showCode && classes.hidden)} data-testid="playground-next-code-pane" aria-hidden={!showCode}>
                     <div className={classes.editorHost} data-testid="playground-next-editor-host">
-                        <Editor />
+                        <MemoizedEditor component={editorService.component} />
                     </div>
                 </div>
                 <div
                     className={mergeClasses(classes.resizer, view !== "split" && classes.hidden)}
                     role="separator"
-                    aria-label="Resize code and preview panes"
+                    aria-label="Code pane"
+                    aria-controls={codePaneId}
                     aria-orientation="vertical"
                     aria-valuemin={MinimumPanePercent}
                     aria-valuemax={MaximumPanePercent}
                     aria-valuenow={Math.round(codePercent)}
-                    tabIndex={view === "split" ? 0 : -1}
+                    tabIndex={view === "split" && !isNarrow ? 0 : -1}
                     onDoubleClick={() => updateCodePercent(50)}
                     onKeyDown={onResizeKeyDown}
-                    onPointerDown={(event) => {
-                        if (event.isPrimary && event.button === 0) {
-                            event.currentTarget.setPointerCapture(event.pointerId);
-                        }
-                    }}
+                    onPointerDown={onResizePointerDown}
                     onPointerMove={onResizePointerMove}
+                    onLostPointerCapture={() => (dragStart.current = null)}
                 />
                 <div className={mergeClasses(classes.pane, !showPreview && classes.hidden)} data-testid="playground-next-preview-pane" aria-hidden={!showPreview}>
                     <div ref={previewHostRef} className={classes.previewHost} data-testid="playground-next-preview-host" />

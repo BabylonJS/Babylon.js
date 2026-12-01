@@ -1,16 +1,16 @@
-import { type FunctionComponent, useEffect, useState } from "react";
+import { type FunctionComponent, useCallback } from "react";
 
 import { Caption1, Subtitle2Stronger, makeStyles, tokens } from "@fluentui/react-components";
 import { CodeRegular, FullScreenMaximizeRegular, FullScreenMinimizeRegular, LayoutColumnTwoRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
 
+import { BabylonLogo } from "shared-ui-components/fluent/icons";
 import { Button } from "shared-ui-components/fluent/primitives/button";
 import { Link } from "shared-ui-components/fluent/primitives/link";
 import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
 import { type IDocumentService } from "../contracts/services";
-import { BabylonLogo } from "./icons";
-import { type IWorkspaceController, type WorkspaceView } from "./workspace";
+import { type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery } from "./workspace";
 
 type WorkspaceIdentityProps = {
     documentService: IDocumentService;
@@ -20,8 +20,7 @@ type WorkspaceViewControlsProps = {
     controller: IWorkspaceController;
 };
 
-const NarrowMediaQuery = "(max-width: 700px)";
-const NarrowStylesMediaQuery = `@media ${NarrowMediaQuery}`;
+const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
 const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
 
 const useStyles = makeStyles({
@@ -46,6 +45,10 @@ const useStyles = makeStyles({
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
         color: tokens.colorNeutralForeground2,
+        maxWidth: "12rem",
+        [NarrowStylesMediaQuery]: {
+            display: "none",
+        },
     },
     controls: {
         display: "flex",
@@ -94,11 +97,26 @@ export const CurrentPlaygroundLink: FunctionComponent = () => <Link url={Current
 export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps> = (props) => {
     const { controller } = props;
     const classes = useStyles();
-    const view = useObservableState(() => controller.view, controller.onChanged);
-    const narrowView = useObservableState(() => controller.narrowView, controller.onChanged);
-    const isFullscreen = useObservableState(() => controller.isFullscreen, controller.onChanged);
-    const canFullscreen = useObservableState(() => controller.canFullscreen, controller.onChanged);
-    const [isNarrow, setIsNarrow] = useState(false);
+    const view = useObservableState(
+        useCallback(() => controller.view, [controller]),
+        controller.onChanged
+    );
+    const narrowView = useObservableState(
+        useCallback(() => controller.narrowView, [controller]),
+        controller.onChanged
+    );
+    const isFullscreen = useObservableState(
+        useCallback(() => controller.isFullscreen, [controller]),
+        controller.onChanged
+    );
+    const canFullscreen = useObservableState(
+        useCallback(() => controller.canFullscreen, [controller]),
+        controller.onChanged
+    );
+    const isNarrow = useObservableState(
+        useCallback(() => controller.isNarrow, [controller]),
+        controller.onChanged
+    );
 
     const setView = (nextView: WorkspaceView, checked: boolean) => {
         if (!checked) {
@@ -110,14 +128,6 @@ export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps
             controller.setView(nextView);
         }
     };
-
-    useEffect(() => {
-        const mediaQuery = window.matchMedia(NarrowMediaQuery);
-        const onMediaQueryChanged = () => setIsNarrow(mediaQuery.matches);
-        onMediaQueryChanged();
-        mediaQuery.addEventListener("change", onMediaQueryChanged);
-        return () => mediaQuery.removeEventListener("change", onMediaQueryChanged);
-    }, []);
 
     return (
         <div className={classes.controls} role="group" aria-label="Workspace view">

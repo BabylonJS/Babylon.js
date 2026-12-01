@@ -15,22 +15,24 @@ test.describe("Playground next workspace", () => {
     test("supports keyboard resizing and focused pane views", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
-        const separator = page.getByRole("separator", { name: "Resize code and preview panes" });
+        const codePane = page.getByTestId("playground-next-code-pane");
+        const separator = page.getByRole("separator", { name: "Code pane" });
+        await expect(separator).toHaveAttribute("aria-controls", (await codePane.getAttribute("id"))!);
         await expect(separator).toHaveAttribute("aria-valuenow", "50");
         await separator.focus();
         await page.keyboard.press("ArrowRight");
         await expect(separator).toHaveAttribute("aria-valuenow", "55");
 
-        const paneBox = await page.getByTestId("playground-next-code-pane").boundingBox();
+        const paneBox = await codePane.boundingBox();
         const editorBox = await page.getByTestId("playground-next-editor-host").locator(":scope > *").boundingBox();
         expect(editorBox).toEqual(paneBox);
 
         await page.getByRole("button", { name: "Code view" }).click();
-        await expect(page.getByTestId("playground-next-code-pane")).toBeVisible();
+        await expect(codePane).toBeVisible();
         await expect(page.getByTestId("playground-next-preview-pane")).toBeHidden();
 
         await page.getByRole("button", { name: "Preview view" }).click();
-        await expect(page.getByTestId("playground-next-code-pane")).toBeHidden();
+        await expect(codePane).toBeHidden();
         await expect(page.getByTestId("playground-next-preview-pane")).toBeVisible();
         await expect(page.getByTestId("playground-next-mock-runner")).toBeAttached();
     });
@@ -41,30 +43,99 @@ test.describe("Playground next workspace", () => {
 
         const codePane = page.getByTestId("playground-next-code-pane");
         const previewPane = page.getByTestId("playground-next-preview-pane");
+        const codeButton = page.getByRole("button", { name: "Code view" });
+        const previewButton = page.getByRole("button", { name: "Preview view" });
+        await expect(codeButton).toHaveAttribute("aria-pressed", "true");
         await expect(codePane).toBeVisible();
         await expect(previewPane).toBeHidden();
 
-        await page.getByRole("button", { name: "Preview view" }).click();
+        await codePane.getByRole("textbox").evaluate((editor) => editor.setAttribute("data-original-editor", ""));
+        await page.getByTestId("playground-next-mock-runner").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
+        const originalEditor = codePane.locator("[data-original-editor]");
+        const originalRunner = previewPane.locator("[data-original-runner]");
+
+        await previewButton.click();
         await expect(codePane).toBeHidden();
+        await expect(originalEditor).toBeAttached();
         await expect(previewPane).toBeVisible();
-        await expect(page.getByTestId("playground-next-mock-runner")).toBeAttached();
+        await expect(originalRunner).toBeAttached();
+
+        await codeButton.click();
+        await expect(originalEditor).toBeVisible();
+        await expect(previewPane).toBeHidden();
+        await expect(originalRunner).toBeAttached();
     });
 
-    test("resizes by dragging and can exit fullscreen from the toolbar", async ({ page }) => {
+    test("resizes from an off-center grab without jumping", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
-        const separator = page.getByRole("separator", { name: "Resize code and preview panes" });
+        const separator = page.getByRole("separator", { name: "Code pane" });
         const bounds = (await separator.boundingBox())!;
-        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        const codePane = page.getByTestId("playground-next-code-pane");
+        const initialWidth = (await codePane.boundingBox())!.width;
+        const grabX = bounds.x + 1;
+        const grabY = bounds.y + bounds.height / 2;
+        await page.mouse.move(grabX, grabY);
         await page.mouse.down();
-        await page.mouse.move(bounds.x + 100, bounds.y + bounds.height / 2);
+        await page.mouse.move(grabX, grabY + 10);
+        expect((await codePane.boundingBox())!.width).toBe(initialWidth);
+        await page.mouse.move(grabX + 1, grabY + 10);
+        await expect.poll(async () => (await codePane.boundingBox())!.width).toBeGreaterThan(initialWidth);
+        await page.mouse.move(grabX + 100, grabY + 10);
         await page.mouse.up();
         expect(Number(await separator.getAttribute("aria-valuenow"))).toBeGreaterThan(50);
+    });
 
+    test.describe("touch input", () => {
+        test.use({ hasTouch: true, viewport: { width: 900, height: 800 } });
+
+        test("has a wider split handle for a coarse pointer", async ({ page }) => {
+            await OpenWorkspaceAsync(page);
+            await expect(page.getByRole("separator", { name: "Code pane" })).toHaveCSS("width", "24px");
+        });
+    });
+
+    test("keeps the theme menu and exit control usable in fullscreen", async ({ page }) => {
+        await page.emulateMedia({ colorScheme: "light" });
+        await OpenWorkspaceAsync(page);
+
+        const workspace = page.getByTestId("playground-next-workspace");
+        const themeMenu = page.locator("button[aria-haspopup='menu']");
         await page.getByRole("button", { name: "Enter fullscreen" }).click();
-        await expect(page.locator("#root:fullscreen")).toBeVisible();
+        await expect(page.locator("html:fullscreen")).toBeAttached();
+        await themeMenu.click();
+        await page.getByRole("menuitemradio", { name: "Dark" }).click();
+        await expect(workspace).toHaveCSS("background-color", "rgb(41, 41, 41)");
+        await themeMenu.click();
+        await page.getByRole("menuitemradio", { name: "System" }).click();
+        await expect(workspace).toHaveCSS("background-color", "rgb(255, 255, 255)");
         await page.getByRole("button", { name: "Exit fullscreen" }).click();
-        await expect(page.locator("#root:fullscreen")).toHaveCount(0);
+        await expect(page.locator("html:fullscreen")).toHaveCount(0);
+    });
+
+    test("keeps Classic and the pane controls in view with a long title", async ({ page }) => {
+        await page.setViewportSize({ width: 720, height: 800 });
+        await OpenWorkspaceAsync(page);
+
+        const title = page.getByTestId("playground-next-identity").getByText("Untitled");
+        // The mock has no title editor; substitute text at the rendered layout boundary.
+        const longTitle = "Long document name ".repeat(20).trim();
+        await title.evaluate((element, value) => (element.textContent = value), longTitle);
+        const longTitleText = page.getByTestId("playground-next-identity").getByText(longTitle);
+        await expect(longTitleText).toBeVisible();
+
+        const code = page.getByRole("button", { name: "Code view" });
+        const preview = page.getByRole("button", { name: "Preview view" });
+        const classic = page.getByRole("link", { name: "Classic" });
+        for (const control of [code, preview, classic]) {
+            await expect(control).toBeInViewport({ ratio: 1 });
+        }
+
+        await page.setViewportSize({ width: 320, height: 800 });
+        await expect(longTitleText).toBeHidden();
+        for (const control of [code, preview, classic]) {
+            await expect(control).toBeInViewport({ ratio: 1 });
+        }
     });
 
     for (const colorScheme of ["light", "dark"] as const) {
