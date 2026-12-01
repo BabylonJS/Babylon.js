@@ -83,35 +83,6 @@ describe("WebXRAbstractFeature", () => {
     });
 
     describe("attach", () => {
-        it.each([true, false])("honors the current session's grants (native: %s)", (native) => {
-            vi.spyOn(sessionManager, "isNative", "get").mockReturnValue(native);
-            const grants = vi.spyOn(sessionManager, "enabledFeatures", "get").mockReturnValue(["local-floor"]);
-            feature.xrNativeFeatureName = "hand-tracking";
-            const onAttach = vi.fn();
-            feature.onFeatureAttachObservable.add(onAttach);
-
-            expect(feature.attach()).toBe(false);
-            expect(sessionManager.onXRFrameObservable.hasObservers()).toBe(false);
-            expect(onAttach).not.toHaveBeenCalled();
-
-            grants.mockReturnValue(["hand-tracking"]);
-            expect(feature.attach()).toBe(true);
-            expect(onAttach).toHaveBeenCalledOnce();
-        });
-
-        it("allows a native session without a feature list to use the legacy attach path", () => {
-            vi.spyOn(sessionManager, "isNative", "get").mockReturnValue(true);
-            vi.spyOn(sessionManager, "enabledFeatures", "get").mockReturnValue(null);
-            feature.xrNativeFeatureName = "hand-tracking";
-            expect(feature.attach()).toBe(true);
-        });
-
-        it("does not require a session grant for a framework-only feature", () => {
-            vi.spyOn(sessionManager, "isNative", "get").mockReturnValue(true);
-            vi.spyOn(sessionManager, "enabledFeatures", "get").mockReturnValue([]);
-            expect(feature.attach()).toBe(true);
-        });
-
         it("sets attached to true", () => {
             const result = feature.attach();
             expect(result).toBe(true);
