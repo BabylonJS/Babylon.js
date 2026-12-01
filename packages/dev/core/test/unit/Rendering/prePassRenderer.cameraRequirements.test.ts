@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "core/Engines/Extensions/engine.multiRender";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Constants } from "core/Engines/constants";
+import { type Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { type Nullable } from "core/types";
 import { PostProcess } from "core/PostProcesses/postProcess";
 import { type PrePassRenderer } from "core/Rendering/prePassRenderer";
 import "core/Rendering/prePassRendererSceneComponent";
@@ -241,5 +243,37 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.enabled).toBe(true);
         expect(target._prePassRenderTarget.enabled).toBe(true);
         expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+    });
+
+    it("binds and clears the camera that an observer of the check after the render targets makes active, which then draws", () => {
+        const viewport = scene.activeCamera!;
+        viewport.outputRenderTarget = new RenderTargetTexture("viewportOutput", 16, scene);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        // Stands for an observer of a notification during the check, such as onUpdateParameters of the image processing configuration.
+        const updateForFrame = prePassRenderer._updateForFrame.bind(prePassRenderer);
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            updateForFrame(camera, inheritedCamera);
+            scene.activeCamera = other;
+        });
+        const sceneInternals = scene as unknown as { _bindFrameBuffer: (camera: Nullable<Camera>) => void; _clearFrameBuffer: (camera: Nullable<Camera>) => void };
+        const bound: Nullable<Camera>[] = [];
+        const cleared: Nullable<Camera>[] = [];
+        const drawn: Camera[] = [];
+        vi.spyOn(sceneInternals, "_bindFrameBuffer").mockImplementation((camera) => {
+            bound.push(camera);
+        });
+        vi.spyOn(sceneInternals, "_clearFrameBuffer").mockImplementation((camera) => {
+            cleared.push(camera);
+        });
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            drawn.push(camera);
+        });
+
+        scene.render();
+
+        const names = (cameras: Nullable<Camera>[]) => cameras.map((camera) => camera?.name);
+        expect(names(drawn)).toEqual(["other"]);
+        expect(names(bound)).toEqual(["other"]);
+        expect(names(cleared)).toEqual(["other"]);
     });
 });
