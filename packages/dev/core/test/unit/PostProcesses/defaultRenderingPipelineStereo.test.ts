@@ -113,9 +113,27 @@ describe("DefaultRenderingPipeline depth of field", () => {
         expect(depthMapOf(scene, left)!.activeCamera).toBe(left);
 
         // a rig change disposes the eyes
+        const leftMap = depthMapOf(scene, left)!;
         camera.setCameraRigMode(FreeCamera.RIG_MODE_NONE, {});
         expect(scene._depthRenderer[left.uniqueId]).toBeUndefined();
         expect(scene._depthRenderer[right.uniqueId]).toBeUndefined();
+        expect(leftMap.getInternalTexture()).toBeNull();
+
+        // the camera renders itself again: the depth of field samples its live depth map, rendered in each frame as before the eyes
+        used.clear();
+        scene.render();
+        const headDepthRenderer = scene._depthRenderer[camera.uniqueId];
+        expect(used.get(camera)).toBe(headDepthRenderer.getDepthMap());
+        expect(dofDepthTexture(pipeline)).toBe(headDepthRenderer.getDepthMap());
+        expect(headDepthRenderer.useOnlyInActiveCamera).toBe(false);
+
+        // and the eyes again
+        camera.setCameraRigMode(FreeCamera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+        const [newLeft] = camera.rigCameras;
+        used.clear();
+        scene.render();
+        expect(used.get(newLeft)).toBe(depthMapOf(scene, newLeft));
+        expect(headDepthRenderer.useOnlyInActiveCamera).toBe(true);
 
         pipeline.dispose();
     });

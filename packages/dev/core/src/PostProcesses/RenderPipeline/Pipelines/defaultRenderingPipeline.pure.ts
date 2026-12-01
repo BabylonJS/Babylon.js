@@ -794,8 +794,18 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
      * @param camera defines the camera about to render
      */
     private _useDepthOfEye(camera: Camera): void {
+        if (!this.depthOfField) {
+            return;
+        }
         const head = camera.rigParent;
-        if (!head || this._cameras.indexOf(head) === -1 || !this.depthOfField) {
+        if (!head) {
+            // the single camera of the pipeline rendering itself (again, once its eyes are gone): the depth of its own view
+            if (this._cameras.length === 1 && this._cameras[0] === camera && !DefaultRenderingPipeline._RendersEyes(camera)) {
+                this._useDepthOfCamera(camera);
+            }
+            return;
+        }
+        if (this._cameras.indexOf(head) === -1) {
             return;
         }
 
@@ -818,6 +828,18 @@ export class DefaultRenderingPipeline extends PostProcessRenderPipeline implemen
             headDepthRenderer.useOnlyInActiveCamera = true;
         }
 
+        this.depthOfField.depthTexture = depthRenderer.getDepthMap();
+    }
+
+    private _useDepthOfCamera(camera: Camera): void {
+        const depthRenderer = this._scene._depthRenderer?.[camera.uniqueId];
+        if (!depthRenderer) {
+            return;
+        }
+        if (this._cameraDepthRenderers.has(depthRenderer)) {
+            // it renders in each frame again, as for a camera without eyes
+            depthRenderer.useOnlyInActiveCamera = false;
+        }
         this.depthOfField.depthTexture = depthRenderer.getDepthMap();
     }
 
