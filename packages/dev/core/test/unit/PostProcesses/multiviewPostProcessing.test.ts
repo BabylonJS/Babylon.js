@@ -248,6 +248,18 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         expect(warn.mock.calls.filter(([message]) => `${message}`.includes("multiview"))).toEqual([]);
     });
 
+    it("leaves the post-processes of the camera alone on an engine without multiview (a native engine)", async () => {
+        const head = createHead();
+        new PassPostProcess("pass", 1, head);
+        addEyes(head);
+        renderMultiview(head);
+        engine.getCaps().multiview = null;
+
+        scene.render();
+
+        expect(head._multiviewPostProcessing).toBeFalsy();
+    });
+
     it("renders the eyes without post-processes when post-processes are disabled in the scene", async () => {
         const head = createHead();
         new PassPostProcess("pass", 1, head);

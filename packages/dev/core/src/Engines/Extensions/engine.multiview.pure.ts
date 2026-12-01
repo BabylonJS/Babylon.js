@@ -283,9 +283,13 @@ export function RegisterEngineMultiview(): void {
         }
     };
 
+    // the post-processes of the eyes run from texture arrays rendered with OVR_multiview (WebGL)
+    const canRunEyePostProcesses = (scene: Scene, camera: Camera) =>
+        scene.postProcessesEnabled && !!scene.getEngine().getCaps().multiview && !!camera._rigCameras.length && !!camera._rigCameras[0]._getFirstPostProcess();
+
     Scene.prototype._prepareMultiviewPostProcessing = function (camera: Camera): Nullable<MultiviewPostProcessing> {
         if (!camera._multiviewPostProcessing) {
-            if (!this.postProcessesEnabled || !camera._rigCameras.length || !camera._rigCameras[0]._getFirstPostProcess()) {
+            if (!canRunEyePostProcesses(this, camera)) {
                 return null;
             }
             camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
@@ -295,7 +299,7 @@ export function RegisterEngineMultiview(): void {
 
     Scene.prototype._isMultiviewPostProcessingReady = function (camera: Camera): boolean {
         if (!camera._multiviewPostProcessing) {
-            if (!this.postProcessesEnabled || !camera._rigCameras.length || !camera._rigCameras[0]._getFirstPostProcess()) {
+            if (!canRunEyePostProcesses(this, camera)) {
                 return true;
             }
             camera._multiviewPostProcessing = new MultiviewPostProcessing(camera);
