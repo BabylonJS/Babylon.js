@@ -5,13 +5,12 @@ import { fixtures } from "./compatibilityCorpus.json";
 import fixtureEnvelopes from "./fixtures/classicV2.json";
 
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
-const cdnPort = ":" + (process.env.CDN_PORT || 1337);
 const legacyUrl = new URL("frame.html", process.env.PLAYGROUND_BASE_URL || getGlobalConfig().baseUrl.replace(/\/?$/, "/"));
-const nextUrl = process.env.PLAYGROUND_BASE_URL
-    ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot
-    : getGlobalConfig().baseUrl.replace(cdnPort, ":" + (process.env.PLAYGROUND_NEXT_PORT || 1339)) + "/next/index.html" + snapshot;
+const nextUrl =
+    process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
 test("Preview hash links load snippets without writing and report unsupported links", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     const requests: string[] = [];
     await page.route("https://snippet.babylonjs.com/**", async (route) => {
         const request = route.request();
@@ -38,6 +37,7 @@ test("Preview hash links load snippets without writing and report unsupported li
     });
 
     await page.goto(`${nextUrl}#V3DOC1#2`);
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
     await expect.poll(() => requests).toEqual(["GET /V3DOC1/2"]);
     await page.evaluate(() => (window.location.hash = "NME123#1"));
     await expect(page.locator('[aria-live="assertive"]')).toHaveText("This is not a Babylon.js Playground snippet.");

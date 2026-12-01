@@ -7,6 +7,7 @@ import { type IToastService, ToastServiceIdentity } from "shared-ui-components/m
 
 import {
     type BackendPreference,
+    type DeepReadonly,
     type DocumentOrigin,
     type IDocumentMetadata,
     type IPlaygroundDocument,
@@ -22,7 +23,7 @@ interface IDocumentServiceOptions {
     reportError?: (error: unknown) => void;
     fetchSnippet?: (id: string) => Promise<ISnippetServerResponse>;
     // No writer is installed in production until V3 readers have shipped.
-    writeV3?: (document: Readonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string) => Promise<ISaveResult>;
+    writeV3?: (document: DeepReadonly<IPlaygroundDocument>, metadata: Readonly<IDocumentMetadata>, id?: string) => Promise<ISaveResult>;
 }
 
 function NewMetadata(): IDocumentMetadata {
