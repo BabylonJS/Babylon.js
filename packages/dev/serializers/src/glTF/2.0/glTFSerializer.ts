@@ -167,10 +167,12 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        try {
+            return await exporter.generateGLTFAsync(fileName.replace(/\.[^/.]+$/, ""));
+        } finally {
+            // Release what the extensions made for the export, also when it fails.
+            exporter.dispose();
+        }
     }
 
     /**
@@ -186,9 +188,11 @@ export class GLTF2Export {
         }
 
         const exporter = new GLTFExporter(scene, options);
-        const data = await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
-        exporter.dispose();
-
-        return data;
+        try {
+            return await exporter.generateGLBAsync(fileName.replace(/\.[^/.]+$/, ""));
+        } finally {
+            // Release what the extensions made for the export, also when it fails.
+            exporter.dispose();
+        }
     }
 }
