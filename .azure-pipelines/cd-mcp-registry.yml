@@ -1,0 +1,175 @@
+# =============================================================================
+# MCP Registry Publish Pipeline
+#
+# Publishes the seven standalone Babylon.js MCP servers
+# (packages/public/@babylonjs/*-mcp-server/server.json) to the official MCP
+# Registry (https://registry.modelcontextprotocol.io) for a stable release.
+#
+# The internal engine release pipeline publishes the npm packages and pushes
+# the stable tag X. That pipeline runs on a network-isolated machine, so it
+# cannot reach the MCP Registry. This pipeline runs on a public agent when tag X
+# is pushed, waits until all seven npm package versions are available, and then
+# publishes the matching server.json manifests from the exact tag commit.
+# Preview (prerelease) versions are rejected and never published.
+#
+# The pipeline never publishes to npm, pushes to git, or creates tags or
+# releases. It is safe to rerun: versions already published with identical
+# metadata are skipped, and a version that exists with different metadata
+# fails (Registry versions are immutable). Tags created before the standalone
+# MCP packages existed are skipped.
+#
+# Triggers:
+#   - Stable semver tags (X.Y.Z, no "v" prefix, no prerelease suffix).
+#   - Manual run with the "version" parameter for retries and backfills.
+#
+# Secret variable (configure in pipeline UI, mark as secret):
+#   - MCP_PRIVATE_KEY: hex Ed25519 private key for
+#     "mcp-publisher login dns --domain babylonjs.com". It is mapped only to
+#     the final publish step; checkout and dependency installation never see it.
+# =============================================================================
+
+# Tags only: excluding every branch disables branch CI while the tag filter
+# still applies.
+trigger:
+    branches:
+        exclude:
+            - "*"
+    tags:
+        include:
+            - "*.*.*"
+        exclude:
+            - "*-*"
+
+pr: none
+
+parameters:
+    - name: version
+      displayName: "Stable version to publish (for example 9.39.0). Leave as 'fromTag' for tag-triggered runs."
+      type: string
+      default: fromTag
+
+pool:
+    vmImage: ubuntu-latest
+
+jobs:
+    - job: PublishMcpRegistry
+      displayName: "Publish MCP Registry entries"
+      timeoutInMinutes: 90
+      steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 0
+            fetchTags: true
+            persistCredentials: false
+
+          - script: |
+                set -euo pipefail
+
+                version="$(echo "${PARAM_VERSION}" | xargs)"
+                if [[ -z "$version" || "$version" == "fromTag" ]]; then
+                    if [[ "$SOURCE_BRANCH" != refs/tags/* ]]; then
+                        echo "##vso[task.logissue type=error]No version parameter was provided and the run was not triggered by a tag (source: ${SOURCE_BRANCH})."
+                        exit 1
+                    fi
+                    version="${SOURCE_BRANCH#refs/tags/}"
+                fi
+
+                if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    echo "##vso[task.logissue type=error]'${version}' is not a stable X.Y.Z version. Prerelease versions are not published to the MCP Registry."
+                    exit 1
+                fi
+
+                echo "Publishing MCP Registry entries for version ${version}"
+                echo "##vso[task.setvariable variable=RELEASE_VERSION]${version}"
+                echo "##vso[build.updatebuildnumber]${version}-$(Build.BuildId)"
+            displayName: "Resolve release version"
+            env:
+                PARAM_VERSION: ${{ parameters.version }}
+                SOURCE_BRANCH: $(Build.SourceBranch)
+
+          - script: |
+                set -euo pipefail
+
+                git fetch --force --tags origin "+refs/heads/master:refs/remotes/origin/master"
+
+                if ! commit=$(git rev-parse --verify --quiet "refs/tags/${RELEASE_VERSION}^{commit}"); then
+                    echo "##vso[task.logissue type=error]Tag ${RELEASE_VERSION} does not exist in BabylonJS/Babylon.js."
+                    exit 1
+                fi
+                if ! git merge-base --is-ancestor "$commit" origin/master; then
+                    echo "##vso[task.logissue type=error]Tag ${RELEASE_VERSION} (${commit}) is not reachable from origin/master."
+                    exit 1
+                fi
+
+                git checkout --force --detach "$commit"
+                test "$(git rev-parse HEAD)" = "$commit"
+                echo "Checked out tag ${RELEASE_VERSION} -> ${commit}"
+                echo "##vso[task.setvariable variable=RELEASE_COMMIT]${commit}"
+
+                if [[ ! -f packages/public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs ]]; then
+                    echo "##vso[task.logissue type=warning]Tag ${RELEASE_VERSION} predates the standalone MCP server packages; nothing to publish."
+                    echo "##vso[task.setvariable variable=MCP_REGISTRY_ENABLED]false"
+                else
+                    echo "##vso[task.setvariable variable=MCP_REGISTRY_ENABLED]true"
+                fi
+            displayName: "Check out the exact release tag"
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            condition: and(succeeded(), eq(variables['MCP_REGISTRY_ENABLED'], 'true'))
+            inputs:
+                version: "24.x"
+
+          # The publisher only needs the manifest validator's dependencies, so
+          # lifecycle scripts (and their builds and downloads) are skipped.
+          - script: npm ci --ignore-scripts --no-audit --no-fund
+            displayName: "Install dependencies (no secret)"
+            condition: and(succeeded(), eq(variables['MCP_REGISTRY_ENABLED'], 'true'))
+
+          - script: |
+                set -euo pipefail
+
+                packages=$(node --input-type=module -e "
+                    const { mcpServerCatalog } = await import('./packages/public/@babylonjs/mcp-servers/scripts/mcpServerCatalog.mjs');
+                    console.log(mcpServerCatalog.map(({ publicPackageName }) => publicPackageName).join('\n'));
+                ")
+
+                # npm publication happens before the tag is pushed, but the npm
+                # registry can take a few minutes to serve new versions.
+                deadline=$((SECONDS + 3600))
+                for package in $packages; do
+                    url="https://registry.npmjs.org/${package/\//%2F}/${RELEASE_VERSION}"
+                    while true; do
+                        status=$(curl --connect-timeout 10 --max-time 60 --silent --output /dev/null --write-out "%{http_code}" "$url") || status="000"
+                        if [[ "$status" == "200" ]]; then
+                            echo "Found ${package}@${RELEASE_VERSION} on npm"
+                            break
+                        fi
+                        if (( SECONDS >= deadline )); then
+                            echo "##vso[task.logissue type=error]${package}@${RELEASE_VERSION} was not available on npm after 60 minutes (HTTP ${status})."
+                            exit 1
+                        fi
+                        echo "Waiting for ${package}@${RELEASE_VERSION} on npm (HTTP ${status})"
+                        sleep 60
+                    done
+                done
+            displayName: "Wait for npm packages"
+            condition: and(succeeded(), eq(variables['MCP_REGISTRY_ENABLED'], 'true'))
+
+          - script: |
+                set -euo pipefail
+                set +x
+
+                test "$(git rev-parse HEAD)" = "$(RELEASE_COMMIT)"
+                # An undefined pipeline variable is passed through as the literal macro text.
+                if [[ -z "${MCP_PRIVATE_KEY:-}" || "$MCP_PRIVATE_KEY" == '$('* ]]; then
+                    echo "##vso[task.logissue type=error]The MCP_PRIVATE_KEY secret variable is not configured for this pipeline."
+                    exit 1
+                fi
+
+                # Start the publisher directly with Node so no npm process receives the key.
+                node packages/public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs
+            displayName: "Publish to the MCP Registry"
+            condition: and(succeeded(), eq(variables['MCP_REGISTRY_ENABLED'], 'true'))
+            env:
+                MCP_PRIVATE_KEY: $(MCP_PRIVATE_KEY)

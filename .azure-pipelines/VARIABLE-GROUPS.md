@@ -136,6 +136,7 @@ variable group) because they contain credentials:
 | ----------------- | ------------------------ | -------------------------------------------------------------------------------- |
 | `GitHubPAT`       | cd-publish (retired)     | GitHub Personal Access Token for git push and version scripts                    |
 | `GitHubReadToken` | cd-cdn-deploy (optional) | Read-only GitHub token for polling the release API without anonymous rate limits |
+| `MCP_PRIVATE_KEY` | cd-mcp-registry          | Hex Ed25519 private key for MCP Registry DNS authentication of `babylonjs.com`   |
 | `SEARCH_KEY`      | ci-documentation         | Search API key for documentation builds                                          |
 
 ### Manual YAML Configuration
@@ -154,30 +155,18 @@ match.
 
 ## Stable Release Flow
 
-1. Before any npm publication, the active internal engine release pipeline
-   must run `npm run verify:mcp-packages`. It validates the seven `server.json`
-   manifests, packs each standalone MCP server package, checks the tarball
-   contents, the packed `server.json`, `mcpName`, and bin, and completes an MCP
-   `initialize` handshake with each packed entry point.
-2. The internal pipeline publishes the npm packages, pushes the
+1. The internal engine release pipeline publishes the npm packages, pushes the
    `Version update X` commit and annotated tag `X` to master, and creates the
    GitHub release `X` with the `cdnSnapshot.zip` asset. Preview releases create
-   no tag or GitHub release.
-3. For stable master releases only, and only after step 2 has completed, the
-   internal pipeline must run the two guarded MCP Registry steps shown in
-   "Publishing or retrying MCP Registry entries" below, with `MCP_PRIVATE_KEY`
-   mapped only to the publish step. The first attempt and any retry use the
-   same steps. It validates all seven `server.json`
-   manifests, skips versions already published with identical metadata,
-   authenticates for `babylonjs.com`, and publishes the rest. The key is passed
-   only to the publisher's login process, never on a command line. Preview
-   releases must never run this step. A failure here does not affect the npm
-   release, the tag, or the GitHub release.
-4. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
+   no tag or GitHub release. The npm packages include the seven standalone MCP
+   server packages (`@babylonjs/*-mcp-server`).
+2. The stable tag triggers `cd-cdn-deploy` ("CDN deploy pipeline"). It waits for
    the release asset, validates it, uploads it to `cdn/master/v<version>`, and
    verifies `https://cdn.babylonjs.com/v<version>/`. It can be rerun manually
    with the `version` parameter.
-5. A successful deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
+3. The same stable tag triggers `cd-mcp-registry` ("MCP Registry publish
+   pipeline"). See "MCP Registry publication" below.
+4. A successful CDN deploy triggers `cd-tools` ("Tools CD") and `ci-monorepo`
    ("Monorepo CI"). Both check out the latest version tag on master. Tools CD
    deploys the tools (including the Playground), and Monorepo CI builds and
    deploys the general CDN (`cdn/master`). Runs triggered from a release tag
@@ -185,56 +174,46 @@ match.
    `cdn/master`.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
-a manual emergency fallback. It does not run the MCP package verification or
-MCP Registry steps; those belong to the internal engine release pipeline.
+a manual emergency fallback.
 
-### MCP Registry secret
+### MCP Registry publication
 
-The internal engine release pipeline must provide `MCP_PRIVATE_KEY` as a secret
-environment variable to the MCP Registry publish step only (step B below). It
-holds the hex Ed25519 private key for `mcp-publisher login dns --domain
-babylonjs.com`; never store it in the repository. The matching DNS ownership TXT
-record (`v=MCPv1; k=ed25519; p=<public key>`) must be configured at the
-`babylonjs.com` apex before the first registry publication.
+The internal release pipeline runs on a network-isolated machine and cannot
+reach the MCP Registry, so Registry publication runs in `cd-mcp-registry` on a
+public agent. For each stable tag `X` it:
 
-### Publishing or retrying MCP Registry entries
+1. Checks out the exact tag commit and confirms the tag is on master.
+2. Installs dependencies with `npm ci --ignore-scripts`. The key is not
+   available to this step.
+3. Waits (up to 60 minutes) until all seven `@babylonjs/*-mcp-server@X`
+   versions are available on npm.
+4. Re-checks the checkout and runs the publisher directly with Node. Only this
+   step receives `MCP_PRIVATE_KEY`, and the publisher passes it only to its
+   `mcp-publisher login dns --domain babylonjs.com` process.
 
-The tag `X` is the retained input for MCP Registry publication: the seven
-`server.json` manifests at that tag describe exactly the npm versions that
-were released. Run these two pipeline steps after step 2 of the stable release
-flow. Run the same two steps again to retry after a Registry outage, login
-failure, or missing secret, without re-running the release.
+The publisher validates all seven `server.json` manifests, skips versions
+already published with identical metadata, and publishes the rest. A version
+that exists with different metadata fails instead of being overwritten
+(Registry versions are immutable). Tags created before the standalone MCP
+packages existed are skipped. A failure here does not affect the npm release,
+the tag, the GitHub release, or the CDN deploy.
 
-Step A prepares the exact tag. Do not map `MCP_PRIVATE_KEY` to this step, so
-checkout, `npm ci`, and its lifecycle scripts never see the key:
+To retry after a Registry outage, login failure, or missing secret, rerun the
+pipeline for the tag, or run it manually with the `version` parameter set to
+`X`. Use `npm run publish:mcp-registry:dry-run` on a checkout of the tag to see
+which entries are pending.
 
-```sh
-set -euo pipefail
-git fetch --tags origin
-git checkout --detach "refs/tags/X"
-test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/X^{commit}")"
-npm ci
-```
+One-time setup:
 
-Step B publishes. Run it only if step A succeeded (the default `succeeded()`
-condition in Azure DevOps), and map `MCP_PRIVATE_KEY` from the pipeline secret
-to this step only. It checks the checkout again and starts the publisher
-directly with Node, so no other npm process receives the key:
+- Generate an Ed25519 key pair with OpenSSL 3 and add the TXT record
+  `v=MCPv1; k=ed25519; p=<public key>` at the `babylonjs.com` apex.
+- Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
+  `cd-mcp-registry` only. Never store it in the repository.
 
-```sh
-set -euo pipefail
-test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/X^{commit}")"
-node packages/public/@babylonjs/mcp-servers/scripts/publishMcpRegistry.mjs
-```
-
-`set -e` stops each step if any command fails, so publication only runs after a
-successful checkout of the exact tag and a successful `npm ci`. Never pass the
-key on the command line. Inside step B, the publisher passes the key only to
-its login process. Run both steps on an isolated, ephemeral agent. Versions
-already published with identical metadata are skipped, so the steps are safe to
-repeat; a version that exists with different metadata fails instead of being
-overwritten (Registry versions are immutable). Use
-`npm run publish:mcp-registry:dry-run` first to see which entries are pending.
+`npm run verify:mcp-packages` is an optional local check. It validates the
+manifests, packs each standalone package, and completes an MCP `initialize`
+handshake with each packed entry point. Run it before a release to catch a
+broken package before it reaches npm.
 
 ## Linking the Variable Group
 
