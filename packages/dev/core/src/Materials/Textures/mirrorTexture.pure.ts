@@ -186,13 +186,14 @@ export class MirrorTexture extends RenderTargetTexture {
         this.ignoreCameraViewport = true;
 
         // When the camera renders both eyes at once (multiview), each eye sees the reflection from its own position: the view of each eye in
-        // a layer, sampled per eye, when every material reflecting this mirror samples the layers (else the view of the left eye)
+        // a layer, sampled per eye, when every use of this mirror by every material samples the layers (else the view of the left eye: the
+        // mirror then keeps rendering itself, which a material sampling it in 2D, through another slot or another mode, reads)
         this._renderEyeLayersInMultiview = true;
         const currentScene = scene;
         this._eyeLayersAreSampled = () => {
             for (const material of currentScene.materials) {
                 // a multi-material has the textures of its sub-materials, which are scene materials too
-                if (!(material as { subMaterials?: unknown }).subMaterials && !material._samplesEyeLayers() && material.hasTexture(this)) {
+                if (!(material as { subMaterials?: unknown }).subMaterials && !material._samplesEyeLayersOf(this)) {
                     return false;
                 }
             }

@@ -1144,10 +1144,6 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
     }
 
     /**
-     * Gets the class name of the material
-     * @returns "BackgroundMaterial"
-     */
-    /**
      * @internal
      * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
      * @returns true if they do
@@ -1156,6 +1152,27 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         return this._shaderLanguage === ShaderLanguage.GLSL;
     }
 
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
+     * other slot, mode or plugin samples the texture itself
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        if (this._reflectionTexture !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || !this.getScene().getEngine().getCaps().textureLOD || texture.isCube || texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE) {
+            return false;
+        }
+        return !super.hasTexture(texture) && this._diffuseTexture !== texture;
+    }
+
+    /**
+     * Gets the class name of the material
+     * @returns "BackgroundMaterial"
+     */
     public override getClassName(): string {
         return "BackgroundMaterial";
     }

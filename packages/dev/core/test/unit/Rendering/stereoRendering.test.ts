@@ -624,6 +624,142 @@ describe("Stereo rendering", () => {
             expect(CompiledDefines(mesh)).toContain("#define REFLECTIONMAP_EYE_LAYERS");
         });
 
+        // Every texture slot of a material class (its texture properties), and the slots of its plugins: the mirror renders its eye layers only
+        // when each use of it samples them, which only the reflection in projection mode (and the 2D refraction of StandardMaterial) does
+        function TextureSlots(material: Material): string[] {
+            const slots = new Set<string>();
+            for (let proto = Object.getPrototypeOf(material); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+                for (const name of Object.getOwnPropertyNames(proto)) {
+                    const descriptor = Object.getOwnPropertyDescriptor(proto, name)!;
+                    // the texture properties with no texture yet (not the booleans about textures, not the default BRDF of PBR), not the
+                    // shortcuts to the image processing configuration of the scene (cameraColorGradingTexture), not the targets the
+                    // subsurface scattering of OpenPBR is given (its irradiance and its depth)
+                    if (name.endsWith("Texture") && !name.startsWith("camera") && !name.startsWith("sss") && descriptor.set && (material as any)[name] == null) {
+                        slots.add(name);
+                    }
+                }
+            }
+            return [...slots].sort();
+        }
+
+        const PluginSlots: Record<string, string[]> = {
+            StandardMaterial: ["detailMap.texture"],
+            PBRMaterial: [
+                "detailMap.texture",
+                "clearCoat.texture",
+                "clearCoat.bumpTexture",
+                "sheen.texture",
+                "subSurface.thicknessTexture",
+                "iridescence.texture",
+                "anisotropy.texture",
+            ],
+            BackgroundMaterial: [],
+            OpenPBRMaterial: [],
+        };
+        const EyeLayerSlots: Record<string, string[]> = {
+            StandardMaterial: ["reflectionTexture", "refractionTexture"],
+            PBRMaterial: ["reflectionTexture"],
+            BackgroundMaterial: ["reflectionTexture"],
+            OpenPBRMaterial: [],
+        };
+        const MaterialClasses = [
+            ["StandardMaterial", (s: Scene) => new StandardMaterial("material", s)],
+            ["PBRMaterial", (s: Scene) => new PBRMaterial("material", s)],
+            ["BackgroundMaterial", (s: Scene) => new BackgroundMaterial("material", s)],
+            ["OpenPBRMaterial", (s: Scene) => new OpenPBRMaterial("material", s)],
+        ] as const;
+
+        function SetSlot(material: Material, slot: string, texture: unknown) {
+            const path = slot.split(".");
+            const owner = path.slice(0, -1).reduce((object: any, name) => object[name], material);
+            // a plugin samples its textures once enabled
+            for (const flag of ["isEnabled", "isTranslucencyEnabled"]) {
+                if (flag in owner) {
+                    owner[flag] = true;
+                }
+            }
+            owner[path[path.length - 1]] = texture;
+        }
+
+        it.each(MaterialClasses)("samples the eye layers of a mirror through every use of %s that samples them, and only those", (name, create) => {
+            CreateRig(scene, true);
+            const mirror = CreateMirror();
+            const slots = [...TextureSlots(create(scene)), ...PluginSlots[name]];
+            expect(slots).toEqual(expect.arrayContaining(EyeLayerSlots[name]));
+            expect(slots.length).toBeGreaterThan(EyeLayerSlots[name].length);
+
+            const sampled: string[] = [];
+            for (const slot of slots) {
+                const material = create(scene);
+                expect(material._samplesEyeLayersOf(mirror)).toBe(true);
+                SetSlot(material, slot, mirror);
+                expect([slot, material.hasTexture(mirror)]).toEqual([slot, true]);
+                if (material._samplesEyeLayersOf(mirror)) {
+                    sampled.push(slot);
+                }
+                material.dispose();
+            }
+            expect(sampled).toEqual(EyeLayerSlots[name]);
+        });
+
+        it.each(MaterialClasses.filter(([name]) => EyeLayerSlots[name].length))(
+            "samples a mirror in 2D through an eye layer slot of %s in another configuration, or when another slot samples it too",
+            (name, create) => {
+                CreateRig(scene, true);
+                const mirror = CreateMirror();
+                const slot = EyeLayerSlots[name][0];
+                const otherSlot = TextureSlots(create(scene)).find((candidate) => EyeLayerSlots[name].indexOf(candidate) === -1)!;
+                const material = create(scene);
+                SetSlot(material, slot, mirror);
+                expect(material._samplesEyeLayersOf(mirror)).toBe(true);
+
+                // the same slot, in a mode that samples the texture itself
+                mirror.coordinatesMode = Constants.TEXTURE_EXPLICIT_MODE;
+                expect(material._samplesEyeLayersOf(mirror)).toBe(slot === "refractionTexture");
+                mirror.coordinatesMode = Constants.TEXTURE_PROJECTION_MODE;
+
+                // another slot of the same material
+                SetSlot(material, otherSlot, mirror);
+                expect(material._samplesEyeLayersOf(mirror)).toBe(false);
+                SetSlot(material, otherSlot, null);
+                expect(material._samplesEyeLayersOf(mirror)).toBe(true);
+
+                // the WGSL shaders have no eye layers
+                (material as any)._shaderLanguage = ShaderLanguage.WGSL;
+                expect(material._samplesEyeLayersOf(mirror)).toBe(false);
+            }
+        );
+
+        it("reflects the view of the left eye in a mirror that another material of the same class samples in 2D", () => {
+            const rig = CreateRig(scene, true);
+            const mirror = CreateMirror();
+            const floor = new StandardMaterial("floor", scene);
+            floor.reflectionTexture = mirror;
+            const mesh = CreateMesh(scene, floor);
+            // the same class, sampling the mirror as its emissive texture
+            const screen = new StandardMaterial("screen", scene);
+            screen.emissiveTexture = mirror;
+            CreateMesh(scene, screen);
+            scene.updateTransformMatrix();
+
+            expect(RenderAndRecordPasses(mirror)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
+            expect(mirror._eyeLayersTexture).toBeNull();
+            expect(CompiledDefines(mesh)).not.toContain("#define REFLECTIONMAP_EYE_LAYERS");
+
+            // the mirror renders each eye's view once nothing samples it in 2D
+            screen.emissiveTexture = null;
+            expect(RenderAndRecordPasses(mirror).map((pass) => pass.camera)).toEqual([rig.left, rig.right]);
+            expect(CompiledDefines(mesh)).toContain("#define REFLECTIONMAP_EYE_LAYERS");
+
+            // and the view of the left eye again once a reflection samples it in another mode
+            floor.reflectionTexture = null;
+            const explicit = new StandardMaterial("explicit", scene);
+            explicit.reflectionTexture = mirror;
+            mirror.coordinatesMode = Constants.TEXTURE_EXPLICIT_MODE;
+            expect(RenderAndRecordPasses(mirror)).toEqual([{ camera: rig.left, multiviewUbo: false }]);
+            expect(mirror._eyeLayersTexture).toBeNull();
+        });
+
         it("refracts each eye's view of a capture its owner renders per eye, for StandardMaterial", () => {
             CreateRig(scene, true);
             const capture = CreateTarget({ eyeLayers: false });

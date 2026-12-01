@@ -1805,11 +1805,6 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
-     * Specifies if the material uses a texture
-     * @param texture defines the texture to check against the material
-     * @returns a boolean specifying if the material uses the texture
-     */
-    /**
      * @internal
      * Whether the shaders of this material sample, for each eye, the eye layers of a 2D texture they sample in projection mode (a mirror
      * reflection, a refraction) when the camera renders both eyes at once (see RenderTargetTexture.renderEyeLayersInMultiview)
@@ -1819,6 +1814,24 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         return false;
     }
 
+    /**
+     * @internal
+     * Whether every use of a texture by this material, in its current configuration, samples the eye layers of the texture when the camera
+     * renders both eyes at once (see RenderTargetTexture.renderEyeLayersInMultiview): a texture rendering its eye layers instead of itself
+     * keeps the image it rendered last, which any other use (another slot, another coordinates mode, another shader language) would sample.
+     * A material that does not use the texture does not sample it.
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        return !this.hasTexture(texture);
+    }
+
+    /**
+     * Specifies if the material uses a texture
+     * @param texture defines the texture to check against the material
+     * @returns a boolean specifying if the material uses the texture
+     */
     public hasTexture(texture: BaseTexture): boolean {
         this._eventInfo.hasTexture = false;
         this._eventInfo.texture = texture;

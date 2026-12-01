@@ -2225,17 +2225,18 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
     }
 
     /**
-     * @returns the name of the material class.
-     */
-    /**
      * @internal
-     * The GLSL shaders sample the eye layers of the background they refract (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * The GLSL shaders sample the eye layers of the background they refract (see RenderTargetTexture.renderEyeLayersInMultiview). The
+     * textures of the material itself (a mirror as its reflection, for e.g.) are sampled in 2D (see Material._samplesEyeLayersOf).
      * @returns true if they do
      */
     public override _samplesEyeLayers(): boolean {
         return this._shaderLanguage === ShaderLanguage.GLSL;
     }
 
+    /**
+     * @returns the name of the material class.
+     */
     public override getClassName(): string {
         return "OpenPBRMaterial";
     }

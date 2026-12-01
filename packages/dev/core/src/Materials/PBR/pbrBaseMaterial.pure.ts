@@ -966,9 +966,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
     }
 
     /**
-     * @returns the name of the material class.
-     */
-    /**
      * @internal
      * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
      * @returns true if they do
@@ -977,6 +974,26 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         return this._shaderLanguage === ShaderLanguage.GLSL;
     }
 
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
+     * other slot, mode or plugin (the refraction of the sub-surface included) samples the texture itself
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        if (this._getReflectionTexture() !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || !this.getScene().getEngine().getCaps().textureLOD || texture.isCube || texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE) {
+            return false;
+        }
+        return !this._hasTextureInOtherSlots(texture);
+    }
+
+    /**
+     * @returns the name of the material class.
+     */
     public override getClassName(): string {
         return "PBRBaseMaterial";
     }
@@ -2494,6 +2511,11 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
      * @returns - Boolean specifying if a texture is used in the material.
      */
     public override hasTexture(texture: BaseTexture): boolean {
+        return this._reflectionTexture === texture || this._hasTextureInOtherSlots(texture);
+    }
+
+    // whether the material uses a texture elsewhere than as its reflection (its plugins included)
+    private _hasTextureInOtherSlots(texture: BaseTexture): boolean {
         if (super.hasTexture(texture)) {
             return true;
         }
@@ -2519,10 +2541,6 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
         }
 
         if (this._opacityTexture === texture) {
-            return true;
-        }
-
-        if (this._reflectionTexture === texture) {
             return true;
         }
 
