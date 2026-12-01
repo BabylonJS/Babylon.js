@@ -15,7 +15,7 @@ import { FlowGraphExecutionBlock } from "core/FlowGraph/flowGraphExecutionBlock"
 import { type FlowGraphSignalConnection } from "core/FlowGraph/flowGraphSignalConnection.pure";
 import { FlowGraphTypes } from "core/FlowGraph/flowGraphRichTypes.pure";
 import { defaultValueParseFunction } from "core/FlowGraph/serialization";
-import { type Material } from "core/Materials/material";
+import { Material } from "core/Materials/material.pure";
 import { type Node } from "core/node";
 import { type Camera } from "core/Cameras/camera";
 import { Matrix } from "core/Maths/math.vector.pure";
@@ -195,10 +195,11 @@ export interface IKHRInteractivityExportProvider {
     build(context: IKHRInteractivitySerializerContext): IKHRInteractivity;
     /**
      * Gets the materials the graphs reference, before glTF entity indices are known, so that the serializer can export
-     * each of them as one glTF material that every primitive using it shares.
-     * @returns the referenced Babylon materials
+     * each of them as one glTF material that every primitive using it shares. A provider that cannot tell returns
+     * undefined, or does not implement this, and the serializer then counts every material as referenced.
+     * @returns the referenced Babylon materials, or undefined when the provider cannot tell
      */
-    getReferencedMaterials?(): readonly Material[];
+    getReferencedMaterials?(): readonly Material[] | undefined;
 }
 
 /**
@@ -846,12 +847,21 @@ export class KHRInteractivityExportPlan implements IKHRInteractivityExportProvid
      * Gets the materials the graphs reference, before glTF entity indices are known, as build resolves them: build runs
      * with a context that records each material it looks up and gives every entity a placeholder index, and its result
      * is discarded. A material index the graph computes at run time is not looked up, so its material is not included.
-     * @returns the referenced Babylon materials
+     * A source-preserving plan only builds with the indices of its source document, so it cannot tell, and returns
+     * undefined.
+     * @returns the referenced Babylon materials, or undefined for a source-preserving plan
      */
-    public getReferencedMaterials(): readonly Material[] {
+    public getReferencedMaterials(): readonly Material[] | undefined {
+        if (this._options.preserveSourceDocument) {
+            return undefined;
+        }
         const materials = new Set<Material>();
-        const lookUpMaterial = (material: object) => {
-            materials.add(material as Material);
+        // An authored reference without a collection is looked up in every collection, so record materials only.
+        const lookUpMaterial = (entity: object) => {
+            if (!(entity instanceof Material)) {
+                return undefined;
+            }
+            materials.add(entity);
             return 0;
         };
         try {
