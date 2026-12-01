@@ -85,16 +85,31 @@ describe("Level of detail with a stereo rig", () => {
         expect(Selected(mesh, eyes[1])).toBe(mesh);
     });
 
-    it("gives the rig's camera to the custom selector", () => {
-        const { head, eyes, mesh } = CreateScene();
-        const selector = vi.fn((candidate: AbstractMesh) => candidate);
+    it("gives the custom selector the camera rendering the mesh, which can select from the rig's camera", () => {
+        const { head, eyes, mesh, low } = CreateScene();
+        // a texture rendering the view of each eye (a render target of the rig's camera renders for each eye)
+        const target = new RenderTargetTexture("target", 64, scene);
+        target.renderList = [mesh];
+        head.customRenderTargets.push(target);
+        const texturePasses: Camera[] = [];
+        target.onBeforeRenderObservable.add(() => texturePasses.push(scene.activeCamera!));
+        // a selector keyed by the identity of the eye: the scene and the texture, for each eye
+        const selector = vi.fn((candidate: AbstractMesh, camera: Camera) => (camera === eyes[0] ? low : candidate));
         scene.customLODSelector = selector;
         scene.render();
-        const cameras = new Set(selector.mock.calls.filter((call) => call[0] === mesh).map((call) => call[1]));
-        expect(cameras).toEqual(new Set([head]));
-        // and keeps the selection of each eye
-        expect(Selected(mesh, eyes[0])).toBe(mesh);
+        const cameras = selector.mock.calls.filter((call) => call[0] === mesh).map((call) => call[1]);
+        expect(texturePasses).toEqual(eyes);
+        expect(new Set(cameras)).toEqual(new Set(eyes));
+        expect(Selected(mesh, eyes[0])).toBe(low);
         expect(Selected(mesh, eyes[1])).toBe(mesh);
+
+        // a selector opting into the level of the rig's camera
+        scene.customLODSelector = (candidate, camera) => candidate.getLOD(camera.rigParent ?? camera);
+        scene.render();
+        expect(Selected(mesh, eyes[0])).toBe(low);
+        expect(Selected(mesh, eyes[1])).toBe(low);
+        expect(eyes.every((eye) => eye.rigParent === head)).toBe(true);
+        target.dispose();
     });
 
     it("selects from the rig's camera in a render target texture rendering the view of an eye", () => {

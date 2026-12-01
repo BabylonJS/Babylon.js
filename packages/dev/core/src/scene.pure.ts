@@ -1071,9 +1071,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Gets or sets a user defined funtion to select LOD from a mesh and a camera.
-     * By default this function is undefined and Babylon.js will select LOD based on distance to camera.
-     * The camera is the one rendering the mesh, except for the cameras of the eyes of a rig (stereo, WebXR), which select from the rig's
-     * camera (the rigParent of the eye), so that both eyes see the same level.
+     * By default this function is undefined and Babylon.js will select LOD based on distance to camera (from the rig's camera, the rigParent,
+     * for the cameras of the eyes of a rig: stereo, WebXR, so that both eyes see the same level).
+     * The camera given to the function is the one rendering the mesh (an eye of a rig: a selector can select from its rigParent).
      */
     public customLODSelector: (mesh: AbstractMesh, camera: Camera) => Nullable<AbstractMesh>;
 
@@ -5020,7 +5020,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // Check each mesh
         const len = meshes.length;
         // The eyes of a rig select the level of detail from the rig's camera (its position is that of the head, refreshed with the camera at
-        // the start of the frame): both eyes see the same level, also near the distance of a level. The selection is kept per eye.
+        // the start of the frame): both eyes see the same level, also near the distance of a level. The selection is kept per eye. A custom
+        // selector is given the camera rendering the mesh, as before.
         const lodCamera = this.activeCamera.rigParent ?? this.activeCamera;
 
         for (let i = 0; i < len; i++) {
@@ -5050,7 +5051,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Switch to current LOD
-            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, lodCamera) : mesh.getLOD(lodCamera);
+            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(lodCamera);
             currentLOD[0] = meshToRender;
             currentLOD[1] = this._frameId;
             if (meshToRender === undefined || meshToRender === null) {
