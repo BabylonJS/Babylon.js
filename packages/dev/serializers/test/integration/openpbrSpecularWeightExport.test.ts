@@ -698,6 +698,51 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // A nonblocking texture created without a URL, which the export waits for while the scene is idle, when unrelated
+    // data loads into the scene and finishes loading before the wait would have ended, and an application gives the
+    // texture its image after that, within the wait counted from the end of that load.
+    test("restarts the wait for a specular map without an image each time the scene finishes loading", async () => {
+        const result = await page.evaluate(async (colorTexels) => {
+            const scene = window.scene!;
+            const box = BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene);
+            const mat = new BABYLON.OpenPBRMaterial("specularWeight", scene);
+            box.material = mat;
+            const pending = new BABYLON.Texture(null, scene, { noMipmap: true });
+            pending.name = "pending";
+            pending.isBlocking = false;
+            mat.specularColorTexture = pending;
+            const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+            canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(colorTexels.flat()), 2, 2), 0, 0);
+            const png = new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer());
+            const extensions = (BABYLON as unknown as { GLTF2: { Exporter: { Extensions: Record<string, Record<string, unknown>> } } }).GLTF2.Exporter.Extensions;
+            const waitTime = 600;
+            extensions.KHR_materials_specular._NoSourceTextureWaitTime = waitTime;
+            const sleep = async (time: number) => await new Promise((resolve) => setTimeout(resolve, time));
+
+            await scene.whenReadyAsync();
+            const outcome = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { exportWithoutWaitingForScene: true }).then(
+                (exported) => ({
+                    error: null,
+                    specularColorTexture: (JSON.parse(exported.files["rt.gltf"] as string).materials[0].extensions?.KHR_materials_specular?.specularColorTexture ??
+                        null) as unknown,
+                }),
+                (e) => ({ error: String(e) })
+            );
+            // The export starts waiting with the scene idle. Unrelated data loads from 100 ms to 400 ms, and the image
+            // arrives at 800 ms: after the wait counted from the start, but within the wait counted from the end of the load.
+            await sleep(100);
+            const loading = {};
+            scene.addPendingData(loading);
+            await sleep(300);
+            scene.removePendingData(loading);
+            await sleep(400);
+            pending.updateURL("data:pending", png);
+            return await Promise.race([outcome, new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), 5000))]);
+        }, ColorTexels);
+
+        expect(result).toMatchObject({ error: null, specularColorTexture: expect.anything() });
+    });
+
     // A subclass of Texture created without a URL that gives itself its image later, which the export waits for
     // though nothing is loading into the scene.
     test("waits for a specular map of a texture subclass that supplies its own image", async () => {

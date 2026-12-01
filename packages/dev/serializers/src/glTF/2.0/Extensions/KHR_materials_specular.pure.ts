@@ -438,8 +438,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * unrelated data can keep it loading longer. When the scene finishes loading, the outcome is decided once every
      * observer has been notified, as one can give the texture its image or start loading more data into the scene.
      * An application can also give the texture an image without loading anything into the scene, so once the scene
-     * is idle, the export waits for it for a bounded time (_NoSourceTextureWaitTime), and fails if the texture still
-     * has no image then.
+     * is idle, the export waits for it for a bounded time (_NoSourceTextureWaitTime), counted again each time the
+     * scene finishes loading, and fails if the texture still has no image then.
      * @param texture The texture, which has no source
      * @param scene The scene of the texture
      * @param description The description of the texture in errors and warnings
@@ -472,10 +472,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 }
             };
             // The texture has its image once it has an internal texture. Otherwise, once the scene is idle, wait for the
-            // bound, and fail if the scene is still idle then; a scene that loads again restarts the wait when it is done.
-            const decide = () => {
+            // bound, and fail if the scene is still idle then. Each time the scene finishes loading, the wait restarts.
+            const decide = (sceneFinishedLoading: boolean) => {
                 if (settled) {
                     return;
+                }
+                if (sceneFinishedLoading) {
+                    clearTimeout(timer);
+                    timer = undefined;
                 }
                 if (texture.getInternalTexture()) {
                     settle(null);
@@ -491,7 +495,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 }
             };
             // The scene notifies the observers synchronously, so decide once they have all run.
-            const onDataLoaded = scene.onDataLoadedObservable.add(() => queueMicrotask(decide));
+            const onDataLoaded = scene.onDataLoadedObservable.add(() => queueMicrotask(() => decide(true)));
             const onLoad = texture.onLoadObservable.add(() => settle(null));
             const onError = Texture.OnTextureLoadErrorObservable.add((failed) => {
                 if (failed === texture) {
@@ -504,7 +508,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             // Warn once subscribed, as a logging callback runs synchronously and can give the texture its image or
             // finish loading the scene, then check what it did.
             Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if it has none ${waitTime} ms after the scene has finished loading.`);
-            decide();
+            decide(false);
         });
     }
 
