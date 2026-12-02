@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { ActionManager, ExecuteCodeAction } from "core/Actions";
