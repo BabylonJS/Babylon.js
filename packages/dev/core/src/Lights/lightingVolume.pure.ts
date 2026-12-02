@@ -130,13 +130,18 @@ export class LightingVolume {
     /** @internal */
     public _setComputeShaderFastMode(enabled: boolean) {
         if (this._cs) {
-            this._cs.fastMode = enabled;
-            this._cs.triggerContextRebuild = enabled;
+            LightingVolume._SetFastMode(this._cs, enabled);
         }
         if (this._cs2) {
-            this._cs2.fastMode = enabled;
-            this._cs2.triggerContextRebuild = enabled;
+            LightingVolume._SetFastMode(this._cs2, enabled);
         }
+    }
+
+    private static _SetFastMode(cs: ComputeShader, enabled: boolean) {
+        // Readiness checks enable fast mode again on each call: only entering it asks for a rebuild.
+        // A rebuild already requested for a new shadow map or storage buffer stays pending.
+        cs.triggerContextRebuild = enabled && (cs.triggerContextRebuild || !cs.fastMode);
+        cs.fastMode = enabled;
     }
 
     /**
