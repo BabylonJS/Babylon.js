@@ -202,3 +202,26 @@ jobs:
           npm run test:playwright -w @tools/tests -- --project=viewer
         env:
           BROWSER: Chrome
+
+  # Single, stable check for the branch ruleset. Jobs can be added, renamed, or
+  # expanded into matrices without changing the required status checks.
+  ci-result:
+    name: CI result
+    if: always()
+    needs:
+      - format-lint
+      - typedoc
+      - unit-tests
+      - dependency-compatibility
+      - es6
+      - viewer-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS" > /dev/null
