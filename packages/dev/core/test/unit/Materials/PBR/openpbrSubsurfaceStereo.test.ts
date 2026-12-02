@@ -101,7 +101,7 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
     const recordBindings = (material: OpenPBRMaterial) => {
         const bindings: { camera: string; fragmentViewport: number[]; textureViewport: number[]; irradianceR?: unknown; depthR?: unknown }[] = [];
         const ubo = material.getEffect() ? material["_uniformBuffer"] : material["_uniformBuffer"];
-        const updateFloat4 = ubo.updateFloat4.bind(ubo);
+        const updateFloat4 = ubo.updateFloat4;
         let current: (typeof bindings)[number] | null = null;
         vi.spyOn(ubo, "updateFloat4").mockImplementation((name: string, x: number, y: number, z: number, w: number) => {
             if (name === "sssFragmentViewport") {
@@ -110,16 +110,16 @@ describe("OpenPBRMaterial subsurface scattering with stereo rigs", () => {
             } else if (name === "sssTextureViewport" && current) {
                 current.textureViewport = [x, y, z, w];
             }
-            updateFloat4(name, x, y, z, w);
+            updateFloat4.call(ubo, name, x, y, z, w);
         });
-        const setTexture = ubo.setTexture.bind(ubo);
+        const setTexture = ubo.setTexture;
         vi.spyOn(ubo, "setTexture").mockImplementation((name: string, texture: any) => {
             if (current && name === "sceneIrradianceSamplerR") {
                 current.irradianceR = texture?.getInternalTexture();
             } else if (current && name === "sceneDepthSamplerR") {
                 current.depthR = texture?.getInternalTexture();
             }
-            setTexture(name, texture);
+            setTexture.call(ubo, name, texture);
         });
         return bindings;
     };

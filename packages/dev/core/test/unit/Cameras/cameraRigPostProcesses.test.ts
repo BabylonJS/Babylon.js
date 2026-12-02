@@ -98,10 +98,10 @@ describe("Post-processes of the rig cameras", () => {
 
         // the left eye draws its chain (its pass included) unless it is intermediate, before the right eye samples the output of its pass
         const frames: { camera: string; doNotPresent: boolean }[] = [];
-        const finalizeFrame = scene.postProcessManager._finalizeFrame.bind(scene.postProcessManager);
+        const finalizeFrame = scene.postProcessManager._finalizeFrame;
         vi.spyOn(scene.postProcessManager, "_finalizeFrame").mockImplementation((...args) => {
             frames.push({ camera: scene.activeCamera!.name, doNotPresent: !!args[0] });
-            return finalizeFrame(...args);
+            return finalizeFrame.call(scene.postProcessManager, ...args);
         });
         await scene.whenReadyAsync();
         scene.render();

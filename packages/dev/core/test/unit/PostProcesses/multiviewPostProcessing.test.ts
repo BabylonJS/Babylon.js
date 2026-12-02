@@ -93,13 +93,13 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
     // the post-processes that ran, with the camera of the scene when they ran, and the layer of the output they wrote
     const spyOnPostProcessing = () => {
         const finalized: { camera: string; postProcesses: string[]; target: any; layer: number }[] = [];
-        const finalizeFrame = scene.postProcessManager._finalizeFrame.bind(scene.postProcessManager);
+        const finalizeFrame = scene.postProcessManager._finalizeFrame;
         // (it observes the frames without changing them: every argument is forwarded, and the result returned)
         vi.spyOn(scene.postProcessManager, "_finalizeFrame").mockImplementation((...args) => {
             const [, target, , postProcesses, , layer = 0] = args;
             const ran = postProcesses ?? (scene.activeCamera!._postProcesses.filter((postProcess) => !!postProcess) as PostProcess[]);
             finalized.push({ camera: scene.activeCamera!.name, postProcesses: ran.map((postProcess) => postProcess.name), target, layer });
-            return finalizeFrame(...args);
+            return finalizeFrame.call(scene.postProcessManager, ...args);
         });
         return finalized;
     };
@@ -137,10 +137,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         const output = renderMultiview(head);
         const finalized = spyOnPostProcessing();
         const bound: any[] = [];
-        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer;
         vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
             bound.push(target);
-            bindMultiviewFramebuffer(target);
+            bindMultiviewFramebuffer.call(engine, target);
         });
 
         await render();
@@ -200,10 +200,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         pass.dispose(head);
         const finalized = spyOnPostProcessing();
         const bound: any[] = [];
-        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer;
         vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
             bound.push(target);
-            bindMultiviewFramebuffer(target);
+            bindMultiviewFramebuffer.call(engine, target);
         });
         await render();
 
@@ -313,10 +313,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
         const output = renderMultiview(head);
         scene.postProcessesEnabled = false;
         const bound: any[] = [];
-        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer.bind(engine);
+        const bindMultiviewFramebuffer = engine.bindMultiviewFramebuffer;
         vi.spyOn(engine, "bindMultiviewFramebuffer").mockImplementation((target) => {
             bound.push(target);
-            bindMultiviewFramebuffer(target);
+            bindMultiviewFramebuffer.call(engine, target);
         });
 
         await render();
@@ -328,10 +328,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
     const recordEyeOutputWrites = (postProcessing: any) => {
         const written = new Map<number, string>();
         let bound: { target: unknown; layer: number } = { target: null, layer: 0 };
-        const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+        const bindFramebuffer = engine.bindFramebuffer;
         vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
             bound = { target, layer: layer ?? 0 };
-            bindFramebuffer(target, faceIndex, w, h, fullscreen, lod, layer);
+            bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
         });
         const apply = PostProcess.prototype.apply;
         vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
@@ -598,17 +598,17 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             vi.spyOn(engine, "_copyMultiviewLayer").mockImplementation((_layers, layer, targets) =>
                 copies.push({ layer, targets: targets.slice(), camera: scene.activeCamera!.name })
             );
-            const afterDraw = prePassRenderer._afterDraw.bind(prePassRenderer);
+            const afterDraw = prePassRenderer._afterDraw;
             const prePassPostProcessing: string[] = [];
             vi.spyOn(prePassRenderer, "_afterDraw").mockImplementation((faceIndex, layer) => {
                 prePassPostProcessing.push(scene.activeCamera!.name);
-                return afterDraw(faceIndex, layer);
+                return afterDraw.call(prePassRenderer, faceIndex, layer);
             });
             // (each eye runs them with a destination of its own)
-            const afterDrawEye = prePassRenderer._afterDrawEye.bind(prePassRenderer);
+            const afterDrawEye = prePassRenderer._afterDrawEye;
             vi.spyOn(prePassRenderer, "_afterDrawEye").mockImplementation((...args) => {
                 prePassPostProcessing.push(scene.activeCamera!.name);
-                return afterDrawEye(...args);
+                return afterDrawEye.call(prePassRenderer, ...args);
             });
             const draws: { camera: string; target: unknown }[] = [];
             scene.onBeforeDrawPhaseObservable.add(() => draws.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget }));
@@ -721,10 +721,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             const finalized = spyOnPostProcessing();
             // the cameras composing the prepass
             const composedBy: string[] = [];
-            const directRender = scene.postProcessManager._directRender.bind(scene.postProcessManager);
+            const directRender = scene.postProcessManager._directRender;
             vi.spyOn(scene.postProcessManager, "_directRender").mockImplementation((...args) => {
                 composedBy.push(scene.activeCamera!.name);
-                return directRender(...args);
+                return directRender.call(scene.postProcessManager, ...args);
             });
             const draws = recordHeadDraw(() => head.renderPassId, head);
             const pending = pendEyePath();
@@ -780,12 +780,12 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // an observer drawing into the views of the eyes (a distinguishable color), then what the frame clears and draws there
             const drawnColor = new Color4(1, 0, 1, 1);
             const events: string[] = [];
-            const clear = engine.clear.bind(engine);
+            const clear = engine.clear;
             vi.spyOn(engine, "clear").mockImplementation((color, backBuffer, depth, stencil) => {
                 if (engine._currentRenderTarget === postProcessing._sceneTarget) {
                     events.push(color === drawnColor ? "observer draws" : `clear${backBuffer ? " color" : ""}${depth ? " depth" : ""}`);
                 }
-                clear(color, backBuffer, depth, stencil);
+                clear.call(engine, color, backBuffer, depth, stencil);
             });
             scene.onBeforeCameraRenderObservable.add((camera) => {
                 if (camera === head) {
@@ -818,12 +818,12 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect((head._multiviewPostProcessing as any).renderingPrePass).toBe(true);
             // the clears of the color of the prepass of the spectator (the eyes of the head leave the prepass of the right eye in it)
             const colorClears: unknown[] = [];
-            const clear = engine.clear.bind(engine);
+            const clear = engine.clear;
             vi.spyOn(engine, "clear").mockImplementation((color, backBuffer, depth, stencil) => {
                 if (scene.activeCamera === spectator && backBuffer && engine._currentRenderTarget === scene.prePassRenderer!.defaultRT.renderTarget) {
                     colorClears.push(color);
                 }
-                clear(color, backBuffer, depth, stencil);
+                clear.call(engine, color, backBuffer, depth, stencil);
             });
 
             scene.render();
@@ -839,7 +839,7 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                 if (scene.activeCamera === overlay && backBuffer && engine._currentRenderTarget === scene.prePassRenderer!.defaultRT.renderTarget) {
                     colorClears.push(color);
                 }
-                clear(color, backBuffer, depth, stencil);
+                clear.call(engine, color, backBuffer, depth, stencil);
             });
             scene.render();
             expect(colorClears).not.toContain(scene.clearColor);
@@ -988,10 +988,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                     // every post-process draw of a frame: the camera of the scene, the target bound and its layer
                     const draws: { postProcess: string; camera: string; target: unknown; layer: number }[] = [];
                     let boundLayer = 0;
-                    const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+                    const bindFramebuffer = engine.bindFramebuffer;
                     vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
                         boundLayer = layer ?? 0;
-                        bindFramebuffer(target, faceIndex, w, h, fullscreen, lod, layer);
+                        bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
                     });
                     const apply = PostProcess.prototype.apply;
                     vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
@@ -1084,10 +1084,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // the post-process drawing last into the layer of each eye
             const written = new Map<number, string>();
             let bound: { target: unknown; layer: number } = { target: null, layer: 0 };
-            const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+            const bindFramebuffer = engine.bindFramebuffer;
             vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
                 bound = { target, layer: layer ?? 0 };
-                bindFramebuffer(target, faceIndex, w, h, fullscreen, lod, layer);
+                bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
             });
             const apply = PostProcess.prototype.apply;
             vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {

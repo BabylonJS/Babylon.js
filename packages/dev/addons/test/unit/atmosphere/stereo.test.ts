@@ -115,10 +115,10 @@ describe("Atmosphere with the eyes of a stereo or XR camera", () => {
         const updates: Camera[] = [];
         vi.spyOn(internals, "_drawSkyViewLut").mockImplementation(() => skyView.push(scene.activeCamera));
         vi.spyOn(internals, "_drawAerialPerspectiveLut").mockImplementation(() => aerialPerspective.push(scene.activeCamera));
-        const update = internals._updatePerCameraVariables.bind(atmosphere);
+        const update = internals._updatePerCameraVariables;
         vi.spyOn(internals, "_updatePerCameraVariables").mockImplementation((camera: Camera) => {
             updates.push(camera);
-            update(camera);
+            update.call(atmosphere, camera);
         });
         return { skyView, aerialPerspective, updates };
     }

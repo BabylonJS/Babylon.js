@@ -79,9 +79,9 @@ describe("Scene viewport info", () => {
         await scene.whenReadyAsync();
 
         const bound: Array<{ eye: number; info: number[] }> = [];
-        const finalize = scene.finalizeSceneUbo.bind(scene);
+        const finalize = scene.finalizeSceneUbo;
         vi.spyOn(scene, "finalizeSceneUbo").mockImplementation(() => {
-            const ubo = finalize();
+            const ubo = finalize.call(scene);
             const eye = eyes.indexOf(scene.activeCamera as TargetCamera);
             if (eye >= 0) {
                 bound.push({

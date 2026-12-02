@@ -348,11 +348,11 @@ describe("Clustered lights with stereo cameras", () => {
             mesh.material = new PBRMaterial("pbr", scene);
 
             const origins: number[][] = [];
-            const transfer = container.transferToEffect.bind(container);
+            const transfer = container.transferToEffect;
             vi.spyOn(container, "transferToEffect").mockImplementation((effect, lightIndex) => {
                 const viewport = engine._getViewportInFragmentCoordinates();
                 origins.push([scene.activeCamera === rig.eyes[0] ? 0 : 1, viewport.x, viewport.y, viewport.width, viewport.height]);
-                return transfer(effect, lightIndex);
+                return transfer.call(container, effect, lightIndex);
             });
             scene.render();
 

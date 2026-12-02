@@ -288,15 +288,15 @@ describe("PrePassRenderer and the active camera", () => {
                 // what is bound when the scene clears, and when the first camera draws
                 const clears: unknown[] = [];
                 const draws: unknown[] = [];
-                const clear = engine.clear.bind(engine);
+                const clear = engine.clear;
                 vi.spyOn(engine, "clear").mockImplementation((...args) => {
                     clears.push(engine._currentRenderTarget);
-                    clear(...args);
+                    clear.call(engine, ...args);
                 });
-                const drawElementsType = engine.drawElementsType.bind(engine);
+                const drawElementsType = engine.drawElementsType;
                 vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
                     draws.push(engine._currentRenderTarget);
-                    drawElementsType(...args);
+                    drawElementsType.call(engine, ...args);
                 });
                 let renderTargetsDone = false;
                 scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
