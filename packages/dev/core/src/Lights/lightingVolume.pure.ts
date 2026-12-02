@@ -46,6 +46,8 @@ export class LightingVolume {
     private _readPixelAbortController: Nullable<AbortController> = null;
     private _numFrames = 0;
     private _firstUpdate = true;
+    // Set once a far plane held back by a pending initial update has been asked to prepare its shader (see update).
+    private _farPlanePreparationRequested = false;
     private _currentLightDirection = new Vector3();
     // Inputs of the side planes as of their last update: the shadow view and the orthographic bounds of the light.
     private _currentViewMatrix = Matrix.Zero();
@@ -309,8 +311,10 @@ export class LightingVolume {
                     dispatched = false;
                 }
                 this._engine._debugPopGroup?.();
-            } else {
+            } else if (!this._farPlanePreparationRequested) {
                 // Not submitted yet, but compiled meanwhile: the far plane can then run as soon as the side planes do.
+                // Asked once: the retries that follow cannot submit it either, and its dispatch checks readiness itself.
+                this._farPlanePreparationRequested = true;
                 this._cs!.isReady();
             }
 
@@ -385,6 +389,7 @@ export class LightingVolume {
     }
 
     private _createComputeShader() {
+        this._farPlanePreparationRequested = false;
         this._cs = new ComputeShader("updateFarPlaneVertices", this._engine, "lightingVolume", {
             bindingsMapping: {
                 shadowMap: { group: 0, binding: 0 },

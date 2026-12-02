@@ -754,10 +754,15 @@ describe("LightingVolume with compute shaders not ready yet", () => {
 
         // The far plane compiles first; the side planes are still compiling.
         isReady.farPlane = true;
+        const farPlaneStarts = started.farPlane;
         for (let i = 0; i < 3; ++i) {
             frame();
         }
         expect(v.dispatched).toEqual(frequency === 1 ? ["farPlane", "farPlane", "farPlane"] : []);
+        // A far plane held back was asked to prepare once, by the first cold update: the retries do not ask again.
+        // At frequency 1, each retry submits it, and the dispatch checks its readiness.
+        expect(farPlaneStarts).toBe(1);
+        expect(started.farPlane - farPlaneStarts).toBe(frequency === 1 ? 3 : 0);
 
         isReady.otherPlanes = true;
         frame();
