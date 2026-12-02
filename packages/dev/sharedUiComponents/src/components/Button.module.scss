@@ -1,5 +1,5 @@
 @use "Colors.scss" as *;
-:local .button {
+.button {
     composes: fontRegular from "Fonts.scss";
     width: 55px;
     height: 55px;
@@ -22,22 +22,22 @@
         height: 25px;
     }
     &.light {
-        background-color: light-background;
-        color: dark-color;
+        background-color: $light-background;
+        color: $dark-color;
         &:hover,
         &.active {
-            background-color: light-active-background;
+            background-color: $light-active-background;
         }
         &:disabled {
-            background-color: light-color;
+            background-color: $light-color;
         }
     }
     &.dark {
-        background-color: dark-background;
-        color: light-color;
+        background-color: $dark-background;
+        color: $light-color;
         &:hover,
         &.active {
-            background-color: dark-active-background;
+            background-color: $dark-active-background;
         }
     }
 }

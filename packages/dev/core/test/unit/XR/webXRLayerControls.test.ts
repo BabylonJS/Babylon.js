@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { WebXRCompositionLayerWrapper } from "core/XR/features/Layers/WebXRCompositionLayer";

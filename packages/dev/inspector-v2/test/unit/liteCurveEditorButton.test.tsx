@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import { type AnimationGroup, type EngineContext } from "@babylonjs/lite";
 import { act, type PropsWithChildren, useState } from "react";
