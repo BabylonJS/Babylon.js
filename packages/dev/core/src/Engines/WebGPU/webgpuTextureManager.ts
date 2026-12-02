@@ -748,6 +748,10 @@ export class WebGPUTextureManager {
     }
 
     public copyVideoToTexture(video: ExternalTexture, texture: InternalTexture, format: GPUTextureFormat, invertY = false, commandEncoder?: GPUCommandEncoder): void {
+        if (this._engine._lazyClearTarget) {
+            this._engine._flushLazyClearOfTexture(texture);
+        }
+
         const useOwnCommandEncoder = commandEncoder === undefined;
         const [pipeline, bindGroupLayout] = this._getVideoPipeline(format, invertY ? VideoPipelineType.InvertY : VideoPipelineType.DontInvertY);
 
@@ -1653,6 +1657,11 @@ export class WebGPUTextureManager {
         offsetY = 0,
         allowGPUOptimization?: boolean
     ): void {
+        if (this._engine._lazyClearTarget && WebGPUTextureHelper.IsInternalTexture(texture)) {
+            // the texture is about to be written (see AbstractEngine.lazyClear)
+            this._engine._flushLazyClearOfTexture(texture);
+        }
+
         const decodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap) ? imageBitmap : null;
         if (decodedPixels) {
             WebGPUTextureHelper.ValidateDecodedPixels(decodedPixels);

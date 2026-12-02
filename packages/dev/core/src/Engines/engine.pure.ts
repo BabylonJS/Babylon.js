@@ -448,6 +448,10 @@ export class Engine extends ThinEngine {
      * @param value defines the dithering state
      */
     public setDitheringState(value: boolean): void {
+        if (this._lazyClearPending) {
+            // dithering applies to a clear too
+            this._flushLazyClear();
+        }
         if (value) {
             this._gl.enable(this._gl.DITHER);
         } else {
@@ -460,6 +464,7 @@ export class Engine extends ThinEngine {
      * @param value defines the rasterizer state
      */
     public setRasterizerState(value: boolean): void {
+        this._rasterizerDiscard = !value;
         if (value) {
             this._gl.disable(this._gl.RASTERIZER_DISCARD);
         } else {
@@ -797,6 +802,10 @@ export class Engine extends ThinEngine {
             throw new Error("updateWrappedWebGLTexture: target InternalTexture was not produced by wrapWebGLTexture.");
         }
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(internalTexture);
+        }
+
         // Pre-validate before mutating any state so a thrown precondition leaves the InternalTexture untouched.
         // Note: rtWrapper.texture only returns _textures[0]; walk every attachment to catch the multi-RT case where
         // the wrapped texture is at index > 0.
@@ -1013,6 +1022,9 @@ export class Engine extends ThinEngine {
         const buf = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, outputBuffer.byteLength, gl.STREAM_READ);
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
         gl.readPixels(x, y, w, h, format, type, 0);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
 

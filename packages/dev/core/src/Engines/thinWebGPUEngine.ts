@@ -156,6 +156,10 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
             return;
         }
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
         if (commandEncoder === this._renderEncoder) {
             // We must close the current pass (if any) because we are going to use the render encoder to generate the mipmaps (so, we are going to create a new render pass)
             this._endCurrentRenderPass();

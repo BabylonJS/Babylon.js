@@ -768,6 +768,7 @@ export abstract class AbstractEngine {
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
             this._clearEmptyResources();
+            this._cancelLazyClear();
 
             const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
             const depthFunc = this._depthCullingState.depthFunc;
@@ -1047,6 +1048,11 @@ export abstract class AbstractEngine {
      * End the current frame
      */
     public endFrame(): void {
+        if (this._lazyClearPending) {
+            // the frame is presented with its target cleared
+            this._flushLazyClear();
+        }
+
         this._frameId++;
 
         this.onEndFrameObservable.notifyObservers(this);
@@ -1489,6 +1495,9 @@ export abstract class AbstractEngine {
      * @internal
      */
     public _releaseRenderTargetWrapper(rtWrapper: RenderTargetWrapper): void {
+        if (this._lazyClearTarget === rtWrapper) {
+            this._cancelLazyClear();
+        }
         const index = this._renderTargetWrapperCache.indexOf(rtWrapper);
         if (index !== -1) {
             this._renderTargetWrapperCache.splice(index, 1);
@@ -1578,6 +1587,267 @@ export abstract class AbstractEngine {
      * @param stencilClearValue defines the value to use to clear the stencil buffer
      */
     public abstract clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues when it starts rendering into the target of a camera is issued
+     * lazily (true by default). The engine then records that clear and issues it right before the first operation that reads or
+     * writes the target: the first draw into it, another clear of it, a read back, the end of the camera's rendering... When the
+     * camera renders render targets first (shadow maps, mirrors, effect layers), its target is cleared after them, in the render pass
+     * that draws the camera's meshes, instead of in a pass of its own that a tiled GPU stores and loads back. What is rendered does
+     * not change.
+     */
+    public lazyClear = true;
+
+    /** @internal Set by a scene while it clears the target of a camera: clear() may then record the clear instead of issuing it */
+    public _deferClears = false;
+    /** @internal Whether a clear is recorded and not issued yet */
+    public _lazyClearPending = false;
+    /** @internal Whether a clear is recorded for the bound target: what draws into the bound target, or reads it, issues the clear first */
+    public _lazyClearArmed = false;
+    /** @internal The render target of the recorded clear (null: the default framebuffer, or no clear is recorded) */
+    public _lazyClearTarget: Nullable<RenderTargetWrapper> = null;
+    /** @internal The face, lod and layer of the target of the recorded clear (see _GetSubTarget) */
+    public _lazyClearSubTarget = 0;
+    /** @internal The face, lod and layer the current render target is bound with (see _GetSubTarget) */
+    public _currentSubTarget = 0;
+    /** @internal The parameters of the recorded clear */
+    protected _lazyClearColor: IColor4Like = { r: 0, g: 0, b: 0, a: 1 };
+    /** @internal */
+    protected _lazyClearHasColor = false;
+    /** @internal */
+    protected _lazyClearDepth = false;
+    /** @internal */
+    protected _lazyClearStencil = false;
+    /** @internal */
+    protected _lazyClearStencilValue = 0;
+
+    /**
+     * @internal
+     * Identifies the part of a render target that bindFramebuffer binds
+     * @param faceIndex the face of a cube texture
+     * @param lodLevel the lod level
+     * @param layer the layer of a 2D array texture, or the slice of a 3D texture
+     * @returns a number that differs for two different parts
+     */
+    public static _GetSubTarget(faceIndex: number, lodLevel: number, layer: number): number {
+        return faceIndex + lodLevel * 8 + layer * 256;
+    }
+
+    /**
+     * @internal
+     * Records a clear of the bound target instead of issuing it, if the engine can issue it later with the same result.
+     * A clear recorded for the same target, with nothing issued in between, is completed by this one.
+     * @param color the clear color
+     * @param backBuffer whether the color is cleared
+     * @param depth whether the depth is cleared
+     * @param stencil whether the stencil is cleared
+     * @param stencilClearValue the value the stencil is cleared with
+     * @returns true if the clear is recorded: false if it must be issued now
+     */
+    public _deferClear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil: boolean, stencilClearValue: number): boolean {
+        if (!this.lazyClear || !this._canDeferClear()) {
+            return false;
+        }
+        const hasColor = backBuffer && !!color;
+        if (this._lazyClearPending) {
+            if (this._lazyClearArmed && this._canMergeLazyClear()) {
+                // nothing read or wrote the target since the recorded clear: both clears are issued at once
+                if (hasColor) {
+                    this._copyLazyClearColor(color);
+                }
+                if (depth) {
+                    this._lazyClearDepth = true;
+                }
+                if (stencil) {
+                    this._lazyClearStencil = true;
+                    this._lazyClearStencilValue = stencilClearValue;
+                }
+                this._lazyClearRecorded(depth, stencil);
+                return true;
+            }
+            this._flushLazyClear();
+        }
+        this._lazyClearHasColor = false;
+        if (hasColor) {
+            this._copyLazyClearColor(color);
+        }
+        this._lazyClearDepth = depth;
+        this._lazyClearStencil = stencil;
+        this._lazyClearStencilValue = stencilClearValue;
+        this._lazyClearTarget = this._currentRenderTarget;
+        this._lazyClearSubTarget = this._currentRenderTarget ? this._currentSubTarget : 0;
+        this._lazyClearPending = true;
+        this._lazyClearArmed = true;
+        this._lazyClearCaptureState();
+        this._lazyClearRecorded(depth, stencil);
+        return true;
+    }
+
+    private _copyLazyClearColor(color: IColor4Like): void {
+        const lazyClearColor = this._lazyClearColor;
+        lazyClearColor.r = color.r;
+        lazyClearColor.g = color.g;
+        lazyClearColor.b = color.b;
+        lazyClearColor.a = color.a;
+        this._lazyClearHasColor = true;
+    }
+
+    /**
+     * @internal
+     * Whether a clear of the bound target can be issued later with the same result (false: the engine issues every clear at once)
+     * @returns true if it can
+     */
+    protected _canDeferClear(): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the clear a scene issues for the bound target when it starts rendering a frame can be recorded: false if it must
+     * be the first thing the frame issues
+     * @returns true if it can
+     */
+    public _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Whether a clear of the bound target, which a clear is recorded for, would be issued with the state the recorded one was recorded with
+     * @returns true if it would
+     */
+    protected _canMergeLazyClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Keeps the state a clear issued now would use and that may change before the recorded clear is issued
+     */
+    protected _lazyClearCaptureState(): void {}
+
+    /**
+     * @internal
+     * Does what issuing a clear does to the state of the engine, besides clearing
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     */
+    protected _lazyClearRecorded(_depth: boolean, _stencil: boolean): void {}
+
+    /**
+     * @internal
+     * Issues the recorded clear, if any. The engine does it before anything that reads or writes the target of the clear; a scene
+     * does it once the camera has rendered.
+     */
+    public _flushLazyClear(): void {
+        if (!this._lazyClearPending) {
+            return;
+        }
+        const target = this._lazyClearTarget;
+        const bound = this._lazyClearArmed;
+        this._lazyClearPending = false;
+        this._lazyClearArmed = false;
+        this._lazyClearTarget = null;
+        this._issueLazyClear(target, bound, this._lazyClearHasColor ? this._lazyClearColor : null, this._lazyClearDepth, this._lazyClearStencil, this._lazyClearStencilValue);
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear
+     * @param _target the target to clear (null: the default framebuffer)
+     * @param _bound whether the target is the bound one
+     * @param _color the clear color (null: the color is not cleared)
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     * @param _stencilClearValue the value the stencil is cleared with
+     */
+    protected _issueLazyClear(
+        _target: Nullable<RenderTargetWrapper>,
+        _bound: boolean,
+        _color: Nullable<IColor4Like>,
+        _depth: boolean,
+        _stencil: boolean,
+        _stencilClearValue: number
+    ): void {}
+
+    /**
+     * @internal
+     * Forgets the recorded clear, if any: its target is gone
+     */
+    public _cancelLazyClear(): void {
+        this._lazyClearPending = false;
+        this._lazyClearArmed = false;
+        this._lazyClearTarget = null;
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear if its target is the given one: for what reads or changes a render target without binding it.
+     * To be called while a clear is recorded (_lazyClearPending).
+     * @param renderTarget the render target read or changed
+     */
+    public _flushLazyClearOfRenderTarget(renderTarget: RenderTargetWrapper): void {
+        if (this._lazyClearTarget === renderTarget) {
+            this._flushLazyClear();
+        }
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear if the given texture is an attachment of its target: for what samples, reads or writes a texture.
+     * To be called while a clear is recorded for a render target (_lazyClearTarget).
+     * @param texture the texture sampled, read or written
+     */
+    public _flushLazyClearOfTexture(texture: Nullable<InternalTexture>): void {
+        const target = this._lazyClearTarget;
+        if (target && texture && (target.texture === texture || target._depthStencilTexture === texture)) {
+            this._flushLazyClear();
+        }
+    }
+
+    /**
+     * @internal
+     * To be called while a clear is recorded, before a render target is bound: issues the clear if the render target is another part
+     * of the target of the clear (the same framebuffer is about to get other attachments), or if it shares an attachment with it
+     * (what is drawn into the one is drawn into the other)
+     * @param renderTarget the render target about to be bound
+     * @param subTarget the face, lod and layer it is bound with
+     */
+    protected _lazyClearBeforeBind(renderTarget: RenderTargetWrapper, subTarget: number): void {
+        const target = this._lazyClearTarget;
+        if (target === renderTarget) {
+            if (subTarget !== this._lazyClearSubTarget) {
+                this._flushLazyClear();
+            }
+        } else if (target) {
+            const depthStencilTexture = target._depthStencilTexture;
+            const texture = target.texture;
+            let shared = !!depthStencilTexture && depthStencilTexture === renderTarget._depthStencilTexture;
+            const textures = renderTarget.textures;
+            if (!shared && texture && textures) {
+                for (let index = 0; index < textures.length; index++) {
+                    if (textures[index] === texture) {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            if (shared || this._lazyClearSharesBuffersWith(target, renderTarget)) {
+                this._flushLazyClear();
+            }
+        }
+    }
+
+    /**
+     * @internal
+     * Whether two render targets share a buffer that is not a texture
+     * @param _target the target of the recorded clear
+     * @param _renderTarget the render target about to be bound
+     * @returns true if they do
+     */
+    protected _lazyClearSharesBuffersWith(_target: RenderTargetWrapper, _renderTarget: RenderTargetWrapper): boolean {
+        return false;
+    }
 
     /**
      * Gets a boolean indicating that only power of 2 textures are supported
@@ -2369,6 +2639,11 @@ export abstract class AbstractEngine {
             return false;
         }
 
+        if (this._lazyClearPending) {
+            // resizing the canvas resets what a clear issued before it cleared
+            this._flushLazyClear();
+        }
+
         this._renderingCanvas.width = width;
         this._renderingCanvas.height = height;
 
@@ -3044,6 +3319,7 @@ export abstract class AbstractEngine {
      * Dispose and release all associated resources
      */
     public dispose(): void {
+        this._cancelLazyClear();
         this.releaseEffects();
 
         this._isDisposed = true;

@@ -16,6 +16,11 @@ export function RegisterThinEngineScissor(): void {
     ThinEngine.prototype.enableScissor = function (x: number, y: number, width: number, height: number): void {
         const gl = this._gl;
 
+        if (this._lazyClearPending) {
+            // the recorded clear is issued with the scissor state it was recorded with
+            this._flushLazyClear();
+        }
+
         // Change state
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(x, y, width, height);
@@ -23,6 +28,10 @@ export function RegisterThinEngineScissor(): void {
 
     ThinEngine.prototype.disableScissor = function (): void {
         const gl = this._gl;
+
+        if (this._lazyClearPending) {
+            this._flushLazyClear();
+        }
 
         gl.disable(gl.SCISSOR_TEST);
     };

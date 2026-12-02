@@ -76,6 +76,8 @@ describe("Rendering group clears in fast snapshot rendering", () => {
 
             // the code under test
             clear: prototype.clear,
+            // the clears are issued at once, as they are with snapshot rendering: recording one would need the engine's own render passes
+            lazyClear: false,
             _beginRenderingGroups: prototype._beginRenderingGroups,
             _endRenderingGroups: prototype._endRenderingGroups,
             _clearBetweenRenderingGroups: prototype._clearBetweenRenderingGroups,

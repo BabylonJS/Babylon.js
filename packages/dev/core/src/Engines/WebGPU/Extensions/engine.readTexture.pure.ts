@@ -31,6 +31,9 @@ export function RegisterEnginesWebGPUExtensionsEngineReadTexture(): void {
     ): Promise<ArrayBufferView> {
         const gpuTextureWrapper = texture._hardwareTexture as WebGPUHardwareTexture;
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
         if (flushRenderer) {
             this.flushFramebuffer();
         }
