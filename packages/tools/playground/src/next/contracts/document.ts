@@ -52,7 +52,7 @@ export interface IResolvedDependency {
     specifier: string;
     /** Exact resolved version, when the source is a versioned package. */
     version?: string;
-    /** Absolute URL the specifier resolves to at run time. */
+    /** Absolute URL recorded for replay. For framework deep imports this is the canonical bundle URL; use the execution snapshot's import map for the executable target. */
     url: string;
     /** False for mutable sources (unversioned URLs, local builds) that cannot be reproduced later. */
     immutable: boolean;
