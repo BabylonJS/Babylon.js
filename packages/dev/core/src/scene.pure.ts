@@ -5304,6 +5304,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public _onCameraClearInRenderTargetsObservable = new Observable<boolean>();
 
+    /** The values of the scene's view and projection matrices before a clear between two render targets */
+    private _viewMatrixBeforeClear: Nullable<Matrix> = null;
+    private _projectionMatrixBeforeClear: Nullable<Matrix> = null;
     /** The camera whose target's clear is still deferred, while a step of the camera draw render target stage runs */
     private _pendingClearCamera: Nullable<Camera> = null;
     /** Whether a render target rendered for that camera before the step */
@@ -5330,6 +5333,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * When no render target was bound (a render target that rendered leaves none bound), the camera's target is bound for the
      * clear only: the hook finds the default framebuffer bound, as it did when the target was cleared before the render targets.
      * Another render target left bound is not bound again after the clear (the engine does not track its face, layer and level).
+     * After a render target, the scene's transform is the camera's for the clear only as well (a clear observer may draw with it):
+     * the hook finds the view and projection matrices it found before the clear.
      * @param camera the camera
      * @param targetsRendered whether a render target rendered already
      * @param inRenderTargets whether the camera's render targets are rendering (the clear is left out of their time)
@@ -5345,6 +5350,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (targetsRendered || this._mustBindCameraFrameBufferAgain(camera)) {
             this._bindFrameBuffer(this._activeCamera, false);
         }
+        // The transform to put back after the clear. The views of a multiview camera do not depend on the bound target.
+        const restoreTransform = targetsRendered && !this._transformIsStereo && !camera._renderingMultiview;
+        const view = this._viewMatrix;
+        const projection = this._projectionMatrix;
+        let viewUpdateFlag = 0;
+        let projectionUpdateFlag = 0;
+        if (restoreTransform) {
+            // A camera computes its matrices in place (its projection again for the aspect ratio of the target bound now): keep
+            // their values.
+            viewUpdateFlag = view.updateFlag;
+            projectionUpdateFlag = projection.updateFlag;
+            (this._viewMatrixBeforeClear ??= new Matrix()).copyFrom(view);
+            (this._projectionMatrixBeforeClear ??= new Matrix()).copyFrom(projection);
+        }
         if (targetsRendered) {
             this.updateTransformMatrix();
         }
@@ -5355,6 +5374,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const restoreDefaultFrameBuffer = defaultFrameBufferWasBound && !!engine._currentRenderTarget;
         if (restoreDefaultFrameBuffer) {
             engine.restoreDefaultFramebuffer();
+        }
+        if (restoreTransform) {
+            // A matrix computed again meanwhile is the camera's own, valid for its target: the scene takes the kept values instead.
+            this.setTransformMatrix(
+                view.updateFlag === viewUpdateFlag ? view : this._viewMatrixBeforeClear!,
+                projection.updateFlag === projectionUpdateFlag ? projection : this._projectionMatrixBeforeClear!
+            );
         }
         if (timed) {
             this._onCameraClearInRenderTargetsObservable.notifyObservers(false);

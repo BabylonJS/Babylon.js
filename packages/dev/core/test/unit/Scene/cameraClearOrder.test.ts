@@ -534,6 +534,102 @@ describe("Clear of a camera's target", () => {
             expect(projections[2].slice(6)).toBe(projections[3].slice(5));
         });
 
+        // A clear between two render targets binds the camera's target and sets the camera's transform for the clear only: the hook
+        // of the later render target reads the transform it read when the target was cleared before the render targets.
+        describe.each([
+            { first: "a plain render target", ownCamera: false, changesAspectRatio: false },
+            { first: "a render target with its own camera", ownCamera: true, changesAspectRatio: false },
+            { first: "a render target that changes the aspect ratio", ownCamera: false, changesAspectRatio: true },
+            { first: "a render target with its own camera that changes the aspect ratio", ownCamera: true, changesAspectRatio: true },
+            { first: "a shadow map", ownCamera: false, changesAspectRatio: false, shadows: true },
+        ])("after $first, with a square output on a widescreen canvas", ({ ownCamera, changesAspectRatio, shadows }) => {
+            it.each([
+                { hook: "a bind observer", add: (next: RenderTargetTexture, read: () => void) => next.onBeforeBindObservable.add(read) },
+                { hook: "an init observer of its object renderer", add: (next: RenderTargetTexture, read: () => void) => next._renderer.onInitRenderingObservable.add(read) },
+                {
+                    hook: "a view matrix observer of its own camera",
+                    add: (next: RenderTargetTexture, read: () => void) => {
+                        next.activeCamera = new FreeCamera("next camera", new Vector3(0, 0, -5), scene);
+                        scene.onBeforeRenderObservable.add(() => (next.activeCamera!.position.x += 0.01));
+                        next.activeCamera.onViewMatrixChangedObservable.add(read);
+                    },
+                },
+                {
+                    hook: "a blur observer of an effect layer",
+                    add: (next: RenderTargetTexture, read: () => void) => {
+                        scene.activeCameras![1].customRenderTargets.pop();
+                        next.dispose();
+                        const layer = new HighlightLayer("highlight", scene);
+                        layer.addMesh(scene.getMeshByName("box") as any, Color3.Red());
+                        layer.onBeforeBlurObservable.add(read);
+                    },
+                },
+            ])("gives $hook of the next render target the transform it had with the clear before the render targets", ({ add }) => {
+                (engine as any)._options.renderWidth = 128;
+                const textureCamera = scene.activeCameras![1];
+                if (ownCamera || changesAspectRatio) {
+                    background.dispose();
+                    background = Name(new RenderTargetTexture("background", { width: 64, height: 16 }, scene, { doNotChangeAspectRatio: !changesAspectRatio }), "background");
+                    background.renderList = scene.meshes.slice();
+                    textureCamera.customRenderTargets = [background];
+                }
+                if (ownCamera) {
+                    background.activeCamera = new FreeCamera("background camera", new Vector3(0, 5, -5), scene);
+                    background.activeCamera.fov = 0.5;
+                }
+                if (shadows) {
+                    const light = new DirectionalLight("light", new Vector3(0, -1, 1), scene);
+                    new ShadowGenerator(16, light).addShadowCaster(scene.getMeshByName("box")!);
+                    scene.getMeshByName("box")!.receiveShadows = true;
+                }
+                const next = Name(new RenderTargetTexture("next", 32, scene), "next");
+                next.renderList = [scene.getMeshByName("box")!];
+                textureCamera.customRenderTargets.push(next);
+
+                const Matrices = () =>
+                    [scene.getViewMatrix(), scene.getProjectionMatrix(), scene.getTransformMatrix()]
+                        .map((matrix) =>
+                            Array.from(matrix.m)
+                                .map((value) => value.toFixed(3))
+                                .join(" ")
+                        )
+                        .join(" | ");
+                const reads: string[] = [];
+                add(next, () => scene.activeCamera === textureCamera && reads.push(`hook, ${Bound()} bound: ${Matrices()}`));
+                output.onClearObservable.add(() => reads.push(`clear ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
+                scene.onBeforeDrawPhaseObservable.add(() => scene.activeCamera === textureCamera && reads.push(`draw ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
+                // records the first render target's render, and does not draw into the camera's target
+                scene._observersDrawingIntoCameraTarget.set(
+                    background.onAfterUnbindObservable.add(() => scene.activeCamera === textureCamera && reads.push("first render target rendered")),
+                    () => false
+                );
+                const Frame = () => {
+                    scene.render();
+                    engine.endFrame();
+                    reads.length = 0;
+                    scene.render();
+                    return reads.slice();
+                };
+
+                const deferred = Frame();
+                // An observer that may draw before the render targets: the camera's target is cleared first, as it was before.
+                scene.onBeforeRenderTargetsRenderObservable.add(() => {});
+                const early = Frame();
+
+                // The clear came between the render targets (before them in the other frame), and its observer drew with the
+                // output's projection.
+                const clear = (frame: string[]) => frame.findIndex((read) => read.startsWith("clear"));
+                expect(clear(deferred)).toBe(deferred.indexOf("first render target rendered") + 1);
+                expect(clear(early)).toBe(0);
+                expect(deferred[clear(deferred)]).toBe(deferred.at(-1)!.replace("draw", "clear"));
+                // The hook reads the same matrices, with the same target bound, as with the clear before the render targets.
+                const hookReads = (frame: string[]) => frame.filter((read) => read.startsWith("hook"));
+                expect(hookReads(deferred).length).toBeGreaterThan(0);
+                expect(hookReads(deferred)).toEqual(hookReads(early));
+                expect(deferred.at(-1)).toBe(early.at(-1));
+            });
+        });
+
         // The clear comes after the render targets, or between two of them when a hook of the second may draw into the target
         it.each([
             { clear: "after the render targets", arrange: () => [] },
