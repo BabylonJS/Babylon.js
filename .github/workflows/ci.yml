@@ -145,8 +145,8 @@ jobs:
         run: npm run bundle:analyze -w @tools/viewer
 
   es6:
-    # The ES6 visualization tests and the file-size report upload stay in the
-    # Azure DevOps ES6 job, which needs BrowserStack and deployment credentials.
+    # The ES6 visualization tests (BrowserStack) and the file-size report upload
+    # (deployment token) stay in Azure DevOps.
     name: ES6 build, tree-shaking, and package checks
     runs-on: ubuntu-latest
     timeout-minutes: 90
