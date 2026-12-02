@@ -1160,6 +1160,33 @@ export class ThinEngine extends AbstractEngine {
     }
 
     /**
+     * Issues the recorded clear before a draw that writes its target, or that samples one of its attachments: a texture can stay
+     * bound to the unit of a sampler from an earlier draw, without the engine binding it again
+     */
+    private _lazyClearBeforeDraw(): void {
+        if (this._lazyClearArmed && !this._rasterizerDiscard) {
+            this._flushLazyClear();
+            return;
+        }
+        const effect = this._currentEffect;
+        if (!this._lazyClearTarget || !effect) {
+            return;
+        }
+        // the samplers of an effect use the units 0 to n-1
+        const boundTextures = this._boundTexturesCache;
+        const samplerCount = effect._samplerList.length;
+        for (let channel = 0; channel < samplerCount; channel++) {
+            const texture = boundTextures[channel];
+            if (texture) {
+                this._flushLazyClearOfTexture(texture);
+                if (!this._lazyClearPending) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
      * @internal
      * Updates whether the framebuffer of the recorded clear is the bound one: for what binds a framebuffer without _bindUnboundFramebuffer
      */
@@ -2168,8 +2195,8 @@ export class ThinEngine extends AbstractEngine {
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
     public drawElementsType(fillMode: number, indexStart: number, indexCount: number, instancesCount?: number): void {
-        if (this._lazyClearArmed && !this._rasterizerDiscard) {
-            this._flushLazyClear();
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeDraw();
         }
 
         // Apply states
@@ -2197,8 +2224,8 @@ export class ThinEngine extends AbstractEngine {
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
     public drawArraysType(fillMode: number, verticesStart: number, verticesCount: number, instancesCount?: number): void {
-        if (this._lazyClearArmed && !this._rasterizerDiscard) {
-            this._flushLazyClear();
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeDraw();
         }
 
         // Apply states

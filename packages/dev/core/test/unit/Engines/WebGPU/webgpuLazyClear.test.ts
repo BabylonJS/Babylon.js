@@ -5,10 +5,12 @@ import { EngineStore } from "core/Engines/engineStore";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { WebGPURenderTargetWrapper } from "core/Engines/WebGPU/webgpuRenderTargetWrapper";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { WebGPUMaterialContext } from "core/Engines/WebGPU/webgpuMaterialContext";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Color4 } from "core/Maths/math.color";
 
 import "core/Engines/AbstractEngine/abstractEngine.states";
+import "core/Engines/WebGPU/Extensions/engine.query";
 import "core/Engines/WebGPU/Extensions/engine.readTexture";
 
 /**
@@ -33,6 +35,10 @@ interface IContext {
     depthOnly: RenderTargetWrapper;
     /** A render target with mipmaps */
     mipmapped: RenderTargetWrapper;
+    /** A multisampled render target, whose render passes resolve its colors */
+    multisampled: RenderTargetWrapper;
+    /** A render target whose textures wrap the GPU textures of a (another wrapper of the same textures) */
+    alias: RenderTargetWrapper;
     contents: Record<string, IBuffers>;
     reads: string[];
     /** The render passes, in order: their target, what they clear when they start, and what they draw */
@@ -40,6 +46,10 @@ interface IContext {
     clearLazily: (color?: Color4 | null, depth?: boolean, stencil?: boolean) => void;
     draw: (what?: string) => void;
     sample: (target: RenderTargetWrapper) => void;
+    /** Gives the current effect a material context that keeps the texture of a target, as a material does from one draw to the next */
+    keepInMaterial: (target: RenderTargetWrapper) => void;
+    /** Draws with the material context of keepInMaterial, without setting its texture again */
+    drawWithMaterial: () => void;
     /** What a draw issued now would be issued with */
     state: () => string;
 }
@@ -53,6 +63,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const engine = new WebGPUEngine(canvas as unknown as HTMLCanvasElement, { antialias: false, ...options });
     const internals = engine as any;
     engine.lazyClear = lazy;
+    // the canvas too: what follows does not read it without the engine (see lazyCanvasClear)
+    engine.lazyCanvasClear = lazy;
 
     const contents: Record<string, IBuffers> = {};
     const reads: string[] = [];
@@ -94,8 +106,19 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             passes.push("");
             describe();
             const pass = currentPass;
+            // an occlusion query is begun and ended in the same render pass
+            let queryOpen = false;
             return {
                 label: descriptor.label,
+                beginOcclusionQuery: () => {
+                    queryOpen = true;
+                },
+                endOcclusionQuery: () => {
+                    if (!queryOpen) {
+                        reads.push("error: an occlusion query is ended in a render pass that did not begin it");
+                    }
+                    queryOpen = false;
+                },
                 draw: (what: string) => {
                     const sampling = sampled ? ` sampling ${sampled}=${JSON.stringify(contents[sampled] ?? null)}` : "";
                     const drawn = `draw ${what}${sampling}`;
@@ -108,6 +131,9 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
                     describe();
                 },
                 end: () => {
+                    if (queryOpen) {
+                        reads.push("error: a render pass ends with an open occlusion query");
+                    }
                     currentPass = null;
                 },
                 executeBundles: () => {},
@@ -120,8 +146,18 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         finish: () => ({}),
     };
     internals._uploadEncoder = { finish: () => ({}) };
-    // what the canvas holds when the frame's commands are submitted is what is presented
-    internals._device = { queue: { submit: () => reads.push(`submitted: ${JSON.stringify(contents["canvas"] ?? null)}`) }, createCommandEncoder: () => internals._renderEncoder };
+    // What the commands submitted until now wrote: a read back is submitted on its own, after them and before the commands encoded
+    // since. What the canvas holds when the frame's commands are submitted is what is presented.
+    let submitted: Record<string, IBuffers> = {};
+    internals._device = {
+        queue: {
+            submit: () => {
+                submitted = JSON.parse(JSON.stringify(contents));
+                reads.push(`submitted: ${JSON.stringify(contents["canvas"] ?? null)}`);
+            },
+        },
+        createCommandEncoder: () => internals._renderEncoder,
+    };
     internals._cacheTextureViews = {
         getView: (texture: { name: string }, descriptor: GPUTextureViewDescriptor) => ({
             name: descriptor.baseArrayLayer ? `${texture.name} layer ${descriptor.baseArrayLayer}` : texture.name,
@@ -135,7 +171,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     internals._bufferManager = { destroyDeferredBuffers: () => {} };
     internals._textureHelper = {
         readPixels: (texture: { name: string }) => {
-            reads.push(`${texture.name}: ${JSON.stringify(contents[texture.name] ?? null)}`);
+            reads.push(`${texture.name}: ${JSON.stringify(contents[texture.name] ?? null)}, submitted: ${JSON.stringify(submitted[texture.name] ?? null)}`);
             return Promise.resolve(new Uint8Array(4));
         },
         destroyDeferredTextures: () => {},
@@ -143,6 +179,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         releaseTexture: () => {},
     };
     internals._isStencilEnable = true;
+    internals._occlusionQuery = { canBeginQuery: () => true, hasQueries: false };
 
     // The swap chain and its depth texture, as _initializeMainAttachments sets them up
     const swapChain = { name: "canvas", format: "bgra8unorm", createView: () => ({ name: "canvas" }) };
@@ -163,7 +200,14 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         texture.format = format;
         texture.type = Constants.TEXTURETYPE_UNSIGNED_BYTE;
         texture.isReady = true;
-        texture._hardwareTexture = { underlyingResource: { name }, format: hardwareFormat, getMSAATexture: () => null, release: () => {}, reset: () => {} } as any;
+        // the multisampled texture of a texture is drawn into, and resolved into it, as one
+        texture._hardwareTexture = {
+            underlyingResource: { name },
+            format: hardwareFormat,
+            getMSAATexture: () => ({ name, format: hardwareFormat }),
+            release: () => {},
+            reset: () => {},
+        } as any;
         return texture;
     };
     const createTarget = (name: string, layers = 1, depthFormat = Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, generateMipMaps = false): RenderTargetWrapper => {
@@ -180,6 +224,22 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const layers = createTarget("layers", 2);
     const depthOnly = createTarget("depthOnly", 1, Constants.TEXTUREFORMAT_DEPTH32_FLOAT);
     const mipmapped = createTarget("mipmapped", 1, Constants.TEXTUREFORMAT_DEPTH24_STENCIL8, true);
+    const multisampled = createTarget("multisampled");
+    multisampled._samples = 4;
+    // other InternalTextures, which wrap the GPU textures of a
+    const alias = new WebGPURenderTargetWrapper(false, false, { width: 16, height: 16 }, engine, "alias");
+    const wrap = (texture: InternalTexture): InternalTexture => {
+        const wrapper = new InternalTexture(engine, InternalTextureSource.External, true);
+        wrapper.width = wrapper.height = 16;
+        wrapper.format = texture.format;
+        wrapper.type = texture.type;
+        wrapper.isReady = true;
+        wrapper._hardwareTexture = { ...texture._hardwareTexture! } as any;
+        return wrapper;
+    };
+    alias.setTextures(wrap(a.texture!));
+    alias._depthStencilTexture = wrap(a._depthStencilTexture!);
+    alias._depthStencilTextureWithStencil = true;
     // the mipmaps of a render target are generated from what it holds
     internals._generateMipmaps = function (this: WebGPUEngine, texture: InternalTexture) {
         if (this._lazyClearPending) {
@@ -195,10 +255,11 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     };
     internals._applyScissor = () => {};
 
-    // as WebGPUEngine._draw: the render pass of the bound target is requested, then the draw is encoded in it
+    // as WebGPUEngine._draw: the render pass of the draw is requested, then the draw is encoded in it
     const draw = (what = "mesh") => {
-        (engine._getCurrentRenderPass() as any).draw(what);
+        (internals._getRenderPassForDraw() as any).draw(what);
     };
+    let materialTexture: string | null = null;
 
     return {
         engine,
@@ -207,6 +268,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         layers,
         depthOnly,
         mipmapped,
+        multisampled,
+        alias,
         contents,
         reads,
         passes,
@@ -222,6 +285,18 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             draw("sampler");
             sampled = null;
         },
+        keepInMaterial: (target) => {
+            const materialContext = new WebGPUMaterialContext();
+            materialContext.setTexture("sampler", target.texture);
+            internals._currentEffect = { _pipelineContext: { shaderProcessingContext: { textureNames: ["sampler"] } } };
+            internals._currentMaterialContext = materialContext;
+            materialTexture = (target.texture!._hardwareTexture!.underlyingResource as { name: string }).name;
+        },
+        drawWithMaterial: () => {
+            sampled = materialTexture;
+            draw("material");
+            sampled = null;
+        },
         state: () =>
             `depth function ${internals._depthCullingState.depthFunc}, stencil ${internals._stencilStateComposer.enabled}, stencil clear value ${internals._clearStencilValue}`,
     };
@@ -229,7 +304,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
 
 type Step = (context: IContext) => void;
 
-const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mipmapped"; steps: Step[]; reverseDepth?: boolean } } = {
+const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mipmapped" | "multisampled"; steps: Step[]; reverseDepth?: boolean } } = {
     "draws at once": { steps: [(c) => c.clearLazily(), (c) => c.draw()] },
     "draws nothing": { steps: [(c) => c.clearLazily()] },
     "renders another target first": {
@@ -523,6 +598,150 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
     },
     "restores the default framebuffer, which is bound": { steps: [(c) => c.clearLazily(), (c) => c.engine.restoreDefaultFramebuffer(), (c) => c.draw()] },
     "starts a snapshot": { steps: [(c) => c.clearLazily(), (c) => (c.engine.snapshotRendering = true), (c) => (c.engine.snapshotRendering = false), (c) => c.draw()] },
+    "is read back after the application submitted the commands": {
+        steps: [(c) => c.clearLazily(), (c) => c.engine.flushFramebuffer(), (c) => void c.engine.readPixels(0, 0, 1, 1, true, false), (c) => c.draw()],
+    },
+    "is read back after the application submitted the commands, as a render target": {
+        target: "a",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.flushFramebuffer(), (c) => void c.engine.readPixels(0, 0, 1, 1, true, false), (c) => c.draw()],
+    },
+    "is read back after the application submitted the commands, while another target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.engine.flushFramebuffer(),
+            (c) => void c.engine._readTexturePixels(c.a.texture!, 1, 1, -1, 0, null, false),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "has its depth read while another target renders with a reversed depth buffer": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.engine.useReverseDepthBuffer = true),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => void c.engine._readTexturePixels(c.a.depthStencilTexture!, 1, 1, -1, 0, null, false),
+            (c) => (c.engine.useReverseDepthBuffer = false),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "has its depth read while another target renders without the reversed depth buffer it was cleared with": {
+        target: "a",
+        reverseDepth: true,
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.engine.useReverseDepthBuffer = false),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => void c.engine._readTexturePixels(c.a.depthStencilTexture!, 1, 1, -1, 0, null, false),
+            (c) => (c.engine.useReverseDepthBuffer = true),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "reverses the depth buffer before its first draw": {
+        steps: [(c) => c.clearLazily(), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.draw(), (c) => c.reads.push(c.state())],
+    },
+    "is cleared twice, with the depth buffer reversed in between": {
+        steps: [(c) => c.clearLazily(Blue, false), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.clearLazily(null, true, true), (c) => c.draw()],
+    },
+    "is cleared twice, with the depth buffer reversed in between, the second time without its depth": {
+        steps: [(c) => c.clearLazily(), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.clearLazily(Red, false, false), (c) => c.draw()],
+    },
+    "is drawn into through another wrapper of its textures": {
+        target: "a",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.alias), (c) => c.draw("alias"), (c) => c.engine.bindFramebuffer(c.a), (c) => c.draw()],
+    },
+    "is sampled through another wrapper of its texture": {
+        target: "a",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.sample(c.alias), (c) => c.engine.bindFramebuffer(c.a), (c) => c.draw()],
+    },
+    "gives its texture to the target rendered first, while that target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.b.setTexture(c.alias.texture!, 0, false),
+            (c) => c.draw("b"),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "gives its depth texture to the target rendered first, while that target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.b.setDepthStencilTexture(c.a.depthStencilTexture, false),
+            (c) => c.draw("b"),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is sampled by the occlusion query of another target": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine.beginOcclusionQuery(0, 0),
+            (c) => c.draw("b"),
+            (c) => c.sample(c.a),
+            (c) => c.engine.endOcclusionQuery(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is drawn into by an occlusion query": {
+        target: "a",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.beginOcclusionQuery(0, 0), (c) => c.draw("queried"), (c) => c.engine.endOcclusionQuery(), (c) => c.draw()],
+    },
+    "is sampled by another target, with a material that keeps it": {
+        target: "a",
+        steps: [
+            (c) => c.keepInMaterial(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithMaterial(),
+            (c) => c.drawWithMaterial(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is sampled through another wrapper by another target, with a material that keeps it": {
+        target: "a",
+        steps: [
+            (c) => c.keepInMaterial(c.alias),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithMaterial(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "renders another target first, with a material that keeps another texture": {
+        target: "a",
+        steps: [
+            (c) => c.keepInMaterial(c.mipmapped),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithMaterial(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is multisampled": {
+        target: "multisampled",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.draw("b"), (c) => c.engine.bindFramebuffer(c.multisampled), (c) => c.draw()],
+    },
+    "is multisampled, and resolved by the application while another target is bound": {
+        target: "multisampled",
+        steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.multisampled.resolveMSAATextures(), (c) => c.draw("b")],
+    },
 };
 
 function RunScenario(name: string, lazy: boolean): IContext {
@@ -576,7 +795,16 @@ describe("Lazy clear with WebGPU", () => {
 
             // A target read while another one is drawn into gets its clear in a render pass of its own, and the other target's
             // render pass starts again after it: one more render pass than with a clear issued at once
-            const readMeanwhile = ["is sampled by another target", "is sampled by the canvas", "is sampled by a layer of another target"].includes(name);
+            const readMeanwhile = [
+                "is sampled by another target",
+                "is sampled by the canvas",
+                "is sampled by a layer of another target",
+                "is sampled through another wrapper of its texture",
+                "is sampled by another target, with a material that keeps it",
+                "is sampled through another wrapper by another target, with a material that keeps it",
+                "gives its texture to the target rendered first, while that target is bound",
+                "gives its depth texture to the target rendered first, while that target is bound",
+            ].includes(name);
             expect(lazy.passes.length).toBeLessThanOrEqual(eager.passes.length + (readMeanwhile ? 1 : 0));
         });
     });
@@ -645,5 +873,58 @@ describe("Lazy clear with WebGPU", () => {
         context.clearLazily();
         expect(context.engine._lazyClearPending).toBe(false);
         expect(context.passes).toEqual(["canvas (clears color depth stencil)"]);
+    });
+
+    it("keeps the render pass of a multisampled target whole: the render passes resolve its colors", () => {
+        const lazy = RunScenario("is multisampled", true);
+        const eager = RunScenario("is multisampled", false);
+
+        expect(eager.passes).toEqual(["multisampled (clears color depth stencil)", "b: b", "multisampled: mesh"]);
+        expect(lazy.passes).toEqual(["b: b", "multisampled (clears color depth stencil): mesh"]);
+    });
+
+    it("issues the clear before an occlusion query begins, and not while one is open", () => {
+        const lazy = RunScenario("is sampled by the occlusion query of another target", true);
+        expect(lazy.passes).toEqual(["a (clears color depth stencil)", "b: b, sampler", "a: mesh"]);
+
+        const context = CreateContext(true);
+        context.engine.bindFramebuffer(context.b);
+        context.engine.beginOcclusionQuery(0, 0);
+        context.engine.endOcclusionQuery();
+        context.engine.bindFramebuffer(context.a);
+        context.engine.beginOcclusionQuery(0, 0);
+        context.clearLazily();
+        expect(context.engine._lazyClearPending).toBe(false);
+    });
+
+    it("checks the textures of a material context once while it does not change", () => {
+        const lazy = RunScenario("renders another target first, with a material that keeps another texture", true);
+        expect(lazy.passes).toEqual(["b: material", "a (clears color depth stencil): mesh"]);
+
+        const context = CreateContext(true);
+        context.engine.bindFramebuffer(context.a);
+        context.keepInMaterial(context.mipmapped);
+        context.clearLazily();
+        context.engine.bindFramebuffer(context.b);
+        const flushOfTexture = vi.spyOn(context.engine, "_flushLazyClearOfTexture");
+        context.drawWithMaterial();
+        context.drawWithMaterial();
+        expect(flushOfTexture).toHaveBeenCalledTimes(1);
+        // a texture set since is checked
+        (context.engine as any)._currentMaterialContext.setTexture("sampler", context.a.texture);
+        context.drawWithMaterial();
+        expect(context.engine._lazyClearPending).toBe(false);
+    });
+
+    it("by default, issues at once the clear of the canvas, and records the clear of a render target", () => {
+        const context = CreateContext(true);
+        context.engine.lazyCanvasClear = false;
+        context.clearLazily();
+        expect(context.engine._lazyClearPending).toBe(false);
+        expect(context.passes).toEqual(["canvas (clears color depth stencil)"]);
+
+        context.engine.bindFramebuffer(context.a);
+        context.clearLazily();
+        expect(context.engine._lazyClearPending).toBe(true);
     });
 });

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { Engine } from "core/Engines/engine";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Color4 } from "core/Maths/math.color";
 
@@ -52,6 +53,10 @@ interface IContext {
     sample: (target: RenderTargetWrapper) => void;
     /** Samples a texture as a material does, with a draw into the bound framebuffer: the texture stays bound */
     sampleAsMaterial: (target: RenderTargetWrapper) => void;
+    /** Draws with an effect that samples the texture bound to its unit, as a material that does not bind its texture again */
+    drawWithBoundTexture: () => void;
+    /** Another InternalTexture, which wraps the WebGL texture of a target */
+    wrap: (target: RenderTargetWrapper) => InternalTexture;
     /** What the browser shows of the canvas, were the frame presented now */
     present: () => void;
 }
@@ -319,6 +324,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const engine = new Engine(canvas, false, { stencil: true, ...options });
     Engines.push(engine);
     engine.lazyClear = lazy;
+    // the canvas too: what follows does not read it without the engine (see lazyCanvasClear)
+    engine.lazyCanvasClear = lazy;
 
     const create = (name: string, creationOptions: object = {}, size: number | { width: number; height: number; layers: number } = 16): RenderTargetWrapper => {
         const target = engine.createRenderTargetTexture(size, { generateDepthBuffer: true, generateStencilBuffer: true, generateMipMaps: false, ...creationOptions });
@@ -373,6 +380,11 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             engine._setTexture(0, new ThinTexture(target.texture));
             draw("material");
         },
+        drawWithBoundTexture: () => {
+            (engine as any)._currentEffect = { _samplerList: ["sampler"] };
+            draw("material again");
+        },
+        wrap: (target) => engine.wrapWebGLTexture(target.texture!._hardwareTexture!.underlyingResource, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE, 16, 16),
         present: () => {
             reads.push(`presented: ${JSON.stringify(contents["canvas"] ?? null)}`);
         },
@@ -665,6 +677,99 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
         steps: [(c) => c.clearLazily(), (c) => c.engine.resolveFramebuffer(c.multisampled), (c) => c.draw()],
     },
     "changes its draw buffers": { target: "a", steps: [(c) => c.clearLazily(), (c) => c.engine.bindAttachments([(c.engine as any)._gl.NONE]), (c) => c.draw()] },
+    "is read back while another target renders with a reversed depth buffer": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.engine.useReverseDepthBuffer = true),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.engine._readTexturePixelsSync(c.a.texture!, 1, 1),
+            (c) => (c.engine.useReverseDepthBuffer = false),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is read back while another target renders without the reversed depth buffer it was cleared with": {
+        target: "a",
+        reverseDepth: true,
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.engine.useReverseDepthBuffer = false),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.engine._readTexturePixelsSync(c.a.texture!, 1, 1),
+            (c) => (c.engine.useReverseDepthBuffer = true),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "reverses the depth buffer before its first draw": { steps: [(c) => c.clearLazily(), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.draw()] },
+    "is cleared twice, with the depth buffer reversed in between": {
+        steps: [(c) => c.clearLazily(Blue, false), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.clearLazily(null, true, true), (c) => c.draw()],
+    },
+    "is cleared twice, with the depth buffer reversed in between, the second time without its depth": {
+        steps: [(c) => c.clearLazily(), (c) => (c.engine.useReverseDepthBuffer = true), (c) => c.clearLazily(Red, false, false), (c) => c.draw()],
+    },
+    "is sampled through another wrapper of its texture": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => {
+                c.engine._bindTexture(0, c.wrap(c.a), "sampler");
+                c.draw("sampler");
+            },
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "gives its texture to the target rendered first, while that target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.b.setTexture(c.a.texture!, 0, false),
+            (c) => c.draw("b"),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "gives another wrapper of its texture to the target rendered first, while that target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.b.setTexture(c.wrap(c.a), 0, false),
+            (c) => c.draw("b"),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is sampled by another target, with a texture that stays bound to the unit of the sampler": {
+        target: "a",
+        steps: [
+            (c) => c.sampleAsMaterial(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithBoundTexture(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "renders another target first, with an effect that samples another texture": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.sampleAsMaterial(c.mipmapped),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithBoundTexture(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
 };
 
 function RunScenario(name: string, lazy: boolean): IContext {
@@ -756,6 +861,36 @@ describe("Lazy clear with WebGL", () => {
 
         expect(eager.engine._lazyClearPending).toBe(false);
         expect(eager.calls[0]).toBe("clear canvas");
+    });
+
+    it("issues the clear before a target that is given an attachment of its target draws into it", () => {
+        for (const name of [
+            "gives its texture to the target rendered first, while that target is bound",
+            "gives another wrapper of its texture to the target rendered first, while that target is bound",
+        ]) {
+            const lazy = RunScenario(name, true);
+            expect(lazy.calls.indexOf("clear a")).toBeGreaterThanOrEqual(0);
+            expect(lazy.calls.indexOf("clear a")).toBeLessThan(lazy.calls.indexOf("draw b into b"));
+        }
+    });
+
+    it("keeps the clear recorded for a draw whose effect samples another texture", () => {
+        const lazy = RunScenario("renders another target first, with an effect that samples another texture", true);
+
+        expect(lazy.calls.slice(-4)).toEqual(["draw material again into b", "bind a", "clear a", "draw mesh into a"]);
+    });
+
+    it("by default, issues at once the clear of the canvas, and records the clear of a render target", () => {
+        const context = CreateContext(true);
+        context.engine.lazyCanvasClear = false;
+        context.engine.bindFramebuffer(context.a);
+        context.engine.restoreDefaultFramebuffer();
+        context.clearLazily();
+        expect(context.engine._lazyClearPending).toBe(false);
+
+        context.engine.bindFramebuffer(context.a);
+        context.clearLazily();
+        expect(context.engine._lazyClearPending).toBe(true);
     });
 
     it("issues no clear when its target is disposed, and forgets it", () => {

@@ -803,7 +803,9 @@ export class Engine extends ThinEngine {
         }
 
         if (this._lazyClearTarget) {
+            // the texture is about to be written, or to wrap an attachment of the target of the recorded clear
             this._flushLazyClearOfTexture(internalTexture);
+            this._flushLazyClearOfResource(texture);
         }
 
         // Pre-validate before mutating any state so a thrown precondition leaves the InternalTexture untouched.

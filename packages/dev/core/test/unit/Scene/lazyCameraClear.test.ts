@@ -87,6 +87,8 @@ function CreateWorld(lazy: boolean): IWorld {
     const engine = new NullEngine({ renderWidth: 64, renderHeight: 64, textureSize: 64, deterministicLockstep: false, lockstepMaxSteps: 1 });
     Engines.push(engine);
     engine.lazyClear = lazy;
+    // the canvas too: what follows does not read it without the engine (see lazyCanvasClear)
+    engine.lazyCanvasClear = lazy;
     const scene = new Scene(engine);
     const box = CreateBox("box", { size: 1 }, scene);
     box.material = new StandardMaterial("material", scene);
@@ -543,6 +545,31 @@ describe("Lazy clear of a camera's target", () => {
             });
         }
     );
+
+    it("is recorded by default for a render target, and not for the canvas: a page may read the canvas without the engine", async () => {
+        const engine = new NullEngine();
+        Engines.push(engine);
+        expect(engine.lazyClear).toBe(true);
+        expect(engine.lazyCanvasClear).toBe(false);
+
+        // a hook that reads the canvas between the camera's clear and its first draw finds it cleared, as it did before
+        const defaults = (world: IWorld) => {
+            world.engine.lazyCanvasClear = false;
+            world.auxiliary.onAfterRenderObservable.add(() => world.peek());
+        };
+        const lazy = await RunAsync("the canvas", null, null, true, defaults);
+        const eager = await RunAsync("the canvas", null, null, false, defaults);
+        expect(lazy.reads.length).toBeGreaterThan(0);
+        expect(lazy.reads).toEqual(eager.reads);
+        expect(lazy.events).toEqual(eager.events);
+
+        // the clear of a render target is still issued after the render targets the camera renders first
+        const output = await RunAsync("a render target", null, null, true, (world) => (world.engine.lazyCanvasClear = false));
+        const targetName = CreateTargetName("a render target");
+        const clear = IndexOf(output.events, new RegExp(`^clear.* -> ${targetName}$`));
+        expect(clear).toBeGreaterThan(output.events.indexOf("draw mesh -> auxiliary"));
+        expect(output.events[clear + 1]).toBe(`draw mesh -> ${targetName}`);
+    });
 
     it("is issued when the scene has rendered, for a camera that is not rendered", async () => {
         const skip = (world: IWorld) => {

@@ -61,7 +61,7 @@ export class RenderTargetWrapper {
      * @param disposeExisting True to dispose the existing depth/stencil texture (if any) before replacing it (default: true)
      */
     public setDepthStencilTexture(texture: Nullable<InternalTexture>, disposeExisting = true) {
-        this._flushLazyClear();
+        this._flushLazyClear(texture);
         if (disposeExisting && this._depthStencilTexture) {
             this._depthStencilTexture.dispose();
         }
@@ -290,17 +290,6 @@ export class RenderTargetWrapper {
      * @param engine engine used to create the render target
      * @param label defines the label to use for the wrapper (for debugging purpose only)
      */
-    /**
-     * Issues the clear the engine recorded for this render target, if any (see AbstractEngine.lazyClear): what reads or changes
-     * the attachments of the render target without binding it calls this first
-     */
-    protected _flushLazyClear(): void {
-        const engine = this._engine;
-        if (engine._lazyClearPending) {
-            engine._flushLazyClearOfRenderTarget(this);
-        }
-    }
-
     constructor(isMulti: boolean, isCube: boolean, size: TextureSize, engine: AbstractEngine, label?: string) {
         this._isMulti = isMulti;
         this._isCube = isCube;
@@ -311,11 +300,33 @@ export class RenderTargetWrapper {
     }
 
     /**
+     * Issues the clear the engine recorded for this render target, if any (see AbstractEngine.lazyClear): what reads or changes
+     * the attachments of the render target without binding it calls this first. The clear is issued as well if the render target
+     * is given an attachment of the target of the clear, or a texture that wraps the same GPU resource as one: what is drawn into
+     * the render target is then drawn into that target.
+     * @param texture a texture the render target is about to be given
+     */
+    protected _flushLazyClear(texture: Nullable<InternalTexture> = null): void {
+        const engine = this._engine;
+        if (engine._lazyClearPending) {
+            engine._flushLazyClearOfRenderTarget(this);
+            if (texture && engine._lazyClearTarget) {
+                engine._flushLazyClearOfTexture(texture);
+            }
+        }
+    }
+
+    /**
      * Sets the render target texture(s)
      * @param textures texture(s) to set
      */
     public setTextures(textures: Nullable<InternalTexture> | Nullable<InternalTexture[]>): void {
-        this._flushLazyClear();
+        if (Array.isArray(textures)) {
+            for (let index = 0; index < textures.length; index++) {
+                this._flushLazyClear(textures[index]);
+            }
+        }
+        this._flushLazyClear(Array.isArray(textures) ? null : textures);
         if (Array.isArray(textures)) {
             this._textures = textures;
         } else if (textures) {
@@ -332,7 +343,7 @@ export class RenderTargetWrapper {
      * @param disposePrevious If this function should dispose the previous texture
      */
     public setTexture(texture: InternalTexture, index: number = 0, disposePrevious: boolean = true): void {
-        this._flushLazyClear();
+        this._flushLazyClear(texture);
         if (!this._textures) {
             this._textures = [];
         }
