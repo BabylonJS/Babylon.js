@@ -7,7 +7,30 @@ import { Scene } from "core/scene";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { WebXRCamera } from "core/XR/webXRCamera";
 import { WebXRInput } from "core/XR/webXRInput";
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
+import { PointerEventTypes } from "core/Events/pointerEvents";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { type WebXRInputSource } from "core/XR/webXRInputSource";
+import { WebXRFeatureName, WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
+import { type WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
+import "core/XR/features/WebXRControllerPointerSelection";
+import "core/Culling/ray";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
+
+// happy-dom may not provide PointerEvent; polyfill it for the simulated pointer events
+if (typeof PointerEvent === "undefined") {
+    (globalThis as any).PointerEvent = class PointerEvent extends MouseEvent {
+        readonly pointerId: number;
+        readonly pointerType: string;
+        constructor(type: string, params: PointerEventInit = {}) {
+            super(type, params);
+            this.pointerId = params.pointerId ?? 0;
+            this.pointerType = params.pointerType ?? "";
+        }
+    };
+}
 
 /**
  * Creates a minimal mock XRInputSource.
@@ -267,6 +290,162 @@ describe("WebXRInput", () => {
             expect(xrInput.onControllerRemovedObservable.hasObservers()).toBe(false);
             // An explicit disposal reports no removal.
             expect(removed).not.toHaveBeenCalled();
+        });
+
+        /**
+         * Pointer selection on this input, in a running session, with a screen touch held on a mesh that has an OnPick
+         * action. The input was created before the features manager, so at the session's end it removes its controllers
+         * before the feature is detached: the feature hears of the removal first, and waits for the source's disposal to
+         * release the touch.
+         */
+        async function holdTouchWithPointerSelection() {
+            const target = MeshBuilder.CreateBox("target", { size: 1 }, scene);
+            target.material = new StandardMaterial("targetMaterial", scene);
+            target.position.z = 3;
+            target.computeWorldMatrix(true);
+            const delivered = { ups: 0, onPick: 0, picks: 0, taps: 0 };
+            target.actionManager = new ActionManager(scene);
+            target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, () => delivered.onPick++));
+            scene.onPointerObservable.add(() => delivered.ups++, PointerEventTypes.POINTERUP);
+            scene.onPointerObservable.add(() => delivered.picks++, PointerEventTypes.POINTERPICK);
+            scene.onPointerObservable.add(() => delivered.taps++, PointerEventTypes.POINTERTAP);
+
+            const featuresManager = new WebXRFeaturesManager(sessionManager);
+            const pointerSelection = featuresManager.enableFeature(WebXRFeatureName.POINTER_SELECTION, "latest", {
+                xrInput,
+                disableScenePointerVectorUpdate: true,
+                enablePointerSelectionOnAllControllers: true,
+            }) as WebXRControllerPointerSelection;
+
+            const listeners = new Map<string, (event?: any) => void>();
+            const session = {
+                addEventListener: (type: string, listener: any) => listeners.set(type, listener),
+                removeEventListener: (type: string) => listeners.delete(type),
+                end: vi.fn(async () => {}),
+            };
+            (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
+            await sessionManager.initializeSessionAsync("immersive-ar", {});
+            expect(pointerSelection.attached).toBe(true);
+
+            const frames = { count: 0 };
+            const frame = () => {
+                frames.count++;
+                sessionManager.inXRFrameLoop = true;
+                try {
+                    sessionManager.onXRFrameObservable.notifyObservers({ getPose: () => null, getViewerPose: () => null } as any);
+                } finally {
+                    sessionManager.inXRFrameLoop = false;
+                }
+                scene.onBeforeRenderObservable.notifyObservers(scene);
+            };
+            // The touch: a screen input source, whose ray (the pointer's, along +z) hits the target.
+            listeners.get("inputsourceschange")!({ added: [{ targetRayMode: "screen", handedness: "none", profiles: [] }], removed: [] });
+            frame();
+            frame();
+            const source = xrInput.controllers[0];
+            const pointerId: number = (pointerSelection as any)._controllers[source.uniqueId].id;
+            const pressed = (scene._inputManager as any)._simulatedPressedMeshes as Map<number, unknown>;
+            expect(pressed.get(pointerId)).toBe(target);
+            expect(delivered.ups).toBe(0);
+            return { featuresManager, pointerSelection, source, pointerId, pressed, delivered, frames, fireEnd: () => listeners.get("end")!() };
+        }
+
+        type HeldTouch = Awaited<ReturnType<typeof holdTouchWithPointerSelection>>;
+        // What can keep the source's disposal from reaching pointer selection's observer of it, which releases the touch.
+        const abortedDisposals: Array<[string, (held: HeldTouch, error: Error) => void]> = [
+            [
+                "an earlier observer of the source's disposal throws",
+                (held, error) =>
+                    held.source.onDisposeObservable.add(() => {
+                        throw error;
+                    }),
+            ],
+            [
+                "an observer of the disposal of the source's pointer mesh throws",
+                (held, error) =>
+                    held.source.pointer.onDisposeObservable.add(() => {
+                        throw error;
+                    }),
+            ],
+            [
+                "a later subscriber of the removal detaches the feature and an earlier observer of the source's disposal throws",
+                (held, error) => {
+                    xrInput.onControllerRemovedObservable.add(() => held.pointerSelection.detach());
+                    held.source.onDisposeObservable.add(() => {
+                        throw error;
+                    });
+                },
+            ],
+        ];
+
+        it.each(abortedDisposals)(
+            "when the session ends with a touch held, the input removes its controllers first and %s, the touch is canceled once and its meshes are released, with no further frame",
+            async (_, arrange) => {
+                const held = await holdTouchWithPointerSelection();
+                const error = new Error("disposal observer failed");
+                arrange(held, error);
+                const removed: WebXRInputSource[] = [];
+                xrInput.onControllerRemovedObservable.add((source) => removed.push(source));
+                const framesBefore = held.frames.count;
+
+                expect(() => held.fireEnd()).toThrow(error);
+
+                // The held touch was canceled, once: nothing was picked or tapped, and the scene holds no press for it.
+                expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+                expect(held.pressed.has(held.pointerId)).toBe(false);
+                // The controller's record and its meshes (with their materials) are gone, although the scene is kept and
+                // renders no further frame.
+                expect(Object.keys((held.pointerSelection as any)._controllers)).toEqual([]);
+                expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+                expect(scene.materials.filter((material) => material.name === "laserPointerMat" || material.name === "targetMat")).toEqual([]);
+                expect(removed).toEqual([held.source]);
+                expect(xrInput.controllers).toEqual([]);
+                expect(held.source.pointer.isDisposed()).toBe(true);
+                expect(scene.isDisposed).toBe(false);
+                expect(sessionManager.inXRSession).toBe(false);
+                expect(held.frames.count).toBe(framesBefore);
+
+                held.featuresManager.dispose();
+                expect(held.delivered.ups).toBe(1);
+            }
+        );
+
+        it("when the input is disposed in a live session with a touch held and an earlier observer of the source's disposal throws, pointer selection still lets go of the source and cancels the touch once", async () => {
+            const held = await holdTouchWithPointerSelection();
+            const error = new Error("disposal observer failed");
+            held.source.onDisposeObservable.add(() => {
+                throw error;
+            });
+
+            sessionManager.inXRFrameLoop = true;
+            try {
+                expect(() => xrInput.dispose()).toThrow(error);
+            } finally {
+                sessionManager.inXRFrameLoop = false;
+            }
+
+            expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+            expect(held.pressed.has(held.pointerId)).toBe(false);
+            expect(sessionManager.inXRSession).toBe(true);
+            // The feature no longer selects with the disposed source; its meshes go on the next frame, as for any detach.
+            expect((held.pointerSelection as any)._controllers[held.source.uniqueId].detached).toBe(true);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(Object.keys((held.pointerSelection as any)._controllers)).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+            held.fireEnd();
+            expect(held.delivered.ups).toBe(1);
+            held.featuresManager.dispose();
+        });
+
+        it("when the session ends with a touch held and no observer throws, the touch is canceled once, as before", async () => {
+            const held = await holdTouchWithPointerSelection();
+
+            held.fireEnd();
+
+            expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+            expect(Object.keys((held.pointerSelection as any)._controllers)).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+            held.featuresManager.dispose();
         });
 
         it("clears observables", () => {

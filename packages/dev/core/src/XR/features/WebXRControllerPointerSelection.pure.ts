@@ -201,6 +201,24 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         });
     };
 
+    /**
+     * Finishes what this feature does when an input source is disposed, if the disposal did not reach its observers of
+     * the source: an earlier observer of the disposal threw. A controller still attached is detached, and a held pointer
+     * whose release was waiting for the disposal (see _detachControllerNow) is released, followed by its meshes.
+     * @param xrController the input source the input has disposed
+     */
+    private _finishSourceDisposal = (xrController: WebXRInputSource) => {
+        const controllerData = this._controllers[xrController.uniqueId];
+        if (!controllerData || controllerData.xrController !== xrController) {
+            return;
+        }
+        if (!controllerData.detached) {
+            this._detachController(xrController.uniqueId);
+        } else if (controllerData.sourceReleaseObserver) {
+            this._releaseAfterSourceDisposal(controllerData);
+        }
+    };
+
     private _controllers: {
         [controllerUniqueId: string]: {
             xrController?: WebXRInputSource;
@@ -223,6 +241,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // set from the moment a pointer down is delivered until a pointer up is, so that a teardown releases a held pointer once
             pointerDownTriggered?: boolean;
             finalPointerUpTriggered?: boolean;
+            // set when a switch of selection ended the press, until the input's own release of it or its next press
+            pressEndedBySwitch?: boolean;
             // set when the input itself released the press (a selectend waiting for a frame, a touch or gaze that ended), so
             // a teardown's release completes the press; otherwise that release cancels it
             releasedByInput?: boolean;
@@ -370,6 +390,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             },
             true
         );
+        // The input tells of every controller it has disposed, whatever the observers of that disposal did (see
+        // _finishSourceDisposal). An input implementation without the notification leaves that to the frame and the session.
+        const onControllerDisposed = this._options.xrInput._onControllerDisposedObservable;
+        if (onControllerDisposed) {
+            this._addNewAttachObserver(onControllerDisposed, this._finishSourceDisposal);
+        }
 
         // No input source outlives its session. The session's end observers normally remove them all, which tears their
         // controllers down, and detach this feature. Where they did not (XR was disposed, which clears onXRSessionEnded
@@ -514,14 +540,17 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
         // Properly finalize pointer state on the previous controller
         const prevControllerData = this._controllers[this._attachedController];
-        if (prevControllerData && prevControllerData.pointerDownTriggered && !prevControllerData.finalPointerUpTriggered && this._scene.isPointerCaptured(prevControllerData.id)) {
+        if (prevControllerData && prevControllerData.pointerDownTriggered && !prevControllerData.finalPointerUpTriggered) {
             const pointerEventInit: PointerEventInit = {
                 pointerId: prevControllerData.id,
                 pointerType: "xr",
             };
             this._augmentPointerInit(pointerEventInit, prevControllerData.id, prevControllerData.screenCoordinates);
             prevControllerData.finalPointerUpTriggered = true;
-            this._endPressOnSwitch(prevControllerData, prevControllerData.pick || new PickingInfo(), pointerEventInit);
+            // A pointer that the scene captured is released, as before. The presses this feature delivers are simulated and
+            // capture nothing: those got no pointer up here and stayed held. They are canceled, so that nothing is picked
+            // or tapped, as before, and nothing stays held.
+            this._endPressOnSwitch(prevControllerData, prevControllerData.pick || new PickingInfo(), pointerEventInit, !this._scene.isPointerCaptured(prevControllerData.id));
         }
 
         this._attachedController = targetUniqueId;
@@ -864,12 +893,16 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 controllerData.onButtonChangedObserver = controllerData.selectionComponent.onButtonStateChangedObservable.add((component) => {
                     if (component.changes.pressed) {
                         const pressed = component.changes.pressed.current;
+                        // The trigger's release of a press that a switch of selection already ended (see _endPressOnSwitch)
+                        // is not a second pointer up, wherever selection is by then.
+                        const endedBySwitch = !pressed && !!controllerData.pressEndedBySwitch;
+                        controllerData.pressEndedBySwitch = false;
                         if (controllerData.pick) {
                             if (this._options.enablePointerSelectionOnAllControllers || xrController.uniqueId === this._attachedController) {
                                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                                 if (pressed) {
                                     this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
-                                } else {
+                                } else if (!endedBySwitch) {
                                     this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
                                 }
                                 this._setSelectionColors(controllerData, pressed);
@@ -939,9 +972,14 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 selectEndCount++;
                 controllerData.releasedByInput = true;
                 onNextFrame(() => {
+                    // As for the gamepad's button: a press that a switch of selection ended is not released again.
+                    const endedBySwitch = !!controllerData.pressEndedBySwitch;
+                    controllerData.pressEndedBySwitch = false;
                     if (controllerData.pick) {
-                        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                        this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
+                        if (!endedBySwitch) {
+                            this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                            this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
+                        }
                         this._setSelectionColors(controllerData, false);
                     }
                 });
@@ -1003,6 +1041,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // frame may never come, so release them right after this teardown instead.
             if (!this._xrSessionManager.inXRSession) {
                 this._disposeAfterTeardown(xrControllerUniqueId, controllerData);
+                // A release still waiting for the input source's disposal is delivered with this teardown: the feature is
+                // being detached, or the session cleaned up, and would not hear of a disposal that does not reach its
+                // observer. The meshes follow the release.
+                this._releaseAfterSourceDisposal(controllerData);
             }
             return;
         }
@@ -1051,16 +1093,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         // every subscriber of the removal has heard of it (see the removal observer in attach).
         const source = controllerData.xrController;
         if (controllerData.releaseOnSourceDispose && controllerData.pointerDownTriggered && source) {
-            controllerData.sourceReleaseObserver = source.onDisposeObservable.addOnce(() => {
-                controllerData.sourceReleaseObserver = null;
-                this._tearDown(() => {
-                    this._releaseDetachedController(controllerData);
-                    // A disposal that waited for this release (see _disposeAfterTeardown) follows it.
-                    if (controllerData.disposeAfterRelease !== undefined && this._deferredReleases.indexOf(controllerData) === -1) {
-                        this._deferredReleases.push(controllerData);
-                    }
-                });
-            });
+            // If an earlier observer of that disposal throws, this one is not reached: the input then finishes the release
+            // (see _finishSourceDisposal), and so does a teardown that finds it still waiting once the session is over.
+            controllerData.sourceReleaseObserver = source.onDisposeObservable.addOnce(() => this._releaseAfterSourceDisposal(controllerData));
         } else {
             this._releaseDetachedController(controllerData);
         }
@@ -1078,6 +1113,26 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // materials are not held.
             this._disposeAfterTeardown(xrControllerUniqueId, controllerData);
         }
+    }
+
+    /**
+     * Releases the held pointer of a detached controller whose release was waiting for its input source's disposal, and
+     * queues the mesh disposal that was waiting for that release, if any. Runs once per wait.
+     * @param controllerData the record that was detached
+     */
+    private _releaseAfterSourceDisposal(controllerData: (typeof this._controllers)[string]): void {
+        if (!controllerData.sourceReleaseObserver) {
+            return;
+        }
+        controllerData.xrController?.onDisposeObservable.remove(controllerData.sourceReleaseObserver);
+        controllerData.sourceReleaseObserver = null;
+        this._tearDown(() => {
+            this._releaseDetachedController(controllerData);
+            // A disposal that waited for this release (see _disposeAfterTeardown) follows it.
+            if (controllerData.disposeAfterRelease !== undefined && this._deferredReleases.indexOf(controllerData) === -1) {
+                this._deferredReleases.push(controllerData);
+            }
+        });
     }
 
     /**
@@ -1173,7 +1228,14 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     const disposeUnderId = controllerData.disposeAfterRelease;
                     if (disposeUnderId !== undefined) {
                         controllerData.disposeAfterRelease = undefined;
-                        this._disposeDetachedController(disposeUnderId, controllerData);
+                        try {
+                            this._disposeDetachedController(disposeUnderId, controllerData);
+                        } catch (error) {
+                            if (!failed) {
+                                failed = true;
+                                firstError = error;
+                            }
+                        }
                     }
                 }
             } finally {
@@ -1194,6 +1256,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     private _pointerDown(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
         controllerData.pointerDownTriggered = true;
         controllerData.finalPointerUpTriggered = false;
+        controllerData.pressEndedBySwitch = false;
         this._dispatchPointerEvent(PointerEventTypes.POINTERDOWN, pick, pointerEventInit);
     }
 
@@ -1216,10 +1279,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param controllerData the controller selection switches away from
      * @param pick the pick to deliver the event with
      * @param pointerEventInit the event's init
+     * @param cancel cancels a tracked pointer's press too
      */
-    private _endPressOnSwitch(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+    private _endPressOnSwitch(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit, cancel = false): void {
         controllerData.pointerDownTriggered = false;
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, !!controllerData.releaseAtOnce);
+        controllerData.pressEndedBySwitch = true;
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, cancel || !!controllerData.releaseAtOnce);
     }
 
     private _setSelectionColors(controllerData: (typeof this._controllers)[string], selected: boolean): void {

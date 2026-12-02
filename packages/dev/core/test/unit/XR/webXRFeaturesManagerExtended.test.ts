@@ -386,6 +386,94 @@ describe("WebXRFeaturesManager – extended", () => {
             const result = featuresManager.disableFeature({ Name: name });
             expect(result).toBe(true);
         });
+
+        // [the teardown callback of the old feature that enables the same name again, whether it throws afterwards, how the
+        // old feature is disabled]
+        const replacements = (["detach", "dispose"] as const).flatMap((callback) =>
+            [false, true].flatMap((throws) => (["disableFeature", "dispose"] as const).map((entry) => [callback, throws, entry] as const))
+        );
+
+        it.each(replacements)(
+            "removes only the entry it disabled when the old feature's %s enables the same name again (then throws: %s), through %s()",
+            (callback, throws, entry) => {
+                const name = uniqueFeatureName() as any;
+                const error = new Error("teardown callback failed");
+                const old = createMockFeature();
+                const replacement = createMockFeature();
+                let next = old;
+                WebXRFeaturesManager.AddWebXRFeature(name, () => () => next, 1, true);
+                featuresManager.enableFeature(name, 1);
+                old.attached = true;
+                next = replacement;
+                // e.g. an application observer of what the teardown delivers enables the feature again, with new options
+                const enableAgain = () => {
+                    expect(featuresManager.enableFeature(name, 1)).toBe(replacement);
+                    replacement.attached = true;
+                    if (throws) {
+                        throw error;
+                    }
+                };
+                old.detach = vi.fn(() => {
+                    old.attached = false;
+                    if (callback === "detach") {
+                        enableAgain();
+                    }
+                    return true;
+                });
+                old.dispose = vi.fn(() => {
+                    if (callback === "dispose") {
+                        enableAgain();
+                    }
+                });
+
+                let surfaced: unknown;
+                try {
+                    if (entry === "disableFeature") {
+                        featuresManager.disableFeature(name);
+                    } else {
+                        featuresManager.dispose();
+                    }
+                } catch (caught) {
+                    surfaced = caught;
+                }
+
+                expect(surfaced).toBe(throws ? error : undefined);
+                // The old feature is torn down once; the replacement is untouched and is the registered one.
+                expect(old.detach).toHaveBeenCalledTimes(1);
+                expect(old.dispose).toHaveBeenCalledTimes(1);
+                expect(replacement.detach).not.toHaveBeenCalled();
+                expect(replacement.dispose).not.toHaveBeenCalled();
+                expect(featuresManager.getEnabledFeatures()).toEqual([name]);
+                expect(featuresManager.getEnabledFeature(name)).toBe(replacement);
+                // So the session's end still detaches it, and disabling it disposes it.
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+                expect(replacement.detach).toHaveBeenCalledTimes(1);
+                expect(featuresManager.disableFeature(name)).toBe(true);
+                expect(replacement.dispose).toHaveBeenCalledTimes(1);
+                expect(featuresManager.getEnabledFeatures()).toEqual([]);
+            }
+        );
+
+        it("does nothing when a feature's own detach disables it again", () => {
+            const name = uniqueFeatureName() as any;
+            const feature = createMockFeature();
+            WebXRFeaturesManager.AddWebXRFeature(name, createMockFeatureConstructor(feature), 1, true);
+            featuresManager.enableFeature(name, 1);
+            feature.attached = true;
+            const nested: boolean[] = [];
+            feature.detach = vi.fn(() => {
+                feature.attached = false;
+                nested.push(featuresManager.disableFeature(name));
+                return true;
+            });
+
+            expect(featuresManager.disableFeature(name)).toBe(true);
+
+            expect(nested).toEqual([false]);
+            expect(feature.detach).toHaveBeenCalledTimes(1);
+            expect(feature.dispose).toHaveBeenCalledTimes(1);
+            expect(featuresManager.getEnabledFeatures()).toEqual([]);
+        });
     });
 
     describe("getEnabledFeature", () => {

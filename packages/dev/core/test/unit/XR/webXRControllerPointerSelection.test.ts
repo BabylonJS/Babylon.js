@@ -1808,10 +1808,11 @@ describe("WebXRControllerPointerSelection", () => {
 
             const gazeSwitches: Array<[string, (setup: Setup, padId: string, pressPad: () => void) => void]> = [
                 ["the gamepad's button is pressed (switch on click)", (_, __, pressPad) => pressPad()],
+                // The dwell's press is a simulated pointer down, which captures nothing.
+                ["the application calls setAttachedController", (setup, padId) => expect(setup.feature.setAttachedController(padId)).toBe(true)],
                 [
-                    "the application calls setAttachedController",
+                    "the application calls setAttachedController while the scene has the gaze's pointer captured",
                     (setup, padId) => {
-                        // A pointer that a real pointer down pressed is captured; a simulated one is not, so this stands in for it.
                         vi.spyOn(scene, "isPointerCaptured").mockReturnValue(true);
                         expect(setup.feature.setAttachedController(padId)).toBe(true);
                     },
@@ -1849,9 +1850,10 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
             });
 
-            it("gamepad button: when selection switches from a held gamepad to another, the press is released as before", async () => {
+            /** A tracked pointer's press held on a hit, and a second gamepad that selection can switch to. */
+            async function holdGamepadWithSecondPad(path: "gamepad button" | "select events" = "gamepad button") {
                 const hit = setUpHitTarget();
-                const setup = await setUpInput("gamepad button", undefined, { aim: aimThroughOrigin });
+                const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
                 setup.press();
                 const pad = createInputSource("pad", "left");
                 pad.getWorldPointerRayToRef = vi.fn();
@@ -1861,7 +1863,11 @@ describe("WebXRControllerPointerSelection", () => {
                 xrInput.controllers.push(pad);
                 xrInput.onControllerAddedObservable.notifyObservers(pad);
                 setup.frame();
-                // A pointer that a real pointer down pressed is captured; a simulated one is not, so this stands in for it.
+                return { hit, setup };
+            }
+
+            it("gamepad button: when setAttachedController switches away from a held gamepad whose pointer the scene has captured, the press is released as before", async () => {
+                const { hit, setup } = await holdGamepadWithSecondPad();
                 vi.spyOn(scene, "isPointerCaptured").mockReturnValue(true);
 
                 expect(setup.feature.setAttachedController("pad")).toBe(true);
@@ -1870,6 +1876,75 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
                 expect(hit.onPick).toHaveBeenCalledTimes(1);
                 expect(scenePressHeld(setup.pointerId)).toBe(false);
+            });
+
+            it("gamepad button: when setAttachedController switches away from a held gamepad (a simulated press, not captured), the press is canceled once and nothing stays held", async () => {
+                const { hit, setup } = await holdGamepadWithSecondPad();
+                expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
+
+                expect(setup.feature.setAttachedController("pad")).toBe(true);
+
+                // Nothing is picked or tapped, as before; the press no longer stays held on the controller that is not selected.
+                expectEndedOnce(hit, setup, "canceled");
+                // The trigger's release and the session's end have nothing left to release.
+                setup.release();
+                setup.fireEnd();
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).not.toHaveBeenCalled();
+            });
+
+            it.each(["gamepad button", "select events"] as const)(
+                "%s: a press that setAttachedController canceled is not completed when selection is switched back before the trigger is released",
+                async (path) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad(path);
+                    expect(setup.feature.setAttachedController("pad")).toBe(true);
+                    setup.frame();
+                    expect(setup.feature.setAttachedController("input-0")).toBe(true);
+                    // The pointer has a pick again, on the target.
+                    setup.frame();
+
+                    setup.release();
+
+                    expectEndedOnce(hit, setup, "canceled");
+                    // The next press of the same trigger is an ordinary one.
+                    setup.press();
+                    setup.release();
+                    expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(2);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(2);
+                    expect(hit.onPick).toHaveBeenCalledTimes(1);
+                }
+            );
+
+            it("gamepad button: the press that switches selection to a controller delivers no pointer down, and its release a pointer up, as before", async () => {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput("gamepad button", undefined, { aim: aimThroughOrigin });
+                const pad = createInputSource("pad", "left");
+                pad.getWorldPointerRayToRef = aimThroughOrigin;
+                const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                pad.motionController = { getComponent: () => null, getMainComponent: () => component };
+                const xrInput = (setup.feature as any)._options.xrInput;
+                xrInput.controllers.push(pad);
+                xrInput.onControllerAddedObservable.notifyObservers(pad);
+                setup.frame();
+                const padPointerId: number = (setup.feature as any)._controllers["pad"].id;
+                const pressPad = (pressed: boolean) => {
+                    sessionManager.inXRFrameLoop = true;
+                    try {
+                        component.changes = { pressed: { current: pressed, previous: !pressed } };
+                        component.onButtonStateChangedObservable.notifyObservers(component);
+                    } finally {
+                        sessionManager.inXRFrameLoop = false;
+                    }
+                };
+
+                pressPad(true);
+                expect(setup.feature.attachedControllerId).toBe("pad");
+                setup.frame();
+                pressPad(false);
+
+                expect(setup.countFor(padPointerId, PointerEventTypes.POINTERDOWN)).toBe(0);
+                expect(setup.countFor(padPointerId, PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).toHaveBeenCalledTimes(1);
             });
 
             /** Releases the input made before a teardown that comes ahead of the next frame: each completes its press. */

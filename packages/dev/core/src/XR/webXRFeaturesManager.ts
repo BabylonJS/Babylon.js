@@ -557,7 +557,11 @@ export class WebXRFeaturesManager implements IDisposable {
                     firstError = error;
                 }
             }
-            delete this._features[name];
+            // The detach or the dispose (an application callback of either) may have enabled the feature again: that entry is
+            // a new one and stays.
+            if (this._features[name] === feature) {
+                delete this._features[name];
+            }
             if (failed) {
                 throw firstError;
             }

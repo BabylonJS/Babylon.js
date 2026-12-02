@@ -156,18 +156,56 @@ export class WebXRInputSource {
      * Disposes of the object
      */
     public dispose() {
-        if (this.grip) {
-            this.grip.dispose(true);
+        if (this._disposed) {
+            return;
         }
-        if (this.motionController) {
-            this.motionController.dispose();
+        // Marked before any observer runs: a model that is still loading is disposed when it arrives, and a disposal
+        // started from one of the observers below does nothing more. Each part is then released even if an observer of an
+        // earlier part's disposal throws (e.g. an application observer of the pointer up that pointer selection cancels as
+        // its controller goes away); the first error surfaces once everything is released.
+        this._disposed = true;
+        let failed = false;
+        let firstError: unknown;
+        try {
+            if (this.grip) {
+                this.grip.dispose(true);
+            }
+        } catch (error) {
+            failed = true;
+            firstError = error;
         }
-        this.pointer.dispose(true);
+        try {
+            if (this.motionController) {
+                this.motionController.dispose();
+            }
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
+        try {
+            this.pointer.dispose(true);
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
         this.onMotionControllerInitObservable.clear();
         this.onMeshLoadedObservable.clear();
-        this.onDisposeObservable.notifyObservers(this);
+        try {
+            this.onDisposeObservable.notifyObservers(this);
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
         this.onDisposeObservable.clear();
-        this._disposed = true;
+        if (failed) {
+            throw firstError;
+        }
     }
 
     /**

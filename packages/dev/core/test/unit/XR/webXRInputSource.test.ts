@@ -4,6 +4,7 @@
 
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
+import { Mesh } from "core/Meshes/mesh";
 import { WebXRInputSource } from "core/XR/webXRInputSource";
 import { Quaternion } from "core/Maths/math.vector";
 import { WebXRGenericTriggerMotionController } from "core/XR/motionController/webXRGenericMotionController";
@@ -260,6 +261,92 @@ describe("WebXRInputSource", () => {
             source.dispose();
 
             expect(disposeSpy).toHaveBeenCalled();
+        });
+
+        /**
+         * A tracked controller whose profile has loaded and whose model is still loading. The model arrives, with a mesh in
+         * the scene, when finishLoading() is called.
+         */
+        async function createSourceWithPendingModel() {
+            const gamepad = createMockGamepad();
+            const motionController = new WebXRGenericTriggerMotionController(scene, gamepad, "right");
+            let modelLoaded!: (success: boolean) => void;
+            vi.spyOn(motionController, "loadModel").mockReturnValue(new Promise<boolean>((resolve) => (modelLoaded = resolve)));
+            vi.spyOn(WebXRMotionControllerManager, "GetMotionControllerWithXRInput").mockResolvedValue(motionController);
+            const source = new WebXRInputSource(scene, createMockInputSource({ gamepad }));
+            await vi.waitFor(() => expect(source.motionController).toBe(motionController));
+            const finishLoading = async () => {
+                const model = new Mesh("controllerModel", scene);
+                motionController.rootMesh = model;
+                modelLoaded(true);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                return model;
+            };
+            return { source, motionController, finishLoading };
+        }
+
+        // What a disposal runs of the application's: the observers of each mesh's disposal and of the source's own. Pointer
+        // selection cancels a held press from the latter, inside an XR frame, and an observer of that pointer up can throw.
+        const throwingObservers: Array<[string, (source: WebXRInputSource, fail: () => void) => void]> = [
+            ["the source's disposal", (source, fail) => source.onDisposeObservable.add(fail)],
+            ["the pointer mesh's disposal", (source, fail) => source.pointer.onDisposeObservable.add(fail)],
+            ["the grip mesh's disposal", (source, fail) => source.grip!.onDisposeObservable.add(fail)],
+        ];
+
+        it.each(throwingObservers)(
+            "finishes the disposal when an observer of %s throws while the model is still loading: every part is released, the model is disposed when it arrives, and the error surfaces",
+            async (_, observe) => {
+                const { source, motionController, finishLoading } = await createSourceWithPendingModel();
+                const error = new Error("disposal observer failed");
+                observe(source, () => {
+                    throw error;
+                });
+                const laterObserver = vi.fn();
+                source.onDisposeObservable.add(laterObserver);
+                const disposeMotionController = vi.spyOn(motionController, "dispose");
+                const { pointer, grip } = source;
+
+                expect(() => source.dispose()).toThrow(error);
+
+                expect(grip!.isDisposed()).toBe(true);
+                expect(pointer.isDisposed()).toBe(true);
+                expect(disposeMotionController).toHaveBeenCalledTimes(1);
+                expect(source.onMotionControllerInitObservable.hasObservers()).toBe(false);
+                expect(source.onMeshLoadedObservable.hasObservers()).toBe(false);
+                expect(source.onDisposeObservable.hasObservers()).toBe(false);
+
+                // The model arrives after the disposal: it does not stay in the scene.
+                const model = await finishLoading();
+                expect(model.isDisposed()).toBe(true);
+                expect(scene.getMeshByName("controllerModel")).toBeNull();
+
+                // The disposal is finished: disposing again does nothing, and notifies no one a second time.
+                const laterCalls = laterObserver.mock.calls.length;
+                expect(() => source.dispose()).not.toThrow();
+                expect(laterObserver).toHaveBeenCalledTimes(laterCalls);
+            }
+        );
+
+        it("disposes a model that arrives after an ordinary disposal, as before", async () => {
+            const { source, finishLoading } = await createSourceWithPendingModel();
+            const disposed = vi.fn();
+            source.onDisposeObservable.add(disposed);
+
+            source.dispose();
+
+            expect(disposed).toHaveBeenCalledTimes(1);
+            const model = await finishLoading();
+            expect(model.isDisposed()).toBe(true);
+        });
+
+        it("does nothing when an observer of the disposal disposes the source again", () => {
+            const source = new WebXRInputSource(scene, createMockInputSource(), { doNotLoadControllerMesh: true });
+            const disposed = vi.fn(() => source.dispose());
+            source.onDisposeObservable.add(disposed);
+
+            source.dispose();
+
+            expect(disposed).toHaveBeenCalledTimes(1);
         });
     });
 
