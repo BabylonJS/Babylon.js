@@ -315,6 +315,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             this._disposeHistory(camera);
         }
         this._currentHistory = null;
+        // The thin post-process is the pipeline's for its whole life: a rebuild creates the post-processes again around it (they do not
+        // dispose it), and it goes with the pipeline. It listens to the engine, which would hold it, and its scene, after the pipeline.
+        this._taaThinPostProcess.dispose();
 
         super.dispose();
     }

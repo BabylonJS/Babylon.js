@@ -199,6 +199,64 @@ describe("TAA of the eyes of a stereo camera", () => {
             expect(disposed.has(leftHistory.written)).toBe(true);
             releaseTexture.mockRestore();
         });
+
+        // The pipeline owns its ThinTAAPostProcess, which listens to the context restorations of the engine (they drop the histories). A
+        // rebuild disposes the post-processes of the pipeline and creates them again around the same thin post-process, which keeps
+        // listening; the thin post-process is disposed with the pipeline, so that the engine, which outlives it, does not hold it (and its
+        // scene) through the observer.
+        const Rebuilds: [string, (pipeline: TAARenderingPipeline, camera: Camera, other: Camera) => void][] = [
+            ["no rebuild", () => {}],
+            ["a camera is added", (pipeline, _camera, other) => pipeline.addCamera(other)],
+            ["a camera is removed", (pipeline, camera) => pipeline.removeCamera(camera)],
+            ["the multisampling changes", (pipeline) => (pipeline.msaaSamples = 4)],
+            [
+                "it is disabled, changed, and enabled again",
+                (pipeline, _camera, other) => {
+                    pipeline.isEnabled = false;
+                    pipeline.addCamera(other);
+                    pipeline.isEnabled = true;
+                },
+            ],
+        ];
+        const Disposals: [string, (pipeline: TAARenderingPipeline, pipelineScene: Scene) => void][] = [
+            ["the pipeline is disposed", (pipeline) => pipeline.dispose()],
+            ["its scene is disposed", (_pipeline, pipelineScene) => pipelineScene.dispose()],
+        ];
+
+        for (const [rebuildName, rebuild] of Rebuilds) {
+            for (const [disposalName, dispose] of Disposals) {
+                it(`drops its histories when the context is restored after ${rebuildName}, until ${disposalName}: the engine no longer holds it`, () => {
+                    const restoreObservers = () => engine.onContextRestoredObservable.observers.filter((observer) => !observer._willBeUnregistered).length;
+                    // (a scene of its own: the engine is retained, with the scene of the other tests)
+                    const pipelineScene = new Scene(engine);
+                    const camera = new FreeCamera("camera", new Vector3(0, 1, -5), pipelineScene);
+                    const other = new FreeCamera("other", new Vector3(0, 1, -5), pipelineScene);
+                    const observersBefore = restoreObservers();
+                    const pipeline = new TAARenderingPipeline("taa", pipelineScene, [camera]);
+                    const thin = (pipeline as unknown as { _taaThinPostProcess: ThinTAAPostProcess })._taaThinPostProcess;
+                    const invalidateHistories = vi.spyOn(thin, "_invalidateHistories");
+                    const disposeThin = vi.spyOn(thin, "dispose");
+
+                    rebuild(pipeline, camera, other);
+
+                    // the rebuilt pipeline uses the same thin post-process, still listening
+                    expect((pipeline as unknown as { _taaThinPostProcess: ThinTAAPostProcess })._taaThinPostProcess).toBe(thin);
+                    expect(disposeThin).not.toHaveBeenCalled();
+                    expect(restoreObservers()).toBe(observersBefore + 1);
+                    engine.onContextRestoredObservable.notifyObservers(engine);
+                    expect(invalidateHistories).toHaveBeenCalledTimes(1);
+
+                    dispose(pipeline, pipelineScene);
+
+                    expect(disposeThin).toHaveBeenCalledTimes(1);
+                    expect(restoreObservers()).toBe(observersBefore);
+                    engine.onContextRestoredObservable.notifyObservers(engine);
+                    expect(invalidateHistories).toHaveBeenCalledTimes(1);
+
+                    pipelineScene.dispose();
+                });
+            }
+        }
     });
 
     describe("ThinTAAPostProcess", () => {
