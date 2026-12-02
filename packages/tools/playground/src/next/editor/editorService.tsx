@@ -12,7 +12,7 @@ import { type ServiceDefinition } from "shared-ui-components/modularTool/modular
 import "monaco-editor/editor/editor.main";
 import * as monaco from "monaco-editor/editor/editor.api";
 
-import { MonacoLanguageFor } from "../../tools/monaco/utils/path";
+import { ExtFromPath, MonacoLanguageFor } from "../../tools/monaco/utils/path";
 import { type IDocumentService, type IEditorDiagnostic, type IEditorService, DocumentServiceIdentity, EditorServiceIdentity } from "../contracts/services";
 import { RegisterGlsl } from "./glsl";
 
@@ -282,7 +282,11 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                     continue;
                 }
 
-                const language = MonacoLanguageFor(path, fallback, content);
+                // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
+                const language =
+                    ExtFromPath(path) === "fx" && /(?:^\s*#\s*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m.test(content)
+                        ? "glsl"
+                        : MonacoLanguageFor(path, fallback, content);
                 if (language === "glsl") {
                     RegisterGlsl();
                 }

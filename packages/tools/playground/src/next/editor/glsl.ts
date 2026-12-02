@@ -13,7 +13,10 @@ export function RegisterGlsl(): void {
                 [/#[ \t]*\w+/, "meta"],
                 [/\/\/.*$/, "comment"],
                 [/\/\*/, "comment", "@comment"],
-                [/\b(?:uniform|attribute|varying|layout|in|out|inout|const|struct|precision|lowp|mediump|highp|if|else|for|while|return|discard)\b/, "keyword"],
+                [
+                    /\b(?:attribute|varying|uniform|buffer|layout|in|out|inout|const|struct|return|if|else|switch|case|default|break|continue|discard|while|for|do|precision|highp|mediump|lowp)\b/,
+                    "keyword",
+                ],
                 [/\b(?:void|bool|int|uint|float|double|[biu]?vec[234]|mat[234](?:x[234])?|[iu]?sampler\w*)\b/, "type"],
                 [/\b(?:true|false)\b/, "constant"],
                 [/\b\d+(?:\.\d*)?(?:[eE][+-]?\d+)?[uUfF]?\b/, "number"],

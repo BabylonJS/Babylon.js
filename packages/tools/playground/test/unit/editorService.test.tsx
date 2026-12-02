@@ -1,4 +1,4 @@
-/** @vitest-environment jsdom */
+/** @vitest-environment happy-dom */
 
 import { FluentProvider, webLightTheme } from "@fluentui/react-components";
 import { Observable } from "core/Misc/observable";
@@ -260,7 +260,7 @@ describe("PlaygroundEditorService", () => {
         expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl"]);
 
         documentService.updateDocument({ ...documentService.document, language: "JS" });
-        models[3].setValue("void main() {}");
+        models[3].setValue("uniform sampler2D textureSampler;\nvoid main() { gl_FragColor = texture2D(textureSampler, vec2(0.0)); }");
 
         expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl"]);
         expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
