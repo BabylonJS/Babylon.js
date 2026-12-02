@@ -48,6 +48,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         session: XRSession;
         /** The layers of the last accepted request, or null until a request is accepted. */
         accepted: Nullable<XRLayer[]>;
+        /** Every layer of a request accepted in this session, see {@link _isLayerInUse}. */
+        everAccepted: WeakSet<XRLayer>;
         acceptedId: number;
         nextId: number;
         /** The layers of each request that the session has neither accepted nor rejected yet, oldest first. */
@@ -671,7 +673,16 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         if (layers) {
             let requests = this._layerRequests;
             if (!requests || requests.session !== this.session) {
-                requests = this._layerRequests = { session: this.session, accepted: null, acceptedId: 0, nextId: 0, pending: [], settled: null, queued: [] };
+                requests = this._layerRequests = {
+                    session: this.session,
+                    accepted: null,
+                    everAccepted: new WeakSet(),
+                    acceptedId: 0,
+                    nextId: 0,
+                    pending: [],
+                    settled: null,
+                    queued: [],
+                };
             }
             const id = ++requests.nextId;
             if (IsPromiseLike(result)) {
@@ -679,6 +690,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 requests.pending.push(pending);
                 requests.settled = this._settleRenderStateRequestAsync(requests, requests.settled, result, pending, onSettled);
             } else {
+                WebXRSessionManager._RecordAcceptedLayers(requests, layers);
                 if (id > requests.acceptedId) {
                     requests.accepted = layers;
                     requests.acceptedId = id;
@@ -708,6 +720,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             accepted = false;
         }
         requests.pending.splice(requests.pending.indexOf(pending), 1);
+        if (accepted) {
+            WebXRSessionManager._RecordAcceptedLayers(requests, pending.layers);
+        }
         if (accepted && pending.id > requests.acceptedId) {
             requests.accepted = pending.layers;
             requests.acceptedId = pending.id;
@@ -817,6 +832,31 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         return layers;
     }
 
+    /**
+     * Disposes a layer wrapper that the session no longer uses. If a step of its disposal throws, the wrapper still releases
+     * what it can (disposing it again retries the rest) and the error is logged, so that the caller goes on releasing the
+     * others.
+     * @param wrappedLayer the layer wrapper to dispose
+     * @param destroyNativeLayer false to leave its native layer alone, because the runtime may still be composing it
+     */
+    private static _DisposeLayerWrapper(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, destroyNativeLayer: boolean): void {
+        try {
+            if (destroyNativeLayer) {
+                wrappedLayer.dispose();
+            } else {
+                wrappedLayer._disposeKeepingNativeLayer();
+            }
+        } catch (error) {
+            Logger.Warn(["Could not dispose an XR layer wrapper.", error]);
+        }
+    }
+
+    private static _RecordAcceptedLayers(requests: NonNullable<WebXRSessionManager["_layerRequests"]>, layers: readonly XRLayer[]): void {
+        for (const layer of layers) {
+            requests.everAccepted.add(layer);
+        }
+    }
+
     private static async _WarnIfRejectedAsync(result: PromiseLike<void>): Promise<void> {
         try {
             await result;
@@ -828,6 +868,10 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Whether the session may still use a layer: it is the base layer, in the render state in effect, in the last
      * accepted request, or in a request the session has not settled yet.
+     * A runtime that does not report the layers it composes (no `session.renderState.layers`) may compose a layer that the
+     * app put in the render state on the XRSession directly, which cannot be seen. A layer that no request accepted through
+     * this session manager in this session included is therefore in use until the session ends; once one did, the last
+     * accepted request tells (a later request replaces the whole list).
      * @param wrappedLayer the layer wrapper to check
      * @returns whether the session may still use the layer
      */
@@ -841,8 +885,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             return true;
         }
         const requests = this._layerRequests;
-        if (requests && requests.session === this.session) {
-            for (const pending of requests.pending) {
+        const recorded = requests && requests.session === this.session ? requests : null;
+        if (!effective && !recorded?.everAccepted.has(layer)) {
+            return true;
+        }
+        if (recorded) {
+            for (const pending of recorded.pending) {
                 if (pending.layers.includes(layer)) {
                     return true;
                 }
@@ -864,11 +912,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public _retireLayerWrapper(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): void {
         if (!this.inXRSession) {
-            if (this._sessionEndConfirmed) {
-                wrappedLayer.dispose();
-            } else {
-                wrappedLayer._disposeKeepingNativeLayer();
-            }
+            WebXRSessionManager._DisposeLayerWrapper(wrappedLayer, this._sessionEndConfirmed);
             return;
         }
         if (this._isLayerWrapperRetired(wrappedLayer)) {
@@ -1083,11 +1127,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 // The wrapper disposes its provider: the session cleanup must not dispose it a second time.
                 this._baseLayerRTTProvider = null;
             }
-            if (destroyNativeLayers) {
-                wrappedLayer.dispose();
-            } else {
-                wrappedLayer._disposeKeepingNativeLayer();
-            }
+            WebXRSessionManager._DisposeLayerWrapper(wrappedLayer, destroyNativeLayers);
         }
     }
 

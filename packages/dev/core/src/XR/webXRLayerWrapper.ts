@@ -1,3 +1,4 @@
+import { Logger } from "../Misc/logger";
 import { type Nullable } from "../types";
 import { type WebXRLayerRenderTargetTextureProvider } from "./webXRRenderTargetTextureProvider";
 import { type WebXRSessionManager } from "./webXRSessionManager";
@@ -91,18 +92,33 @@ export class WebXRLayerWrapper<LayerTypeT extends WebXRSupportedLayerType = WebX
     }
 
     /**
-     * Whether {@link dispose} already ran. Disposing a wrapper again does nothing: a wrapper the app disposed itself can
-     * still be released by the feature or the session manager that tracks it, and the other way around.
+     * Runs two steps of a disposal in order. Each step releases resources of its own and records only what it released,
+     * so that disposing again skips what was released and retries what was not (a wrapper the app disposed itself can
+     * still be released by the feature or the session manager that tracks it, and the other way around). A step that
+     * throws does not stop the next one, and its error is rethrown once both ran.
+     * @param first the first step
+     * @param second the second step
      * @internal
      */
-    protected _isDisposed = false;
+    protected static _DisposeInSteps(first: () => void, second: () => void): void {
+        try {
+            first();
+        } catch (error) {
+            try {
+                second();
+            } catch (secondError) {
+                Logger.Warn(["Could not dispose an XR layer wrapper.", secondError]);
+            }
+            throw error;
+        }
+        second();
+    }
 
     /**
      * Disposes the render target provider created for this layer.
-     * Disposing a wrapper more than once has no further effect.
+     * Disposing a wrapper again releases only what a previous disposal could not (for example, because a callback threw).
      */
     public dispose(): void {
-        this._isDisposed = true;
         if (this._rttWrapper) {
             this._rttWrapper.dispose();
             this._rttWrapper = null;

@@ -36,6 +36,9 @@ export class WebXRCompositionLayerWrapper<
      */
     public readonly usesRenderTargetProvider: boolean = true;
 
+    /** Whether {@link dispose} destroyed the native layer: disposing again does not destroy it a second time. */
+    private _nativeLayerDestroyed = false;
+
     /**
      * Whether the native layer exposes compositor opacity control.
      */
@@ -147,15 +150,19 @@ export class WebXRCompositionLayerWrapper<
 
     /**
      * Disposes the Babylon render-target resources and destroys the native layer when this wrapper owns it.
+     * If releasing the render-target resources throws, the native layer is still destroyed and the error is rethrown;
+     * disposing again retries only what was not released.
      */
     public override dispose(): void {
-        if (this._isDisposed) {
-            return;
-        }
-        super.dispose();
-        if (this._destroyLayerOnDispose && !this._keepNativeLayerOnDispose) {
-            this.layer.destroy();
-        }
+        WebXRLayerWrapper._DisposeInSteps(
+            () => super.dispose(),
+            () => {
+                if (this._destroyLayerOnDispose && !this._keepNativeLayerOnDispose && !this._nativeLayerDestroyed) {
+                    this.layer.destroy();
+                    this._nativeLayerDestroyed = true;
+                }
+            }
+        );
     }
 }
 
@@ -241,13 +248,14 @@ export class WebXRSpatialLayerWrapper<
      * Disposes the native layer wrapper and its Babylon transform node when the node was created by Babylon.
      */
     public override dispose(): void {
-        if (this._isDisposed) {
-            return;
-        }
-        super.dispose();
-        if (this._ownsTransformNode) {
-            this.transformNode.dispose();
-        }
+        WebXRLayerWrapper._DisposeInSteps(
+            () => super.dispose(),
+            () => {
+                if (this._ownsTransformNode && !this.transformNode.isDisposed()) {
+                    this.transformNode.dispose();
+                }
+            }
+        );
     }
 }
 
