@@ -190,7 +190,9 @@ describe("WebXRDefaultExperience", () => {
             /** The touch ends: the runtime removes the input source. */
             const endTouch = () => listeners.get("inputsourceschange")!({ added: [], removed: [touch] });
             const disposed = async () => await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
-            return { experience, delivered, frame, endTouch, fireEnd: () => listeners.get("end")!(), disposed };
+            /** The runtime adds another screen input source. */
+            const addTouch = () => listeners.get("inputsourceschange")!({ added: [{ targetRayMode: "screen", handedness: "none", profiles: [] }], removed: [] });
+            return { experience, delivered, frame, endTouch, addTouch, fireEnd: () => listeners.get("end")!(), disposed };
         }
 
         type Held = Awaited<ReturnType<typeof holdTouch>>;
@@ -242,6 +244,53 @@ describe("WebXRDefaultExperience", () => {
             // Whichever way it ended, the touch's controller is gone, and its meshes with it.
             expect(Object.keys((held.experience.pointerSelection as any)._controllers)).toEqual([]);
             expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+        });
+
+        // An observer that throws during the session's end interrupts the end observers after it: when the features manager
+        // detaches pointer selection, WebXRInput's own end observer comes later. The input sources are removed all the same.
+        const throwingObservers: Array<[string, (held: Held, error: Error) => void]> = [
+            [
+                "an application observer of the canceled pointer up",
+                (_, error) =>
+                    scene.onPointerObservable.add(() => {
+                        throw error;
+                    }, PointerEventTypes.POINTERUP),
+            ],
+            [
+                "an application observer of each controller's removal",
+                (held, error) =>
+                    held.experience.input.onControllerRemovedObservable.add(() => {
+                        throw error;
+                    }),
+            ],
+        ];
+
+        it.each(throwingObservers)("when %s throws as the session ends, every input source is still removed and disposed, and the first error surfaces", async (_, arrange) => {
+            const held = await holdTouch();
+            held.addTouch();
+            held.frame();
+            const sources = [...held.experience.input.controllers];
+            expect(sources.length).toBe(2);
+            const removed: unknown[] = [];
+            held.experience.input.onControllerRemovedObservable.add((source) => removed.push(source));
+            const error = new Error("application observer failed");
+            arrange(held, error);
+
+            expect(() => held.fireEnd()).toThrow(error);
+
+            // The touch held on the mesh was canceled, once.
+            expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+            // Every input source is reported removed, once, and disposed with its pointer.
+            expect(held.experience.input.controllers).toEqual([]);
+            expect(removed).toEqual(sources);
+            for (const source of sources) {
+                expect(source.pointer.isDisposed()).toBe(true);
+            }
+            expect(Object.keys((held.experience.pointerSelection as any)._controllers)).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+            // The scene is kept, and the session is over.
+            expect(scene.isDisposed).toBe(false);
+            expect(held.experience.baseExperience.sessionManager.inXRSession).toBe(false);
         });
     });
 });

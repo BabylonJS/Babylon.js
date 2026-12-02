@@ -270,6 +270,67 @@ describe("InputManager simulated presses", () => {
         expect(pressedMeshes().size).toBe(0);
     });
 
+    /** What a pre-pointer observer of pointer 1's cancel does, once, and what that cancel then delivers. */
+    const duringCancel: Array<[string, () => void, string[], { pressedBy1?: Target }]> = [
+        ["nothing", () => {}, ["A:out", "up#1"], {}],
+        ["disposes the pressed mesh", () => meshes.A.dispose(), ["up#1"], {}],
+        ["removes the pressed mesh from the scene", () => scene.removeMesh(meshes.A), ["up#1"], {}],
+        ["disposes another mesh", () => meshes.B.dispose(), ["A:out", "up#1"], {}],
+        [
+            // The new press is pointer 1's own, and outlives the cancel.
+            "starts a new press of the same pointer on another mesh",
+            () => scene.simulatePointerDown(picks.B, { pointerId: 1, pointerType: "xr" }),
+            ["B:down", "A:out", "up#1"],
+            { pressedBy1: "B" },
+        ],
+        [
+            "starts a new press of the same pointer on the pressed mesh, then disposes it",
+            () => {
+                scene.simulatePointerDown(picks.A, { pointerId: 1, pointerType: "xr" });
+                meshes.A.dispose();
+            },
+            ["A:down", "up#1"],
+            { pressedBy1: "none" },
+        ],
+        [
+            // The nested cancel tells B; the removal it causes still reaches the outer cancel.
+            "cancels pointer 2's press on another mesh, whose own pre-pointer observer disposes pointer 1's mesh",
+            () => {
+                const disposeA = scene.onPrePointerObservable.add(() => {
+                    scene.onPrePointerObservable.remove(disposeA);
+                    meshes.A.dispose();
+                }, PointerEventTypes.POINTERUP);
+                scene._inputManager._simulatePointerCancel(picks.B, { pointerId: 2, pointerType: "xr" });
+            },
+            ["B:out", "up#2", "up#1"],
+            {},
+        ],
+    ];
+
+    it.each(duringCancel)("a cancel whose pre-pointer observer %s tells what its pointer pressed only if it is still in the scene", (_, action, expected, after) => {
+        runAll([
+            ["down", 1, "A"],
+            ["down", 2, "B"],
+        ]);
+        let ran = false;
+        scene.onPrePointerObservable.add((pointerInfo) => {
+            if (!ran && (pointerInfo.event as IPointerEvent).pointerId === 1) {
+                ran = true;
+                action();
+            }
+        }, PointerEventTypes.POINTERUP);
+
+        runAll([["cancel", 1, "none", expected]]);
+
+        expect(ran).toBe(true);
+        if (after.pressedBy1) {
+            expect(pressedMeshes().get(1)).toBe(after.pressedBy1 === "none" ? null : meshes[after.pressedBy1]);
+        } else {
+            expect(pressedMeshes().has(1)).toBe(false);
+        }
+        expect((scene._inputManager as any)._cancelingPressedMeshes).toEqual([]);
+    });
+
     it.each([
         ["no other press", [] as Step[]],
         [
@@ -394,11 +455,12 @@ describe("InputManager simulated presses", () => {
 
     describe("with sprites", () => {
         let sprite: Sprite;
+        let manager: SpriteManager;
         /** The sprite the pointer is over, for the scene's sprite picking. */
         let spriteUnderPointer: Sprite | null;
 
         beforeEach(async () => {
-            const manager = new SpriteManager("sprites", "", 1, 64, scene);
+            manager = new SpriteManager("sprites", "", 1, 64, scene);
             // The renderer loads its shaders asynchronously; let it finish before the test ends.
             await vi.waitUntil(() => (manager.spriteRenderer as any)._shadersLoaded === true);
             // The scene registers a new component's pointer stages the next time it renders.
@@ -465,6 +527,73 @@ describe("InputManager simulated presses", () => {
 
             runSpriteSteps(["off", ["cancel", 1, "none"]]);
             expect(scene._pickedDownSprite).toBeNull();
+        });
+
+        // Two pointers press the sprite; one is canceled, then the other is released off it. The scene's pressed sprite is the
+        // last one pressed: it stays pressed for the pointer still holding it, so that release is a pointer-out, as before.
+        const twoPointerSpritePresses: Array<[string, Array<Step | "over" | "off">]> = [
+            [
+                "the pointer that pressed first is canceled",
+                [
+                    "over",
+                    ["down", 1, "none", ["S:down"]],
+                    ["down", 2, "none", ["S:down"]],
+                    "off",
+                    ["cancel", 1, "none", ["S:out", "up#1"]],
+                    ["up", 2, "none", ["S:out", "up#2", "tap#2"]],
+                ],
+            ],
+            [
+                "the pointer that pressed last is canceled",
+                [
+                    "over",
+                    ["down", 1, "none", ["S:down"]],
+                    ["down", 2, "none", ["S:down"]],
+                    "off",
+                    ["cancel", 2, "none", ["S:out", "up#2"]],
+                    ["up", 1, "none", ["S:out", "up#1", "tap#1"]],
+                ],
+            ],
+            [
+                "both are released, as before",
+                [
+                    "over",
+                    ["down", 1, "none", ["S:down"]],
+                    ["down", 2, "none", ["S:down"]],
+                    "off",
+                    ["up", 1, "none", ["S:out", "up#1", "tap#1"]],
+                    ["up", 2, "none", ["S:out", "up#2", "tap#2"]],
+                ],
+            ],
+        ];
+
+        it.each(twoPointerSpritePresses)("two pointers press the sprite, and %s: a release off the sprite still tells it the pointer left", (_, steps) => {
+            runSpriteSteps(steps);
+
+            expect(pressedSpritePicks().size).toBe(0);
+        });
+
+        const disposals: Array<[string, () => void]> = [
+            ["the sprite is disposed", () => sprite.dispose()],
+            ["its sprite manager is disposed", () => manager.dispose()],
+        ];
+
+        it.each(disposals)("a sprite press is not told of its cancel when %s while it is pressed", (_, dispose) => {
+            runSpriteSteps(["over", ["down", 1, "none", ["S:down"]], "off"]);
+            dispose();
+
+            runSpriteSteps([["cancel", 1, "none", ["up#1"]]]);
+
+            expect(pressedSpritePicks().size).toBe(0);
+        });
+
+        it.each(disposals)("a sprite press is not told of its cancel when a pre-pointer observer of that cancel finds %s", (_, dispose) => {
+            runSpriteSteps(["over", ["down", 1, "none", ["S:down"]], "off"]);
+            scene.onPrePointerObservable.addOnce(dispose, PointerEventTypes.POINTERUP);
+
+            runSpriteSteps([["cancel", 1, "none", ["up#1"]]]);
+
+            expect(pressedSpritePicks().size).toBe(0);
         });
     });
 });

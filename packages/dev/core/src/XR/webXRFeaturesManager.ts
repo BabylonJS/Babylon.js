@@ -381,13 +381,27 @@ export class WebXRFeaturesManager implements IDisposable {
 
         // when session ends - detach
         this._xrSessionManager.onXRSessionEnded.add(() => {
+            // Every feature is detached even if an earlier one's detach throws (e.g. an application observer of a pointer up
+            // the detach delivers): each releases what it holds for the session. The first error surfaces once all are.
+            let failed = false;
+            let firstError: unknown;
             const features = this.getEnabledFeatures();
             for (const featureName of features) {
                 const feature = this._features[featureName];
                 if (feature.enabled && feature.featureImplementation.attached) {
-                    // detach, but don't disable!
-                    this.detachFeature(featureName);
+                    try {
+                        // detach, but don't disable!
+                        this.detachFeature(featureName);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
                 }
+            }
+            if (failed) {
+                throw firstError;
             }
         });
     }

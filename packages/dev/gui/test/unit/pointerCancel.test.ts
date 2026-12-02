@@ -287,12 +287,14 @@ describe("GUI controls and a canceled XR press", () => {
         | "the control, now behind a mesh of the main scene"
         | "a mesh of the main scene, the control having moved away"
         | "nothing, the control having moved away"
-        | "another control";
+        | "another control"
+        | "a mesh of the utility layer that is not a control";
     const landings: Landing[] = [
         "the control, now behind a mesh of the main scene",
         "a mesh of the main scene, the control having moved away",
         "nothing, the control having moved away",
         "another control",
+        "a mesh of the utility layer that is not a control",
     ];
 
     describe("GUI3D: a press that ends away from the control it holds, with no pointer move in between", () => {
@@ -424,6 +426,9 @@ describe("GUI controls and a canceled XR press", () => {
                     refresh(other.node!);
                     break;
                 }
+                case "a mesh of the utility layer that is not a control":
+                    createBox("notAControl", utilityLayerScene).position.z = -3;
+                    break;
             }
             for (const mesh of scene.meshes) {
                 mesh.computeWorldMatrix(true);
@@ -450,8 +455,11 @@ describe("GUI controls and a canceled XR press", () => {
             const result = endPress(kind, landing, false);
 
             // As before this change: a release on another control clicks; where the release moves the pointer out of the
-            // control first, there is no click, and a toggle button toggles on the pointer up all the same.
-            expect(result.counts).toEqual({ down: 1, up: 1, click: landing === "another control" ? 1 : 0 });
+            // control first, there is no click, and a toggle button toggles on the pointer up all the same. A release on a
+            // utility mesh that is not a control force-releases the held control, which clicks if the pointer still counts
+            // as over it (the holographic button does not).
+            const clicksAsBefore = landing === "another control" || (landing === "a mesh of the utility layer that is not a control" && kind !== "a holographic button") ? 1 : 0;
+            expect(result.counts).toEqual({ down: 1, up: 1, click: clicksAsBefore });
             const isToggle = kind === "a touch mesh toggle button" || kind === "a touch holographic toggle button";
             expect(result.toggles).toEqual(isToggle ? [true] : []);
             expect(result.isToggled()).toBe(isToggle);
@@ -484,6 +492,23 @@ describe("GUI controls and a canceled XR press", () => {
             expect(result.held()).toEqual([]);
         });
 
+        it("a canceled pointer that the control no longer counts as down (forcePointerUp released it) takes nothing from another pointer's press", () => {
+            const { control } = createControl("a mesh button");
+            const counts = observe3D(control);
+            control._onPointerDown(control, Vector3.Zero(), 200, 0);
+            control.forcePointerUp();
+            expect(counts).toEqual({ down: 1, up: 1, click: 1 });
+            control._onPointerDown(control, Vector3.Zero(), 201, 0);
+            expect(counts).toEqual({ down: 2, up: 1, click: 1 });
+
+            control._cancelPointerDown(200);
+
+            // The second pointer still holds the control, and its release is the control's release.
+            expect(counts).toEqual({ down: 2, up: 1, click: 1 });
+            control._onPointerUp(control, Vector3.Zero(), 201, 0, true);
+            expect(counts).toEqual({ down: 2, up: 2, click: 2 });
+        });
+
         it("a pointer-out notification without a pointer info releases the held control as before", () => {
             const { control, toggle } = createControl("a touch mesh toggle button");
             const counts = observe3D(control);
@@ -504,7 +529,7 @@ describe("GUI controls and a canceled XR press", () => {
 
     describe("GUI3D: an XR press that ends inside a frame, after the frame's pick and before its pointer move", () => {
         const canceledEndings = endings.filter(([, expected]) => !expected.click).map(([ending]) => ending) as Array<Exclude<Ending, "the trigger is released">>;
-        const xrLandings = landings.filter((landing) => landing !== "another control");
+        const xrLandings = landings.filter((landing) => landing !== "another control" && landing !== "a mesh of the utility layer that is not a control");
         const cases = canceledEndings.flatMap((ending) => xrLandings.map((landing) => [ending, landing] as [Exclude<Ending, "the trigger is released">, Landing]));
         let manager: GUI3DManager;
         let buttonMesh: Mesh;

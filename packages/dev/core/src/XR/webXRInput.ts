@@ -54,6 +54,7 @@ export class WebXRInput implements IDisposable {
     public controllers: Array<WebXRInputSource> = [];
     private _frameObserver: Nullable<Observer<any>>;
     private _sessionEndedObserver: Nullable<Observer<any>>;
+    private _sessionCleanupObserver: Nullable<Observer<void>>;
     private _sessionInitObserver: Nullable<Observer<any>>;
     private _currentXRSession: Nullable<XRSession> = null;
     /**
@@ -84,14 +85,15 @@ export class WebXRInput implements IDisposable {
     ) {
         // Remove controllers when exiting XR
         this._sessionEndedObserver = this.xrSessionManager.onXRSessionEnded.add(() => {
-            this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
-            this._currentXRSession = null;
-            this._addAndRemoveControllers(
-                [],
-                this.controllers.map((c) => {
-                    return c.inputSource;
-                })
-            );
+            this._removeAllControllers();
+        });
+        // The end observer above does not run if an earlier end observer throws (e.g. an application observer of a pointer up
+        // that a feature delivers as it is detached). The session's cleanup, which runs whatever an end observer did, then
+        // removes and disposes the controllers that are left. Once the end observer has run, there are none.
+        this._sessionCleanupObserver = this.xrSessionManager._onSessionCleanupObservable.add(() => {
+            if (this.controllers.length || this._currentXRSession) {
+                this._removeAllControllers();
+            }
         });
 
         this._sessionInitObserver = this.xrSessionManager.onXRSessionInit.add((session) => {
@@ -128,6 +130,17 @@ export class WebXRInput implements IDisposable {
         this._addAndRemoveControllers(event.added, event.removed);
     };
 
+    private _removeAllControllers() {
+        this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
+        this._currentXRSession = null;
+        this._addAndRemoveControllers(
+            [],
+            this.controllers.map((c) => {
+                return c.inputSource;
+            })
+        );
+    }
+
     private _addAndRemoveControllers(addInputs: readonly XRInputSource[], removeInputs: readonly XRInputSource[]) {
         // Add controllers if they don't already exist
         const sources = this.controllers.map((c) => {
@@ -157,9 +170,30 @@ export class WebXRInput implements IDisposable {
             }
         }
         this.controllers = keepControllers;
+        // Every removed controller is reported and disposed, even if an observer of an earlier one throws: the controllers
+        // are no longer listed, so nothing would dispose them later. The first error surfaces once they all are.
+        let failed = false;
+        let firstError: unknown;
         for (const c of removedControllers) {
-            this.onControllerRemovedObservable.notifyObservers(c);
-            c.dispose();
+            try {
+                this.onControllerRemovedObservable.notifyObservers(c);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+            try {
+                c.dispose();
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
         }
     }
 
@@ -175,6 +209,7 @@ export class WebXRInput implements IDisposable {
         this.xrSessionManager.onXRFrameObservable.remove(this._frameObserver);
         this.xrSessionManager.onXRSessionInit.remove(this._sessionInitObserver);
         this.xrSessionManager.onXRSessionEnded.remove(this._sessionEndedObserver);
+        this.xrSessionManager._onSessionCleanupObservable.remove(this._sessionCleanupObserver);
         this.onControllerAddedObservable.clear();
         this.onControllerRemovedObservable.clear();
 

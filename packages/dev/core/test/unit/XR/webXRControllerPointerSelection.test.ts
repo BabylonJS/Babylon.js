@@ -306,6 +306,7 @@ describe("WebXRControllerPointerSelection", () => {
                 grip: null,
                 motionController: null,
                 onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
             } as any;
         }
 
@@ -1326,14 +1327,14 @@ describe("WebXRControllerPointerSelection", () => {
                     // The number of held pointers whose release has started and not returned yet.
                     let releasing = 0;
                     let mostReleasingAtOnce = 0;
-                    const releaseHeldPointer = feature._releaseHeldPointer.bind(feature);
+                    const releaseHeldPointer = feature._releaseHeldPointer;
                     feature._releaseHeldPointer = (controllerData: { pointerDownTriggered?: boolean }) => {
                         if (!controllerData.pointerDownTriggered) {
-                            return releaseHeldPointer(controllerData);
+                            return releaseHeldPointer.call(feature, controllerData);
                         }
                         mostReleasingAtOnce = Math.max(mostReleasingAtOnce, ++releasing);
                         try {
-                            return releaseHeldPointer(controllerData);
+                            return releaseHeldPointer.call(feature, controllerData);
                         } finally {
                             releasing--;
                         }
@@ -1611,7 +1612,8 @@ describe("WebXRControllerPointerSelection", () => {
                     ],
                 ],
                 [
-                    // Detaching does not release a gaze pointer; its input source's disposal still does.
+                    // Detaching ends a gaze's press as it ends any held press: canceled, right after the down. The removal
+                    // that follows has nothing left to release.
                     "the dwell-down's observer detaches the feature, then the input source is removed",
                     {},
                     [
@@ -1620,7 +1622,7 @@ describe("WebXRControllerPointerSelection", () => {
                                 setup.onNext(DOWN, () => setup.feature.detach());
                                 setup.press();
                             },
-                            [DOWN],
+                            [DOWN, UP],
                         ],
                         [(setup) => setup.removeInput(), [DOWN, UP]],
                     ],
@@ -1642,6 +1644,239 @@ describe("WebXRControllerPointerSelection", () => {
                 setup.frame();
                 expect(eventsSoFar().map((event) => event.type)).toEqual(steps[steps.length - 1][1]);
                 expect(eventsSoFar().filter((event) => event.nested)).toEqual([]);
+            });
+
+            type AnyPath = InputPath | "gaze dwell";
+            const everyPath: AnyPath[] = [...inputPaths, "gaze dwell"];
+            const touchOrGaze = (path: AnyPath) => path === "screen touch" || path === "gaze dwell";
+            /** Whether the scene still holds a simulated press for the pointer (see InputManager._simulatePointerCancel). */
+            const scenePressHeld = (pointerId: number) => (scene._inputManager as any)._simulatedPressedMeshes.has(pointerId) as boolean;
+
+            /** A press of the given kind of input, held on a hit with an OnPick action. */
+            async function holdOnHit(path: AnyPath) {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput(path, path === "gaze dwell" ? { timeToSelect: 100 } : undefined, { aim: aimThroughOrigin });
+                setup.press();
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                expect((setup.feature as any)._controllers["input-0"].pick.pickedMesh).toBe(hit.target);
+                expect(scenePressHeld(setup.pointerId)).toBe(true);
+                return { hit, setup };
+            }
+
+            /** Asserts one pointer up for the held press, completed or canceled, and that nothing more follows. */
+            function expectEndedOnce(hit: ReturnType<typeof setUpHitTarget>, setup: Setup, kind: "completed" | "canceled") {
+                const clicks = kind === "completed" ? 1 : 0;
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                expect(hit.picks).toHaveBeenCalledTimes(clicks);
+                expect(hit.taps).toHaveBeenCalledTimes(clicks);
+                expect(scenePressHeld(setup.pointerId)).toBe(false);
+                expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                setup.frame();
+                setup.frame();
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+            }
+
+            /**
+             * Teardowns that end a press still held, during the session or as it ends. Each one cancels it, except the removal
+             * of a touch's or a gaze's input source during the session: that is the input's own release, and completes it.
+             */
+            const forcedEndings: Array<[string, (setup: Setup) => Promise<void>, (path: AnyPath) => "completed" | "canceled"]> = [
+                ["the feature is detached", async (setup) => setup.feature.detach(), () => "canceled"],
+                [
+                    "the feature is detached and attached again",
+                    async (setup) => {
+                        setup.feature.detach();
+                        setup.feature.attach();
+                    },
+                    () => "canceled",
+                ],
+                ["the feature is disposed", async (setup) => setup.feature.dispose(), () => "canceled"],
+                ["the input source is disposed without a removal notification", async (setup) => setup.disposeInputs(), () => "canceled"],
+                ["the input source is removed", async (setup) => setup.removeInput(), (path) => (touchOrGaze(path) ? "completed" : "canceled")],
+                ["the session ends, with the feature attached and the input source kept", async (setup) => setup.fireEnd(), () => "canceled"],
+                [
+                    "the session ends and its end observers remove the input source and detach the feature",
+                    async (setup) => {
+                        sessionManager.onXRSessionEnded.add(() => {
+                            setup.removeInput();
+                            setup.feature.detach();
+                        });
+                        setup.fireEnd();
+                    },
+                    () => "canceled",
+                ],
+            ];
+
+            it.each(everyPath.flatMap((path) => forcedEndings.map(([name, end, kind]) => [path, name, kind(path), end] as const)))(
+                "%s: a press held on a hit when %s is %s, once, and the scene holds no press for its pointer afterwards",
+                async (path, _, kind, end) => {
+                    const { hit, setup } = await holdOnHit(path);
+
+                    await end(setup);
+                    setup.frame();
+
+                    expectEndedOnce(hit, setup, kind);
+                }
+            );
+
+            /** Releases the input made before a teardown that comes ahead of the next frame: each completes its press. */
+            const releasedThenTornDown: Array<[string, AnyPath, (setup: Setup) => Promise<void>]> = [
+                [
+                    "a selectend waits for a frame and the feature is detached",
+                    "select events",
+                    async (setup) => {
+                        setup.select("selectend");
+                        setup.feature.detach();
+                    },
+                ],
+                [
+                    "a selectend waits for a frame and the input source is disposed without a removal notification",
+                    "select events",
+                    async (setup) => {
+                        setup.select("selectend");
+                        setup.disposeInputs();
+                    },
+                ],
+                [
+                    "the touch ends and the feature is detached",
+                    "screen touch",
+                    async (setup) => {
+                        setup.removeInput();
+                        setup.feature.detach();
+                    },
+                ],
+                [
+                    "the gaze's input source is removed and the feature is detached",
+                    "gaze dwell",
+                    async (setup) => {
+                        setup.removeInput();
+                        setup.feature.detach();
+                    },
+                ],
+            ];
+
+            it.each(releasedThenTornDown)("when %s before the next frame (%s), the press completes once", async (_, path, end) => {
+                const { hit, setup } = await holdOnHit(path);
+
+                await end(setup);
+                setup.frame();
+
+                expectEndedOnce(hit, setup, "completed");
+            });
+
+            describe("a camera gaze", () => {
+                /**
+                 * A camera gaze in a running session, aimed at a target with an OnPick action. The scene is kept throughout.
+                 * Every frame the gaze holds still counts as a full dwell.
+                 */
+                async function setUpCameraGaze() {
+                    const hit = setUpHitTarget();
+                    const { fireEnd } = await startSession();
+                    vi.spyOn(engine, "getDeltaTime").mockReturnValue(1000000);
+                    const aim = { x: 0, onTarget: true };
+                    const gazeCamera = new TransformNode("gazeCamera", scene) as any;
+                    gazeCamera.getForwardRayToRef = (ray: Ray) => {
+                        ray.origin.set(aim.x, 0, -5);
+                        ray.direction.set(0, aim.onTarget ? 0 : 1, aim.onTarget ? 1 : 0);
+                    };
+                    // There is no controller for the gaze to be the attached one of: select on every pointer.
+                    const { feature } = createAttachedFeature({ gazeCamera, timeToSelect: 100, enablePointerSelectionOnAllControllers: true });
+                    const frame = () => {
+                        sessionManager.inXRFrameLoop = true;
+                        try {
+                            sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+                        } finally {
+                            sessionManager.inXRFrameLoop = false;
+                        }
+                    };
+                    const events: Array<{ type: number; pointerId: number }> = [];
+                    scene.onPointerObservable.add((pointerInfo) => {
+                        if (pointerInfo.type === PointerEventTypes.POINTERDOWN || pointerInfo.type === PointerEventTypes.POINTERUP) {
+                            events.push({ type: pointerInfo.type, pointerId: (pointerInfo.event as PointerEvent).pointerId });
+                        }
+                    });
+                    const count = (type: number, pointerId: number) => events.filter((event) => event.type === type && event.pointerId === pointerId).length;
+                    return {
+                        hit,
+                        feature,
+                        fireEnd,
+                        frame,
+                        aim,
+                        count,
+                        pointerId: () => (feature as any)._controllers["camera"].id as number,
+                        /** The gaze holds still on the target: one frame starts the dwell, the next one presses. */
+                        dwell: () => {
+                            frame();
+                            frame();
+                        },
+                    };
+                }
+                type CameraGaze = Awaited<ReturnType<typeof setUpCameraGaze>>;
+
+                const retirements: Array<[string, (gaze: CameraGaze) => void]> = [
+                    [
+                        "the feature is detached and attached again",
+                        (gaze) => {
+                            gaze.feature.detach();
+                            gaze.feature.attach();
+                        },
+                    ],
+                    [
+                        // As before, a gaze that leaves every mesh sends no pointer up: the press is still held when it retires.
+                        "the gaze leaves every mesh, then the feature is detached and attached again",
+                        (gaze) => {
+                            gaze.aim.onTarget = false;
+                            gaze.frame();
+                            gaze.aim.onTarget = true;
+                            gaze.feature.detach();
+                            gaze.feature.attach();
+                        },
+                    ],
+                ];
+
+                it.each(retirements)("when %s after each delivered down, each retired pointer's press is canceled once and the scene holds none of them", async (_, retire) => {
+                    const gaze = await setUpCameraGaze();
+                    const retired: number[] = [];
+                    for (let cycle = 0; cycle < 3; cycle++) {
+                        const pointerId = gaze.pointerId();
+                        gaze.dwell();
+                        expect(gaze.count(PointerEventTypes.POINTERDOWN, pointerId)).toBe(1);
+
+                        retire(gaze);
+                        retired.push(pointerId);
+
+                        expect(gaze.pointerId()).not.toBe(pointerId);
+                        for (const retiredId of retired) {
+                            expect(gaze.count(PointerEventTypes.POINTERDOWN, retiredId)).toBe(1);
+                            expect(gaze.count(PointerEventTypes.POINTERUP, retiredId)).toBe(1);
+                        }
+                        expect((scene._inputManager as any)._simulatedPressedMeshes.size).toBe(0);
+                    }
+                    expect(gaze.hit.onPick).not.toHaveBeenCalled();
+                    expect(gaze.hit.picks).not.toHaveBeenCalled();
+                    expect(gaze.hit.taps).not.toHaveBeenCalled();
+                });
+
+                it("when the session ends with the feature attached, a held dwell is canceled once, and the gaze moving on releases nothing again", async () => {
+                    const gaze = await setUpCameraGaze();
+                    const pointerId = gaze.pointerId();
+                    gaze.dwell();
+
+                    gaze.fireEnd();
+
+                    expect(gaze.count(PointerEventTypes.POINTERUP, pointerId)).toBe(1);
+                    expect((scene._inputManager as any)._simulatedPressedMeshes.size).toBe(0);
+                    // The feature keeps its gaze pair. Moving to another point of the target no longer owes a pointer up.
+                    expect(gaze.pointerId()).toBe(pointerId);
+                    gaze.aim.x = 0.3;
+                    gaze.frame();
+                    gaze.frame();
+                    expect(gaze.count(PointerEventTypes.POINTERUP, pointerId)).toBe(1);
+                    expect(gaze.hit.onPick).not.toHaveBeenCalled();
+                    expect(gaze.hit.taps).not.toHaveBeenCalled();
+                });
             });
         });
 

@@ -460,6 +460,45 @@ describe("WebXRFeaturesManager – extended", () => {
             // Should not throw
             featuresManager.detachFeature("nonexistent-feature");
         });
+
+        it.each([
+            ["no feature's detach throws", [false, false, false]],
+            ["the first feature's detach throws", [true, false, false]],
+            ["the second feature's detach throws", [false, true, false]],
+            ["every feature's detach throws", [true, true, true]],
+        ])("detaches every attached feature when the session ends and %s, then surfaces the first error", (_, throws) => {
+            const errors = throws.map((_, index) => new Error(`detach ${index} failed`));
+            const features = throws.map((throwing, index) => {
+                const name = uniqueFeatureName() as any;
+                const feature = createMockFeature();
+                feature.detach = vi.fn(() => {
+                    feature.attached = false;
+                    if (throwing) {
+                        // e.g. an application observer of a pointer up that the detach delivers
+                        throw errors[index];
+                    }
+                    return true;
+                });
+                WebXRFeaturesManager.AddWebXRFeature(name, createMockFeatureConstructor(feature), 1, true);
+                featuresManager.enableFeature(name, 1);
+                feature.attached = true;
+                return feature;
+            });
+
+            let surfaced: unknown;
+            try {
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+            } catch (error) {
+                surfaced = error;
+            }
+
+            for (const feature of features) {
+                expect(feature.detach).toHaveBeenCalledTimes(1);
+                expect(feature.attached).toBe(false);
+            }
+            const firstThrowing = throws.indexOf(true);
+            expect(surfaced).toBe(firstThrowing === -1 ? undefined : errors[firstThrowing]);
+        });
     });
 
     describe("dispose", () => {

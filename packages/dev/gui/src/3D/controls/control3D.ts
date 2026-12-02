@@ -451,10 +451,11 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
      * @internal
      */
     public _cancelPointerDown(pointerId: number) {
-        do {
+        // A pointer the control no longer counts as down (e.g. forcePointerUp() released it) has nothing to let go: releasing
+        // it anyway would take a press away from another pointer.
+        while (this._downPointerIds[pointerId] > 0) {
             this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
-        } while (this._downPointerIds[pointerId] > 0);
-        delete this._downPointerIds[pointerId];
+        }
     }
 
     /**

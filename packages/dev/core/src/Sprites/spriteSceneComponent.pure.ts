@@ -37,6 +37,8 @@ export class SpriteSceneComponent implements ISceneComponent {
 
     /** @internal */
     private _spritePredicate: (sprite: Sprite) => boolean;
+    // the pointer whose pointer down made scene._pickedDownSprite the pressed sprite
+    private _pickedDownSpritePointerId = -1;
 
     /**
      * Creates a new instance of the component for the given scene
@@ -137,6 +139,7 @@ export class SpriteSceneComponent implements ISceneComponent {
             if (pickResult && pickResult.hit && pickResult.pickedSprite) {
                 if (pickResult.pickedSprite.actionManager) {
                     scene._pickedDownSprite = pickResult.pickedSprite;
+                    this._pickedDownSpritePointerId = evt.pointerId;
                     switch (evt.button) {
                         case 0:
                             pickResult.pickedSprite.actionManager.processTrigger(
@@ -170,6 +173,11 @@ export class SpriteSceneComponent implements ISceneComponent {
         return pickResult;
     }
 
+    private _isSpriteInScene(sprite: Sprite): boolean {
+        const manager = sprite.manager;
+        return manager.sprites.indexOf(sprite) !== -1 && !!this.scene.spriteManagers && this.scene.spriteManagers.indexOf(manager) !== -1;
+    }
+
     private _pointerUp(
         unTranslatedPointerX: number,
         unTranslatedPointerY: number,
@@ -181,11 +189,18 @@ export class SpriteSceneComponent implements ISceneComponent {
         const scene = this.scene;
         if (canceled) {
             // A canceled press: nothing is picked up or picked, wherever the pointer is by now. The sprite the press began
-            // on (the pick of its pointer down) hears that the pointer left it, and is no longer the pressed sprite.
+            // on (the pick of its pointer down) hears that the pointer left it, unless it was disposed (or its manager) since.
             const pressedSprite = pickResult?.pickedSprite;
-            if (pressedSprite) {
+            if (pressedSprite && this._isSpriteInScene(pressedSprite)) {
                 if (scene._pickedDownSprite === pressedSprite) {
-                    scene._pickedDownSprite = null;
+                    // It stays the pressed sprite for another pointer that still holds it; otherwise it is no longer
+                    // pressed, if the canceled pointer is the one that pressed it last.
+                    const holder = scene._inputManager._getSimulatedPressOnSprite(pressedSprite);
+                    if (holder !== -1) {
+                        this._pickedDownSpritePointerId = holder;
+                    } else if (this._pickedDownSpritePointerId === evt.pointerId) {
+                        scene._pickedDownSprite = null;
+                    }
                 }
                 if (pressedSprite.actionManager) {
                     pressedSprite.actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNewFromSprite(pressedSprite, scene, evt));

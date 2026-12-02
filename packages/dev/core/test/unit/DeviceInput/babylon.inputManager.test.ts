@@ -17,7 +17,7 @@ import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
 import { type ITestDeviceInputSystem, TestDeviceInputSystem } from "./testDeviceInputSystem";
-import { SpriteManager } from "core/Sprites";
+import { Sprite, SpriteManager } from "core/Sprites";
 import { Mesh } from "core/Meshes/mesh";
 import { ActionEvent, ActionManager, ExecuteCodeAction } from "core/Actions";
 
@@ -909,6 +909,51 @@ describe("InputManager", () => {
         }
 
         expect(passedTest).toBe(true);
+    });
+
+    it.each([
+        ["alone", false],
+        ["while an XR pointer that pressed the sprite first is canceled before the mouse's release", true],
+    ])("a sprite pressed by the mouse and released off it is told the pointer left, as before (%s)", (_, withXRPointer) => {
+        const log: string[] = [];
+        if (deviceInputSystem && scene) {
+            new SpriteManager("sprites", "", 1, 1, scene);
+            // The scene registers a new component's pointer stages the next time it renders.
+            (scene as any)._registerTransientComponents();
+            const sprite = new Sprite("S", scene.spriteManagers![0]);
+            sprite.actionManager = new ActionManager(scene);
+            sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickDownTrigger, () => log.push("down")));
+            sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickOutTrigger, () => log.push("out")));
+            let overSprite = true;
+            vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+                const pick = new PickingInfo();
+                if (overSprite) {
+                    pick.hit = true;
+                    pick.pickedSprite = sprite;
+                }
+                return pick;
+            });
+            const xrPointer = { pointerId: 200, pointerType: "xr" };
+            if (withXRPointer) {
+                scene.simulatePointerDown(new PickingInfo(), xrPointer);
+            }
+
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 128, false);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Vertical, 128, false);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Move, 1);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.LeftClick, 1);
+            overSprite = false;
+            if (withXRPointer) {
+                scene._inputManager._simulatePointerCancel(new PickingInfo(), xrPointer);
+            }
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 0, false);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Vertical, 0, false);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.Move, 1);
+            deviceInputSystem.changeInput(DeviceType.Mouse, 0, PointerInput.LeftClick, 0);
+        }
+
+        // The XR pointer's press and its cancel, then the mouse's press and its release off the sprite.
+        expect(log).toEqual(withXRPointer ? ["down", "down", "out", "out"] : ["down", "out"]);
     });
 
     it("doesn't use lazy picking with SpriteManager", () => {
