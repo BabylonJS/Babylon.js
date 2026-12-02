@@ -5395,7 +5395,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Prepare Frame
         if (this.postProcessManager && !camera._multiviewTexture && !this.prePass && singleViewPostProcesses) {
-            this.postProcessManager._prepareFrame();
+            this.postProcessManager._prepareFrame(camera.outputRenderTarget?.getInternalTexture());
         }
 
         // Before Camera Draw

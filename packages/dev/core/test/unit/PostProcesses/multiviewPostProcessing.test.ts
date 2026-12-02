@@ -872,6 +872,41 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             expect(jittered()).toBe(false);
         });
 
+        it("draws the eyes for TAA with one sample of the sequence of each eye in each frame, which each eye goes through whole", async () => {
+            RegisterPostProcessRenderPipelineManagerSceneComponent(PostProcessRenderPipelineManager);
+            engine.getCaps().texelFetch = true;
+            const head = createHead();
+            const eyes = addEyes(head);
+            const projections = eyes.map((eye) => {
+                eye.freezeProjectionMatrix(Matrix.PerspectiveFovLH(1.2, 1, 0.1, 100));
+                return eye.getProjectionMatrix().clone();
+            });
+            renderMultiview(head);
+            const pipeline = new TAARenderingPipeline("taa", scene, [head]);
+            const samples = (pipeline as unknown as { _taaThinPostProcess: { samples: number } })._taaThinPostProcess.samples;
+            // the jitter of each eye when both eyes are drawn (once, before the post-processes of each eye)
+            const drawn = eyes.map(() => new Set<string>());
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                eyes.forEach((eye, index) => {
+                    const m = eye.getProjectionMatrix().m;
+                    drawn[index].add([m[8] - projections[index].m[8], m[9] - projections[index].m[9]].map((value) => value.toFixed(6)).join());
+                });
+            });
+            // (the eyes take their first frame to start: the frames after go through the sequence)
+            await renderFrames(1);
+            engine.endFrame();
+            drawn.forEach((set) => set.clear());
+
+            for (let frame = 0; frame < samples; frame++) {
+                await renderFrames(1);
+                engine.endFrame();
+            }
+
+            // the post-processes of the eyes keep the jitter the eyes were drawn with: they do not take every other sample
+            expect(drawn.map((set) => set.size)).toEqual([samples, samples]);
+            pipeline.dispose();
+        });
+
         it("keeps the prepass of a camera rendering a single view, before and after a camera rendering both eyes at once without it", async () => {
             const head = createHead();
             createPrePassEffect(head);

@@ -321,6 +321,13 @@ function CopyInto<T>(source: T[], target: T[]): void {
     }
 }
 
+// The value WebGPU takes for a GPUIntegerCoordinate, an [EnforceRange] unsigned long: the integer part of the number, or -1 for a number
+// it rejects
+function ToGPUIntegerCoordinate(value: number): number {
+    const integer = Math.trunc(value);
+    return integer >= 0 && integer <= 0xffffffff ? integer : -1;
+}
+
 /**
  * The web GPU engine class provides support for WebGPU version of babylon.js.
  * @since 5.0.0
@@ -430,7 +437,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // And when the frame starts to swap the target texture from the swap chain
     private _mainTexture: GPUTexture;
     private _depthTexture: GPUTexture;
-    private _mainTextureExtends: GPUExtent3D;
+    private _mainTextureExtends: { width: number; height: number; depthOrArrayLayers: number };
     private _depthTextureFormat: GPUTextureFormat | undefined;
     private _colorFormat: GPUTextureFormat | null;
     /** @internal */
@@ -1706,39 +1713,154 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     private _scissorsCurrent: { x: number; y: number; w: number; h: number } = { x: 0, y: 0, w: 0, h: 0 };
+    // Whether the last scissor command the draws of the open render pass follow set the rectangle of _scissorsCurrent: a render pass
+    // starts on its whole attachment. The draws follow the commands of the bundle list they are added to, or else those of the pass.
+    private _scissorsCurrentEnabled = false;
+    // Where that command was encoded: in the render pass (1) or in the bundle list (2), which the pass runs when it ends; 0 while the
+    // open render pass has none. When the draws go from one to the other in a render pass (a snapshot starts or stops being recorded,
+    // the compatibility mode changes), they do not know what the scissor is where they are now encoded: their first one sets it.
+    private _scissorsCurrentStream = 0;
+    // Whether the last scissor command encoded in the open render pass set a rectangle, and whether draws were added to the bundle
+    // list before it had any scissor command: they rely on the whole attachment the pass starts on, which the pass may not be on any
+    // more when it runs the list (see _endCurrentRenderPass)
+    private _renderPassScissorClipped = false;
+    private _bundleListOnWholeAttachment = false;
     protected _scissorCached = { x: 0, y: 0, z: 0, w: 0 };
+    // Only enableScissor() and disableScissor() set it: no rectangle stands for a disabled scissor, be it empty or invalid.
+    private _scissorEnabled = false;
+    // The extent of the attachments of the open render pass, which a disabled scissor covers, and whether it is the render pass of the
+    // canvas. The current render target does not tell: unBindFramebuffer() sets it to null for its callback while the render pass of
+    // the target is open, and the canvas can change size while its render pass is open.
+    private _renderPassWidth = 0;
+    private _renderPassHeight = 0;
+    private _renderPassIsMain = false;
 
-    private _mustUpdateScissor(): boolean {
-        const x = this._scissorCached.x,
-            y = this._scissorCached.y,
-            w = this._scissorCached.z,
-            h = this._scissorCached.w;
-
-        const update = this._scissorsCurrent.x !== x || this._scissorsCurrent.y !== y || this._scissorsCurrent.w !== w || this._scissorsCurrent.h !== h;
-
-        if (update) {
-            this._scissorsCurrent.x = this._scissorCached.x;
-            this._scissorsCurrent.y = this._scissorCached.y;
-            this._scissorsCurrent.w = this._scissorCached.z;
-            this._scissorsCurrent.h = this._scissorCached.w;
+    private _mustUpdateScissor(inBundleList: boolean): boolean {
+        const stream = this._scissorsCurrentStream;
+        if (stream && stream !== (inBundleList ? 2 : 1)) {
+            return true;
         }
 
-        return update;
+        if (!this._scissorEnabled) {
+            return this._scissorsCurrentEnabled;
+        }
+
+        const cached = this._scissorCached;
+        const current = this._scissorsCurrent;
+
+        return !this._scissorsCurrentEnabled || current.x !== cached.x || current.y !== cached.y || current.w !== cached.z || current.h !== cached.w;
     }
 
+    // The top of a scissor rectangle in the open render pass. The rectangle is given from the bottom of the canvas, and from the top of
+    // a render target, which is drawn Y-flipped (see _draw).
+    private _getScissorTop(y: number, height: number): number {
+        return this._renderPassIsMain ? this._renderPassHeight - height - y : y;
+    }
+
+    // Sets the scissor for the draws that follow, where they are encoded: in the bundle list given, or else in the open render pass
     private _applyScissor(bundleList: Nullable<WebGPUBundleList>): void {
-        const y = this._currentRenderTarget ? this._scissorCached.y : this.getRenderHeight() - this._scissorCached.w - this._scissorCached.y;
-
-        if (bundleList) {
-            bundleList.addItem(new WebGPURenderItemScissor(this._scissorCached.x, y, this._scissorCached.z, this._scissorCached.w));
-        } else {
+        let renderPass: Nullable<GPURenderPassEncoder> = null;
+        if (!bundleList) {
             this._flushRenderPassCommands();
-            this._getCurrentRenderPass().setScissorRect(this._scissorCached.x, y, this._scissorCached.z, this._scissorCached.w);
+            // before the extent of the render pass is read: this starts the pass if none is open
+            renderPass = this._getCurrentRenderPass();
+        }
+
+        const enabled = this._scissorEnabled;
+        const cached = this._scissorCached;
+        // WebGPU has no command that disables the scissor: the whole attachment is set again, not the viewport
+        let x = 0,
+            y = 0,
+            width = this._renderPassWidth,
+            height = this._renderPassHeight;
+        if (enabled) {
+            x = cached.x;
+            width = cached.z;
+            height = cached.w;
+            y = this._getScissorTop(cached.y, height);
+        }
+
+        if (renderPass) {
+            renderPass.setScissorRect(x, y, width, height);
+            this._renderPassScissorClipped = enabled;
+        } else {
+            bundleList!.addItem(new WebGPURenderItemScissor(x, y, width, height));
+        }
+
+        this._scissorsCurrentEnabled = enabled;
+        this._scissorsCurrentStream = renderPass ? 1 : 2;
+        if (enabled) {
+            const current = this._scissorsCurrent;
+            current.x = cached.x;
+            current.y = cached.y;
+            current.w = cached.z;
+            current.h = cached.w;
         }
     }
 
-    private _scissorIsActive() {
-        return this._scissorCached.x !== 0 || this._scissorCached.y !== 0 || this._scissorCached.z !== 0 || this._scissorCached.w !== 0;
+    // Whether a clear has no pixel to clear: the scissor is enabled on a rectangle without any pixel, which the attachments of the
+    // render pass contain. WebGPU rejects a rectangle they do not contain, or with a negative size, empty or not: the clear is issued
+    // with it, for WebGPU to report it. The rectangle is the one WebGPU gets: the integer part of each coordinate of the command.
+    private _clearIsEmpty(): boolean {
+        if (!this._scissorEnabled) {
+            return false;
+        }
+
+        const cached = this._scissorCached;
+        const x = ToGPUIntegerCoordinate(cached.x);
+        const width = ToGPUIntegerCoordinate(cached.z);
+        const height = ToGPUIntegerCoordinate(cached.w);
+        if ((width !== 0 && height !== 0) || x < 0 || width < 0 || height < 0) {
+            return false;
+        }
+
+        if (!this._currentRenderPass) {
+            // the extent of the render pass the clear would start
+            if (this._currentRenderTarget) {
+                this._setRenderTargetPassExtent(this._currentRenderTarget as WebGPURenderTargetWrapper);
+            } else {
+                this._setMainPassExtent();
+            }
+        }
+
+        // the top of the command: from the bottom of the canvas, or from the top of a render target
+        const y = ToGPUIntegerCoordinate(this._getScissorTop(cached.y, cached.w));
+        return y >= 0 && x + width <= this._renderPassWidth && y + height <= this._renderPassHeight;
+    }
+
+    // Keeps the extent of the attachments of the render pass of the canvas: the size the main attachments were created with (the canvas
+    // can have another one before the engine is resized)
+    private _setMainPassExtent(): void {
+        this._renderPassWidth = this._mainTextureExtends.width;
+        this._renderPassHeight = this._mainTextureExtends.height;
+        this._renderPassIsMain = true;
+    }
+
+    // Keeps the extent of the attachments of the render pass of a render target: the one of the mip level bound (see bindFramebuffer)
+    // of the texture the pass renders to. It is not always the size of the wrapper, which can be created on an existing texture
+    // (the colorAttachment option). Without a color texture, the extent is the one of the depth texture.
+    private _setRenderTargetPassExtent(rtWrapper: WebGPURenderTargetWrapper): void {
+        let gpuTexture: Nullable<GPUTexture> | undefined;
+        let mipLevel = this._rttRenderPassWrapper.colorAttachmentViewDescriptor?.baseMipLevel ?? 0;
+
+        if (rtWrapper._attachments && rtWrapper.isMulti) {
+            // the attachments of a render pass all have the same extent
+            const textures = rtWrapper.textures!;
+            for (let i = 0; i < textures.length && !gpuTexture; ++i) {
+                gpuTexture = (textures[i]?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+            }
+        } else {
+            gpuTexture = (rtWrapper.texture?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+        }
+
+        if (!gpuTexture) {
+            gpuTexture = (rtWrapper._depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>)?.underlyingResource;
+            mipLevel = this._rttRenderPassWrapper.depthAttachmentViewDescriptor?.baseMipLevel ?? 0;
+        }
+
+        this._renderPassWidth = Math.max(1, (gpuTexture ? gpuTexture.width : rtWrapper.width) >> mipLevel);
+        this._renderPassHeight = Math.max(1, (gpuTexture ? gpuTexture.height : rtWrapper.height) >> mipLevel);
+        this._renderPassIsMain = false;
     }
 
     /**
@@ -1753,6 +1875,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._scissorCached.y = y;
         this._scissorCached.z = width;
         this._scissorCached.w = height;
+        this._scissorEnabled = true;
     }
 
     /**
@@ -1760,7 +1883,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     public override disableScissor() {
         this._scissorCached.x = this._scissorCached.y = this._scissorCached.z = this._scissorCached.w = 0;
-        this._scissorsCurrent.x = this._scissorsCurrent.y = this._scissorsCurrent.w = this._scissorsCurrent.h = 0;
+        this._scissorEnabled = false;
     }
 
     private _stencilRefsCurrent = -1;
@@ -1814,7 +1937,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _resetRenderPassStates() {
         this._viewportsCurrent.x = this._viewportsCurrent.y = this._viewportsCurrent.w = this._viewportsCurrent.h = 0;
-        this._scissorsCurrent.x = this._scissorsCurrent.y = this._scissorsCurrent.w = this._scissorsCurrent.h = 0;
+        this._scissorsCurrentEnabled = false;
+        this._scissorsCurrentStream = 0;
+        this._renderPassScissorClipped = false;
+        this._bundleListOnWholeAttachment = false;
         this._stencilRefsCurrent = -1;
         this._blendColorsCurrent[0] = this._blendColorsCurrent[1] = this._blendColorsCurrent[2] = this._blendColorsCurrent[3] = null;
     }
@@ -1833,11 +1959,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             color.a = 1;
         }
 
+        if (this._clearIsEmpty()) {
+            // no pixel to clear: no render pass is started, and no clear is drawn (no pipeline draws one in an integer attachment)
+            return;
+        }
+
         if (stencil) {
             this._clearStencilValue = stencilClearValue;
         }
 
-        const hasScissor = this._scissorIsActive();
+        const hasScissor = this._scissorEnabled;
 
         if (backBuffer && color && hasScissor && this._currentRenderTarget) {
             const textures = this._currentRenderTarget.textures;
@@ -1857,8 +1988,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 if (!this._currentRenderPass) {
                     this._startRenderTargetRenderPass(this._currentRenderTarget, false, backBuffer ? color : null, depth, stencil);
                 }
-                this._applyScissor(!this.compatibilityMode ? this._bundleList : null);
-                this._clearFullQuad(backBuffer ? color : null, depth, stencil);
+                this._clearInScissor(backBuffer ? color : null, depth, stencil);
             } else {
                 if (this._currentRenderPass) {
                     this._endCurrentRenderPass();
@@ -1870,10 +2000,49 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 this._startMainRenderPass(!hasScissor, backBuffer ? color : null, depth, stencil);
             }
             if (hasScissor) {
-                this._applyScissor(!this.compatibilityMode ? this._bundleList : null);
-                this._clearFullQuad(backBuffer ? color : null, depth, stencil);
+                this._clearInScissor(backBuffer ? color : null, depth, stencil);
             }
         }
+    }
+
+    // Draws a clear in the open render pass, in the rectangle of the scissor
+    private _clearInScissor(clearColor: Nullable<IColor4Like>, clearDepth: boolean, clearStencil: boolean): void {
+        if (this.compatibilityMode && (this._snapshotRendering.record || this._snapshotRendering.play)) {
+            const cached = this._scissorCached;
+            this._clearInScissorNow(cached.x, cached.y, cached.z, cached.w, clearColor, clearDepth, clearStencil);
+        } else {
+            // the clear is encoded where the draws are, in the bundle list or in the render pass: they follow the same scissor commands
+            this._applyScissor(!this.compatibilityMode ? this._bundleList : null);
+            this._clearFullQuad(clearColor, clearDepth, clearStencil);
+        }
+    }
+
+    // Draws a clear of the compatibility mode in the open render pass at once, while the draws of the pass are those of the bundle
+    // list of a snapshot, which the pass runs when it ends. The rectangle is set for this clear only, and is not the one the draws
+    // follow (see _scissorsCurrentEnabled): the pass is left on its whole attachment, which the commands of a bundle list start from.
+    private _clearInScissorNow(x: number, y: number, width: number, height: number, clearColor: Nullable<IColor4Like>, clearDepth: boolean, clearStencil: boolean): void {
+        this._flushRenderPassCommands();
+        const renderPass = this._getCurrentRenderPass();
+        renderPass.setScissorRect(x, this._getScissorTop(y, height), width, height);
+        this._clearFullQuad(clearColor, clearDepth, clearStencil);
+        renderPass.setScissorRect(0, 0, this._renderPassWidth, this._renderPassHeight);
+        this._renderPassScissorClipped = false;
+        if (this._scissorsCurrentStream === 1) {
+            // draws were encoded in the render pass before the snapshot: the pass is not on their rectangle any more
+            this._scissorsCurrentEnabled = false;
+        }
+    }
+
+    /** @internal */
+    public override _endCurrentRenderPass(): number {
+        if (this._bundleListOnWholeAttachment && this._renderPassScissorClipped && this._currentRenderPass) {
+            // the bundle list runs when the pass ends, and its first draws rely on the whole attachment the pass started on: draws
+            // encoded in the pass since (a snapshot stopped being recorded, the compatibility mode changed) set a rectangle
+            this._flushRenderPassCommands();
+            this._currentRenderPass.setScissorRect(0, 0, this._renderPassWidth, this._renderPassHeight);
+            this._renderPassScissorClipped = false;
+        }
+        return super._endCurrentRenderPass();
     }
 
     /** @internal */
@@ -1888,12 +2057,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /** @internal */
     public override _clearBetweenRenderingGroups(depth: boolean, stencil: boolean): void {
+        if (this._clearIsEmpty()) {
+            // the clear below does nothing: there is nothing to do again
+            return;
+        }
         // what the clear below does to the render passes, which fast snapshot rendering does again without rendering the groups
         this._snapshotRendering.recordedClears?.push({
             depth,
             stencil,
             passWasOpen: !!this._currentRenderPass,
-            scissor: this._scissorIsActive() ? [this._scissorCached.x, this._scissorCached.y, this._scissorCached.z, this._scissorCached.w] : null,
+            scissor: this._scissorEnabled ? [this._scissorCached.x, this._scissorCached.y, this._scissorCached.z, this._scissorCached.w] : null,
         });
         this.clear(null, false, depth, stencil);
     }
@@ -1929,21 +2102,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             } else if (this.compatibilityMode) {
                 // the clear was drawn in the render pass with the scissor of the recorded frame. Outside of the compatibility mode,
                 // the draw is in the bundle list.
-                const cached = this._scissorCached;
-                const x = cached.x;
-                const y = cached.y;
-                const z = cached.z;
-                const w = cached.w;
-                cached.x = scissor[0];
-                cached.y = scissor[1];
-                cached.z = scissor[2];
-                cached.w = scissor[3];
-                this._applyScissor(null);
-                this._clearFullQuad(null, clear.depth, clear.stencil);
-                cached.x = x;
-                cached.y = y;
-                cached.z = z;
-                cached.w = w;
+                this._clearInScissorNow(scissor[0], scissor[1], scissor[2], scissor[3], null, clear.depth, clear.stencil);
             }
         }
 
@@ -3886,6 +4045,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         };
         this._timestampQuery.startPass(this._rttRenderPassWrapper.renderPassDescriptor, this._timestampIndex);
         this._currentRenderPass = this._renderEncoder.beginRenderPass(this._rttRenderPassWrapper.renderPassDescriptor);
+        this._setRenderTargetPassExtent(rtWrapper);
 
         this._debugPushAfterStartOfEncoder();
 
@@ -3940,6 +4100,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this._timestampQuery.startPass(this._mainRenderPassWrapper.renderPassDescriptor!, this._timestampIndex);
         this._currentRenderPass = this._renderEncoder.beginRenderPass(this._mainRenderPassWrapper.renderPassDescriptor!);
+        this._setMainPassExtent();
 
         this._debugPushAfterStartOfEncoder();
 
@@ -4288,7 +4449,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _applyRenderPassChanges(bundleList: Nullable<WebGPUBundleList>): void {
         const mustUpdateViewport = this._mustUpdateViewport();
-        const mustUpdateScissor = this._mustUpdateScissor();
+        const mustUpdateScissor = this._mustUpdateScissor(bundleList !== null);
         const mustUpdateStencilRef = !this._stencilStateComposer.enabled ? false : this._mustUpdateStencilRef();
         const mustUpdateBlendColor = !this._alphaState.alphaBlend ? false : this._mustUpdateBlendColor();
 
@@ -4301,6 +4462,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
         if (mustUpdateScissor) {
             this._applyScissor(bundleList);
+        } else if (bundleList && !this._scissorsCurrentStream) {
+            this._bundleListOnWholeAttachment = true;
         }
         if (mustUpdateStencilRef) {
             this._applyStencilRef(bundleList);

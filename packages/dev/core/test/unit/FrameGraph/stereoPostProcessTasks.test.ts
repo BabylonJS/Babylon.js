@@ -429,7 +429,7 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(scissors).toEqual([]);
     });
 
-    it("jitters both eyes with the same sample, sized to their viewport", async () => {
+    it("jitters each eye with its own sequence, sized to its viewport", async () => {
         const { camera, left, right } = CreateSideBySideStereoCamera(scene);
         scene.activeCamera = camera;
         const unjittered = [left.getProjectionMatrix().clone(), right.getProjectionMatrix().clone()];
@@ -455,13 +455,14 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         frameGraph.execute();
 
         expect(jitters).toHaveLength(2);
-        expect(jitters[0][0]).toBeCloseTo(jitters[1][0], 6);
-        expect(jitters[0][1]).toBeCloseTo(jitters[1][1], 6);
-        expect(Math.abs(jitters[0][0]) + Math.abs(jitters[0][1])).toBeGreaterThan(0);
-        // the eyes render in halves of the texture: the jitter spans their pixels (without resetting the histories)
-        const jitterSize = taaTask.postProcess as unknown as { _cameraTextureWidth: number; _cameraTextureHeight: number };
-        expect(jitterSize._cameraTextureWidth).toBe(Width / 2);
-        expect(jitterSize._cameraTextureHeight).toBe(Height);
+        // the eyes render in halves of the texture: the sequence of each eye spans its pixels (at most half a pixel of its half)
+        const states = (taaTask.postProcess as unknown as { _cameraStates: WeakMap<Camera, { width: number; height: number }> })._cameraStates;
+        for (const [index, eye] of [left, right].entries()) {
+            expect(states.get(eye)).toMatchObject({ width: Width / 2, height: Height });
+            expect(Math.abs(jitters[index][0]) + Math.abs(jitters[index][1])).toBeGreaterThan(0);
+            expect(Math.abs(jitters[index][0])).toBeLessThanOrEqual(1 / (Width / 2) + 1e-6);
+            expect(Math.abs(jitters[index][1])).toBeLessThanOrEqual(1 / Height + 1e-6);
+        }
         // the eyes are attached to their camera again
         expect(left.rigParent).toBe(camera);
         expect(right.rigParent).toBe(camera);
@@ -1347,7 +1348,7 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         const { camera } = CreateSideBySideStereoCamera(scene);
         scene.activeCamera = camera;
         const taaTask = createTAATasks(camera);
-        const invalidateHistories = vi.spyOn(taaTask.postProcess, "_invalidateHistories");
+        const invalidateHistories = vi.spyOn(taaTask.postProcess, "_reset");
         await frameGraph.buildAsync(false);
         const observers = restoreObservers();
         await frameGraph.buildAsync(false);

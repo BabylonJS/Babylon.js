@@ -1,0 +1,24 @@
+{
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "com.babylonjs/nme",
+    "description": "MCP server for AI-driven Node Material Editor operations in Babylon.js",
+    "title": "Babylon.js Node Material Editor MCP Server",
+    "websiteUrl": "https://www.babylonjs.com",
+    "repository": {
+        "url": "https://github.com/BabylonJS/Babylon.js",
+        "source": "github",
+        "subfolder": "packages/tools/nme-mcp-server"
+    },
+    "version": "9.38.0",
+    "packages": [
+        {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@babylonjs/nme-mcp-server",
+            "version": "9.38.0",
+            "transport": {
+                "type": "stdio"
+            }
+        }
+    ]
+}
