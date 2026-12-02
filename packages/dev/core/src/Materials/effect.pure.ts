@@ -116,14 +116,16 @@ export interface IEffectCreationOptions {
     transformFeedbackVaryings?: Nullable<string[]>;
     /**
      * If provided, will be called two times with the vertex and fragment code so that this code can be updated before it is compiled by the GPU.
-     * When a define fallback applies to sources whose preprocessor conditionals Babylon evaluated, the sources are prepared again
-     * with the reduced defines, and this is called two times more for that variant.
+     * When a define fallback applies and the sources are prepared again with the reduced defines, as EffectFallbacks does for sources
+     * whose preprocessor conditionals Babylon evaluated, this is called two times more for that variant. A fallback that only
+     * recompiles the sources already prepared, as custom IEffectFallbacks implementations do by default, does not call this again.
      */
     processFinalCode?: Nullable<ShaderCustomProcessingFunction>;
     /**
      * If provided, will be called two times with the vertex and fragment code so that this code can be updated after the #include have been processed.
-     * When a define fallback applies to sources whose preprocessor conditionals Babylon evaluated, the sources are prepared again
-     * with the reduced defines, and this is called two times more for that variant.
+     * When a define fallback applies and the sources are prepared again with the reduced defines, as EffectFallbacks does for sources
+     * whose preprocessor conditionals Babylon evaluated, this is called two times more for that variant. A fallback that only
+     * recompiles the sources already prepared, as custom IEffectFallbacks implementations do by default, does not call this again.
      */
     processCodeAfterIncludes?: Nullable<ShaderCustomProcessingFunction>;
     /**
