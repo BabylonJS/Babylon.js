@@ -21,8 +21,11 @@ import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager } from "core/XR";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
 import { Button } from "gui/2D/controls/button";
+import { ColorPicker } from "gui/2D/controls/colorpicker";
+import { InputText } from "gui/2D/controls/inputText";
 import { type Control } from "gui/2D/controls/control";
 import { Slider } from "gui/2D/controls/sliders/slider";
+import { ToggleButton } from "gui/2D/controls/toggleButton";
 import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
 import { type Control3D } from "gui/3D/controls/control3D";
 import { HolographicButton } from "gui/3D/controls/holographicButton";
@@ -678,6 +681,144 @@ describe("GUI controls and a canceled XR press", () => {
             expect(counts.click).toBe(click ? 1 : 0);
             expect(Object.keys(texture._capturingControl)).toEqual([]);
             expect(Object.keys(texture._lastControlDown)).toEqual([]);
+        });
+
+        /**
+         * The held controls of a mesh-attached texture, each with what its release does: whether a completed release off
+         * the mesh does it (as before), and how to read it.
+         */
+        type OffMeshKind = "a button" | "a toggle button" | "a virtual keyboard key" | "a slider" | "a color picker" | "an input text";
+        function createHeld(kind: OffMeshKind): { control: Control; acted: () => boolean } {
+            switch (kind) {
+                case "a button": {
+                    const button = new Button("button");
+                    texture.addControl(button);
+                    let clicked = false;
+                    button.onPointerClickObservable.add(() => (clicked = true));
+                    return { control: button, acted: () => clicked };
+                }
+                case "a toggle button": {
+                    const toggle = new ToggleButton("toggle");
+                    texture.addControl(toggle);
+                    return { control: toggle, acted: () => toggle.isActive };
+                }
+                case "a virtual keyboard key": {
+                    const keyboard = new VirtualKeyboard("keyboard");
+                    texture.addControl(keyboard);
+                    keyboard.addKeysRow(["a"]);
+                    const typed: string[] = [];
+                    keyboard.onKeyPressObservable.add((key) => typed.push(key));
+                    fill(keyboard);
+                    const row = keyboard.children[0] as unknown as { children: Control[] } & Control;
+                    fill(row);
+                    return { control: row.children[0], acted: () => typed.length > 0 };
+                }
+                case "a slider": {
+                    const slider = new Slider("slider");
+                    texture.addControl(slider);
+                    let clicked = false;
+                    slider.onPointerClickObservable.add(() => (clicked = true));
+                    return { control: slider, acted: () => clicked };
+                }
+                case "a color picker": {
+                    const picker = new ColorPicker("picker");
+                    texture.addControl(picker);
+                    let clicked = false;
+                    picker.onPointerClickObservable.add(() => (clicked = true));
+                    return { control: picker, acted: () => clicked };
+                }
+                case "an input text": {
+                    const input = new InputText("input");
+                    texture.addControl(input);
+                    let clicked = false;
+                    input.onPointerClickObservable.add(() => (clicked = true));
+                    return { control: input, acted: () => clicked };
+                }
+            }
+        }
+
+        const offMeshKinds: OffMeshKind[] = ["a button", "a toggle button", "a virtual keyboard key", "a slider", "a color picker", "an input text"];
+        const offMeshCases = offMeshKinds.flatMap((kind) =>
+            endings.flatMap(([ending, expected]) =>
+                (["after a pointer move off the mesh", "with no pointer move"] as const)
+                    .filter((leaving) => leaving === "after a pointer move off the mesh" || ending !== "the trigger is released")
+                    .map((leaving) => [kind, ending, leaving, expected.click] as const)
+            )
+        );
+        it.each(offMeshCases)(
+            "%s held by an XR trigger, then the mesh leaves the ray: when %s %s, its pointer up carries the cancellation",
+            async (kind, ending, leaving, completed) => {
+                const { control, acted } = createHeld(kind);
+                fill(control);
+                // The pointer info each pointer up of the held control carries.
+                const ups: Array<{ canceled: boolean } | null> = [];
+                control.onPointerUpObservable.add((_, eventState) => {
+                    const pointerInfo = eventState.userInfo as PointerInfo | undefined;
+                    ups.push(pointerInfo ? { canceled: !!(pointerInfo.event as IPointerEvent)._pressCanceled } : null);
+                });
+                const xr = await enterXR();
+                xr.frame();
+                xr.frame();
+                xr.trigger(true);
+                expect(texture._lastControlDown[Object.keys(texture._lastControlDown)[0] as unknown as number]).toBe(control);
+                const actedBefore = acted();
+
+                // The mesh leaves the ray while the trigger is held.
+                plane.position.x = 10;
+                plane.computeWorldMatrix(true);
+                if (leaving === "after a pointer move off the mesh") {
+                    xr.frame();
+                    xr.frame();
+                    await xr.end(ending);
+                } else {
+                    await xr.endDuringFrame(ending as Exclude<Ending, "the trigger is released">);
+                }
+
+                // One pointer up, with the pointer info that ended the press: canceled unless the trigger was released.
+                expect(ups).toEqual([{ canceled: !completed }]);
+                // A canceled press does nothing a release would (no click, no toggle, no key).
+                expect(completed || acted() === actedBefore).toBe(true);
+                expect(Object.keys(texture._lastControlDown)).toEqual([]);
+                expect(Object.keys(texture._capturingControl)).toEqual([]);
+            }
+        );
+
+        const capturingCases = (["a slider", "a color picker", "an input text"] as const).flatMap((kind) =>
+            endings.map(([ending, expected]) => [kind, ending, expected.click] as const)
+        );
+        it.each(capturingCases)("%s that captured an XR pointer on the mesh: when %s, its pointer up carries the cancellation", async (kind, ending, completed) => {
+            const { control } = createHeld(kind);
+            fill(control);
+            const ups: Array<{ canceled: boolean } | null> = [];
+            control.onPointerUpObservable.add((_, eventState) => {
+                const pointerInfo = eventState.userInfo as PointerInfo | undefined;
+                ups.push(pointerInfo ? { canceled: !!(pointerInfo.event as IPointerEvent)._pressCanceled } : null);
+            });
+            const xr = await enterXR();
+            xr.frame();
+            xr.frame();
+            xr.trigger(true);
+            expect(Object.values(texture._capturingControl)).toEqual([control]);
+
+            await xr.end(ending);
+
+            expect(ups).toEqual([{ canceled: !completed }]);
+            expect(Object.keys(texture._capturingControl)).toEqual([]);
+            expect(Object.keys(texture._lastControlDown)).toEqual([]);
+        });
+
+        it("a virtual keyboard key held by an XR trigger types once when the trigger is released after the pointer left the mesh, as before", async () => {
+            const { control, acted } = createHeld("a virtual keyboard key");
+            fill(control);
+            const xr = await enterXR();
+            xr.frame();
+            xr.frame();
+            xr.trigger(true);
+            plane.position.x = 10;
+            plane.computeWorldMatrix(true);
+            xr.frame();
+            await xr.end("the trigger is released");
+            expect(acted()).toBe(true);
         });
 
         it.each(endings)("a virtual keyboard key held by an XR trigger types when %s only if the trigger was released", async (ending, expected) => {

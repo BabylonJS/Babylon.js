@@ -1289,8 +1289,9 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             } else if (pi.type === PointerEventTypes.POINTERUP) {
                 if (this._lastControlDown[pointerId]) {
-                    // The pointer up of a canceled press is not a click.
-                    this._lastControlDown[pointerId]._forcePointerUp(pointerId, !(pi.event as IPointerEvent)._pressCanceled);
+                    // The pointer up of a canceled press is not a click; the control's observers get its pointer info, as on
+                    // the mesh, so that they can tell it apart too.
+                    this._lastControlDown[pointerId]._forcePointerUp(pointerId, !(pi.event as IPointerEvent)._pressCanceled, pi);
                 }
                 delete this._lastControlDown[pointerId];
                 if (this.focusedControl) {

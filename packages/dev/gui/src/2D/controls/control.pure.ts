@@ -2484,14 +2484,19 @@ export class Control implements IAnimatable, IFocusableControl {
     }
 
     /**
+     * Releases the control without the pointer being over it.
+     * @param pointerId the pointer to release, or null for every pointer that holds the control
+     * @param notifyClick whether the release can be a click
+     * @param pi the pointer info of the pointer up that ends the press, if any: the pointer up notifications carry it, so
+     * that observers can tell, for example, a canceled press
      * @internal
      */
-    public _forcePointerUp(pointerId: Nullable<number> = null, notifyClick = true) {
+    public _forcePointerUp(pointerId: Nullable<number> = null, notifyClick = true, pi: Nullable<PointerInfoBase> = null) {
         if (pointerId !== null) {
-            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, notifyClick);
+            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, notifyClick, pi);
         } else {
             for (const key in this._downPointerIds) {
-                this._onPointerUp(this, Vector2.Zero(), +key, 0, notifyClick);
+                this._onPointerUp(this, Vector2.Zero(), +key, 0, notifyClick, pi);
             }
         }
     }
