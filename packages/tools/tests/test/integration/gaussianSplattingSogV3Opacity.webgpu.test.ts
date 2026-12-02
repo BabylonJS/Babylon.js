@@ -198,3 +198,122 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
         });
     }
 }
+
+// A hosted over-unity SOG v3 stream must stay unfiltered (unbounded opacity range) when another compound part has an opacity range.
+for (const engineName of ["webgl2", "webgpu"] as const) {
+    test(`${engineName} hosted SOG v3 stream keeps over-unity opacity while another part is opacity filtered`, async ({ page }) => {
+        test.setTimeout(90000);
+        const config = getGlobalConfig();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+            if (message.type() === "error") {
+                errors.push(message.text());
+            }
+        });
+        await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
+        await page.route(ROOT + "**", (route) => {
+            const entry = FILES[route.request().url().substring(ROOT.length)];
+            if (entry === undefined) {
+                return route.fulfill({ status: 404 });
+            }
+            return typeof entry === "string"
+                ? route.fulfill({ status: 200, contentType: "image/webp", body: Buffer.from(entry, "base64") })
+                : route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(entry) });
+        });
+        await page.goto(config.baseUrl + "/empty.html");
+        await page.waitForFunction(() => window.BABYLON?.Tools);
+        if (engineName === "webgpu") {
+            const supported = await page.evaluate(async () => !!navigator.gpu && !!(await navigator.gpu.requestAdapter()));
+            test.skip(!supported, "WebGPU is not available");
+        }
+        await page.evaluate(evaluateInitEngineForVisualization, {
+            engineName,
+            useLargeWorldRendering: false,
+            useReverseDepthBuffer: "false",
+            useNonCompatibilityMode: "false",
+            baseUrl: config.baseUrl,
+        });
+
+        const result = await page.evaluate(
+            async (args: { root: string; lodMeta: any }) => {
+                const B = window.BABYLON as any;
+                const engine = window.engine!;
+                const width = 800;
+                const height = 200;
+                engine.setSize(width, height);
+                const scene = new B.Scene(engine);
+                scene.clearColor = new B.Color4(0, 0, 0, 1);
+                const camera = new B.FreeCamera("camera", new B.Vector3(0, 0, -5), scene);
+                camera.setTarget(B.Vector3.Zero());
+                camera.fovMode = B.Camera.FOVMODE_VERTICAL_FIXED;
+                camera.fov = 2 * Math.atan(0.2);
+
+                // Plain part (opacity 1) above the stream's row of splats: filtered out by its own range.
+                const plain = new B.GaussianSplattingMesh("plain", null, scene, true);
+                const data = new ArrayBuffer(32);
+                new Float32Array(data).set([0, 0.8, 0, 0.1, 0.1, 0.1]);
+                new Uint8Array(data).set([255, 255, 255, 255, 255, 128, 128, 128], 24);
+                plain.updateData(data, undefined, { flipY: false, opacityScale: 1 });
+                const compound = new B.GaussianSplattingCompoundMesh("compound", null, scene, true);
+                const partIndex: number = compound.addParts([plain], true)[0].partIndex;
+
+                const render = async () => {
+                    let pixels: Uint8Array = new Uint8Array(0);
+                    for (let frame = 0; frame < 60; frame++) {
+                        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+                        engine.beginFrame();
+                        scene.render();
+                        engine.endFrame();
+                        pixels = (await engine.readPixels(0, 0, width, height)) as Uint8Array;
+                    }
+                    return pixels;
+                };
+
+                const stream = B.AddGaussianSplattingStreamPart(compound, "hosted", args.lodMeta, args.root, {});
+                let settled = false;
+                stream.whenSettledAsync().then(() => (settled = true));
+                for (let frame = 0; frame < 600 && !settled; frame++) {
+                    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+                    engine.beginFrame();
+                    scene.render();
+                    engine.endFrame();
+                }
+
+                const dbg = new B.GaussianSplattingDebugger();
+                dbg.addMesh(compound);
+                dbg.setPartOptions(compound, partIndex, { opacityCulling: { min: 0, max: 0.1 } });
+                const pixels = await render();
+                const value = (x: number, y: number) => pixels[(y * width + x) * 4 + 1];
+                // Max brightness inside the plain part's window (x = 0 -> ~pixel 400, y = 0.8 -> 80 px from the middle row; far from the stream splats) and the vertical radius where the 255 splat stays saturated.
+                let plainMax = 0;
+                for (let y = 0; y < height; y++) {
+                    if (Math.abs(y - height / 2) > 70) {
+                        for (let x = 360; x <= 440; x++) {
+                            plainMax = Math.max(plainMax, value(x, y));
+                        }
+                    }
+                }
+                const radius = (cx: number) => {
+                    let best = 0;
+                    for (let x = cx - 70; x <= cx + 70; x++) {
+                        let d = 0;
+                        while (d < 60 && value(x, height / 2 - d) >= 250) {
+                            d++;
+                        }
+                        best = Math.max(best, d);
+                    }
+                    return best;
+                };
+                return { settled, plainMax, peak: Math.max(...Array.from({ length: 141 }, (_, i) => value(630 + i, height / 2))), radius255: radius(700), radius204: radius(500) };
+            },
+            { root: ROOT, lodMeta: FILES["lod-meta.json"] }
+        );
+
+        expect(errors).toEqual([]);
+        expect(result.settled).toBe(true);
+        expect(result.plainMax).toBeLessThan(10);
+        expect(result.peak).toBeGreaterThanOrEqual(250);
+        expect(result.radius255).toBeGreaterThan(result.radius204 + 8);
+    });
+}

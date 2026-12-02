@@ -1415,7 +1415,9 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         const targetKernel =
             desired === 1
                 ? AntialiasedKernelSize
-                : desired === 2 && (material.kernelSize === AntialiasedKernelSize || (state.kernel !== null && state.kernelSet === GaussianSplattingMaterial.KernelSize))
+                : desired === 2 &&
+                    ((material.kernelSize === AntialiasedKernelSize && !(state.kernel !== null && state.kernelSet === AntialiasedKernelSize)) ||
+                        (state.kernel !== null && state.kernelSet === GaussianSplattingMaterial.KernelSize))
                   ? GaussianSplattingMaterial.KernelSize
                   : null;
         const targetCompensation = desired === 1 ? true : desired === 2 ? false : null;

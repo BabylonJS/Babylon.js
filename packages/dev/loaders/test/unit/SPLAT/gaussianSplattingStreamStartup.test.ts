@@ -766,6 +766,33 @@ describe("GaussianSplattingStream coarse-first startup", () => {
                     expect(hostMaterial).toEqual({ kernelSize: 0.5, compensation: true });
                 });
 
+                it("restores a caller custom kernel when an antialiased-only draw becomes mixed", async () => {
+                    const hostMaterial = { kernelSize: 0.5, compensation: false };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    const aa = await hostStream(host, 0);
+                    aa._baseLayerReady = true;
+                    // Ordinary plain part 1 is not registered yet, so the draw is still antialiased-only.
+                    host.setPartVisibility(1, 0);
+                    aa._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+                    startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                    const plain = makeDormantStream();
+                    plain._partReadySettled = true;
+                    plain._hostCompound = host;
+                    plain._host = { partIndex: 1, setActiveRanges: vi.fn() };
+                    plain._registerHostedPart();
+                    setupDecode(plain, "2dgs");
+                    await plain._decodeFileAsync(1);
+                    plain._baseLayerReady = true;
+                    host.setPartVisibility(1, 1);
+                    plain._onLodFrame();
+
+                    plain.dispose();
+                    aa.dispose();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.5, compensation: false });
+                });
+
                 it("follows mixedAntialiasing for ordinary parts", async () => {
                     const hostMaterial = { kernelSize: 0.3, compensation: false };
                     const host = makeHost(hostMaterial, [1, 1]);

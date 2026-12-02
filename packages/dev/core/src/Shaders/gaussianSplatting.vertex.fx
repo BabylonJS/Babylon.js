@@ -123,6 +123,15 @@ void main () {
 
     float splatIndex = getSplatIndex(int(position.z + 0.5));
     Splat splat = readSplat(splatIndex);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them before any SH label texture access (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= sogSplatCount) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        vColor = vec4(0.0);
+        vPosition = position.xy;
+        return;
+    }
+#endif
     vec3 covA = splat.covA.xyz;
     vec3 covB = vec3(splat.covA.w, splat.covB.xy);
 
@@ -185,12 +194,6 @@ void main () {
 #define CUSTOM_VERTEX_UPDATE
 
     gl_Position = gaussianSplatting(position.xy, worldPos.xyz, scale, covA, covB, splatWorld, view, projection);
-#ifdef USE_SOG
-    // Padded draw slots are not real splats: cull them (same clip position gaussianSplatting() returns for culled splats)
-    if (splatIndex >= sogSplatCount) {
-        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
-    }
-#endif
 
 #ifdef PREPASS
 #if defined(PREPASS_POSITION) || defined(PREPASS_LOCAL_POSITION) || defined(PREPASS_DEPTH) || defined(PREPASS_NORMALIZED_VIEW_DEPTH) || defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL) || defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)

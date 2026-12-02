@@ -151,7 +151,7 @@ export class GaussianSplattingDebugMaterialPlugin extends MaterialPluginBase {
      * Returns resolved per-part debug data in the classic `dbgPartData` layout (5 RGBA rows per part).
      * @param partCount current mesh part count
      * @param engine engine used to size the LUT if needed
-     * @param mesh the compound mesh whose per-part opacity scales the opacity ranges are converted with; omit for non-compound meshes
+     * @param mesh the mesh whose opacity scale (per part for compound meshes) the opacity ranges are converted with; omit when scales are all 1
      * @returns the resolved LUT floats and its per-row part-count stride
      */
     public getResolvedPartData(partCount: number, engine: AbstractEngine, mesh?: GaussianSplattingMesh): { data: Float32Array; maxPartCount: number } {
@@ -159,7 +159,7 @@ export class GaussianSplattingDebugMaterialPlugin extends MaterialPluginBase {
             this._maxPartCount = GetGaussianSplattingMaxPartCount(engine);
         }
         // The classic bind may not have run recently (or ever), so the scales must be refreshed here.
-        this._syncPartOpacityRangeScales(mesh?.isCompound ? mesh : null, partCount);
+        this._syncPartOpacityRangeScales(mesh ?? null, partCount);
         // Clip boxes and culling ranges are handed out by reference, so callers can change their values
         // without going through a setter. Comparing the values catches that, like the classic non-compound
         // path which reads them live at bind time.
@@ -806,7 +806,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
     /**
      * Tracks the mesh's per-part opacity scales, which the opacity ranges are divided by in the LUT.
      * Allocation-free unless the part count changes.
-     * @param gsMesh the compound mesh, or null when scales are all 1 (non-compound)
+     * @param gsMesh the mesh: a compound uses each part's opacity scale, a standalone mesh uses its own opacityScale; null means all scales are 1
      * @param partCount number of parts to track
      * @returns true when a scale changed and the LUT must be rebuilt
      */
@@ -818,7 +818,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
             changed = true;
         }
         for (let i = 0; i < partCount; i++) {
-            const scale = gsMesh ? gsMesh.getPartOpacityScale(i) : 1;
+            const scale = gsMesh ? (gsMesh.isCompound ? gsMesh.getPartOpacityScale(i) : gsMesh.opacityScale) : 1;
             if (scales[i] !== scale) {
                 scales[i] = scale;
                 changed = true;
@@ -862,8 +862,9 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
             // Ranges are in final opacity units; store them in raw opacity units (divided by the part's scale, e.g. 1.5625 for SOG v3).
             const rangeScale = i < partCount ? (this._partOpacityRangeScales[i] ?? 1) : 1;
             if (!opCull) {
-                data[r1 + 2] = 0.0;
-                data[r1 + 3] = 1.0;
+                // Unbounded so parts without their own range are not culled when another part filters (hosted SOG v3 opacity can exceed 1).
+                data[r1 + 2] = -1e9;
+                data[r1 + 3] = 1e9;
             } else if (rangeScale > 0) {
                 data[r1 + 2] = opCull.min / rangeScale;
                 data[r1 + 3] = opCull.max / rangeScale;

@@ -465,6 +465,29 @@ describe("GaussianSplattingMesh point-splatting settings", () => {
         engine.dispose();
     });
 
+    it("keeps unfiltered parts unbounded and applies a standalone mesh opacity scale to point debug ranges", () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxVertexUniformVectors = 1024;
+        const scene = new Scene(engine);
+        const material = new GaussianSplattingMaterial("splat", scene);
+        const debug = new GaussianSplattingDebugMaterialPlugin(material);
+
+        debug.setPartOptions(0, { opacityCulling: { min: 0.4, max: 0.6 } });
+        const unfiltered = debug.getResolvedPartData(2, engine);
+        const maxParts = unfiltered.maxPartCount;
+        const range = (data: Float32Array, part: number) => [data[(maxParts + part) * 4 + 2], data[(maxParts + part) * 4 + 3]];
+        expect(range(unfiltered.data, 1)).toEqual([-1e9, 1e9]);
+
+        const standalone = { isCompound: false, opacityScale: 0.5 } as unknown as GaussianSplattingMesh;
+        debug.opacityCulling = { min: 0.4, max: 0.6 };
+        const scaled = debug.getResolvedPartData(1, engine, standalone);
+        expect(range(scaled.data, 0)[0]).toBeCloseTo(0.8, 6);
+        expect(range(scaled.data, 0)[1]).toBeCloseTo(1.2, 6);
+
+        scene.dispose();
+        engine.dispose();
+    });
+
     it("keeps the jitter visit stride coprime to every supported upscale cycle", () => {
         const engine = new NullEngine();
         const scene = new Scene(engine);
