@@ -1,5 +1,7 @@
 import { type Nullable } from "core/types";
 import { type Observer, Observable } from "core/Misc/observable";
+import { type PointerInfoBase } from "core/Events/pointerEvents";
+import { type IPointerEvent } from "core/Events/deviceInputEvents";
 
 import { StackPanel } from "./stackPanel.pure";
 import { Button } from "./button.pure";
@@ -77,6 +79,22 @@ export class VirtualKeyboard extends StackPanel {
         return "VirtualKeyboard";
     }
 
+    /**
+     * Notifies a key press when the key's button is released, unless that pointer up is not a click (its press was
+     * canceled, e.g. by an XR session that ended with the trigger held).
+     * @param button the key's button
+     * @param key the key
+     */
+    private _notifyKeyPressOnPointerUp(button: Control, key: string): void {
+        button.onPointerUpObservable.add((_, eventState) => {
+            const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
+            if (pointerInfo && (pointerInfo.event as IPointerEvent)._pressCanceled) {
+                return;
+            }
+            this.onKeyPressObservable.notifyObservers(key);
+        });
+    }
+
     private _createKey(key: string, propertySet: Nullable<KeyPropertySet>) {
         const button = Button.CreateSimpleButton(key, key);
 
@@ -97,9 +115,7 @@ export class VirtualKeyboard extends StackPanel {
         button.shadowOffsetX = this.shadowOffsetX;
         button.shadowOffsetY = this.shadowOffsetY;
 
-        button.onPointerUpObservable.add(() => {
-            this.onKeyPressObservable.notifyObservers(key);
-        });
+        this._notifyKeyPressOnPointerUp(button, key);
 
         return button;
     }
@@ -334,9 +350,7 @@ export class VirtualKeyboard extends StackPanel {
                 const stackPanel = row as StackPanel;
                 for (const key of stackPanel.children) {
                     if (key.getClassName() === "Button" && key.name) {
-                        key.onPointerUpObservable.add(() => {
-                            this.onKeyPressObservable.notifyObservers(key.name as string);
-                        });
+                        this._notifyKeyPressOnPointerUp(key, key.name);
                     }
                 }
             }

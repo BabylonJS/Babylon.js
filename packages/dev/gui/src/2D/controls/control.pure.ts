@@ -2486,12 +2486,12 @@ export class Control implements IAnimatable, IFocusableControl {
     /**
      * @internal
      */
-    public _forcePointerUp(pointerId: Nullable<number> = null) {
+    public _forcePointerUp(pointerId: Nullable<number> = null, notifyClick = true) {
         if (pointerId !== null) {
-            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, true);
+            this._onPointerUp(this, Vector2.Zero(), pointerId, 0, notifyClick);
         } else {
             for (const key in this._downPointerIds) {
-                this._onPointerUp(this, Vector2.Zero(), +key, 0, true);
+                this._onPointerUp(this, Vector2.Zero(), +key, 0, notifyClick);
             }
         }
     }
@@ -2550,10 +2550,13 @@ export class Control implements IAnimatable, IFocusableControl {
             this._host._lastPickedControl = this;
             return true;
         } else if (type === PointerEventTypes.POINTERUP) {
+            // The pointer up of a canceled press (e.g. an XR session that ends with the trigger held) releases the control
+            // it holds, but is not a click, and no tap follows it.
+            const canceled = !!pi && !!(pi.event as IPointerEvent)._pressCanceled;
             if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, this._dummyVector2, pointerId, buttonIndex, true, pi);
+                this._host._lastControlDown[pointerId]._onPointerUp(this, this._dummyVector2, pointerId, buttonIndex, !canceled, pi);
             }
-            if (!this._host.usePointerTapForClickEvent) {
+            if (!this._host.usePointerTapForClickEvent || canceled) {
                 delete this._host._lastControlDown[pointerId];
             }
             return true;

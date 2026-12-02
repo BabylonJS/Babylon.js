@@ -431,15 +431,26 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
      * @internal
      */
     public forcePointerUp(pointerId: Nullable<number> = null) {
+        this._forcePointerUp(pointerId, true);
+    }
+
+    /**
+     * Releases the control as forcePointerUp does. A release that is not a click (the press was canceled) notifies the
+     * pointer up without a click.
+     * @param pointerId the pointer to release, or null for every pointer that holds the control
+     * @param notifyClick whether the release can be a click
+     * @internal
+     */
+    public _forcePointerUp(pointerId: Nullable<number>, notifyClick: boolean) {
         if (pointerId !== null) {
-            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, true);
+            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, notifyClick);
         } else {
             for (const key in this._downPointerIds) {
-                this._onPointerUp(this, Vector3.Zero(), +key, 0, true);
+                this._onPointerUp(this, Vector3.Zero(), +key, 0, notifyClick);
             }
             if (this._downCount > 0) {
                 this._downCount = 1;
-                this._onPointerUp(this, Vector3.Zero(), 0, 0, true);
+                this._onPointerUp(this, Vector3.Zero(), 0, 0, notifyClick);
             }
         }
     }
@@ -447,7 +458,7 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     /**
      * @internal
      */
-    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number): boolean {
+    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number, notifyClick = true): boolean {
         if (this._isTouchButton3D(this) && originMeshPosition) {
             type = this._generatePointerEventType(type, originMeshPosition, this._downCount);
         }
@@ -477,7 +488,7 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
 
         if (type === PointerEventTypes.POINTERUP || type === PointerEventTypes.POINTERDOUBLETAP) {
             if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, true);
+                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, notifyClick);
             }
             delete this._host._lastControlDown[pointerId];
             return true;

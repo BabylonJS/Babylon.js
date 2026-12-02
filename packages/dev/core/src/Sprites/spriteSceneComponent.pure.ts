@@ -175,9 +175,24 @@ export class SpriteSceneComponent implements ISceneComponent {
         unTranslatedPointerY: number,
         pickResult: Nullable<PickingInfo>,
         evt: IPointerEvent,
-        doubleClick: boolean
+        doubleClick: boolean,
+        canceled?: boolean
     ): Nullable<PickingInfo> {
         const scene = this.scene;
+        if (canceled) {
+            // A canceled press: nothing is picked up or picked, wherever the pointer is by now. The sprite the press began
+            // on (the pick of its pointer down) hears that the pointer left it, and is no longer the pressed sprite.
+            const pressedSprite = pickResult?.pickedSprite;
+            if (pressedSprite) {
+                if (scene._pickedDownSprite === pressedSprite) {
+                    scene._pickedDownSprite = null;
+                }
+                if (pressedSprite.actionManager) {
+                    pressedSprite.actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNewFromSprite(pressedSprite, scene, evt));
+                }
+            }
+            return pickResult;
+        }
         if (scene.spriteManagers && scene.spriteManagers.length > 0) {
             const spritePickResult = scene.pickSprite(unTranslatedPointerX, unTranslatedPointerY, this._spritePredicate, false, scene.cameraToUseForPointers || undefined);
 

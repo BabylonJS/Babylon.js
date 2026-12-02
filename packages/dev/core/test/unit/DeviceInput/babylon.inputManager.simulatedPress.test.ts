@@ -1,0 +1,470 @@
+/**
+ * @vitest-environment jsdom
+ */
+
+import { ActionManager, ExecuteCodeAction } from "core/Actions";
+import { PickingInfo } from "core/Collisions/pickingInfo";
+import { Ray } from "core/Culling/ray";
+import { NullEngine } from "core/Engines";
+import { type IPointerEvent } from "core/Events/deviceInputEvents";
+import { PointerEventTypes } from "core/Events/pointerEvents";
+import { Vector3 } from "core/Maths/math.vector";
+import { type Mesh } from "core/Meshes/mesh";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { Scene } from "core/scene";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
+import "core/Sprites/spriteSceneComponent";
+
+// jsdom does not provide PointerEvent; polyfill it for the simulated pointer events
+if (typeof PointerEvent === "undefined") {
+    (globalThis as any).PointerEvent = class PointerEvent extends MouseEvent {
+        readonly pointerId: number;
+        readonly pointerType: string;
+        constructor(type: string, params: PointerEventInit = {}) {
+            super(type, params);
+            this.pointerId = params.pointerId ?? 0;
+            this.pointerType = params.pointerType ?? "";
+        }
+    };
+}
+
+type Target = "A" | "B" | "none";
+/** A simulated pointer event of one pointer over a target, and (when given) exactly what that step alone must deliver. */
+type Step = ["down" | "up" | "cancel", number, Target, string[]?];
+
+describe("InputManager simulated presses", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let meshes: { A: Mesh; B: Mesh };
+    let picks: Record<Target, PickingInfo>;
+    /** What the scene delivered, in order: action triggers as "A:out", pointer events as "up#1" (type#pointerId). */
+    let log: string[];
+
+    const pressedMeshes = () => (scene._inputManager as any)._simulatedPressedMeshes as Map<number, unknown>;
+    const pressedSpritePicks = () => (scene._inputManager as any)._simulatedPressedSpritePicks as Map<number, unknown>;
+
+    beforeEach(() => {
+        engine = new NullEngine({
+            renderHeight: 256,
+            renderWidth: 256,
+            textureSize: 256,
+            deterministicLockstep: false,
+            lockstepMaxSteps: 1,
+        });
+        scene = new Scene(engine);
+        log = [];
+
+        const createTarget = (name: "A" | "B", x: number) => {
+            const mesh = MeshBuilder.CreateBox(name, { size: 1 }, scene);
+            mesh.position.x = x;
+            mesh.computeWorldMatrix(true);
+            mesh.actionManager = new ActionManager(scene);
+            const triggers: Array<[number, string]> = [
+                [ActionManager.OnPickDownTrigger, "down"],
+                [ActionManager.OnPickUpTrigger, "up"],
+                [ActionManager.OnPickTrigger, "pick"],
+                [ActionManager.OnPickOutTrigger, "out"],
+            ];
+            for (const [trigger, label] of triggers) {
+                mesh.actionManager.registerAction(new ExecuteCodeAction(trigger, () => log.push(`${name}:${label}`)));
+            }
+            return mesh;
+        };
+        meshes = { A: createTarget("A", -2), B: createTarget("B", 2) };
+        const pickAt = (x: number) => scene.pickWithRay(new Ray(new Vector3(x, 0, -5), new Vector3(0, 0, 1)))!;
+        picks = { A: pickAt(-2), B: pickAt(2), none: pickAt(0) };
+        if (picks.A.pickedMesh !== meshes.A || picks.B.pickedMesh !== meshes.B || picks.none.hit) {
+            throw new Error("The picks of this test's setup are not the ones it relies on.");
+        }
+
+        const names: Array<[number, string]> = [
+            [PointerEventTypes.POINTERUP, "up"],
+            [PointerEventTypes.POINTERPICK, "POINTERPICK"],
+            [PointerEventTypes.POINTERTAP, "tap"],
+        ];
+        for (const [type, name] of names) {
+            scene.onPointerObservable.add((pointerInfo) => log.push(`${name}#${(pointerInfo.event as IPointerEvent).pointerId}`), type);
+        }
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+        vi.restoreAllMocks();
+    });
+
+    /** Runs one step and returns what it delivered. */
+    function run([kind, pointerId, target]: Step): string[] {
+        const before = log.length;
+        const pointerEventInit = { pointerId, pointerType: "xr" };
+        if (kind === "down") {
+            scene.simulatePointerDown(picks[target], pointerEventInit);
+        } else if (kind === "up") {
+            scene.simulatePointerUp(picks[target], pointerEventInit);
+        } else {
+            scene._inputManager._simulatePointerCancel(picks[target], pointerEventInit);
+        }
+        return log.slice(before);
+    }
+
+    function runAll(steps: Step[]) {
+        for (const step of steps) {
+            const delivered = run(step);
+            if (step[3]) {
+                expect(delivered, `${step[0]} of pointer ${step[1]} over ${step[2]}`).toEqual(step[3]);
+            }
+        }
+    }
+
+    const canceledPresses: Array<[string, Step[]]> = [
+        [
+            "a press on a mesh",
+            [
+                ["down", 1, "A"],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+            ],
+        ],
+        [
+            "a press on a mesh, after the pointer moved onto another mesh",
+            [
+                ["down", 1, "A"],
+                ["cancel", 1, "B", ["A:out", "up#1"]],
+            ],
+        ],
+        [
+            "a click on a mesh, then a press on nothing by the same pointer (hit, then miss)",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "A"],
+                ["down", 1, "none"],
+                ["cancel", 1, "none", ["up#1"]],
+            ],
+        ],
+        [
+            "a click on a mesh, then a press on nothing by another pointer",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "A"],
+                ["down", 2, "none"],
+                ["cancel", 2, "none", ["up#2"]],
+            ],
+        ],
+        [
+            "a press that a pointer up already completed",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "A"],
+                ["cancel", 1, "A", ["up#1"]],
+            ],
+        ],
+        [
+            "a pointer that never pressed, after another pointer's click",
+            [
+                ["down", 2, "A"],
+                ["up", 2, "A"],
+                ["cancel", 1, "A", ["up#1"]],
+            ],
+        ],
+        [
+            "a second cancel of the same press",
+            [
+                ["down", 1, "A"],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+                ["cancel", 1, "A", ["up#1"]],
+            ],
+        ],
+        [
+            "two pointers holding two meshes, canceled in the order they pressed",
+            [
+                ["down", 1, "A"],
+                ["down", 2, "B"],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+                ["cancel", 2, "B", ["B:out", "up#2"]],
+            ],
+        ],
+        [
+            "two pointers holding two meshes, canceled in the opposite order",
+            [
+                ["down", 1, "A"],
+                ["down", 2, "B"],
+                ["cancel", 2, "B", ["B:out", "up#2"]],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+            ],
+        ],
+        [
+            "two pointers, the later one holding nothing",
+            [
+                ["down", 1, "A"],
+                ["down", 2, "none"],
+                ["cancel", 2, "none", ["up#2"]],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+            ],
+        ],
+        [
+            "two pointers, the earlier one holding nothing",
+            [
+                ["down", 1, "none"],
+                ["down", 2, "B"],
+                ["cancel", 1, "none", ["up#1"]],
+                ["cancel", 2, "B", ["B:out", "up#2"]],
+            ],
+        ],
+        [
+            "two pointers holding the same mesh",
+            [
+                ["down", 1, "A"],
+                ["down", 2, "A"],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+                ["cancel", 2, "A", ["A:out", "up#2"]],
+            ],
+        ],
+        [
+            "two pointers holding two meshes, one canceled and then the other released",
+            [
+                ["down", 1, "A"],
+                ["down", 2, "B"],
+                ["cancel", 1, "A", ["A:out", "up#1"]],
+                ["up", 2, "B", ["POINTERPICK#2", "B:up", "B:pick", "up#2", "tap#2"]],
+            ],
+        ],
+    ];
+
+    it.each(canceledPresses)("a cancel tells only the mesh its own pointer pressed that the pointer left: %s", (_, steps) => {
+        runAll(steps);
+
+        // Every press has ended, so none is tracked any more.
+        expect(pressedMeshes().size).toBe(0);
+        expect(pressedSpritePicks().size).toBe(0);
+    });
+
+    it("a cancel is a pointer up that nothing completes, and its event says so", () => {
+        const ups: Array<{ canceled: unknown; pick: unknown }> = [];
+        const preUps: unknown[] = [];
+        scene.onPointerObservable.add(
+            (pointerInfo) => ups.push({ canceled: (pointerInfo.event as IPointerEvent)._pressCanceled, pick: pointerInfo.pickInfo }),
+            PointerEventTypes.POINTERUP
+        );
+        scene.onPrePointerObservable.add((pointerInfo) => preUps.push((pointerInfo.event as IPointerEvent)._pressCanceled), PointerEventTypes.POINTERUP);
+        const onPointerUp = vi.fn();
+        scene.onPointerUp = onPointerUp;
+
+        runAll([
+            ["down", 1, "A"],
+            ["up", 1, "A"],
+            ["down", 1, "A"],
+            ["cancel", 1, "A", ["A:out", "up#1"]],
+        ]);
+
+        // Observers hear both pointer ups with the pick; only the cancel's is marked.
+        expect(ups.map((up) => !!up.canceled)).toEqual([false, true]);
+        expect(preUps.map((canceled) => !!canceled)).toEqual([false, true]);
+        expect(ups[1].pick).toBe(picks.A);
+        expect(onPointerUp).toHaveBeenCalledTimes(2);
+    });
+
+    it("a mesh disposed while it is pressed is not told of the cancel", () => {
+        runAll([["down", 1, "A"]]);
+        meshes.A.dispose();
+        runAll([["cancel", 1, "none", ["up#1"]]]);
+        expect(pressedMeshes().size).toBe(0);
+    });
+
+    it.each([
+        ["no other press", [] as Step[]],
+        [
+            "another pointer's click on the mesh before it",
+            [
+                ["down", 2, "A"],
+                ["up", 2, "A"],
+            ] as Step[],
+        ],
+    ])("a press whose pointer down a pre-pointer observer skipped is not a press of this scene's mesh (%s)", (_, before) => {
+        runAll(before);
+        const skipDown = scene.onPrePointerObservable.add((pointerInfo) => {
+            pointerInfo.skipOnPointerObservable = true;
+        }, PointerEventTypes.POINTERDOWN);
+        runAll([["down", 1, "A", []]]);
+        scene.onPrePointerObservable.remove(skipDown);
+
+        runAll([["cancel", 1, "A", ["up#1"]]]);
+        expect(pressedMeshes().size).toBe(0);
+    });
+
+    const endings: Array<[string, (pointerId: number) => void]> = [
+        ["a pointer up", (pointerId) => scene.simulatePointerUp(picks.A, { pointerId })],
+        ["a cancel", (pointerId) => scene._inputManager._simulatePointerCancel(picks.A, { pointerId })],
+        [
+            "a pointer up that a pre-pointer observer skips",
+            (pointerId) => {
+                scene.onPrePointerObservable.add((pointerInfo) => {
+                    pointerInfo.skipOnPointerObservable = true;
+                }, PointerEventTypes.POINTERUP);
+                scene.simulatePointerUp(picks.A, { pointerId });
+            },
+        ],
+        [
+            "a cancel that a pre-pointer observer skips",
+            (pointerId) => {
+                scene.onPrePointerObservable.add((pointerInfo) => {
+                    pointerInfo.skipOnPointerObservable = true;
+                }, PointerEventTypes.POINTERUP);
+                scene._inputManager._simulatePointerCancel(picks.A, { pointerId });
+            },
+        ],
+        [
+            "a new press by the same pointer that a pre-pointer observer skips",
+            (pointerId) => {
+                scene.onPrePointerObservable.add((pointerInfo) => {
+                    pointerInfo.skipOnPointerObservable = true;
+                }, PointerEventTypes.POINTERDOWN);
+                scene.simulatePointerDown(picks.B, { pointerId });
+            },
+        ],
+        ["the scene's disposal", () => scene.dispose()],
+    ];
+
+    it.each(endings)("a simulated press is tracked from its pointer down until %s", (_, end) => {
+        scene.simulatePointerDown(picks.A, { pointerId: 1 });
+        scene.simulatePointerDown(picks.none, { pointerId: 2 });
+        expect(pressedMeshes().size).toBe(2);
+        expect(pressedMeshes().get(1)).toBe(meshes.A);
+        expect(pressedMeshes().get(2)).toBeNull();
+
+        end(1);
+        end(2);
+
+        expect(pressedMeshes().size).toBe(0);
+    });
+
+    it("pointer moves track nothing", () => {
+        for (let i = 0; i < 3; i++) {
+            scene.simulatePointerMove(picks.A, { pointerId: 1 });
+            scene.simulatePointerMove(picks.none, { pointerId: 2 });
+        }
+        expect(pressedMeshes().size).toBe(0);
+        expect(pressedSpritePicks().size).toBe(0);
+    });
+
+    // What a simulated pointer up delivers, pinned before and after presses were tracked by pointer.
+    const releases: Array<[string, Step[]]> = [
+        [
+            "on the pressed mesh",
+            [
+                ["down", 1, "A", ["A:down"]],
+                ["up", 1, "A", ["POINTERPICK#1", "A:up", "A:pick", "up#1", "tap#1"]],
+            ],
+        ],
+        [
+            "on another mesh",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "B", ["B:up", "B:pick", "A:out", "up#1", "tap#1"]],
+            ],
+        ],
+        [
+            "on nothing",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "none", ["A:out", "up#1", "tap#1"]],
+            ],
+        ],
+        [
+            "on a mesh, of a press on nothing",
+            [
+                ["down", 1, "none", []],
+                ["up", 1, "A", ["A:up", "A:pick", "up#1", "tap#1"]],
+            ],
+        ],
+        ["on the pressed mesh, without a pointer down before it", [["up", 1, "A", ["A:up", "A:pick", "up#1", "tap#1"]]]],
+        [
+            "on the pressed mesh, twice in a row",
+            [
+                ["down", 1, "A"],
+                ["up", 1, "A", ["POINTERPICK#1", "A:up", "A:pick", "up#1", "tap#1"]],
+                ["up", 1, "A", ["POINTERPICK#1", "A:up", "A:pick", "up#1", "tap#1"]],
+            ],
+        ],
+    ];
+
+    it.each(releases)("a simulated pointer up delivers what it did before: %s", (_, steps) => {
+        runAll(steps);
+        expect(pressedMeshes().size).toBe(0);
+    });
+
+    describe("with sprites", () => {
+        let sprite: Sprite;
+        /** The sprite the pointer is over, for the scene's sprite picking. */
+        let spriteUnderPointer: Sprite | null;
+
+        beforeEach(async () => {
+            const manager = new SpriteManager("sprites", "", 1, 64, scene);
+            // The renderer loads its shaders asynchronously; let it finish before the test ends.
+            await vi.waitUntil(() => (manager.spriteRenderer as any)._shadersLoaded === true);
+            // The scene registers a new component's pointer stages the next time it renders.
+            (scene as any)._registerTransientComponents();
+            sprite = new Sprite("S", manager);
+            sprite.actionManager = new ActionManager(scene);
+            const triggers: Array<[number, string]> = [
+                [ActionManager.OnPickDownTrigger, "down"],
+                [ActionManager.OnPickUpTrigger, "up"],
+                [ActionManager.OnPickTrigger, "pick"],
+                [ActionManager.OnPickOutTrigger, "out"],
+            ];
+            for (const [trigger, label] of triggers) {
+                sprite.actionManager.registerAction(new ExecuteCodeAction(trigger, () => log.push(`S:${label}`)));
+            }
+            spriteUnderPointer = null;
+            vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+                const pick = new PickingInfo();
+                if (spriteUnderPointer) {
+                    pick.hit = true;
+                    pick.pickedSprite = spriteUnderPointer;
+                }
+                return pick;
+            });
+        });
+
+        /** Runs steps; "over"/"off" move the pointer onto or off the sprite before the steps that follow. */
+        function runSpriteSteps(steps: Array<Step | "over" | "off">) {
+            for (const step of steps) {
+                if (step === "over" || step === "off") {
+                    spriteUnderPointer = step === "over" ? sprite : null;
+                } else {
+                    runAll([step]);
+                }
+            }
+        }
+
+        const spritePresses: Array<[string, Array<Step | "over" | "off">]> = [
+            ["a sprite press canceled after the pointer moved off it", ["over", ["down", 1, "none", ["S:down"]], "off", ["cancel", 1, "none", ["S:out", "up#1"]]]],
+            ["a sprite press canceled while the pointer is still on it", ["over", ["down", 1, "none", ["S:down"]], ["cancel", 1, "none", ["S:out", "up#1"]]]],
+            ["a second cancel of the same sprite press", ["over", ["down", 1, "none"], "off", ["cancel", 1, "none", ["S:out", "up#1"]], ["cancel", 1, "none", ["up#1"]]]],
+            [
+                "a sprite press and another pointer's mesh press, each canceled",
+                ["over", ["down", 1, "none", ["S:down"]], ["down", 2, "A", ["A:down"]], ["cancel", 2, "A", ["A:out", "up#2"]], ["cancel", 1, "none", ["S:out", "up#1"]]],
+            ],
+            [
+                "a click on a sprite, then a mesh press by the same pointer, canceled",
+                ["over", ["down", 1, "none"], ["up", 1, "none", ["S:up", "S:pick", "up#1", "tap#1"]], ["down", 1, "A"], ["cancel", 1, "A", ["A:out", "up#1"]]],
+            ],
+            ["a sprite press released off the sprite, as before", ["over", ["down", 1, "none", ["S:down"]], "off", ["up", 1, "none", ["S:out", "up#1", "tap#1"]]]],
+            ["a sprite press released on the sprite, as before", ["over", ["down", 1, "none", ["S:down"]], ["up", 1, "none", ["S:up", "S:pick", "up#1", "tap#1"]]]],
+        ];
+
+        it.each(spritePresses)("%s", (_, steps) => {
+            runSpriteSteps(steps);
+
+            expect(pressedMeshes().size).toBe(0);
+            expect(pressedSpritePicks().size).toBe(0);
+        });
+
+        it("a canceled sprite press is no longer the scene's pressed sprite", () => {
+            runSpriteSteps(["over", ["down", 1, "none"]]);
+            expect(scene._pickedDownSprite).toBe(sprite);
+
+            runSpriteSteps(["off", ["cancel", 1, "none"]]);
+            expect(scene._pickedDownSprite).toBeNull();
+        });
+    });
+});

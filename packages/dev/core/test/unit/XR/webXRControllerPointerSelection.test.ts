@@ -816,6 +816,13 @@ describe("WebXRControllerPointerSelection", () => {
                     removed.onDisposeObservable.notifyObservers(removed);
                 };
 
+                /** Disposes every input source the way WebXRInput.dispose() does: no removal is reported first. */
+                const disposeInputs = () => {
+                    for (const input of inputs) {
+                        input.inputSource.onDisposeObservable.notifyObservers(input.inputSource);
+                    }
+                };
+
                 if (path !== "screen touch") {
                     // A first frame computes the pick that a button press or select uses (and starts a gaze's dwell).
                     frame();
@@ -876,7 +883,24 @@ describe("WebXRControllerPointerSelection", () => {
                 const countFor = (id: number, type: number) => delivered.filter((event) => event.pointerId === id && event.type === type).length;
                 const count = (type: number, index = 0) => countFor(inputs[index].pointerId, type);
 
-                return { feature, fireEnd, frame, select, press, release, removeInput, onNext, count, countFor, delivered, inputs, inputSource, component, pointerId };
+                return {
+                    feature,
+                    fireEnd,
+                    frame,
+                    select,
+                    press,
+                    release,
+                    removeInput,
+                    disposeInputs,
+                    onNext,
+                    count,
+                    countFor,
+                    delivered,
+                    inputs,
+                    inputSource,
+                    component,
+                    pointerId,
+                };
             }
 
             type Setup = Awaited<ReturnType<typeof setUpInput>>;
@@ -999,6 +1023,15 @@ describe("WebXRControllerPointerSelection", () => {
                         setup.feature.dispose();
                     },
                 ],
+                [
+                    "XR is disposed and then its input sources, without a removal notification (as the default experience is disposed)",
+                    async (setup) => {
+                        // WebXRDefaultExperience.dispose(): the session is still shutting down when the inputs are disposed.
+                        sessionManager.dispose();
+                        setup.disposeInputs();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                ],
             ];
 
             it.each(inputPaths.flatMap((path) => sessionEndOrders.map(([name, end]) => [path, name, end] as const)))(
@@ -1055,15 +1088,37 @@ describe("WebXRControllerPointerSelection", () => {
                 }
             );
 
-            it("does not send the release to a scene an application's end observer disposed", async () => {
-                const setup = await setUpInput("select events");
-                setup.press();
-                setup.feature.detach();
-                const pointerUp = vi.spyOn(scene, "simulatePointerUp");
-                sessionManager.onXRSessionEnded.add(() => scene.dispose());
-                setup.fireEnd();
-                expect(pointerUp).not.toHaveBeenCalled();
-            });
+            /** Presses that wait for the session's end to be released, and whether that release completes or cancels them. */
+            const waitingReleases: Array<[string, InputPath, "completed" | "canceled", (setup: Setup) => void]> = [
+                ["a button still held", "gamepad button", "canceled", () => {}],
+                ["a select still held", "select events", "canceled", () => {}],
+                ["a select whose selectend waits for a frame", "select events", "completed", (setup) => setup.select("selectend")],
+                ["a touch still held", "screen touch", "canceled", () => {}],
+                ["a touch that ended and waits for a frame", "screen touch", "completed", (setup) => setup.removeInput()],
+            ];
+
+            it.each(waitingReleases.flatMap(([name, path, kind, prepare]) => [[name, path, kind, false, prepare] as const, [name, path, kind, true, prepare] as const]))(
+                "%s (%s) when the feature is detached and the session ends: its release (%s) reaches the scene only if no end observer disposed it (disposed: %s)",
+                async (_, path, kind, disposeScene, prepare) => {
+                    const setup = await setUpInput(path);
+                    setup.press();
+                    prepare(setup);
+                    setup.feature.detach();
+                    const completed = vi.spyOn(scene, "simulatePointerUp");
+                    const canceled = vi.spyOn(scene._inputManager, "_simulatePointerCancel");
+                    if (disposeScene) {
+                        sessionManager.onXRSessionEnded.add(() => scene.dispose());
+                    }
+
+                    setup.fireEnd();
+
+                    // The release takes the path its kind says; a disposed scene gets neither.
+                    expect(completed).toHaveBeenCalledTimes(!disposeScene && kind === "completed" ? 1 : 0);
+                    expect(canceled).toHaveBeenCalledTimes(!disposeScene && kind === "canceled" ? 1 : 0);
+                    // Either way the pointer is no longer held.
+                    expect(scene.isDisposed).toBe(disposeScene);
+                }
+            );
 
             /** Ends the session without another frame in the two ways the feature's own session cleanup releases held pointers. */
             const cleanupEnds: Array<[string, (setup: Setup) => Promise<void>]> = [
@@ -1143,7 +1198,8 @@ describe("WebXRControllerPointerSelection", () => {
                 [
                     "the session ends and its end observers remove the input sources, then detach the feature",
                     async (setup) => {
-                        // As WebXRInput and the features manager do. The throwing release interrupts this observer itself.
+                        // As WebXRInput and the features manager do. The throwing release interrupts this observer itself: the
+                        // second input source is not removed and the feature is not detached by it.
                         sessionManager.onXRSessionEnded.add(() => {
                             setup.removeInput(0);
                             setup.removeInput(1);
@@ -1151,7 +1207,7 @@ describe("WebXRControllerPointerSelection", () => {
                         });
                         return captureError(() => setup.fireEnd());
                     },
-                    { tornDown: [0] },
+                    { tornDown: [0, 1] },
                 ],
                 [
                     "the feature is detached, then the session ends",
@@ -1170,7 +1226,18 @@ describe("WebXRControllerPointerSelection", () => {
                         await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
                         return warn.mock.calls.some(([message]) => message === "Could not end XR session.") ? applicationError : undefined;
                     },
-                    { tornDown: [] },
+                    { tornDown: [0, 1] },
+                ],
+                [
+                    "XR is disposed and then its input sources, without a removal notification (as the default experience is disposed)",
+                    async (setup) => {
+                        const warn = vi.spyOn(Logger, "Warn");
+                        sessionManager.dispose();
+                        setup.disposeInputs();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                        return warn.mock.calls.some(([message]) => message === "Could not end XR session.") ? applicationError : undefined;
+                    },
+                    { tornDown: [0, 1] },
                 ],
             ];
 
@@ -1196,6 +1263,8 @@ describe("WebXRControllerPointerSelection", () => {
                         expect(records[index].selectionMesh.isDisposed()).toBe(true);
                         expect((setup.feature as any)._controllers[`input-${index}`]).not.toBe(records[index]);
                     }
+                    // The session is over, so the feature holds no controller, whichever observer the error interrupted.
+                    expect(Object.keys((setup.feature as any)._controllers)).toEqual([]);
                     // The scene is kept, and no frame is needed to finish: later frames release nothing again.
                     expect(scene.isDisposed).toBe(false);
                     setup.frame();
@@ -1204,6 +1273,77 @@ describe("WebXRControllerPointerSelection", () => {
                         expect(setup.count(PointerEventTypes.POINTERDOWN, index)).toBe(1);
                         expect(setup.count(PointerEventTypes.POINTERUP, index)).toBe(1);
                     }
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                }
+            );
+
+            /** Ways the session ends, first, while two pointers are held: the ones above, and both controllers in one teardown. */
+            const twoPointerEnds: Array<[string, (setup: Setup) => Promise<void>]> = [
+                ...sessionEndOrders,
+                [
+                    "the session ends and its end observers detach the feature",
+                    async (setup) => {
+                        sessionManager.onXRSessionEnded.add(() => setup.feature.detach());
+                        setup.fireEnd();
+                    },
+                ],
+                [
+                    "the session ends and its end observers remove both input sources, then detach the feature",
+                    async (setup) => {
+                        sessionManager.onXRSessionEnded.add(() => {
+                            setup.removeInput(0);
+                            setup.removeInput(1);
+                            setup.feature.detach();
+                        });
+                        setup.fireEnd();
+                    },
+                ],
+            ];
+
+            it.each(
+                inputPaths.flatMap((path) =>
+                    twoPointerEnds.flatMap(([name, end]) => [[path, name, "does nothing", end, false] as const, [path, name, "detaches the feature", end, true] as const])
+                )
+            )(
+                "%s: when %s with two pointers held and the first release's observer %s, each pointer is released and its meshes disposed before the next one's release starts",
+                async (path, _, __, end, reentrant) => {
+                    const setup = await setUpInput(path, undefined, { inputCount: 2 });
+                    setup.press(0);
+                    setup.press(1);
+                    const feature = setup.feature as any;
+                    const pointerIds = setup.inputs.map((input) => input.pointerId);
+                    // What the application sees, in order: "up#0", "dispose#0", ...
+                    const log: string[] = [];
+                    scene.onPointerObservable.add((pointerInfo) => {
+                        log.push(`up#${pointerIds.indexOf((pointerInfo.event as PointerEvent).pointerId)}`);
+                    }, PointerEventTypes.POINTERUP);
+                    setup.inputs.forEach((input, index) => {
+                        expect(input.pointerId).toBe(pointerIds[index]);
+                        feature._controllers[`input-${index}`].laserPointer.onDisposeObservable.add(() => log.push(`dispose#${index}`));
+                    });
+                    // The number of held pointers whose release has started and not returned yet.
+                    let releasing = 0;
+                    let mostReleasingAtOnce = 0;
+                    const releaseHeldPointer = feature._releaseHeldPointer.bind(feature);
+                    feature._releaseHeldPointer = (controllerData: { pointerDownTriggered?: boolean }) => {
+                        if (!controllerData.pointerDownTriggered) {
+                            return releaseHeldPointer(controllerData);
+                        }
+                        mostReleasingAtOnce = Math.max(mostReleasingAtOnce, ++releasing);
+                        try {
+                            return releaseHeldPointer(controllerData);
+                        } finally {
+                            releasing--;
+                        }
+                    };
+                    if (reentrant) {
+                        setup.onNext(PointerEventTypes.POINTERUP, () => setup.feature.detach());
+                    }
+
+                    await end(setup);
+
+                    expect(log).toEqual(["up#0", "dispose#0", "up#1", "dispose#1"]);
+                    expect(mostReleasingAtOnce).toBe(1);
                     expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
                 }
             );
@@ -1350,6 +1490,71 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(hit.picks).toHaveBeenCalledTimes(1);
                 expect(hit.taps).toHaveBeenCalledTimes(1);
             });
+
+            /**
+             * Ways a touch or a gaze-dwell press stops being delivered. It is the input that released the press only when
+             * WebXRInput reported its input source removed while the session was running.
+             */
+            const inputEndings: Array<[string, (setup: Setup) => Promise<void>, "completed" | "canceled"]> = [
+                [
+                    "the input source is removed during the session",
+                    async (setup) => {
+                        setup.removeInput();
+                        setup.frame();
+                    },
+                    "completed",
+                ],
+                [
+                    "the input source is disposed during the session without a removal notification",
+                    async (setup) => {
+                        setup.disposeInputs();
+                        setup.frame();
+                    },
+                    "canceled",
+                ],
+                [
+                    "the session ends and its end observers remove the input source and detach the feature",
+                    async (setup) => {
+                        sessionManager.onXRSessionEnded.add(() => {
+                            setup.removeInput();
+                            setup.feature.detach();
+                        });
+                        setup.fireEnd();
+                    },
+                    "canceled",
+                ],
+                [
+                    "XR is disposed and then its input sources, without a removal notification (as the default experience is disposed)",
+                    async (setup) => {
+                        sessionManager.dispose();
+                        setup.disposeInputs();
+                        await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+                    },
+                    "canceled",
+                ],
+            ];
+
+            it.each((["screen touch", "gaze dwell"] as const).flatMap((path) => inputEndings.map(([name, end, kind]) => [path, name, kind, end] as const)))(
+                "%s: a press held on a hit when %s is %s",
+                async (path, _, kind, end) => {
+                    const hit = setUpHitTarget();
+                    const setup = await setUpInput(path, path === "gaze dwell" ? { timeToSelect: 100 } : undefined, { aim: aimThroughOrigin });
+                    setup.press();
+                    expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+
+                    await end(setup);
+
+                    const clicks = kind === "completed" ? 1 : 0;
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                    expect(hit.picks).toHaveBeenCalledTimes(clicks);
+                    expect(hit.taps).toHaveBeenCalledTimes(clicks);
+                    // Nothing more is delivered for the pointer afterwards.
+                    setup.frame();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(1);
+                }
+            );
 
             const { POINTERDOWN: DOWN, POINTERUP: UP, POINTERMOVE: MOVE } = PointerEventTypes;
             /** Each step, then the events delivered for the gaze pointer so far (before any further frame). */

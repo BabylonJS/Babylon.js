@@ -214,6 +214,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // set when the input itself released the press (a selectend waiting for a frame, a touch or gaze that ended), so
             // a teardown's release completes the press; otherwise that release cancels it
             releasedByInput?: boolean;
+            // set when the input source was reported removed while the session was running: a touch or gaze that ended.
+            // An input source that is only disposed (XR torn down, the session still shutting down) did not end its press
+            removedDuringSession?: boolean;
             // set when a detached controller's meshes are disposed right after its queued release, under this id
             disposeAfterRelease?: string;
             // teardown support: set when the controller is detached, so a second detach does not tear it down again
@@ -232,6 +235,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     private _pointerDispatchDepth = 0;
     private _teardownDepth = 0;
     private _deferredReleases: Array<(typeof this._controllers)[string]> = [];
+    // set while those releases are being delivered: there is one drain of the queue at a time
+    private _deliveringDeferredReleases = false;
 
     private _attachedController: string;
 
@@ -329,19 +334,30 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             this._options.xrInput.onControllerRemovedObservable,
             (controller) => {
                 // REMOVE the controller
+                const controllerData = this._controllers[controller.uniqueId];
+                if (controllerData && this._xrSessionManager.inXRSession) {
+                    controllerData.removedDuringSession = true;
+                }
                 this._detachController(controller.uniqueId);
             },
             true
         );
 
-        // A pointer is never held past its session. The controllers are normally detached, and their pointers released, when
-        // the session ends; this covers XR being disposed, which clears onXRSessionEnded before the session ends.
-        // Every held pointer is queued before any is released, so an application observer of one release (which may detach
-        // this feature and delete the records) cannot affect which others are released.
+        // No input source outlives its session. The session's end observers normally remove them all, which tears their
+        // controllers down, and detach this feature. Where they did not (XR was disposed, which clears onXRSessionEnded
+        // before the session ends; or an end observer threw, e.g. an application observer of the first pointer up, and so
+        // interrupted the others), the session's cleanup tears down every controller that is left: its held pointer is
+        // released and its meshes are disposed, one controller after the other (see _tearDown). The feature itself stays
+        // attached, with its gaze camera pair if it has one, as it does when nothing detaches it.
         this._addNewAttachObserver(this._xrSessionManager._onSessionCleanupObservable, () => {
             this._tearDown(() => {
-                for (const controllerId in this._controllers) {
-                    this._scheduleRelease(this._controllers[controllerId]);
+                for (const controllerId of Object.keys(this._controllers)) {
+                    const controllerData = this._controllers[controllerId];
+                    if (controllerData.xrController) {
+                        this._detachControllerNow(controllerId);
+                    } else {
+                        this._scheduleRelease(controllerData);
+                    }
                 }
             });
         });
@@ -747,10 +763,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 sourceDisposed = true;
                 if (controllerData.pick && !this._options.disablePointerUpOnTouchOut && downTriggered) {
                     downTriggered = false;
-                    // The gaze ended, so its release completes the press. If the disposal comes from an observer of a pointer
-                    // event this feature is delivering (e.g. the dwell's own pointer down), it waits for that event to finish.
+                    // A gaze whose input source was removed during the session ended, so its release completes the press;
+                    // one that is only disposed (see removedDuringSession) is canceled. If the disposal comes from an
+                    // observer of a pointer event this feature is delivering (e.g. the dwell's own pointer down), the
+                    // release waits for that event to finish.
                     controllerData.pointerDownTriggered = true;
-                    controllerData.releasedByInput = true;
+                    controllerData.releasedByInput = !!controllerData.removedDuringSession;
                     this._releaseWhenIdle(controllerData);
                 }
                 discMesh.dispose();
@@ -783,9 +801,13 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
         });
         xrController.onDisposeObservable.addOnce(() => {
-            // The touch ended, so its release completes the press. WebXRInput reports the removal first: during the session
-            // that release waits for the next frame, which comes after this.
-            controllerData.releasedByInput = true;
+            // A touch ends when its input source is removed during the session: WebXRInput reports the removal, then
+            // disposes the input source. The release that removal scheduled waits for the next frame, which comes after
+            // this, and completes the press. An input source that is disposed without that (WebXRInput.dispose() when XR
+            // is torn down, while the session is still shutting down) did not end its touch: its release cancels the press.
+            if (controllerData.removedDuringSession) {
+                controllerData.releasedByInput = true;
+            }
             this._scheduleRelease(controllerData);
         });
     }
@@ -1073,25 +1095,31 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param firstError the error the caller caught
      */
     private _deliverDeferredReleases(failed: boolean, firstError: unknown): void {
-        if (this._pointerDispatchDepth === 0 && this._teardownDepth === 0) {
-            // One queue, drained from the front: a release whose observer starts another dispatch or teardown drains the
-            // rest from inside it, in the same order.
+        if (!this._deliveringDeferredReleases && this._pointerDispatchDepth === 0 && this._teardownDepth === 0) {
+            // One queue and one drain of it at a time, from the front. A release whose observer starts another dispatch or
+            // teardown adds to the queue; this drain delivers that after it has finished the controller it is on (its
+            // release, then its meshes) and the ones queued before.
+            this._deliveringDeferredReleases = true;
             const releases = this._deferredReleases;
-            while (releases.length) {
-                const controllerData = releases.shift()!;
-                try {
-                    this._releaseHeldPointer(controllerData);
-                } catch (error) {
-                    if (!failed) {
-                        failed = true;
-                        firstError = error;
+            try {
+                while (releases.length) {
+                    const controllerData = releases.shift()!;
+                    try {
+                        this._releaseHeldPointer(controllerData);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
+                    const disposeUnderId = controllerData.disposeAfterRelease;
+                    if (disposeUnderId !== undefined) {
+                        controllerData.disposeAfterRelease = undefined;
+                        this._disposeDetachedController(disposeUnderId, controllerData);
                     }
                 }
-                const disposeUnderId = controllerData.disposeAfterRelease;
-                if (disposeUnderId !== undefined) {
-                    controllerData.disposeAfterRelease = undefined;
-                    this._disposeDetachedController(disposeUnderId, controllerData);
-                }
+            } finally {
+                this._deliveringDeferredReleases = false;
             }
         }
         if (failed) {
@@ -1186,13 +1214,13 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Releases the pointer a controller holds down now, or, during a pointer event or teardown this feature is running,
-     * right after the outermost of them.
+     * Releases the pointer a controller holds down now, or, during a pointer event or teardown this feature is running or
+     * while it is delivering earlier releases, right after them.
      * @param controllerData the controller
      * @returns true if the release was queued
      */
     private _releaseWhenIdle(controllerData: (typeof this._controllers)[string]): boolean {
-        if (this._pointerDispatchDepth > 0 || this._teardownDepth > 0) {
+        if (this._pointerDispatchDepth > 0 || this._teardownDepth > 0 || this._deliveringDeferredReleases) {
             this._deferredReleases.push(controllerData);
             return true;
         }

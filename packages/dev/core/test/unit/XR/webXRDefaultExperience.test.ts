@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
 import { NullEngine } from "core/Engines/nullEngine";
+import { PointerEventTypes } from "core/Events/pointerEvents";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Ray } from "core/Culling/ray.core";
 import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
@@ -11,6 +15,19 @@ import { WebXRDefaultExperience } from "core/XR/webXRDefaultExperience";
 import { WebGPUXRSessionNotSupportedErrorMessage } from "core/XR/webXRGraphicsBinding";
 import { WebXRState } from "core/XR/webXRTypes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// jsdom does not provide PointerEvent; polyfill it for the simulated pointer events
+if (typeof PointerEvent === "undefined") {
+    (globalThis as any).PointerEvent = class PointerEvent extends MouseEvent {
+        readonly pointerId: number;
+        readonly pointerType: string;
+        constructor(type: string, params: PointerEventInit = {}) {
+            super(type, params);
+            this.pointerId = params.pointerId ?? 0;
+            this.pointerType = params.pointerType ?? "";
+        }
+    };
+}
 
 describe("WebXRDefaultExperience", () => {
     let engine: NullEngine;
@@ -104,5 +121,127 @@ describe("WebXRDefaultExperience", () => {
         expect(experience.baseExperience.state).toBe(WebXRState.NOT_IN_XR);
         expect(experience.baseExperience.sessionManager.inXRSession).toBe(false);
         expect(button!.classList.contains("xr-error")).toBe(true);
+    });
+
+    describe("a screen touch held on a mesh", () => {
+        /**
+         * The default experience in a running session (real WebXRInput, features manager and pointer selection), with a
+         * screen touch held on a mesh that has an OnPick action. The runtime's session is a mock.
+         */
+        async function holdTouch() {
+            const target = MeshBuilder.CreateBox("target", { size: 1 }, scene);
+            // With a material, a pick hits a triangle and has a picked point.
+            target.material = new StandardMaterial("targetMaterial", scene);
+            target.position.z = 3;
+            target.computeWorldMatrix(true);
+            const delivered = { ups: 0, onPick: 0, picks: 0, taps: 0 };
+            target.actionManager = new ActionManager(scene);
+            target.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, () => delivered.onPick++));
+            scene.onPointerObservable.add(() => delivered.ups++, PointerEventTypes.POINTERUP);
+            scene.onPointerObservable.add(() => delivered.picks++, PointerEventTypes.POINTERPICK);
+            scene.onPointerObservable.add(() => delivered.taps++, PointerEventTypes.POINTERTAP);
+
+            const experience = await WebXRDefaultExperience.CreateAsync(scene, {
+                disableDefaultUI: true,
+                disableTeleportation: true,
+                disableNearInteraction: true,
+                disableHandTracking: true,
+                inputOptions: { disableOnlineControllerRepository: true, doNotLoadControllerMeshes: true },
+                pointerSelectionOptions: { disableScenePointerVectorUpdate: true },
+            });
+            const sessionManager = experience.baseExperience.sessionManager;
+
+            const listeners = new Map<string, (event?: any) => void>();
+            let ending = false;
+            const session = {
+                addEventListener: (type: string, listener: any) => listeners.set(type, listener),
+                removeEventListener: (type: string) => listeners.delete(type),
+                // As a runtime does: the end event is delivered later, and a session that is already ending rejects.
+                end: vi.fn(async () => {
+                    if (ending) {
+                        throw new DOMException("The session has already ended.", "InvalidStateError");
+                    }
+                    ending = true;
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    listeners.get("end")?.();
+                }),
+            };
+            (sessionManager as any)._xrNavigator = { xr: { requestSession: vi.fn().mockResolvedValue(session) } };
+            await sessionManager.initializeSessionAsync("immersive-ar", {});
+            (experience.baseExperience as any)._setState(WebXRState.IN_XR);
+
+            const frame = () => {
+                sessionManager.inXRFrameLoop = true;
+                try {
+                    sessionManager.onXRFrameObservable.notifyObservers({ getPose: () => null, getViewerPose: () => null } as any);
+                } finally {
+                    sessionManager.inXRFrameLoop = false;
+                }
+                // The scene renders right after the XR frame's observers.
+                scene.onBeforeRenderObservable.notifyObservers(scene);
+            };
+            // The touch: the runtime adds a screen input source, whose ray (the pointer's, along +z) hits the target.
+            const touch = { targetRayMode: "screen", handedness: "none", profiles: [] } as any;
+            listeners.get("inputsourceschange")!({ added: [touch], removed: [] });
+            frame();
+            frame();
+            expect(experience.pointerSelection.getMeshUnderPointer(experience.input.controllers[0].uniqueId)).toBe(target);
+
+            /** The touch ends: the runtime removes the input source. */
+            const endTouch = () => listeners.get("inputsourceschange")!({ added: [], removed: [touch] });
+            const disposed = async () => await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+            return { experience, delivered, frame, endTouch, fireEnd: () => listeners.get("end")!(), disposed };
+        }
+
+        type Held = Awaited<ReturnType<typeof holdTouch>>;
+        const endings: Array<[string, "completed" | "canceled", (held: Held) => Promise<void>]> = [
+            [
+                "the touch ends and a frame follows",
+                "completed",
+                async (held) => {
+                    held.endTouch();
+                    held.frame();
+                },
+            ],
+            [
+                "the touch ends and the default experience is disposed before another frame",
+                "completed",
+                async (held) => {
+                    held.endTouch();
+                    held.experience.dispose();
+                    await held.disposed();
+                },
+            ],
+            [
+                "the default experience is disposed while the touch is held",
+                "canceled",
+                async (held) => {
+                    // dispose() starts the session's shutdown, clears the session manager's observables and then disposes
+                    // the input sources, without reporting their removal, before the session has ended.
+                    held.experience.dispose();
+                    await held.disposed();
+                },
+            ],
+            [
+                "the session ends while the touch is held",
+                "canceled",
+                async (held) => {
+                    held.fireEnd();
+                },
+            ],
+        ];
+
+        it.each(endings)("when %s, the press is %s", async (_, kind, end) => {
+            const held = await holdTouch();
+            expect(held.delivered).toEqual({ ups: 0, onPick: 0, picks: 0, taps: 0 });
+
+            await end(held);
+
+            const clicks = kind === "completed" ? 1 : 0;
+            expect(held.delivered).toEqual({ ups: 1, onPick: clicks, picks: clicks, taps: clicks });
+            // Whichever way it ended, the touch's controller is gone, and its meshes with it.
+            expect(Object.keys((held.experience.pointerSelection as any)._controllers)).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+        });
     });
 });

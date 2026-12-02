@@ -132,7 +132,7 @@ export class GUI3DManager implements IDisposable {
         new HemisphericLight("hemi", Vector3.Up(), this._utilityLayer.utilityLayerScene);
     }
 
-    private _handlePointerOut(pointerId: number, isPointerUp: boolean) {
+    private _handlePointerOut(pointerId: number, isPointerUp: boolean, notifyClick = true) {
         const previousControlOver = this._lastControlOver[pointerId];
         if (previousControlOver) {
             previousControlOver._onPointerOut(previousControlOver);
@@ -141,7 +141,7 @@ export class GUI3DManager implements IDisposable {
 
         if (isPointerUp) {
             if (this._lastControlDown[pointerId]) {
-                this._lastControlDown[pointerId].forcePointerUp();
+                this._lastControlDown[pointerId]._forcePointerUp(null, notifyClick);
                 delete this._lastControlDown[pointerId];
             }
         }
@@ -158,6 +158,9 @@ export class GUI3DManager implements IDisposable {
 
         const pointerId = pointerEvent.pointerId || 0;
         const buttonIndex = pointerEvent.button;
+        // The pointer up of a canceled press (e.g. an XR session that ends with the trigger held) releases the control it
+        // holds, but is not a click.
+        const notifyClick = !pointerEvent._pressCanceled;
 
         const pickingInfo = pi.pickInfo;
         if (pickingInfo) {
@@ -165,7 +168,7 @@ export class GUI3DManager implements IDisposable {
         }
 
         if (!pickingInfo || !pickingInfo.hit) {
-            this._handlePointerOut(pointerId, pi.type === PointerEventTypes.POINTERUP);
+            this._handlePointerOut(pointerId, pi.type === PointerEventTypes.POINTERUP, notifyClick);
             return false;
         }
 
@@ -174,7 +177,7 @@ export class GUI3DManager implements IDisposable {
         }
 
         const control = <Control3D>pickingInfo.pickedMesh!.reservedDataStore?.GUI3D?.control;
-        if (!!control && !control._processObservables(pi.type, pickingInfo.pickedPoint!, pickingInfo.originMesh?.position || null, pointerId, buttonIndex)) {
+        if (!!control && !control._processObservables(pi.type, pickingInfo.pickedPoint!, pickingInfo.originMesh?.position || null, pointerId, buttonIndex, notifyClick)) {
             if (pi.type === PointerEventTypes.POINTERMOVE) {
                 if (this._lastControlOver[pointerId]) {
                     this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId]);
@@ -186,7 +189,7 @@ export class GUI3DManager implements IDisposable {
 
         if (pi.type === PointerEventTypes.POINTERUP) {
             if (this._lastControlDown[pointerEvent.pointerId]) {
-                this._lastControlDown[pointerEvent.pointerId].forcePointerUp();
+                this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(null, notifyClick);
                 delete this._lastControlDown[pointerEvent.pointerId];
             }
 
