@@ -280,13 +280,18 @@ export class LightingVolume {
                 this._bindShadowDepthTexture(depthTexture);
             }
 
+            // A dispatch returns false while its shader or one of its resources is not ready: the update it carried stays pending.
+            let dispatched = true;
             if (this._needUpdateGeometry()) {
                 this._fullUpdateUBO(true);
 
                 const dispatchSize = Math.ceil((this._tesselation + 1) / 32);
 
                 this._engine._debugPushGroup?.(`Update vertices of other planes`);
-                this._cs2!.dispatch(dispatchSize, 1, 1);
+                if (!this._cs2!.dispatch(dispatchSize, 1, 1)) {
+                    this._geometryDirty = true;
+                    dispatched = false;
+                }
                 this._engine._debugPopGroup?.();
             } else {
                 this._fullUpdateUBO();
@@ -295,14 +300,19 @@ export class LightingVolume {
             const dispatchSize = Math.ceil((this._tesselation + 1) / 8);
 
             this._engine._debugPushGroup?.(`Update vertices of far plane`);
-            this._cs!.dispatch(dispatchSize, dispatchSize, 1);
+            if (!this._cs!.dispatch(dispatchSize, dispatchSize, 1)) {
+                dispatched = false;
+            }
             this._engine._debugPopGroup?.();
 
             if (this._engine._enableGPUDebugMarkers) {
                 this._engine._debugPopGroup?.();
             }
 
-            this._firstUpdate = false;
+            // Until both shaders have run, the next update is not delayed by the frequency (which, at 0, would never come).
+            if (dispatched) {
+                this._firstUpdate = false;
+            }
         } else {
             try {
                 void this._fallbackReadPixelAsync();

@@ -123,6 +123,7 @@ export class ComputeShader {
     /**
      * If set to true, the next dispatch checks the compute context even if in fast mode: it calls isReady and compares the bindings with the ones the context was built for, as a dispatch does when fast mode is off.
      * This is a request to check, not a way to force the recreation of GPU resources: the context is rebuilt only if that check finds a changed binding (a different object passed to a setXXX method, changed sampling parameters, a uniform buffer that switched to another GPU buffer, or any external texture).
+     * When the only change found is a uniform buffer that switched to another GPU buffer, the bind groups that still match are reused; a binding replaced through a setXXX method drops them.
      * A change the check does not detect, such as a bound object that replaced its own GPU resource, is not refreshed by this flag.
      * The flag is reset to false by the dispatch that runs the check.
      */
@@ -415,6 +416,9 @@ export class ComputeShader {
             return false;
         }
 
+        // Set by a setXXX method that bound a different object. The checks below only find a new state of the same bindings.
+        const bindingReplaced = this._contextIsDirty;
+
         // If the sampling parameters of a texture bound to the shader have changed, we must clear the compute context so that it is recreated with the updated values
         // Also, if the actual (gpu) buffer used by a uniform buffer has changed, we must clear the compute context so that it is recreated with the updated value
         for (const key in this._bindings) {
@@ -460,7 +464,9 @@ export class ComputeShader {
 
         if (this._contextIsDirty) {
             this._contextIsDirty = false;
-            this._context.clear(!this.triggerContextRebuild);
+            // A triggered check drops the retained groups when a binding was replaced, so that they do not keep the old resource alive.
+            // A uniform buffer that only switched GPU buffers keeps them: a uniform buffer updated twice a frame alternates between its buffers.
+            this._context.clear(!this.triggerContextRebuild || !bindingReplaced);
         }
         // The trigger asks for this check in fast mode. With unchanged bindings there is nothing to rebuild, and the next dispatch skips the check again.
         this.triggerContextRebuild = false;

@@ -186,10 +186,11 @@ function setup() {
     });
     volume.tesselation = 64;
     const task = Object.assign(Object.create(FrameGraphLightingVolumeTask.prototype) as FrameGraphLightingVolumeTask, { lightingVolume: volume });
-    const ready = () => expect(task.isReady()).toBe(true);
+    const isTaskReady = () => task.isReady();
+    const ready = () => expect(isTaskReady()).toBe(true);
     const execute = () => volume.update();
     const nextFrame = () => void engine.frameId++;
-    return { volume, uBuffer, shadowMap, light, createBindGroup, dispatched, dispatches, ready, execute, nextFrame };
+    return { volume, uBuffer, shadowMap, light, createBindGroup, dispatched, dispatches, isTaskReady, ready, execute, nextFrame };
 }
 
 type Volume = ReturnType<typeof setup>;
@@ -241,13 +242,16 @@ const Cases: { name: string; steps: IStep[] }[] = [
     },
     {
         name: "one readiness check, then executions only",
-        steps: [First, Unchanged, Unchanged].map((step) => ({
-            ...step,
-            run: (v: Volume) => {
-                v.nextFrame();
-                v.execute();
-            },
-        })),
+        steps: [
+            First,
+            ...[Unchanged, Unchanged].map((step) => ({
+                ...step,
+                run: (v: Volume) => {
+                    v.nextFrame();
+                    v.execute();
+                },
+            })),
+        ],
     },
     {
         name: "a new shadow map between two cycles",
@@ -368,10 +372,38 @@ const Cases: { name: string; steps: IStep[] }[] = [
         steps: [
             First,
             Unchanged,
-            // The far plane gets one group for the second GPU buffer, and one more when the next frame returns to the first buffer.
+            // The far plane gets one group for the second GPU buffer.
             { run: (v) => v.execute(), groups: 1, dispatched: ["farPlane"] },
-            { run: Cycle, groups: 1, dispatched: ["farPlane"] },
+            // The group of the first buffer comes from the full rebuild for the initial bindings, which retains no signature: it is built once more.
+            { ...Unchanged, groups: 1 },
+            // Both signatures are now retained: returning to either buffer reuses its group.
+            { run: (v) => v.execute(), groups: 0, dispatched: ["farPlane"] },
             Unchanged,
+            { run: (v) => v.execute(), groups: 0, dispatched: ["farPlane"] },
+        ],
+    },
+    {
+        name: "a second execution in a frame that moves the light, then frames that alternate both GPU buffers",
+        steps: [
+            First,
+            // The side planes are computed with the second GPU buffer: each shader gets one group for it.
+            {
+                run: (v) => {
+                    v.light.position.x += 5;
+                    v.execute();
+                },
+                groups: 2,
+                dispatched: ["otherPlanes", "farPlane"],
+            },
+            // Back to the first GPU buffer: the far plane builds its group once more, as above.
+            { ...Unchanged, groups: 1 },
+            { ...SidePlanesOnly, run: (v) => ((v.light.position.x -= 5), v.execute()) },
+            // The side planes return to the first GPU buffer, whose group came from the full rebuild: it is built once more.
+            { ...SidePlanesOnly, groups: 1, run: (v) => ((v.light.position.x += 5), Cycle(v)) },
+            // From now on, both shaders reuse a group for either GPU buffer.
+            { ...SidePlanesOnly, run: (v) => ((v.light.position.x -= 5), v.execute()) },
+            { ...SidePlanesOnly, run: (v) => ((v.light.position.x += 5), Cycle(v)) },
+            { run: (v) => v.execute(), groups: 0, dispatched: ["farPlane"] },
         ],
     },
     {
@@ -587,6 +619,67 @@ describe("LightingVolume compute inputs", () => {
         v.execute();
         expect(v.uBuffer.getBuffer()).toBe(first);
         expect(v.dispatches[v.dispatches.length - 1].bound.params).toBe(first!.underlyingResource);
+    });
+});
+
+// Shaders that are still compiling when the volume is first executed, made ready one at a time or together.
+const Warmups: { order: string; stages: ("farPlane" | "otherPlanes")[][] }[] = [
+    { order: "both shaders together", stages: [["farPlane", "otherPlanes"]] },
+    { order: "the side planes shader first", stages: [["otherPlanes"], ["farPlane"]] },
+    { order: "the far plane shader first", stages: [["farPlane"], ["otherPlanes"]] },
+];
+
+// The volume executed every frame without a frame graph, or by a frame graph task that asks for readiness every frame.
+const ColdCallers = [
+    { caller: "update calls", askTask: false },
+    { caller: "a task asked for readiness each frame", askTask: true },
+];
+
+describe("LightingVolume with compute shaders not ready yet", () => {
+    describe.each(ColdCallers)("driven by $caller", ({ askTask }) => {
+        it.each(Warmups.flatMap((warmup) => [1, 2, 0].map((frequency) => ({ ...warmup, frequency }))))(
+            "computes the side planes once the shaders are ready, with unchanged shadow inputs: $order, frequency $frequency",
+            ({ stages, frequency }) => {
+                const v = setup();
+                v.volume.frequency = frequency;
+                const isReady = { farPlane: false, otherPlanes: false };
+                v.volume["_cs"]!.isReady = () => isReady.farPlane;
+                v.volume["_cs2"]!.isReady = () => isReady.otherPlanes;
+                const frame = () => {
+                    v.nextFrame();
+                    if (askTask) {
+                        v.isTaskReady();
+                    }
+                    v.execute();
+                };
+
+                for (let i = 0; i < 3; ++i) {
+                    frame();
+                }
+                expect(v.dispatched).toEqual([]);
+
+                for (const stage of stages) {
+                    for (const shader of stage) {
+                        isReady[shader] = true;
+                    }
+                    frame();
+                }
+                // The side planes ran once their shader was ready, and the last execution ended with the far plane.
+                expect(v.dispatched).toContain("otherPlanes");
+                expect(v.dispatched[v.dispatched.length - 1]).toBe("farPlane");
+                expectVolumeIsCurrent(v, v.dispatches.length - 1);
+                expect(v.createBindGroup).toHaveBeenCalledTimes(2);
+
+                // Later frames do what a warm volume does: the far plane at the requested frequency, with its group.
+                v.createBindGroup.mockClear();
+                v.dispatched.length = 0;
+                for (let i = 0; i < 4; ++i) {
+                    frame();
+                }
+                expect(v.dispatched).toEqual(frequency === 0 ? [] : Array(4 / frequency).fill("farPlane"));
+                expect(v.createBindGroup).not.toHaveBeenCalled();
+            }
+        );
     });
 });
 
