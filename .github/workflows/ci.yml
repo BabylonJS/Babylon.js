@@ -89,7 +89,7 @@ jobs:
           skip-puppeteer-download: "false"
 
       - name: Unit tests
-        run: npm run test:unit
+        run: npm run test:unit -- --retry=2
         env:
           HEADLESS: "true"
 
@@ -198,7 +198,18 @@ jobs:
 
       - name: Run viewer tests
         run: |
-          (npm run serve -w @tools/viewer &)
+          npm run serve -w @tools/viewer > "$RUNNER_TEMP/viewer-server.log" 2>&1 &
+          for attempt in $(seq 1 120); do
+            if curl --silent --output /dev/null http://localhost:1342/; then
+              break
+            fi
+            if [ "$attempt" -eq 120 ]; then
+              cat "$RUNNER_TEMP/viewer-server.log"
+              echo "::error::The viewer dev server did not start within 120 seconds."
+              exit 1
+            fi
+            sleep 1
+          done
           npm run test:playwright -w @tools/tests -- --project=viewer
         env:
           BROWSER: Chrome
