@@ -190,13 +190,14 @@ export class WebXRLayers extends WebXRAbstractFeature {
     private _compositionLayerTextureMapping: WeakMap<XRCompositionLayer, ThinTexture> = new WeakMap();
     private _layerToRTTProviderMapping: WeakMap<XRCompositionLayer, WebXRLayerRenderTargetTextureProvider<WebXRSupportedLayerType>> = new WeakMap();
     private _layerCleanupFunctions = new WeakMap<WebXRLayerWrapper<WebXRSupportedLayerType>, () => void>();
-    /** Removals the session has not accepted yet: the layer stays tracked (and rendered) until it does. */
+    /** Removals the session has not accepted yet: the layer stays tracked (and rendered, if it was) until it does. */
     private _pendingRemovals = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, { dispose: boolean }>();
     /** The layers this feature's factories created, which it releases when it is detached unless the app took them over. */
     private _ownedLayers = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
     /**
-     * Owned layers whose addition the session rejected: out of the render state and the layer count, but still released
-     * when the feature is detached. Adding one again or removing it takes it out.
+     * Owned layers whose addition the session rejected: not among this feature's layers or its layer count, but still
+     * released when the feature is detached. Adding one again or removing it takes it out. The app can still put one in the
+     * render state through the session manager, so removing or detaching one takes it out of the render state first.
      */
     private _rejectedLayers: WebXRLayerWrapper<WebXRSupportedLayerType>[] = [];
 
@@ -285,24 +286,26 @@ export class WebXRLayers extends WebXRAbstractFeature {
             // Take the composition layers of this feature out of the render state; the session manager disposes them once
             // the session stops using them. Projection layers stay: the session keeps rendering through them until they
             // are replaced or the session ends.
-            const retiring = this._existingLayers.filter((layer) => layer.layerType !== "XRProjectionLayer").map((wrappedLayer) => wrappedLayer.layer);
+            // A layer whose addition was rejected is taken out as well: the app can have put it in the render state itself
+            // since (the edit leaves the render state alone if none of them is there).
+            const retiring: XRLayer[] = [];
+            for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+                for (const wrappedLayer of tracked) {
+                    if (wrappedLayer.layerType !== "XRProjectionLayer") {
+                        retiring.push(wrappedLayer.layer);
+                    }
+                }
+            }
             this._editRenderStateLayers((layer) => retiring.includes(layer));
         }
-        for (const layer of this._existingLayers) {
-            this._layerCleanupFunctions.get(layer)?.();
-            // A layer the app asked to remove without disposing it stays the app's.
-            if (this._pendingRemovals.get(layer)?.dispose !== false) {
-                this._xrSessionManager._retireLayerWrapper(layer);
+        for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+            for (const layer of tracked) {
+                // A layer the app asked to remove without disposing it is the app's from now on.
+                this._releaseLayer(layer, this._pendingRemovals.get(layer)?.dispose !== false);
             }
+            tracked.length = 0;
         }
-        this._existingLayers.length = 0;
         this._pendingRemovals.clear();
-        // Never in the render state: nothing to take out of it.
-        for (const layer of this._rejectedLayers) {
-            this._releaseLayerBindings(layer);
-            this._xrSessionManager._retireLayerWrapper(layer);
-        }
-        this._rejectedLayers.length = 0;
         for (const layer of this._fallbackLayers) {
             layer.dispose();
         }
@@ -1103,15 +1106,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
         // A removal requested meanwhile has nothing left to take out of the render state, but may still ask to dispose.
         const pendingRemoval = this._pendingRemovals.get(wrappedLayer);
         this._pendingRemovals.delete(wrappedLayer);
-        if (dispose || pendingRemoval?.dispose) {
-            this._releaseLayerBindings(wrappedLayer);
-            this._xrSessionManager._retireLayerWrapper(wrappedLayer);
-        } else if (pendingRemoval) {
-            // Removed without disposing it: the app's now.
-            this._releaseLayerBindings(wrappedLayer);
-            this._ownedLayers.delete(wrappedLayer);
+        if (dispose || pendingRemoval) {
+            // Disposed, unless the app removed it without disposing it: then it is the app's now.
+            this._releaseLayer(wrappedLayer, dispose || pendingRemoval!.dispose);
         } else if (this._ownedLayers.has(wrappedLayer)) {
-            // Out of the render state and the layer count, but still released when the feature is detached.
+            // Out of this feature's layers and the layer count, but still released when the feature is detached.
             this._rejectedLayers.push(wrappedLayer);
         }
     }
@@ -1122,29 +1121,29 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * rejects it, the layer stays, and removing it can be tried again. When `dispose` is true, the wrapper is disposed (and
      * its native composition layer destroyed) once an XR frame starts with the render state without it, or when the session
      * ends if that comes first: the runtime can still use the layer until then.
+     * A layer this feature created whose addition the session rejected is removed the same way: the app can have put it in
+     * the render state through the session manager since. A rejected projection layer is released without a request.
      * @param wrappedLayer the layer wrapper to remove
      * @param dispose whether to dispose the wrapper and destroy its native composition layer
      * @returns whether the layer was present and its removal requested
      */
     public removeXRSessionLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose = true): boolean {
-        const rejectedIndex = this._rejectedLayers.indexOf(wrappedLayer);
-        if (rejectedIndex !== -1) {
-            // Its addition was rejected, so it is not in the render state: nothing to wait for.
-            this._rejectedLayers.splice(rejectedIndex, 1);
-            this._releaseLayerBindings(wrappedLayer);
-            if (dispose) {
-                this._xrSessionManager._retireLayerWrapper(wrappedLayer);
-            } else {
-                this._ownedLayers.delete(wrappedLayer);
-            }
-            return true;
-        }
-        if (this._existingLayers.indexOf(wrappedLayer) === -1) {
+        // A rejected addition is one request: it does not tell whether the layer is in the render state now (the app can
+        // have put it there through the session manager), so its removal is requested like any other.
+        const rejected = this._rejectedLayers.indexOf(wrappedLayer) !== -1;
+        if (!rejected && this._existingLayers.indexOf(wrappedLayer) === -1) {
             return false;
         }
         if (wrappedLayer.layerType === "XRProjectionLayer") {
-            Logger.Warn("The active projection layer cannot be removed from WebXRLayers.");
-            return false;
+            if (!rejected) {
+                Logger.Warn("The active projection layer cannot be removed from WebXRLayers.");
+                return false;
+            }
+            // A removal never takes a projection layer out of the render state: if the app put this one there, the session
+            // renders through it until another replaces it or the session ends, and the wrapper is disposed after that.
+            this._pendingRemovals.delete(wrappedLayer);
+            this._commitRemoval(wrappedLayer, dispose);
+            return true;
         }
         const pendingRemoval = this._pendingRemovals.get(wrappedLayer);
         if (pendingRemoval) {
@@ -1177,16 +1176,27 @@ export class WebXRLayers extends WebXRAbstractFeature {
     }
 
     private _commitRemoval(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
-        const index = this._existingLayers.indexOf(wrappedLayer);
-        if (index === -1) {
-            return;
+        for (const tracked of [this._existingLayers, this._rejectedLayers]) {
+            const index = tracked.indexOf(wrappedLayer);
+            if (index !== -1) {
+                tracked.splice(index, 1);
+                this._releaseLayer(wrappedLayer, dispose);
+                return;
+            }
         }
-        this._existingLayers.splice(index, 1);
+    }
+
+    /**
+     * Releases a layer this feature no longer tracks: every path that stops tracking one ends here.
+     * @param wrappedLayer the layer wrapper
+     * @param dispose true to dispose the wrapper once the session no longer uses its layer; false to leave it to the app,
+     * which owns it from now on even if this feature created it
+     */
+    private _releaseLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
         this._releaseLayerBindings(wrappedLayer);
+        this._ownedLayers.delete(wrappedLayer);
         if (dispose) {
             this._xrSessionManager._retireLayerWrapper(wrappedLayer);
-        } else {
-            this._ownedLayers.delete(wrappedLayer);
         }
     }
 
@@ -1291,7 +1301,13 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 }
             }
         }
-        return Math.max(count, this._existingLayers.length - this._pendingRemovals.size);
+        let own = 0;
+        for (const wrappedLayer of this._existingLayers) {
+            if (!this._pendingRemovals.has(wrappedLayer)) {
+                own++;
+            }
+        }
+        return Math.max(count, own);
     }
 
     private _validateLayerCount(layerCount: number): void {

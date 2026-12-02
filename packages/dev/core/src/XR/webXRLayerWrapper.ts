@@ -91,9 +91,18 @@ export class WebXRLayerWrapper<LayerTypeT extends WebXRSupportedLayerType = WebX
     }
 
     /**
+     * Whether {@link dispose} already ran. Disposing a wrapper again does nothing: a wrapper the app disposed itself can
+     * still be released by the feature or the session manager that tracks it, and the other way around.
+     * @internal
+     */
+    protected _isDisposed = false;
+
+    /**
      * Disposes the render target provider created for this layer.
+     * Disposing a wrapper more than once has no further effect.
      */
     public dispose(): void {
+        this._isDisposed = true;
         if (this._rttWrapper) {
             this._rttWrapper.dispose();
             this._rttWrapper = null;

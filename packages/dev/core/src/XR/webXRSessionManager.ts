@@ -949,37 +949,46 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
 
     /**
      * Switches to the pending base layer once a frame after the one in which the session accepted it starts with a render
-     * state that holds it. A later accepted update can supersede that render state before it takes effect (for example,
-     * the app puts the previous layers back): while the render state in effect holds the current base layer and not the
-     * pending one, the compositor keeps using the current one, and so does the camera; the switch stays pending until the
-     * pending layer is in effect, another base layer is requested, the pending layer is disposed or the session ends. A
-     * render state that holds neither (for example, a runtime that does not report its layers) switches right away.
+     * state that holds it (see {@link _isBaseLayerInEffect}). A later accepted update can supersede that render state
+     * before it takes effect (the app puts the previous layers back, or sets layers of its own): the camera then stays on
+     * the current base layer, and the switch stays pending until the pending layer is in effect, another base layer is
+     * requested, the pending layer is disposed or the session ends.
      * @param frame the XR frame that is starting
      */
     private _applyPendingBaseLayer(frame: XRFrame): void {
         const pending = this._pendingBaseLayer;
         // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
-        if (
-            pending &&
-            (pending.frame !== frame || pending.timestamp !== this.currentTimestamp) &&
-            (this._isInEffectiveRenderState(pending.wrappedLayer) || !this._isInEffectiveRenderState(this._baseLayerWrapper))
-        ) {
+        if (pending && (pending.frame !== frame || pending.timestamp !== this.currentTimestamp) && this._isBaseLayerInEffect(pending.wrappedLayer)) {
             this._pendingBaseLayer = null;
             this._switchBaseLayer(pending.wrappedLayer);
         }
     }
 
     /**
-     * @param wrappedLayer a layer wrapper
-     * @returns whether the render state in effect holds the layer, as its base layer or in its layers
+     * Whether the render state that makes a layer the base layer is in effect, in a frame after the one in which the
+     * session accepted it.
+     * A runtime that reports the layers it composes (`session.renderState` names a base layer or at least one layer)
+     * answers directly: the layer is in effect only if that render state holds it, whatever else was requested since.
+     * Otherwise (a runtime without `renderState.layers`, or one that composes nothing at the moment) only timing is left: an
+     * accepted render state applies when the next frame starts, unless a later request accepted through this session
+     * manager replaced its layers with others. An update made directly on the XRSession cannot be seen in that case.
+     * @param wrappedLayer the pending base layer, or null for a render state without layers
+     * @returns whether the camera can render through the layer in this frame
      */
-    private _isInEffectiveRenderState(wrappedLayer: Nullable<WebXRLayerWrapper>): boolean {
-        const renderState = wrappedLayer && this.session?.renderState;
-        if (!renderState) {
-            return false;
+    private _isBaseLayerInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): boolean {
+        const layer = wrappedLayer?.layer;
+        const renderState = this.session?.renderState;
+        const effective = renderState?.layers;
+        if (renderState && (renderState.baseLayer || (effective && effective.length))) {
+            return !!layer && (renderState.baseLayer === layer || !!effective?.includes(layer));
         }
-        const layer = wrappedLayer.layer;
-        return renderState.baseLayer === layer || !!renderState.layers?.includes(layer);
+        if (!layer) {
+            return true;
+        }
+        const requests = this._layerRequests;
+        const accepted = requests && requests.session === this.session ? requests.accepted : null;
+        // A base layer request records no layers.
+        return !accepted || !accepted.length || accepted.includes(layer);
     }
 
     /**
