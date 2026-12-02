@@ -72,8 +72,8 @@ describe("Rendering group clears in fast snapshot rendering", () => {
             _snapshotRendering: snapshot,
             _bundleList: bundleList,
             _currentRenderPass: null,
-            _scissorCached: { x: 0, y: 0, z: -1, w: 0 },
-            _scissorsCurrent: { x: 0, y: 0, w: -1, h: 0 },
+            _scissorCached: { x: 0, y: 0, z: 0, w: 0 },
+            _scissorsCurrent: { x: 0, y: 0, w: 0, h: 0 },
 
             // the code under test
             clear: prototype.clear,
@@ -81,8 +81,11 @@ describe("Rendering group clears in fast snapshot rendering", () => {
             _endRenderingGroups: prototype._endRenderingGroups,
             _clearBetweenRenderingGroups: prototype._clearBetweenRenderingGroups,
             _issueRenderingGroupClearsAgain: prototype._issueRenderingGroupClearsAgain,
-            _scissorIsActive: prototype._scissorIsActive,
+            _scissorIsEmpty: prototype._scissorIsEmpty,
+            _getScissorTop: prototype._getScissorTop,
             _applyScissor: prototype._applyScissor,
+            _clearInScissor: prototype._clearInScissor,
+            _clearInScissorNow: prototype._clearInScissorNow,
             enableScissor: prototype.enableScissor,
             disableScissor: prototype.disableScissor,
             _endCurrentRenderPass: ThinWebGPUEngine.prototype._endCurrentRenderPass,
@@ -314,7 +317,8 @@ describe("Rendering group clears in fast snapshot rendering", () => {
         const recorded = recordAndPlay().filter((pass) => pass.commands.length);
         expect(recorded.length).toBe(3);
         expect(recorded[0].target).toBe("first");
-        expect(recorded[0].commands.slice().sort()).toEqual(["a", "b", "clear", "scissor"]);
+        // in the compatibility mode, the scissor is set for the clear, then the whole attachment again for the draws of the bundle list
+        expect(recorded[0].commands.slice().sort()).toEqual(compatibilityMode ? ["a", "b", "clear", "scissor", "scissor"] : ["a", "b", "clear", "scissor"]);
         expect(recorded[1]).toEqual({ target: "second", clears: "color depth stencil", commands: ["c"] });
         expect(recorded[2].commands).toContain("d");
     });
