@@ -440,6 +440,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _commandBuffers: GPUCommandBuffer[] = [null as any, null as any];
     private _submitted: Nullable<Promise<void>> = null;
+    /** @internal The number of submissions of the engine's encoders so far: commands recorded since the last one are not submitted yet */
+    public _submissionCount = 0;
     private _resolveSubmitted: Nullable<() => void> = null;
 
     // Frame Buffer Life Cycle (recreated for each render target pass)
@@ -3678,6 +3680,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._commandBuffers[1] = this._renderEncoder.finish();
 
         this._device.queue.submit(this._commandBuffers);
+        this._submissionCount++;
         this._notifySubmitted();
 
         const frameCounter = this._internalFrameCounter++;

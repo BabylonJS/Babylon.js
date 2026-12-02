@@ -22,10 +22,14 @@ function setup() {
         onEndFrameObservable: new Observable<unknown>(),
         _submitted: null,
         _resolveSubmitted: null,
+        _submissionCount: 0,
         _whenSubmittedAsync: proto._whenSubmittedAsync as () => Promise<void>,
         _notifySubmitted: proto._notifySubmitted as () => void,
     };
-    const submitEncoders = () => engine._notifySubmitted();
+    const submitEncoders = () => {
+        engine._submissionCount++;
+        engine._notifySubmitted();
+    };
     return { submit, mapAsync, getMappedRange, device, bufferManager, engine, submitEncoders };
 }
 
@@ -52,6 +56,7 @@ function frameEngine(order: string[] = []): WebGPUEngine {
         onBeginFrameObservable: new Observable(),
         _submitted: null,
         _resolveSubmitted: null,
+        _submissionCount: 0,
         _commandBuffers: [null, null],
         _uploadEncoder: encoder(),
         _renderEncoder: encoder(),
@@ -320,9 +325,10 @@ describe("WebGPU query set readback on device loss", () => {
 
 // A frame engine with the real timestamp helper. Its encoders record what they carry, and its queue records what each submission carries:
 // a submission that references a destroyed query set is dropped, as WebGPU validation drops it.
-function timedEngine() {
+function timedEngine(beforeCapture?: (t: ReturnType<typeof setup>) => void) {
     RegisterEnginesWebGPUExtensionsEngineQuery();
     const t = setup();
+    beforeCapture?.(t);
     const querySets: { destroyed: boolean; destroy: () => void }[] = [];
     t.device.createQuerySet = vi.fn(() => {
         const querySet = { destroyed: false, destroy: () => (querySet.destroyed = true) };
@@ -509,6 +515,100 @@ describe("WebGPU frame time capture disabled during a frame", () => {
         expect(f.counter.count).toBe(enabledAgain ? 1 : 0);
         const measured = ["start", "end", "resolve"];
         expect(f.submits.flatMap((s) => s.stamps)).toEqual(enabledAgain ? [...measured, ...measured] : measured);
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
+    });
+});
+
+// A capture disabled while no command that is not submitted yet references it is released at once, buffers included: a paused or
+// on-demand engine may not submit anything for a long time. One that such commands reference is released by their submission.
+describe("WebGPU frame time capture released when disabled", () => {
+    // A timed engine whose query set buffers record whether they were destroyed, or handed to the buffer manager to destroy at the end of a frame.
+    function trackedEngine() {
+        const buffers: { destroy: ReturnType<typeof vi.fn>; deferred: boolean }[] = [];
+        const f = timedEngine((t) => {
+            t.bufferManager.createRawBuffer = vi.fn(() => {
+                const buffer = { mapAsync: t.mapAsync, getMappedRange: t.getMappedRange, unmap: vi.fn(), destroy: vi.fn(), deferred: false };
+                buffers.push(buffer);
+                return buffer;
+            }) as any;
+            t.bufferManager.releaseBuffer = vi.fn((buffer: { deferred: boolean }) => (buffer.deferred = true)) as any;
+        });
+        const destroyed = () => buffers.filter((b) => b.destroy.mock.calls.length > 0).length;
+        return { ...f, buffers, destroyed };
+    }
+
+    it.each([
+        { label: "before any frame", framesFirst: 0 },
+        { label: "after a frame", framesFirst: 1 },
+    ])("releases the query sets of a capture toggled $label without anything submitted since", async ({ framesFirst }) => {
+        const f = trackedEngine();
+        for (let i = 0; i < framesFirst; ++i) {
+            await f.frame();
+        }
+        const submits = f.submits.length;
+
+        for (let i = 0; i < 5; ++i) {
+            f.engine.captureGPUFrameTime(false);
+            f.engine.captureGPUFrameTime(true);
+        }
+        await tick();
+
+        expect(f.submits).toHaveLength(submits);
+        expect(f.querySets.map((q) => q.destroyed)).toEqual([true, true, true, true, true, false]);
+        // The buffers of the released query sets are destroyed now, not at the end of a frame that may not come: all but the query
+        // buffer of the capture enabled last.
+        expect(f.buffers.filter((b) => b.deferred)).toEqual([]);
+        expect(f.destroyed()).toBe(f.buffers.length - 1);
+        expect(f.buffers.every((b) => b.destroy.mock.calls.length <= 1)).toBe(true);
+
+        // The capture enabled last measures the next frame.
+        await f.frame();
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
+        expect(f.counter.count).toBe(framesFirst + 1);
+    });
+
+    it("releases a capture disabled after the last submission of a frame without another frame, readback buffer included", async () => {
+        const f = trackedEngine();
+        let finishReadback!: () => void;
+        f.t.mapAsync.mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    finishReadback = resolve;
+                })
+        );
+        f.engine.beginFrame();
+        f.engine.endFrame();
+        // As an end-frame observer would: the frame is submitted, its readback is pending.
+        f.engine.captureGPUFrameTime(false);
+        expect(f.querySets[0].destroyed).toBe(true);
+        // All but the buffer of the pending readback.
+        expect(f.destroyed()).toBe(f.buffers.length - 1);
+
+        await tick();
+        finishReadback();
+        await tick();
+        // The buffer of the readback is destroyed once it is unmapped, rather than returned to the pool of a released query set.
+        expect(f.buffers.every((b) => b.destroy.mock.calls.length === 1 && !b.deferred)).toBe(true);
+        expect(f.counter.count).toBe(0);
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
+    });
+
+    it("keeps a capture referenced by commands not submitted yet until they are, then releases it without another frame", async () => {
+        const f = trackedEngine();
+        await f.frame();
+        f.engine.beginFrame();
+        // The start stamp of the frame is recorded and not submitted.
+        f.engine.captureGPUFrameTime(false);
+        expect(f.querySets[0].destroyed).toBe(false);
+
+        f.engine.flushFramebuffer();
+        await tick();
+        expect(f.querySets[0].destroyed).toBe(true);
+        expect(f.buffers.filter((b) => b.deferred)).toEqual([]);
+        expect(f.buffers.every((b) => b.destroy.mock.calls.length === 1)).toBe(true);
+
+        f.engine.endFrame();
+        await tick();
         expect(f.submits.every((s) => !s.dropped)).toBe(true);
     });
 });
