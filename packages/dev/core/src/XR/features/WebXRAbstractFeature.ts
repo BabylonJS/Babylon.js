@@ -100,6 +100,8 @@ export abstract class WebXRAbstractFeature implements IWebXRFeature {
 
         // if this is a native WebXR feature, check if it is enabled on the session.
         // visionOS and Babylon Native runtimes that predate session.enabledFeatures don't report the list, so just warn instead of failing.
+        // A reported list is authoritative. A runtime that serves a feature without a session-creation request (Babylon Native: hit
+        // testing, anchors and its detectors) has to list it whenever the session can serve it, or an app cannot enable it mid-session.
         const enabledFeatures = this._xrSessionManager.enabledFeatures;
         if (!enabledFeatures) {
             Logger.Warn("session.enabledFeatures is not available on this device. It is possible that this feature is not supported.");
