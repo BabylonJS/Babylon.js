@@ -98,19 +98,19 @@ export class CubeMapToSphericalPolynomialTools {
         const gammaSpace = texture.gammaSpace && !hardwareTexture?.readPixelsInLinearSpace;
         // Always read as RGBA.
         const format = Constants.TEXTUREFORMAT_RGBA;
-        const needsCpuDownsample = targetSize > 0 && targetSize < size && !useMip;
+        const needsCpuDownsample = targetSize > 0 && targetSize < mipSize;
 
         // eslint-disable-next-line github/no-then
         return Promise.all([leftPromise, rightPromise, upPromise, downPromise, frontPromise, backPromise]).then(([left, right, up, down, front, back]) => {
             let effectiveSize = mipSize;
             if (needsCpuDownsample) {
                 const stride = 4; // RGBA
-                left = this._DownsampleFace(left!, size, targetSize, stride);
-                right = this._DownsampleFace(right!, size, targetSize, stride);
-                up = this._DownsampleFace(up!, size, targetSize, stride);
-                down = this._DownsampleFace(down!, size, targetSize, stride);
-                front = this._DownsampleFace(front!, size, targetSize, stride);
-                back = this._DownsampleFace(back!, size, targetSize, stride);
+                left = this._DownsampleFace(left!, mipSize, targetSize, stride);
+                right = this._DownsampleFace(right!, mipSize, targetSize, stride);
+                up = this._DownsampleFace(up!, mipSize, targetSize, stride);
+                down = this._DownsampleFace(down!, mipSize, targetSize, stride);
+                front = this._DownsampleFace(front!, mipSize, targetSize, stride);
+                back = this._DownsampleFace(back!, mipSize, targetSize, stride);
                 effectiveSize = targetSize;
             }
 

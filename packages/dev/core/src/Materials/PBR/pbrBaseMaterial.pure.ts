@@ -1164,7 +1164,8 @@ export abstract class PBRBaseMaterial extends PBRBaseMaterialBase {
                         }
                     } else {
                         // Not ready until spherical are ready too.
-                        if (!reflectionTexture.sphericalPolynomial && reflectionTexture.getInternalTexture()?._sphericalPolynomialPromise) {
+                        const internalTexture = reflectionTexture.getInternalTexture();
+                        if (!reflectionTexture.sphericalPolynomial && internalTexture?._sphericalPolynomialPromise && !internalTexture._sphericalPolynomialComputed) {
                             return false;
                         }
                     }

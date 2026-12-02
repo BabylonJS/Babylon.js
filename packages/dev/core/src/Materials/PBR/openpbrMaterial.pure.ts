@@ -2372,7 +2372,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
                         }
                     } else {
                         // Not ready until spherical are ready too.
-                        if (!radianceTexture.sphericalPolynomial && radianceTexture.getInternalTexture()?._sphericalPolynomialPromise) {
+                        const internalTexture = radianceTexture.getInternalTexture();
+                        if (!radianceTexture.sphericalPolynomial && internalTexture?._sphericalPolynomialPromise && !internalTexture._sphericalPolynomialComputed) {
                             return false;
                         }
                     }

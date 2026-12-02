@@ -165,6 +165,8 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
         const coefficients = [];
         let rejected = false;
         let settled = false;
+        let lateExportRejected = false;
+        let suppliedPolynomialSurvived = false;
         for (const mipLevelCount of [5, 3]) {
             const gpuTexture = device.createTexture({
                 size: [24, 24, 6],
@@ -182,9 +184,9 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
                 const mipLevel = mipLevelCount - 1;
                 const extent = 4 * Math.ceil(Math.floor(24 / 2 ** mipLevel) / 4);
                 const blocks = new Uint8Array((extent / 4) ** 2 * 8);
-                for (let i = 0; i < blocks.length; i += 8) {
-                    blocks[i + 1] = 128; // RGB565 red endpoint 16/31, or about 0.23 in linear space.
-                }
+                // For the 6x6 mip, only the first 4x4 block is red. Downsampling to 1x1
+                // averages its 16 red texels with the 20 black texels at the edges.
+                blocks[1] = 128; // RGB565 red endpoint 16/31, or about 0.23 in linear space.
                 for (let face = 0; face < 6; face++) {
                     device.queue.writeTexture({ texture: gpuTexture, mipLevel, origin: [0, 0, face] }, blocks, { bytesPerRow: (extent / 4) * 8 }, [extent, extent]);
                 }
@@ -200,18 +202,42 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
                     } catch (reason) {
                         rejected = reason === error;
                     }
-                    settled = internal._sphericalPolynomialComputed && internal._sphericalPolynomialPromise === null;
+                    settled = internal._sphericalPolynomialComputed && texture.sphericalPolynomial === null;
+                    texture.readPixels = () => {
+                        throw new Error("unexpected read after irradiance failed");
+                    };
+                    try {
+                        await window.BABYLON.EnvironmentTextureTools.CreateEnvTextureAsync(texture);
+                    } catch (reason) {
+                        lateExportRejected = reason === error;
+                    }
+
+                    texture.forceSphericalPolynomialsRecompute();
+                    let rejectFace!: (reason: Error) => void;
+                    const face = new Promise<ArrayBufferView>((_, reject) => (rejectFace = reject));
+                    texture.readPixels = () => face;
+                    void texture.sphericalPolynomial;
+                    const pending = internal._sphericalPolynomialPromise!;
+                    const supplied = new window.BABYLON.SphericalPolynomial();
+                    texture.sphericalPolynomial = supplied;
+                    rejectFace(error);
+                    try {
+                        await pending;
+                    } catch {
+                        suppliedPolynomialSurvived = texture.sphericalPolynomial === supplied && internal._sphericalPolynomialPromise === null;
+                    }
                 }
             } finally {
                 texture.dispose();
             }
         }
-        return { coefficients, rejected, settled, error: (await device.popErrorScope())?.message };
+        return { coefficients, rejected, settled, lateExportRejected, suppliedPolynomialSurvived, error: (await device.popErrorScope())?.message };
     });
     expect(result.error).toBeUndefined();
-    for (const coefficient of result.coefficients) {
-        expect(coefficient).toBeCloseTo(59 / 255, 2);
-    }
+    expect(result.coefficients[0]).toBeCloseTo(59 / 255, 2);
+    expect(result.coefficients[1]).toBeCloseTo((59 / 255) * (16 / 36), 2);
     expect(result.rejected).toBe(true);
     expect(result.settled).toBe(true);
+    expect(result.lateExportRejected).toBe(true);
+    expect(result.suppliedPolynomialSurvived).toBe(true);
 });

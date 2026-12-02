@@ -44,9 +44,6 @@ export function RegisterBaseTexturePolynomial(): void {
                             if (internalTexture._sphericalPolynomialPromise === promise) {
                                 internalTexture._sphericalPolynomial = polynomial;
                                 internalTexture._sphericalPolynomialComputed = true;
-                                if (!polynomial) {
-                                    internalTexture._sphericalPolynomialPromise = null;
-                                }
                             }
                         };
                         // eslint-disable-next-line github/no-then
@@ -60,6 +57,9 @@ export function RegisterBaseTexturePolynomial(): void {
         set: function (this: BaseTexture, value: Nullable<SphericalPolynomial>) {
             if (this._texture) {
                 this._texture._sphericalPolynomial = value;
+                if (value) {
+                    this._texture._sphericalPolynomialPromise = null;
+                }
             }
         },
         enumerable: true,

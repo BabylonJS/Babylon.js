@@ -277,12 +277,13 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
         }
     }
 
-    // sphericalPolynomial is lazy loaded so simply accessing it should trigger the computation.
-    // eslint-disable-next-line @typescript-eslint/no-unused-expressions
-    texture.sphericalPolynomial;
-
-    // Lets keep track of the polynomial promise so we can wait for it to be ready before generating the pixels.
-    const sphericalPolynomialPromise = texture.getInternalTexture()?._sphericalPolynomialPromise;
+    // Start the lazy computation and keep its promise while the specular faces are encoded.
+    const sphericalPolynomial = texture.sphericalPolynomial;
+    const sphericalPolynomialPromise = internalTexture._sphericalPolynomialPromise;
+    if (!sphericalPolynomial && internalTexture._sphericalPolynomialComputed && sphericalPolynomialPromise) {
+        // An earlier readback already failed. Report its error before encoding any faces.
+        await sphericalPolynomialPromise;
+    }
 
     const cubeWidth = internalTexture.width;
     const hostingScene = new Scene(engine);
