@@ -619,7 +619,6 @@ test("keeps the canvas of a camera rendered before the head when the eyes compos
         return;
     }
     if (process.env.STEREO_EVIDENCE_DIR) {
-        // eslint-disable-next-line no-console
         console.log(JSON.stringify(result));
     }
     const spread = (color: number[]) => Math.max(...color) - Math.min(...color);
