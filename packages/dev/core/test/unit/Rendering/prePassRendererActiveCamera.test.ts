@@ -344,4 +344,32 @@ describe("PrePassRenderer and the active camera", () => {
         expect(activeCameras.slice(0, 3)).toEqual(["head", head.rigCameras[0].name, head.rigCameras[1].name]);
         expect(markAsDirty).not.toHaveBeenCalled();
     });
+
+    // Suspending the prepass for a camera makes every material prepare its prepass defines again. A camera that never renders both eyes
+    // at once has no multiview state at all (undefined, not false): it must not count as a change on each of its frames.
+    it.each([
+        ["one camera", 1],
+        ["two active cameras", 2],
+    ])("leaves the materials alone on the frames of single view cameras: %s", (_name, cameraCount) => {
+        const cameras = Array.from({ length: cameraCount }, (_unused, index) => new FreeCamera("camera" + index, new Vector3(0, 0, -5), scene));
+        if (cameraCount > 1) {
+            scene.activeCameras = cameras;
+        } else {
+            scene.activeCamera = cameras[0];
+        }
+        CreateBox("box", { size: 1 }, scene);
+        const prePassRenderer = scene.enablePrePassRenderer()!;
+        expect(cameras[0]._renderingMultiview).toBeFalsy();
+        // the first frame sets the prepass up, which prepares the materials once
+        scene.render();
+        const markAllMaterialsDirty = vi.spyOn(prePassRenderer as unknown as { _markAllMaterialsAsPrePassDirty: () => void }, "_markAllMaterialsAsPrePassDirty");
+        const markMaterialsDirty = vi.spyOn(scene, "markAllMaterialsAsDirty");
+
+        for (let frame = 0; frame < 3; frame++) {
+            scene.render();
+        }
+
+        expect(markAllMaterialsDirty).not.toHaveBeenCalled();
+        expect(markMaterialsDirty).not.toHaveBeenCalledWith(Constants.MATERIAL_PrePassDirtyFlag);
+    });
 });
