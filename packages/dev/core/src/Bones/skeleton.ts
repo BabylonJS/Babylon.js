@@ -119,7 +119,7 @@ export class Skeleton implements IAnimatable {
     /**
      * An observable triggered before computing the skeleton's matrices
      */
-    public onBeforeComputeObservable = new Observable<Skeleton>();
+    public onBeforeComputeObservable: Observable<Skeleton> = new Observable<Skeleton>(() => this._scene._addObservableRunningBeforeCameraClear(this.onBeforeComputeObservable));
 
     /**
      * Gets a boolean indicating that the skeleton effectively stores matrices into a texture

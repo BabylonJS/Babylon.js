@@ -169,7 +169,9 @@ export class TransformNode extends Node {
     /**
      * An event triggered after the world matrix is updated
      */
-    public onAfterWorldMatrixUpdateObservable = new Observable<TransformNode>();
+    public onAfterWorldMatrixUpdateObservable: Observable<TransformNode> = new Observable<TransformNode>(() =>
+        this._scene._addObservableRunningBeforeCameraClear(this.onAfterWorldMatrixUpdateObservable)
+    );
 
     /** @internal */
     constructor(name: string, scene: Nullable<Scene> = null, isPure = true) {

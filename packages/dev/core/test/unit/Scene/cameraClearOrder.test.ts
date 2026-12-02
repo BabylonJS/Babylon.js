@@ -22,6 +22,13 @@ import { HighlightLayer } from "core/Layers/highlightLayer";
 import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceViewerCollectionStrategies";
 import { PrecisionDate } from "core/Misc/precisionDate";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type Mesh } from "core/Meshes/mesh";
+import { Observable } from "core/Misc/observable";
+import { Bone } from "core/Bones/bone";
+import { Skeleton } from "core/Bones/skeleton";
+import { BoundingInfo } from "core/Culling/boundingInfo";
+import { GaussianSplattingPartProxyMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingPartProxyMesh";
+import { type GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
 import { TransformNode } from "core/Meshes/transformNode";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
@@ -409,6 +416,62 @@ describe("Clear of a camera's target", () => {
             expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "paint into output", "draw texture camera into output"]);
         });
 
+        // A Gaussian splat part proxy's world matrix observer copies the part's matrix into its compound mesh
+        it("clears the camera's target after its render targets past a moving Gaussian splat part proxy", () => {
+            const compound = { setWorldMatrixForPart: vi.fn(), getPartVisibility: () => 1 } as unknown as GaussianSplattingMesh;
+            const proxy = new GaussianSplattingPartProxyMesh("part", scene, compound, 0, new BoundingInfo(new Vector3(-1, -1, -1), new Vector3(1, 1, 1)), 1, 0);
+            scene.onAfterCameraRenderObservable.add(() => (proxy.position.x += 0.01));
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "render background for texture camera",
+                "clear output",
+                "draw texture camera into output",
+            ]);
+            expect(vi.mocked(compound.setWorldMatrixForPart).mock.calls.length).toBeGreaterThan(1);
+        });
+
+        // Deciding whether to defer the clear checks the world matrix observers of the nodes that have some, not each node of the scene
+        it("checks the world matrix observers of the nodes that have some only", () => {
+            const nodes: TransformNode[] = [];
+            for (let index = 0; index < 1000; index++) {
+                nodes.push(index % 5 ? new TransformNode(`node ${index}`, scene) : CreateBox(`mesh ${index}`, { size: 1 }, scene));
+            }
+            const observed = nodes[3];
+            scene._observersDrawingIntoCameraTarget.set(
+                observed.onAfterWorldMatrixUpdateObservable.add(() => {}),
+                () => false
+            );
+            // a node that had an observer and has none left
+            const removed = nodes[7].onAfterWorldMatrixUpdateObservable;
+            removed.remove(removed.add(() => {}));
+            const observables = new Set<unknown>(nodes.map((node) => node.onAfterWorldMatrixUpdateObservable));
+            scene.render();
+            engine.endFrame();
+            let visits = 0;
+            const hasObservers = Observable.prototype.hasObservers;
+            vi.spyOn(Observable.prototype, "hasObservers").mockImplementation(function (this: Observable<any>) {
+                if (observables.has(this)) {
+                    visits++;
+                }
+                return hasObservers.call(this);
+            });
+            const mayDraw = vi.spyOn(scene, "_mayDrawIntoCameraTarget");
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "render background for texture camera",
+                "clear output",
+                "draw texture camera into output",
+            ]);
+            // the observed node, once in each of the two frames' render of the texture camera (the canvas camera's target is cleared
+            // with the frame)
+            expect(visits).toBe(2);
+            expect(mayDraw.mock.calls.filter(([observable]) => observables.has(observable)).length).toBe(2);
+        });
+
         it("clears the camera's target after its render targets past the particles' observers when particles are disabled", () => {
             scene.particlesEnabled = false;
             scene.onBeforeParticlesRenderingObservable.add(() => events.push(`paint into ${Bound()}`));
@@ -560,7 +623,9 @@ describe("Clear of a camera's target", () => {
             { first: "a shadow map", ownCamera: false, changesAspectRatio: false, shadows: true },
             // the clear computes the camera's new pose: the hook reads the view and the eye position of the pose it rendered from
             { first: "a render target that moves the camera", ownCamera: false, changesAspectRatio: false, movesCamera: true },
-        ])("after $first, with a square output on a widescreen canvas", ({ ownCamera, changesAspectRatio, shadows, movesCamera }) => {
+            // the hook sets an equal view again (a copy of the scene's view) before it reads the eye position
+            { first: "a render target that moves the camera, for a hook that sets the view again", ownCamera: false, changesAspectRatio: false, movesCamera: true, setsView: true },
+        ])("after $first, with a square output on a widescreen canvas", ({ ownCamera, changesAspectRatio, shadows, movesCamera, setsView }) => {
             it.each([
                 { hook: "a bind observer", add: (next: RenderTargetTexture, read: () => void) => next.onBeforeBindObservable.add(read) },
                 { hook: "an init observer of its object renderer", add: (next: RenderTargetTexture, read: () => void) => next._renderer.onInitRenderingObservable.add(read) },
@@ -624,7 +689,14 @@ describe("Clear of a camera's target", () => {
                         .map((values) => values.map((value) => value.toFixed(3)).join(" "))
                         .join(" | ");
                 const reads: string[] = [];
-                add(next, () => scene.activeCamera === textureCamera && reads.push(`hook, ${Bound()} bound: ${Matrices()}`));
+                add(next, () => {
+                    if (scene.activeCamera === textureCamera) {
+                        if (setsView) {
+                            scene.setTransformMatrix(scene.getViewMatrix().clone(), scene.getProjectionMatrix());
+                        }
+                        reads.push(`hook, ${Bound()} bound: ${Matrices()}`);
+                    }
+                });
                 output.onClearObservable.add(() => reads.push(`clear ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
                 // the camera draws with its own eye position again
                 scene.onBeforeDrawPhaseObservable.add(() => scene.activeCamera === textureCamera && reads.push(`eye ${Matrices().split(" | ")[3]}`));
@@ -875,6 +947,32 @@ describe("Clear of a camera's target", () => {
                     scene.getMeshByName("box")!.parent = parent;
                     MoveAfterEachCamera(parent);
                     parent.onAfterWorldMatrixUpdateObservable.add(paint);
+                },
+            },
+            {
+                hook: "the before-compute observers of a dirty skeleton",
+                draw: (_camera, paint) => {
+                    const skeleton = new Skeleton("skeleton", "skeleton", scene);
+                    new Bone("bone", skeleton);
+                    scene.getMeshByName("box")!.skeleton = skeleton;
+                    scene.onAfterCameraRenderObservable.add(() => skeleton._markAsDirty());
+                    skeleton.onBeforeComputeObservable.add(paint);
+                },
+            },
+            {
+                hook: "the scene's custom LOD selector",
+                draw: (_camera, paint) =>
+                    (scene.customLODSelector = (mesh) => {
+                        paint();
+                        return mesh;
+                    }),
+            },
+            {
+                hook: "a mesh's LOD level selection callback",
+                draw: (_camera, paint) => {
+                    const box = scene.getMeshByName("box") as Mesh;
+                    box.addLODLevel(1000, null);
+                    box.onLODLevelSelection = paint;
                 },
             },
             { hook: "onBeforeActiveMeshesEvaluationObservable", draw: (_camera, paint) => scene.onBeforeActiveMeshesEvaluationObservable.add(paint) },

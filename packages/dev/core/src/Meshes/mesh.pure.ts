@@ -1170,6 +1170,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const level = new MeshLODLevel(distanceOrScreenCoverage, mesh);
         this._internalMeshDataInfo._LODLevels.push(level);
+        this._scene._addMeshWithLODLevels(this);
 
         if (mesh) {
             mesh._masterMesh = this;

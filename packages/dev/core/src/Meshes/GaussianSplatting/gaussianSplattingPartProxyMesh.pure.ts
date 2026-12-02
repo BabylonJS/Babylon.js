@@ -101,9 +101,11 @@ export class GaussianSplattingPartProxyMesh extends Mesh {
         this.compoundSplatMesh.setWorldMatrixForPart(this.partIndex, this.getWorldMatrix());
 
         // Update the compound mesh's part matrix when this proxy's world matrix changes.
-        this.onAfterWorldMatrixUpdateObservable.add(() => {
+        const partMatrixObserver = this.onAfterWorldMatrixUpdateObservable.add(() => {
             this.compoundSplatMesh.setWorldMatrixForPart(this.partIndex, this.getWorldMatrix());
         });
+        // copies the part's matrix for the compound mesh's sort and does not draw into a camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(partMatrixObserver, () => false);
         this.onEffectiveEnabledStateChangedObservable.add((isEnabled) => {
             if (isEnabled) {
                 this.compoundSplatMesh.setPartVisibility(this.partIndex, this._disabledVisibility ?? this.compoundSplatMesh.getPartVisibility(this.partIndex));

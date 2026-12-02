@@ -2995,10 +2995,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param projectionR defines the right Projection matrix to use (if provided)
      */
     public setTransformMatrix(viewL: Matrix, projectionL: Matrix, viewR?: Matrix, projectionR?: Matrix): void {
-        // The eye position kept with the view kept after a camera's deferred clear goes with that view
-        if (this._forcedViewPosition && this._forcedViewPosition === this._eyePositionBeforeClear && viewL !== this._viewMatrixBeforeClear) {
-            this._forcedViewPosition = null;
-        }
         // Toggle the multiview flag based on whether stereo matrices are provided.
         // The multiview UBO itself is kept alive for the XR session lifetime to avoid per-frame GPU alloc/dealloc.
         this._multiviewSceneUboIsActive = !!(viewR && projectionR && this._multiviewSceneUbo);
@@ -3013,6 +3009,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             (!stereo || (this._viewUpdateFlagR === viewR!.updateFlag && this._projectionUpdateFlagR === projectionR!.updateFlag))
         ) {
             return;
+        }
+
+        // The eye position kept with the view kept after a camera's deferred clear goes with that view: another view drops it (a copy
+        // of the kept view carries its update flag)
+        if (this._forcedViewPosition && this._forcedViewPosition === this._eyePositionBeforeClear && this._viewUpdateFlag !== viewL.updateFlag) {
+            this._forcedViewPosition = null;
         }
 
         this._transformIsStereo = stereo;
@@ -5259,22 +5261,77 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         );
     }
 
+    /** The observables that had an observer added (see _addObservableRunningBeforeCameraClear), and that have observers still */
+    private _observablesRunningBeforeCameraClear: Observable<any>[] = [];
+    private _observablesRunningBeforeCameraClearSet = new Set<Observable<any>>();
+    /** The meshes that had an LOD level added, and that have LOD levels still */
+    private _meshesWithLODLevels: Mesh[] = [];
+
     /**
-     * Whether the world matrix observers of the scene's meshes and transform nodes may draw into the bound target: they run when a
-     * node that moved computes its world matrix, in the update of the camera's transform (a parent of the camera) and in the
-     * evaluation of the active meshes (a mesh or its parent)
-     * @returns true if an observer may draw
+     * @internal
+     * Registers an observable, when an observer is added to it, whose observers may run before a camera's target is cleared, in
+     * the update of the camera's transform, in the evaluation of the active meshes or while the render targets render: the world
+     * matrix observers of a node (a parent of the camera, a mesh or its parent) and the before-compute observers of a skeleton.
+     * Deciding whether to defer the clear checks the observers of the registered observables only.
+     * @param observable the observable
      */
-    private _worldMatrixObserversMayDraw(): boolean {
-        return this._nodeWorldMatrixObserversMayDraw(this.meshes) || this._nodeWorldMatrixObserversMayDraw(this.transformNodes);
+    public _addObservableRunningBeforeCameraClear(observable: Observable<any>): void {
+        if (!this._observablesRunningBeforeCameraClearSet.has(observable)) {
+            this._observablesRunningBeforeCameraClearSet.add(observable);
+            this._observablesRunningBeforeCameraClear.push(observable);
+        }
     }
 
-    private _nodeWorldMatrixObserversMayDraw(nodes: TransformNode[]): boolean {
-        for (let index = 0; index < nodes.length; index++) {
-            const observable = nodes[index].onAfterWorldMatrixUpdateObservable;
-            if (observable.hasObservers() && this._mayDrawIntoCameraTarget(observable)) {
+    /**
+     * @internal
+     * Registers a mesh that has LOD levels: its LOD level selection callback runs when its LOD is selected, before a camera's target
+     * is cleared (in the evaluation of the active meshes or while the render targets render)
+     * @param mesh the mesh
+     */
+    public _addMeshWithLODLevels(mesh: Mesh): void {
+        if (this._meshesWithLODLevels.indexOf(mesh) === -1) {
+            this._meshesWithLODLevels.push(mesh);
+        }
+    }
+
+    /**
+     * Whether the observers and callbacks of the scene's nodes and skeletons may draw into the bound target: the world matrix
+     * observers of a node that moved, which run when it computes its world matrix, the before-compute observers of a dirty skeleton,
+     * the scene's custom LOD selector and the LOD level selection callbacks of meshes with LOD levels. It checks the registered ones
+     * only, and forgets those with nothing left to call.
+     * @returns true if an observer or a callback may draw
+     */
+    private _nodeObserversMayDraw(): boolean {
+        // set, it may be unset again
+        if (this.customLODSelector !== undefined && this.customLODSelector !== null) {
+            return true;
+        }
+        const observables = this._observablesRunningBeforeCameraClear;
+        for (let index = 0; index < observables.length;) {
+            const observable = observables[index];
+            if (!observable.hasObservers()) {
+                observables[index] = observables[observables.length - 1];
+                observables.pop();
+                this._observablesRunningBeforeCameraClearSet.delete(observable);
+                continue;
+            }
+            if (this._mayDrawIntoCameraTarget(observable)) {
                 return true;
             }
+            index++;
+        }
+        const meshes = this._meshesWithLODLevels;
+        for (let index = 0; index < meshes.length;) {
+            const mesh = meshes[index];
+            if (!mesh.hasLODLevels || mesh.isDisposed()) {
+                meshes[index] = meshes[meshes.length - 1];
+                meshes.pop();
+                continue;
+            }
+            if (mesh.onLODLevelSelection !== undefined && mesh.onLODLevelSelection !== null) {
+                return true;
+            }
+            index++;
         }
         return false;
     }
@@ -5501,6 +5558,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (!this.prePass && bindFrameBuffer) {
             if (
                 engine.snapshotRendering ||
+                // no render target renders: deferring the clear cannot help
+                !this.renderTargetsEnabled ||
                 // the target bound by the caller would not be bound again after the render targets
                 this._useCurrentFrameBuffer ||
                 this._transformObserversMayDrawIntoCameraTarget(camera) ||
@@ -5509,7 +5568,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
                 this._particlesObserversMayDraw() ||
                 this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable) ||
-                this._worldMatrixObserversMayDraw()
+                this._nodeObserversMayDraw()
             ) {
                 this._bindAndClearCameraFrameBuffer(camera, true);
             } else {
@@ -6494,6 +6553,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.clear();
         this._onRenderTargetsRenderedObservable.clear();
         this._onCameraClearInRenderTargetsObservable.clear();
+        this._observablesRunningBeforeCameraClear.length = 0;
+        this._observablesRunningBeforeCameraClearSet.clear();
+        this._meshesWithLODLevels.length = 0;
         this.onAfterStepObservable.clear();
         this.onBeforeStepObservable.clear();
         this.onBeforeActiveMeshesEvaluationObservable.clear();
