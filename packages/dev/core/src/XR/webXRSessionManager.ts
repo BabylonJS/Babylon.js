@@ -35,6 +35,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _referenceSpace: XRReferenceSpace;
     private _baseLayerWrapper: Nullable<WebXRLayerWrapper>;
     private _baseLayerRTTProvider: Nullable<WebXRLayerRenderTargetTextureProvider>;
+    private readonly _plainLayerProviders = new Map<XRWebGLLayer, WebXRLayerRenderTargetTextureProvider>();
     private _graphicsBinding: Nullable<WebXRGraphicsBinding> = null;
     private _xrNavigator: any;
     private _sessionMode: XRSessionMode;
@@ -511,17 +512,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                         engine._renderLoop();
                     }
                 } finally {
-                    try {
-                        // Dispose render target textures.
-                        // Only dispose on native because we can't destroy opaque textures on browser.
-                        if (this.isNative) {
-                            this._baseLayerRTTProvider?.dispose();
-                        }
-                    } finally {
-                        this._baseLayerRTTProvider = null;
-                        this._baseLayerWrapper = null;
-                        this._graphicsBinding = null;
-                    }
+                    this._releaseSessionRenderTargets();
                 }
             }
         };
@@ -1153,18 +1144,66 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     private _wrapBaseLayer(baseLayer: XRWebGLLayer): WebXRLayerWrapper {
+        // Setting the base layer in use again keeps its wrapper, and with it the render target provider of that layer.
+        if (this._baseLayerWrapper?.layer === baseLayer) {
+            return this._baseLayerWrapper;
+        }
         return this.isNative ? new NativeXRLayerWrapper(baseLayer) : new WebXRWebGLLayerWrapper(baseLayer);
+    }
+
+    /**
+     * Disposes the render target providers the session manager owns at the end of a session, and forgets the layer and
+     * graphics binding of the session. Every provider is disposed even if an earlier one throws, so that an observer of
+     * an old layer's render target cannot strand the render targets of the others; the first error is thrown afterwards.
+     */
+    private _releaseSessionRenderTargets(): void {
+        // On native, the base layer's provider owns its render targets. In the browser, only the providers created for
+        // plain XRWebGLLayers are owned here: composition layer providers belong to the feature that created them.
+        const providers = this.isNative ? [this._baseLayerRTTProvider] : Array.from(this._plainLayerProviders.values());
+        let firstError: unknown;
+        let hasError = false;
+        try {
+            for (const provider of providers) {
+                try {
+                    provider?.dispose();
+                } catch (error) {
+                    if (hasError) {
+                        Logger.Error(["Error while disposing an XR render target provider", error]);
+                    } else {
+                        firstError = error;
+                        hasError = true;
+                    }
+                }
+            }
+        } finally {
+            this._plainLayerProviders.clear();
+            this._baseLayerRTTProvider = null;
+            this._baseLayerWrapper = null;
+            this._graphicsBinding = null;
+        }
+        if (hasError) {
+            throw firstError;
+        }
     }
 
     /**
      * @internal
      */
     public _setBaseLayerWrapper(baseLayerWrapper: Nullable<WebXRLayerWrapper>): void {
+        if (this._baseLayerWrapper === baseLayerWrapper) {
+            return;
+        }
         if (this.isNative) {
             this._baseLayerRTTProvider?.dispose();
         }
         this._baseLayerWrapper = baseLayerWrapper;
-        this._baseLayerRTTProvider = this._baseLayerWrapper?.createRenderTargetTextureProvider(this) || null;
+        if (!this.isNative && baseLayerWrapper instanceof WebXRWebGLLayerWrapper) {
+            const provider = this._plainLayerProviders.get(baseLayerWrapper.layer) ?? baseLayerWrapper.createRenderTargetTextureProvider(this);
+            this._plainLayerProviders.set(baseLayerWrapper.layer, provider);
+            this._baseLayerRTTProvider = provider;
+        } else {
+            this._baseLayerRTTProvider = baseLayerWrapper?.createRenderTargetTextureProvider(this) || null;
+        }
     }
 
     /**

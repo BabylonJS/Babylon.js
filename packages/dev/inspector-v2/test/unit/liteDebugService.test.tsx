@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type EngineContext, type Mesh, type SceneContext, type SceneNode, type PhysicsWorld } from "@babylonjs/lite";

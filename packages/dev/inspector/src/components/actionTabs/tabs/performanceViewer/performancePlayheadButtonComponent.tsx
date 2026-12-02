@@ -1,5 +1,5 @@
 import { type Observable } from "core/Misc/observable";
-import * as React from "react";
+import type * as React from "react";
 
 interface IPerformancePlayheadButtonProps {
     returnToPlayhead: Observable<void>;

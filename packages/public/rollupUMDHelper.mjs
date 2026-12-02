@@ -14,8 +14,8 @@ import typescript from "@rollup/plugin-typescript";
 import { nodeResolve } from "@rollup/plugin-node-resolve";
 import commonjs from "@rollup/plugin-commonjs";
 import terser from "@rollup/plugin-terser";
-import postcss from "rollup-plugin-postcss";
 import url from "@rollup/plugin-url";
+import { stylesPlugin } from "./rollupStyles.mjs";
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve, join, dirname, relative as pathRelative } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -843,16 +843,16 @@ export function commonUMDRollupConfiguration(options) {
         externalsPlugin,
         aliasPlugin({ entries: aliasEntries }),
         // Rewrite `import * as styles from "*.module.scss"` to a default import
-        // before TS/postcss see it (see plugin doc above).
+        // before TS/the styles plugin see it (see plugin doc above).
         cssModuleNamespaceInteropPlugin(),
         // Inline SVG/PNG/image assets imported from dist/ files as data URIs.
         url({ include: ["**/*.svg", "**/*.png", "**/*.jpg", "**/*.gif"], limit: Infinity }),
         // Handle SCSS/CSS imports from compiled dist/ files (tool packages).
         // Inject styles into <head> at runtime to match the previous bundler
         // style-loader behavior - the editor UMDs do not have a companion
-        // <link> element loading a separate .css file. autoModules treats
-        // *.module.scss / *.module.css as CSS Modules with named exports.
-        postcss({ inject: true, extract: false, minimize: production, use: ["sass"], autoModules: true }),
+        // <link> element loading a separate .css file. *.module.scss / *.module.css
+        // are CSS Modules whose default export is the class-name map.
+        stylesPlugin({ minify: production }),
         ...transpilePlugins,
         nodeResolve({ mainFields: ["browser", "module", "main"], browser: true, extensions: [".ts", ".tsx", ".js", ".jsx"] }),
         commonjs(),
@@ -963,7 +963,7 @@ export function commonUMDRollupConfiguration(options) {
                 aliasPlugin({ entries: aliasEntries }),
                 cssModuleNamespaceInteropPlugin(),
                 url({ include: ["**/*.svg", "**/*.png", "**/*.jpg", "**/*.gif"], limit: Infinity }),
-                postcss({ inject: true, extract: false, minimize: production, use: ["sass"], autoModules: true }),
+                stylesPlugin({ minify: production }),
                 ...perEntryTranspilePlugins,
                 nodeResolve({ mainFields: ["browser", "module", "main"], browser: true, extensions: [".ts", ".tsx", ".js", ".jsx"] }),
                 commonjs(),
