@@ -11,7 +11,7 @@ import { Atmosphere } from "../../../src/atmosphere/atmosphere";
 import { AtmospherePerCameraVariables } from "../../../src/atmosphere/atmospherePerCameraVariables";
 
 const PluginName = "AtmospherePBRMaterialPlugin";
-const PlanetRadiusKm = 6371;
+const CameraTestPlanetRadiusKm = 6371;
 
 class WebGL2NullEngine extends NullEngine {
     public override get version(): number {
@@ -36,10 +36,10 @@ describe("Atmosphere floating origin options", () => {
         const camera = new FreeCamera("camera", new Vector3(0, 1.7, 0), scene);
         const variables = new AtmospherePerCameraVariables();
 
-        variables.update(camera, PlanetRadiusKm, PlanetRadiusKm + 0.01, PlanetRadiusKm + 100, Vector3.DownReadOnly, 0, true);
+        variables.update(camera, CameraTestPlanetRadiusKm, CameraTestPlanetRadiusKm + 0.01, CameraTestPlanetRadiusKm + 100, Vector3.DownReadOnly, 0, true);
         expect(variables.cameraHeight).toBeLessThan(-6000);
 
-        variables.update(camera, PlanetRadiusKm, PlanetRadiusKm + 0.01, PlanetRadiusKm + 100, Vector3.DownReadOnly, 0, false);
+        variables.update(camera, CameraTestPlanetRadiusKm, CameraTestPlanetRadiusKm + 0.01, CameraTestPlanetRadiusKm + 100, Vector3.DownReadOnly, 0, false);
         expect(variables.cameraHeight).toBeCloseTo(0.0017, 4);
     });
 
@@ -69,7 +69,7 @@ describe("Atmosphere floating origin options", () => {
         plugin!.bindForSubMesh(uniformBuffer);
 
         expect(captured.x).toBeCloseTo(1.2, 6);
-        expect(captured.y).toBeCloseTo(2.3 + PlanetRadiusKm, 6);
+        expect(captured.y).toBeCloseTo(2.3 + atmosphere.physicalProperties.planetRadius, 6);
         expect(captured.z).toBeCloseTo(-3.4, 6);
     });
 });

@@ -170,7 +170,7 @@ export class AtmospherePerCameraVariables {
         atmosphereRadius: number,
         directionToLight: IVector3Like,
         originHeight: number,
-        isWorldOriginAtPlanetCenterInFloatingOriginMode: boolean
+        isWorldOriginAtPlanetCenterInFloatingOriginMode = true
     ): void {
         this._cameraNearPlane = camera.minZ;
         this._cameraForward.copyFrom(camera.getForwardRayToRef(TempRay, 1).direction);
