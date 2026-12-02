@@ -5,6 +5,7 @@ import { Material } from "core/Materials/material";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { RenderingGroup } from "core/Rendering/renderingGroup";
@@ -165,39 +166,138 @@ it.each(
 });
 
 it.each(
-    SortedQueues.flatMap((queue) => [
-        {
+    SortedQueues.flatMap((queue) =>
+        [true, false].map((doNotSyncBoundingInfo) => ({
             ...queue,
-            reason: "its mesh was disposed",
-            orphan: (mesh: Mesh) => mesh.dispose(),
-        },
-        {
-            ...queue,
-            reason: "its mesh received new indices",
-            orphan: (mesh: Mesh) => mesh.setIndices([0, 1, 2]),
-        },
-    ])
-)("keeps drawing in distance order when a queued submesh lost its bounds earlier in the frame because $reason ($queue)", ({ mode, compare, nearFirst, orphan }) => {
-    const { engine, scene, material } = CreateSortedScene(mode, compare);
+            doNotSyncBoundingInfo,
+            sync: doNotSyncBoundingInfo ? "never syncs its bounds" : "syncs its bounds lazily",
+        }))
+    )
+)("sorts submeshes without bounds by the current world position of a mesh that $sync in a render target pass ($queue)", ({ mode, compare, nearFirst, doNotSyncBoundingInfo }) => {
+    const { engine, scene, material, camera } = CreateSortedScene(mode, compare);
     try {
         const order: string[] = [];
-        const changed = [3, 0, -3].map((x) => {
+        const meshes = [3, -3].map((x) => {
+            const mesh = CreateBox(x < 0 ? "left" : "right", {}, scene);
+            mesh.material = material;
+            mesh.position.x = x;
+            mesh.alwaysSelectAsActiveMesh = true;
+            mesh.doNotSyncBoundingInfo = doNotSyncBoundingInfo;
+            const vertices = mesh.getTotalVertices();
+            mesh.releaseSubMeshes();
+            new SubMesh(0, 0, vertices, 0, 18, mesh, undefined, false);
+            new SubMesh(0, 0, vertices, 18, 18, mesh, undefined, false);
+            return mesh;
+        });
+        // A custom render target renders before the scene evaluates its active meshes: nothing has computed the world matrices of the frame yet.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.activeCamera = camera;
+        target.renderList = meshes;
+        target.setRenderingOrder(0, compare, compare, compare);
+        scene.customRenderTargets.push(target);
+        let inTarget = false;
+        target.onBeforeRenderObservable.add(() => (inTarget = true));
+        target.onAfterRenderObservable.add(() => (inTarget = false));
+        for (const mesh of meshes) {
+            for (const [index, sub] of mesh.subMeshes.entries()) {
+                vi.spyOn(sub, "render").mockImplementation(() => {
+                    if (inTarget) {
+                        order.push(mesh.name + index);
+                    }
+                    return sub;
+                });
+            }
+        }
+        const leftFirst = ["left0", "left1", "right0", "right1"];
+        const rightFirst = ["right0", "right1", "left0", "left1"];
+        const render = () => {
+            order.length = 0;
+            scene.render();
+            return order;
+        };
+
+        expect(render()).toEqual(nearFirst ? leftFirst : rightFirst);
+
+        // The meshes swap places between two frames, and nothing refreshes their matrices before the target renders.
+        meshes[0].position.x = -3;
+        meshes[1].position.x = 3;
+        expect(render()).toEqual(nearFirst ? rightFirst : leftFirst);
+
+        meshes[0].position.x = 3;
+        meshes[1].position.x = -3;
+        expect(render()).toEqual(nearFirst ? leftFirst : rightFirst);
+
+        for (const mesh of meshes) {
+            for (const sub of mesh.subMeshes) {
+                expect(sub.getBoundingInfo()).toBeUndefined();
+            }
+        }
+    } finally {
+        scene.dispose();
+        engine.dispose();
+    }
+});
+
+it.each(
+    SortedQueues.flatMap((queue) => [
+        { ...queue, reason: "its mesh was disposed", others: true, retire: (mesh: Mesh) => mesh.dispose() },
+        { ...queue, reason: "its mesh received fewer indices", others: true, retire: (mesh: Mesh) => mesh.setIndices([0, 1, 2]) },
+        { ...queue, reason: "its mesh received more indices", others: true, retire: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!, 0, 1, 2]) },
+        { ...queue, reason: "its mesh, the only one queued, received fewer indices", others: false, retire: (mesh: Mesh) => mesh.setIndices([0, 1, 2]) },
+    ])
+)("submits no draw for a queued submesh retired earlier in the frame because $reason ($queue)", async ({ mode, compare, nearFirst, others, retire }) => {
+    const { engine, scene, material } = CreateSortedScene(mode, compare);
+    try {
+        // The draws the engine receives, with the submesh that submitted each of them.
+        const draws: string[] = [];
+        const rendered: SubMesh[] = [];
+        let drawing = "";
+        const record = (_fillMode: number, start: number, count: number) => {
+            draws.push(`${drawing} ${start}+${count}`);
+        };
+        vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+        vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+        const originalRender = SubMesh.prototype.render;
+        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+            drawing = this.getMesh().name;
+            rendered.push(this);
+            return originalRender.call(this, enableAlphaMode);
+        });
+        const changed = (others ? [3, 0, -3] : [0]).map((x) => {
             const mesh = CreateBox(x === 0 ? "changed" : x < 0 ? "near" : "far", {}, scene);
             mesh.material = material;
             mesh.position.x = x;
-            RecordDraws(mesh, order);
             return mesh;
-        })[1];
-        const queued = changed.subMeshes[0];
+        })[others ? 1 : 0];
+        const retired = changed.subMeshes[0];
+        const near = others ? ["near 0+36"] : [];
+        const far = others ? ["far 0+36"] : [];
+        const render = () => {
+            draws.length = 0;
+            rendered.length = 0;
+            scene.render();
+            return draws;
+        };
+        render();
+        await scene.whenReadyAsync();
+        expect(render()).toEqual(nearFirst ? [...near, "changed 0+36", ...far] : [...far, "changed 0+36", ...near]);
+
         // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
         scene.blockfreeActiveMeshesAndRenderingGroups = true;
-        scene.onBeforeRenderingGroupObservable.addOnce(() => orphan(changed));
+        scene.onBeforeRenderingGroupObservable.addOnce(() => retire(changed));
 
-        scene.render();
+        // The entry was queued with 36 indices: the mesh has none, three, or another submesh for its new ones.
+        expect(render()).toEqual(nearFirst ? [...near, ...far] : [...far, ...near]);
+        expect(retired.getBoundingInfo()).toBeUndefined();
+        expect(rendered).not.toContain(retired);
 
-        expect(queued.getBoundingInfo()).toBeUndefined();
-        expect(order).toEqual(nearFirst ? ["near0", "changed0", "far0"] : ["far0", "changed0", "near0"]);
+        // The next frame queues the submesh that replaced it.
+        scene.blockfreeActiveMeshesAndRenderingGroups = false;
+        const replaced = changed.isDisposed() ? [] : [`changed 0+${changed.getTotalIndices()}`];
+        expect(render()).toEqual(nearFirst ? [...near, ...replaced, ...far] : [...far, ...replaced, ...near]);
+        expect(rendered).not.toContain(retired);
     } finally {
+        vi.restoreAllMocks();
         scene.blockfreeActiveMeshesAndRenderingGroups = false;
         scene.dispose();
         engine.dispose();

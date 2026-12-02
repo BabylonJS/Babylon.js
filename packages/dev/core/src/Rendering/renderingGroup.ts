@@ -266,18 +266,31 @@ export class RenderingGroup {
                 if (useAlphaIndex) {
                     subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
                 }
+                // Known limit: the center is the one of the last synchronization of the bounds, which is lazy (a read of the bounding info of
+                // the mesh, as frustum culling does). The partial submeshes of a mesh nothing reads it from (alwaysSelectAsActiveMesh,
+                // doNotSyncBoundingInfo) keep the key of the place where they were last synchronized.
                 const boundingInfo = subMesh.getBoundingInfo();
                 if (boundingInfo) {
                     subMesh._distanceToCamera = Vector3.Distance(boundingInfo.boundingSphere.centerWorld, cameraPosition);
+                } else if (subMesh._isDisposed) {
+                    // Its mesh released it after it was queued (new indices, a dispose): its range may no longer fit the geometry.
+                    // It leaves the queue instead of being drawn, and the entries after it keep their order.
+                    subMeshes.data.copyWithin(subIndex, subIndex + 1, subMeshes.length);
+                    subMeshes.length--;
+                    subIndex--;
                 } else {
-                    // A partial submesh can be queued without bounds: created with createBoundingBox set to false on a mesh that never synced them,
-                    // or left behind by a geometry change or a dispose earlier in the frame. Its key is the world position of its mesh.
-                    const world = subMesh.getMesh().worldMatrixFromCache.m;
+                    // A partial submesh created with createBoundingBox set to false has no bounds until its mesh synchronizes them.
+                    // Its key is the world position of its mesh, from the getter the draw uses: the cached matrix is the one of the
+                    // previous frame when a render target renders before the scene evaluates its active meshes.
+                    const world = subMesh.getMesh().getWorldMatrix().m;
                     const x = world[12] - cameraPosition.x;
                     const y = world[13] - cameraPosition.y;
                     const z = world[14] - cameraPosition.z;
                     subMesh._distanceToCamera = Math.sqrt(x * x + y * y + z * z);
                 }
+            }
+            if (subMeshes.length === 0) {
+                return;
             }
         }
 

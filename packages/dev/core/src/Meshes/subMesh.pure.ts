@@ -206,6 +206,8 @@ export class SubMesh implements ICullable {
     public _lastColliderTransformMatrix: Nullable<Matrix> = null;
     /** @internal */
     public _wasDispatched = false;
+    /** @internal Set by dispose: an entry already queued for rendering must not be drawn. */
+    public _isDisposed = false;
 
     /** @internal */
     public _renderId = 0;
@@ -799,6 +801,8 @@ export class SubMesh implements ICullable {
      * @param immediate If true, the effect will be disposed immediately (false by default)
      */
     public dispose(immediate = false): void {
+        this._isDisposed = true;
+
         if (this._linesIndexBuffer) {
             this._mesh.getScene().getEngine()._releaseBuffer(this._linesIndexBuffer);
             this._linesIndexBuffer = null;
