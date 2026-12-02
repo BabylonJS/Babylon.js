@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Logger } from "core/Misc/logger";
+import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
+import { WebXRCamera } from "core/XR/webXRCamera";
 import { RegisterWebXRLayers, type WebXRLayers } from "core/XR/features/WebXRLayers.pure";
 import { WebXRFeatureName, WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
 import { type WebXRLayerWrapper, type WebXRSupportedLayerType } from "core/XR/webXRLayerWrapper";
@@ -73,12 +75,15 @@ describe("WebXRLayers lifecycle", () => {
     // always holds them.
     function createHarness(backend: Backend, host: Host, reportsLayers = true) {
         const destroyedInUse: string[] = [];
+        // Sub-images requested for a projection layer that the render state in effect does not hold: a runtime rejects them.
+        const rejectedSubImages: string[] = [];
         const requests: Request[] = [];
         let ended = false;
         let rejectNext = false;
         let delayedFrames = 0;
         let applied = -1;
         let layerCount = 0;
+        let viewerPose: unknown;
         const renderState: { layers: MockLayer[]; baseLayer?: unknown } = { layers: [] };
         // The session takes what XRSession.updateRenderState takes; the harness composes the mock layers it created.
         const mockLayers = new Map<object, MockLayer>();
@@ -144,7 +149,13 @@ describe("WebXRLayers lifecycle", () => {
             createProjectionLayer: vi.fn(() => createLayer("projection", { textureWidth: 512, textureHeight: 512 })),
             createQuadLayer: vi.fn(() => createLayer("quad", { layout: "mono", width: 1, height: 1, needsRedraw: true })),
             getSubImage: vi.fn(() => subImage),
-            getViewSubImage: vi.fn(() => subImage),
+            getViewSubImage: vi.fn((layer: MockLayer) => {
+                if (!ended && !renderState.layers.includes(layer)) {
+                    rejectedSubImages.push(layer.name);
+                    throw new DOMException("The projection layer is not in the render state in effect.", "InvalidStateError");
+                }
+                return subImage;
+            }),
             getPreferredColorFormat: vi.fn(() => "rgba8unorm"),
         };
         const bindingConstructor = vi.fn(function () {
@@ -177,6 +188,8 @@ describe("WebXRLayers lifecycle", () => {
             session,
             requests,
             destroyedInUse,
+            rejectedSubImages,
+            binding,
             createLayer,
             renderState,
             rejectNextRequest: () => {
@@ -188,6 +201,10 @@ describe("WebXRLayers lifecycle", () => {
             // The runtime applies accepted render states only from the frame after the next one on.
             delayNextApply: () => {
                 delayedFrames = 1;
+            },
+            // The viewer pose of the next frames: without one, a WebXR camera does not update its rig.
+            setViewerPose: (pose: unknown) => {
+                viewerPose = pose;
             },
             // Starts an XR frame: the runtime applies the latest accepted render state first. Through the render loop, the
             // session manager's frame callback runs instead of only notifying the frame observers.
@@ -205,7 +222,7 @@ describe("WebXRLayers lifecycle", () => {
                         break;
                     }
                 }
-                const frame = { getViewerPose: vi.fn() } as unknown as XRFrame;
+                const frame = { getViewerPose: vi.fn(() => viewerPose) } as unknown as XRFrame;
                 const timestamp = sessionManager.currentTimestamp + 1000 / 72;
                 if (throughRenderLoop) {
                     (engine.customAnimationFrameRequester as unknown as { renderFunction: (timestamp: number, frame: XRFrame) => void }).renderFunction(timestamp, frame);
@@ -218,7 +235,7 @@ describe("WebXRLayers lifecycle", () => {
         };
     }
 
-    async function startSession(backend: Backend, host: Host, reportsLayers = true) {
+    async function startSession(backend: Backend, host: Host, reportsLayers = true, startFirstFrame = true) {
         const harness = createHarness(backend, host, reportsLayers);
         await sessionManager.initializeSessionAsync("immersive-vr");
         sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
@@ -226,7 +243,9 @@ describe("WebXRLayers lifecycle", () => {
         const featuresManager = new WebXRFeaturesManager(sessionManager);
         const feature = featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {}) as WebXRLayers;
         await flush();
-        harness.frame();
+        if (startFirstFrame) {
+            harness.frame();
+        }
         return { harness, featuresManager, feature };
     }
 
@@ -1030,7 +1049,9 @@ describe("WebXRLayers lifecycle", () => {
                 harness.frame(throughRenderLoop);
                 expect(harness.renderState.layers).toEqual([thirdProjection]);
                 expect(baseLayer()).toBe(seesThirdProjection ? oldProjection : newProjection);
-                expect(seesThirdProjection && eyeTarget ? sessionManager.getRenderTargetTextureForView(leftEye) : null).toBe(seesThirdProjection ? eyeTarget : null);
+                // Neither the old projection nor the replacement is in effect: the camera gets no eye target.
+                expect(seesThirdProjection ? sessionManager.getRenderTargetTextureForView(leftEye) : null).toBeNull();
+                expect(harness.rejectedSubImages).toEqual([]);
                 await flush();
             }
             expect(disposeEyeTarget?.mock.calls.length ?? 0).toBe(seesThirdProjection || !eyeTarget ? 0 : 1);
@@ -1097,6 +1118,268 @@ describe("WebXRLayers lifecycle", () => {
             }
             harness.markEnded();
             await sessionManager.exitXRAsync();
+        }
+    );
+
+    // The render state in effect can hold neither projection layer Babylon knows (the app set one of its own): the runtime
+    // rejects a request for a sub-image of a layer it does not compose, so the camera gets no eye target in those frames,
+    // and gets one again once a projection layer of Babylon's is in effect. Not listed: a runtime without
+    // `renderState.layers` whose layers were set on the XRSession directly, which Babylon cannot see.
+    type Stage = "before the first frame" | "after a re-attach" | "after a re-enable" | "without a replacement";
+    type FollowUp = "the replacement is put back" | "the previous projection is put back" | "the feature is detached" | "the feature is enabled again" | "the session ends";
+    const neitherInEffectCases = backends.flatMap((backend) =>
+        rejectingHosts.flatMap((host) =>
+            (["before the first frame", "after a re-attach", "after a re-enable", "without a replacement"] as Stage[]).flatMap((stage) =>
+                restorers.flatMap((superseder) =>
+                    [true, false].flatMap((reportsLayers) =>
+                        [false, true].flatMap((throughRenderLoop) =>
+                            (
+                                [
+                                    "the replacement is put back",
+                                    "the previous projection is put back",
+                                    "the feature is detached",
+                                    "the feature is enabled again",
+                                    "the session ends",
+                                ] as FollowUp[]
+                            )
+                                .filter(
+                                    (followUp) =>
+                                        (reportsLayers || superseder !== "session.updateRenderState") &&
+                                        // With nothing pending and nothing retired, the render loop is what checks the render state.
+                                        (throughRenderLoop || stage === "after a re-attach" || stage === "after a re-enable") &&
+                                        (followUp !== "the replacement is put back" || stage === "after a re-attach" || stage === "after a re-enable")
+                                )
+                                .map((followUp) => ({ backend, host, stage, superseder, reportsLayers, throughRenderLoop, followUp }))
+                        )
+                    )
+                )
+            )
+        )
+    );
+
+    it.each(neitherInEffectCases)(
+        "$backend, $host host: gives the camera no eye target while a third projection set through $superseder $stage is in effect, then $followUp (reports layers: $reportsLayers, render loop: $throughRenderLoop)",
+        async ({ backend, host, stage, superseder, reportsLayers, throughRenderLoop, followUp }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, host, reportsLayers, stage !== "before the first frame");
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer;
+            const viewport = new Viewport(0, 0, 1, 1);
+            const previousProjection = harness.requests.at(-1)!.layers![0];
+            expect(baseLayer()).toBe(previousProjection);
+            if (throughRenderLoop) {
+                sessionManager.runXRRenderLoop();
+            }
+            const firstRequest = harness.requests.length;
+            if (stage === "after a re-attach") {
+                feature.detach();
+                feature.attach();
+            } else if (stage === "after a re-enable") {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+            }
+            const replacement = harness.requests.length > firstRequest ? harness.requests[firstRequest].layers![0] : null;
+            await flush();
+
+            const thirdProjection = harness.createLayer("projection");
+            restore({ layers: [thirdProjection] as unknown as XRLayer[] }, superseder, harness.session);
+            await flush();
+            const subImageRequests = harness.binding.getViewSubImage.mock.calls.length;
+            // Broken expectations, checked together at the end.
+            const violations: string[] = [];
+            const checkNoEyeTarget = (when: string) => {
+                const offered =
+                    sessionManager.getRenderTargetTextureForView(leftEye) !== null ||
+                    sessionManager.getRenderTargetTextureForEye("left") !== null ||
+                    sessionManager.trySetViewportForView(viewport, leftEye);
+                if (offered || harness.binding.getViewSubImage.mock.calls.length !== subImageRequests || harness.renderState.layers[0] !== thirdProjection) {
+                    violations.push(`eye target ${when}`);
+                }
+            };
+            for (let frame = 0; frame < 3; frame++) {
+                harness.frame(throughRenderLoop);
+                expect(harness.renderState.layers).toEqual([thirdProjection]);
+                // The handoff stays pending.
+                expect(baseLayer()).toBe(previousProjection);
+                checkNoEyeTarget("while the third projection is in effect");
+                await flush();
+            }
+
+            if (followUp === "the replacement is put back" || followUp === "the previous projection is put back") {
+                const putBack = followUp === "the replacement is put back" ? replacement! : previousProjection;
+                restore({ layers: [putBack] as unknown as XRLayer[] }, superseder, harness.session);
+                await flush();
+                // Accepted, not in effect yet.
+                checkNoEyeTarget("before the layer put back is in effect");
+                for (let frame = 0; frame < 2; frame++) {
+                    harness.frame(throughRenderLoop);
+                    const offered =
+                        sessionManager.trySetViewportForView(viewport, leftEye) && (backend === "WebGL" || sessionManager.getRenderTargetTextureForView(leftEye) !== null);
+                    if (baseLayer() !== putBack || !offered) {
+                        violations.push("no eye target once the layer put back is in effect");
+                    }
+                    await flush();
+                }
+            } else if (followUp === "the feature is detached") {
+                featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+                for (let frame = 0; frame < 3; frame++) {
+                    await flush();
+                    harness.frame(throughRenderLoop);
+                    checkNoEyeTarget("after the detach");
+                }
+            } else if (followUp === "the feature is enabled again") {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                // Still the app's projection in this frame.
+                checkNoEyeTarget("in the frame that enables the feature again");
+                for (let frame = 0; frame < 3; frame++) {
+                    await flush();
+                    harness.frame(throughRenderLoop);
+                }
+                // The feature's new projection layer replaced the others: the camera renders through it.
+                if (!harness.renderState.layers.includes(baseLayer() as unknown as MockLayer) || baseLayer() === previousProjection) {
+                    violations.push("the camera is not on the projection layer in effect");
+                }
+                if (!sessionManager.trySetViewportForView(viewport, leftEye)) {
+                    violations.push("no eye target once the new projection layer is in effect");
+                }
+            }
+            expect(violations).toEqual([]);
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            expect((sessionManager as any)._baseLayerNotInEffect).toBe(false);
+            expect(thirdProjection.destroy).not.toHaveBeenCalled();
+            expect(harness.destroyedInUse).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
+        }
+    );
+
+    // The same through the WebXR camera, which asks for an eye target in every frame that has a viewer pose.
+    const cameraCases = (["WebGPU", "native"] as Backend[]).flatMap((backend) =>
+        (["before the first frame", "after a re-enable", "without a replacement"] as Stage[]).flatMap((stage) =>
+            [true, false].map((reportsLayers) => ({ backend, stage, reportsLayers }))
+        )
+    );
+
+    it.each(cameraCases)(
+        "$backend: the WebXR camera renders no XR eye while a third projection set $stage is in effect (reports layers: $reportsLayers)",
+        async ({ backend, stage, reportsLayers }) => {
+            const { harness, featuresManager } = await startSession(backend, "void", reportsLayers, stage !== "before the first frame");
+            const camera = new WebXRCamera("xr", scene, sessionManager);
+            const transform = { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } };
+            const projectionMatrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -0.2, 0]);
+            harness.setViewerPose({ transform, emulatedPosition: false, views: [{ eye: "left", transform, projectionMatrix }] });
+            sessionManager.runXRRenderLoop();
+            const previousProjection = harness.requests.find((request) => request.layers)!.layers![0];
+            if (stage !== "before the first frame") {
+                harness.frame(true);
+            }
+            expect(!!camera.rigCameras[0]?.outputRenderTarget).toBe(stage !== "before the first frame");
+            if (stage === "after a re-enable") {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+            }
+
+            const thirdProjection = harness.createLayer("projection");
+            sessionManager.updateRenderState({ layers: [thirdProjection] as unknown as XRLayer[] });
+            for (let frame = 0; frame < 3; frame++) {
+                harness.frame(true);
+                expect(harness.renderState.layers).toEqual([thirdProjection]);
+                expect(camera.rigCameras[0].outputRenderTarget).toBeNull();
+            }
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            sessionManager.updateRenderState({ layers: [previousProjection] as unknown as XRLayer[] });
+            harness.frame(true);
+            expect(camera.rigCameras[0].outputRenderTarget).not.toBeNull();
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            camera.dispose();
+        }
+    );
+
+    // The base layer APIs: the app sets a base layer of its own on the XRSession, for which Babylon has no wrapper.
+    const neitherBaseLayerInEffectCases = rejectingHosts.flatMap((host) =>
+        (["updateRenderState", "updateRenderStateAsync"] as const).flatMap((api) =>
+            (["before the first frame", "after a second base layer is requested", "without a replacement"] as const).flatMap((stage) =>
+                [false, true]
+                    // With nothing pending, the render loop is what checks the render state.
+                    .filter((throughRenderLoop) => throughRenderLoop || stage === "after a second base layer is requested")
+                    .map((throughRenderLoop) => ({ host, api, stage, throughRenderLoop }))
+            )
+        )
+    );
+
+    it.each(neitherBaseLayerInEffectCases)(
+        "$host host: gives the camera no eye target while a third base layer set on the XRSession $stage (through $api) is in effect (render loop: $throughRenderLoop)",
+        async ({ host, api, stage, throughRenderLoop }) => {
+            const harness = createHarness("WebGL", host);
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer;
+            const request = (baseLayer: XRWebGLLayer) => {
+                if (api === "updateRenderState") {
+                    sessionManager.updateRenderState({ baseLayer });
+                } else {
+                    sessionManager.updateRenderStateAsync({ baseLayer } as unknown as XRRenderState).catch(() => {});
+                }
+            };
+            const first = { framebufferWidth: 512, framebufferHeight: 512 } as unknown as XRWebGLLayer;
+            const second = { framebufferWidth: 1024, framebufferHeight: 1024 } as unknown as XRWebGLLayer;
+            const third = { framebufferWidth: 2048, framebufferHeight: 2048 } as unknown as XRWebGLLayer;
+            request(first);
+            await flush();
+            expect(baseLayer()).toBe(first);
+            const eyeTarget = {};
+            const getEyeTarget = vi.spyOn((sessionManager as any)._baseLayerRTTProvider, "getRenderTargetTextureForEye").mockReturnValue(eyeTarget);
+            // The framebuffer each frame renders with (the engine only exposes a setter for it).
+            let framebufferWidth: number | undefined;
+            sessionManager.onXRFrameObservable.add(() => {
+                framebufferWidth = (engine as any)._framebufferDimensionsObject?.framebufferWidth;
+            });
+            if (throughRenderLoop) {
+                sessionManager.runXRRenderLoop();
+            }
+            if (stage !== "before the first frame") {
+                harness.frame(throughRenderLoop);
+            }
+            expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(eyeTarget);
+            getEyeTarget.mockClear();
+            if (stage === "after a second base layer is requested") {
+                request(second);
+                await flush();
+            }
+
+            void harness.session.updateRenderState({ baseLayer: third });
+            await flush();
+            for (let frame = 0; frame < 3; frame++) {
+                harness.frame(throughRenderLoop);
+                expect(harness.renderState.baseLayer).toBe(third);
+                expect(baseLayer()).toBe(first);
+                expect(sessionManager.getRenderTargetTextureForEye("left")).toBeNull();
+                expect(sessionManager.getRenderTargetTextureForView(leftEye)).toBeNull();
+                expect(getEyeTarget).not.toHaveBeenCalled();
+                expect(framebufferWidth).toBeUndefined();
+                await flush();
+            }
+
+            // The app puts Babylon's base layer back: the camera renders through it again.
+            void harness.session.updateRenderState({ baseLayer: first });
+            await flush();
+            harness.frame(throughRenderLoop);
+            expect(baseLayer()).toBe(first);
+            expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(eyeTarget);
+            expect(framebufferWidth).toBe(throughRenderLoop ? 512 : undefined);
+
+            // And once more, with nothing pending: the render loop checks every frame.
+            void harness.session.updateRenderState({ baseLayer: third });
+            await flush();
+            harness.frame(throughRenderLoop);
+            expect(throughRenderLoop ? sessionManager.getRenderTargetTextureForEye("left") : null).toBeNull();
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            expect((sessionManager as any)._baseLayerNotInEffect).toBe(false);
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
         }
     );
 

@@ -63,6 +63,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     private _pendingBaseLayer: Nullable<{ wrappedLayer: Nullable<WebXRLayerWrapper>; frame: Nullable<XRFrame>; timestamp: number }> = null;
     /**
+     * Whether the render state in effect in the current XR frame holds another layer in place of the base layer (the app
+     * set layers of its own): the session does not compose the base layer, and the runtime rejects a request for its
+     * sub-images. Updated when an XR frame starts, see {@link _applyPendingBaseLayer}.
+     */
+    private _baseLayerNotInEffect = false;
+    /**
      * Layer wrappers to dispose once the session no longer uses their layers, with the last XR frame (and its timestamp)
      * in which the session could still use them. The session manager owns them, so they outlive the feature that retired
      * them (detached, disposed or replaced by a new instance).
@@ -193,6 +199,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         this._onSessionCleanupObservable.add(() => {
             this._layerRequests = null;
             this._pendingBaseLayer = null;
+            this._baseLayerNotInEffect = false;
         });
     }
 
@@ -269,7 +276,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns whether the operation was successful
      */
     public trySetViewportForView(viewport: Viewport, view: XRView): boolean {
-        return this._baseLayerRTTProvider?.trySetViewportForView(viewport, view) || false;
+        return this._eyeRTTProvider?.trySetViewportForView(viewport, view) || false;
     }
 
     /**
@@ -278,7 +285,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns the render target for the specified eye or null if not available
      */
     public getRenderTargetTextureForEye(eye: XREye): Nullable<RenderTargetTexture> {
-        return this._baseLayerRTTProvider?.getRenderTargetTextureForEye(eye) || null;
+        return this._eyeRTTProvider?.getRenderTargetTextureForEye(eye) || null;
     }
 
     /**
@@ -287,7 +294,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns the render target for the specified view or null if not available
      */
     public getRenderTargetTextureForView(view: XRView): Nullable<RenderTargetTexture> {
-        return this._baseLayerRTTProvider?.getRenderTargetTextureForView(view) || null;
+        return this._eyeRTTProvider?.getRenderTargetTextureForView(view) || null;
+    }
+
+    /**
+     * The base layer's render target provider, or null in an XR frame whose render state does not hold the base layer:
+     * the camera then has no eye render target, as in a session without a base layer.
+     */
+    private get _eyeRTTProvider(): Nullable<WebXRLayerRenderTargetTextureProvider> {
+        return this._baseLayerNotInEffect ? null : this._baseLayerRTTProvider;
     }
 
     /**
@@ -451,6 +466,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         this.session = session;
         this._layerRequests = null;
         this._pendingBaseLayer = null;
+        this._baseLayerNotInEffect = false;
         // No XR frame of this session has started yet (see _useBaseLayerWrapperWhenInEffect).
         this.currentFrame = null;
         this._sessionEndConfirmed = true;
@@ -571,7 +587,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                     this.inXRFrameLoop = true;
                     // Before reading the base layer's framebuffer dimensions for this frame.
                     this._applyPendingBaseLayer(xrFrame);
-                    const framebufferDimensionsObject = this._baseLayerRTTProvider?.getFramebufferDimensions() || null;
+                    const framebufferDimensionsObject = this._eyeRTTProvider?.getFramebufferDimensions() || null;
                     // equality can be tested as it should be the same object
                     if (this._engine.framebufferDimensionsObject !== framebufferDimensionsObject) {
                         this._engine.framebufferDimensionsObject = framebufferDimensionsObject;
@@ -871,7 +887,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public _useBaseLayerWrapperWhenInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): void {
         if (!this.inXRSession || !this.currentFrame) {
-            // No XR frame of this session has started yet: the first one uses the new render state.
+            // No XR frame of this session has started yet: the first one uses the new render state, unless a later update
+            // supersedes it before that frame, which the start of every frame checks (see _applyPendingBaseLayer).
             this._pendingBaseLayer = null;
             this._switchBaseLayer(wrappedLayer);
             return;
@@ -898,6 +915,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         if (!this._removeRetirementObservers) {
             const disposeAll = () => {
                 this._pendingBaseLayer = null;
+                this._baseLayerNotInEffect = false;
                 this._disposeRetiredLayers(null);
             };
             const frameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
@@ -953,6 +971,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * before it takes effect (the app puts the previous layers back, or sets layers of its own): the camera then stays on
      * the current base layer, and the switch stays pending until the pending layer is in effect, another base layer is
      * requested, the pending layer is disposed or the session ends.
+     * The render state in effect may hold neither (the app set a projection layer or a base layer of its own): for as long
+     * as it does not hold the current base layer, the camera gets no eye render target, see {@link _eyeRTTProvider}.
      * @param frame the XR frame that is starting
      */
     private _applyPendingBaseLayer(frame: XRFrame): void {
@@ -961,12 +981,16 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         if (pending && (pending.frame !== frame || pending.timestamp !== this.currentTimestamp) && this._isBaseLayerInEffect(pending.wrappedLayer)) {
             this._pendingBaseLayer = null;
             this._switchBaseLayer(pending.wrappedLayer);
+            this._baseLayerNotInEffect = false;
+            return;
         }
+        // Every update accepted so far was accepted before this frame started.
+        this._baseLayerNotInEffect = !!this._baseLayerWrapper && !this._isBaseLayerInEffect(this._baseLayerWrapper);
     }
 
     /**
-     * Whether the render state that makes a layer the base layer is in effect, in a frame after the one in which the
-     * session accepted it.
+     * Whether the render state that makes a layer the base layer is in effect, when a frame starts after the one in which
+     * the session accepted it.
      * A runtime that reports the layers it composes (`session.renderState` names a base layer or at least one layer)
      * answers directly: the layer is in effect only if that render state holds it, whatever else was requested since.
      * Otherwise (a runtime without `renderState.layers`, or one that composes nothing at the moment) only timing is left: an
@@ -1031,7 +1055,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 this._pendingBaseLayer = null;
             }
         }
-        if (!kept && !this._pendingBaseLayer && this._removeRetirementObservers) {
+        if (!kept && !this._pendingBaseLayer && !this._baseLayerNotInEffect && this._removeRetirementObservers) {
             this._removeRetirementObservers();
             this._removeRetirementObservers = null;
         }
