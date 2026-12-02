@@ -1,6 +1,6 @@
 import { readdirSync } from "fs";
 import { join, basename, dirname } from "path";
-import chalk from "chalk";
+import { styleText } from "util";
 import { fileURLToPath } from "url";
 import { analyzeMetafile, build } from "esbuild";
 
@@ -16,7 +16,7 @@ for (const file of files) {
     // TODO: Figure out why this entry uses so much memory when bundling sceneWithInspector.js
     if (file !== "sceneWithInspector.ts") {
         console.log();
-        console.log(chalk.bold(chalk.blue(`===== Building ${file} =====`)));
+        console.log(styleText(["bold", "blue"], `===== Building ${file} =====`));
         const entryName = basename(file, ".ts");
         const result = await build({
             entryPoints: [join(__dirname, "src", file)],

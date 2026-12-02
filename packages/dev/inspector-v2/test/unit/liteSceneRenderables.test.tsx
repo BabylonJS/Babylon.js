@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 import { type BillboardSpriteSystem, type SceneContext, type Sprite2DLayer, type TextRenderable } from "@babylonjs/lite";
 import { beforeEach, describe, expect, it, vi } from "vitest";

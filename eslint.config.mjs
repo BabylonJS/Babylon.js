@@ -6,8 +6,6 @@ import tseslint from "typescript-eslint";
 import eslintConfigPrettier from "eslint-config-prettier";
 import eslintPluginVitest from "@vitest/eslint-plugin";
 import eslintPluginJsdoc from "eslint-plugin-jsdoc";
-import eslintPluginGithub from "eslint-plugin-github";
-import eslintPluginImport from "eslint-plugin-import";
 import babylonjsPlugin from "./packages/tools/eslintBabylonPlugin/dist/index.js";
 import { LintSourceFiles, LintTestFiles } from "./scripts/lint-globs.mjs";
 
@@ -224,8 +222,8 @@ export default defineConfig(
         plugins: {
             babylonjs: babylonjsPlugin,
             jsdoc: eslintPluginJsdoc,
-            github: eslintPluginGithub,
-            import: eslintPluginImport,
+            // Registered under the legacy "github" namespace so existing `github/no-then` disable comments keep working.
+            github: { rules: { "no-then": babylonjsPlugin.rules["no-then"] } },
         },
         settings: {
             react: {
@@ -250,13 +248,7 @@ export default defineConfig(
             "no-console": ["error", { allow: ["time", "timeEnd", "trace"] }],
 
             // Import rules
-            "import/no-unresolved": "off",
-            // import/named is redundant — TypeScript already validates named imports
-            "import/named": "off",
-            // import/no-cycle is disabled for performance — it traverses the full
-            // dependency graph and is the single most expensive rule in the config.
             // Circular dependencies are checked separately via `npm run lint:cycles`.
-            "import/no-cycle": "off",
             "no-restricted-imports": [
                 "error",
                 {
@@ -295,9 +287,9 @@ export default defineConfig(
             "jsdoc/require-returns-check": "error",
 
             // Warnings
-            "import/no-duplicates": ["error", { "prefer-inline": true }],
-            "import/consistent-type-specifier-style": ["error", "prefer-inline"],
-            "import/export": "warn",
+            // Type and value imports from the same module must be merged (using inline `type` specifiers).
+            "no-duplicate-imports": ["error", { allowSeparateTypeImports: false }],
+            "babylonjs/consistent-type-specifier-style": "error",
             "no-useless-escape": "warn",
             "no-case-declarations": "warn",
             "no-prototype-builtins": "warn",

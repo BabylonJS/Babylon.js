@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import { NullEngine } from "core/Engines/nullEngine";
 import { StandardMaterial } from "core/Materials/standardMaterial";
