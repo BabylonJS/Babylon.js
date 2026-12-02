@@ -303,3 +303,113 @@ it.each(
         engine.dispose();
     }
 });
+
+// Which queued entry a world matrix observer of the mesh keyed from its matrix retires, relative to that mesh in the queue.
+const ObserverRetirements = [
+    { target: "an entry the loop already keyed", indices: [0] },
+    { target: "an entry the loop has not keyed yet", indices: [2] },
+    { target: "the entry of the observed mesh", indices: [1] },
+    { target: "the entries before and after the observed mesh", indices: [0, 2] },
+];
+
+it.each(
+    SortedQueues.flatMap((queue) =>
+        ObserverRetirements.flatMap((retirement) => [
+            { ...queue, ...retirement, reason: "disposes its mesh", retire: (mesh: Mesh) => mesh.dispose() },
+            { ...queue, ...retirement, reason: "gives its mesh fewer indices", retire: (mesh: Mesh) => mesh.setIndices([0, 1, 2]) },
+            { ...queue, ...retirement, reason: "gives its mesh more indices", retire: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!, 0, 1, 2]) },
+        ])
+    )
+)("draws no stale range when a world matrix observer run for a sort key $reason, for $target ($queue)", ({ mode, compare, indices, retire }) => {
+    const { engine, scene, material, camera } = CreateSortedScene(mode, compare);
+    try {
+        // The draws the engine receives, with the submesh that submitted each of them.
+        const draws: { mesh: Mesh; start: number; count: number }[] = [];
+        const rendered: SubMesh[] = [];
+        let drawing: Nullable<Mesh> = null;
+        const record = (_fillMode: number, start: number, count: number) => {
+            draws.push({ mesh: drawing!, start, count });
+        };
+        vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+        vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+        const originalRender = SubMesh.prototype.render;
+        let inTarget = false;
+        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+            drawing = this.getMesh() as Mesh;
+            if (inTarget) {
+                rendered.push(this);
+            }
+            return originalRender.call(this, enableAlphaMode);
+        });
+
+        // Queued in this order: a box with bounds, a box whose submeshes have no bounds (keyed from its world matrix), another box with bounds.
+        const meshes = [-3, 0, 3].map((x, i) => {
+            const mesh = CreateBox(`mesh${i}`, {}, scene);
+            mesh.material = material;
+            mesh.position.x = x;
+            mesh.alwaysSelectAsActiveMesh = true;
+            return mesh;
+        });
+        const keyed = meshes[1];
+        const vertices = keyed.getTotalVertices();
+        keyed.releaseSubMeshes();
+        new SubMesh(0, 0, vertices, 0, 18, keyed, undefined, false);
+        new SubMesh(0, 0, vertices, 18, 18, keyed, undefined, false);
+
+        // A custom render target renders before the scene evaluates its active meshes: the sort computes the matrix of the keyed box.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.activeCamera = camera;
+        target.renderList = meshes;
+        target.setRenderingOrder(0, compare, compare, compare);
+        scene.customRenderTargets.push(target);
+        target.onBeforeRenderObservable.add(() => (inTarget = true));
+        target.onAfterRenderObservable.add(() => (inTarget = false));
+
+        const render = () => {
+            draws.length = 0;
+            rendered.length = 0;
+            scene.render();
+        };
+        render();
+
+        const victims = indices.map((index) => meshes[index]);
+        const retired = victims.flatMap((mesh) => [...mesh.subMeshes]);
+        let retirements = 0;
+        keyed.onAfterWorldMatrixUpdateObservable.add(() => {
+            if (inTarget && retirements === 0) {
+                retirements++;
+                for (const victim of victims) {
+                    retire(victim);
+                }
+            }
+        });
+        keyed.position.y = 1;
+        // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
+        scene.blockfreeActiveMeshesAndRenderingGroups = true;
+        render();
+        scene.blockfreeActiveMeshesAndRenderingGroups = false;
+
+        // The observer ran from the sort, after the entries were queued.
+        expect(retirements).toBe(1);
+        for (const sub of retired) {
+            expect(sub._isDisposed).toBe(true);
+            expect(rendered).not.toContain(sub);
+        }
+        // Every draw fits the indices its mesh has now, and the other entries are still drawn.
+        for (const draw of draws) {
+            expect(draw.start + draw.count).toBeLessThanOrEqual(draw.mesh.getTotalIndices());
+        }
+        const survivors = meshes.filter((mesh) => !victims.includes(mesh)).flatMap((mesh) => mesh.subMeshes);
+        for (const sub of survivors) {
+            expect(rendered).toContain(sub);
+        }
+        // The two submeshes of the observed box share its position as their key: they keep their queue order.
+        const keyedDraws = rendered.filter((sub) => sub.getMesh() === keyed);
+        expect(keyedDraws).toEqual(victims.includes(keyed) ? [] : keyed.subMeshes);
+    } finally {
+        vi.restoreAllMocks();
+        scene.blockfreeActiveMeshesAndRenderingGroups = false;
+        scene.dispose();
+        engine.dispose();
+    }
+});
