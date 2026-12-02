@@ -1668,18 +1668,25 @@ describe("WebXRLayers lifecycle", () => {
     );
 
     // However the feature hands a layer it created to the app (a removal with `dispose: false`), the layer is the app's
-    // from then on: adding it again to the same feature, even unsuccessfully, does not make it the feature's to release.
+    // from then on: adding it again to the same feature does not make it the feature's to release until the session accepts
+    // that addition. The last edit of the layer the session accepted decides who releases it, whatever is pending when the
+    // feature stops tracking it. "no hand-over" is the control: the session rejected the removal, the quad stays the feature's.
     type HandOver =
         | "removeLayer(dispose: false)"
         | "detach during a pending removeLayer(dispose: false)"
         | "an addition rejected during a pending removeLayer(dispose: false)"
-        | "removeLayer(dispose: false) of a rejected addition";
+        | "removeLayer(dispose: false) of a rejected addition"
+        | "no hand-over (a rejected removeLayer(dispose: false))";
     const handOvers: HandOver[] = [
         "removeLayer(dispose: false)",
         "detach during a pending removeLayer(dispose: false)",
         "an addition rejected during a pending removeLayer(dispose: false)",
         "removeLayer(dispose: false) of a rejected addition",
+        "no hand-over (a rejected removeLayer(dispose: false))",
     ];
+    // How the session answers the re-add, and whether it does before or after the feature stops tracking the quad.
+    type ReAdd = "rejected" | "accepted" | "pending, then rejected" | "pending, then accepted";
+    const reAdds: ReAdd[] = ["rejected", "accepted", "pending, then rejected", "pending, then accepted"];
     const handOverCases = backends.flatMap((backend) =>
         rejectingHosts.flatMap((host) =>
             handOvers
@@ -1687,19 +1694,23 @@ describe("WebXRLayers lifecycle", () => {
                 .filter((handOver) => host === "promise" || !handOver.includes("pending"))
                 .flatMap((handOver) =>
                     // The re-add can follow the removal in the same turn: the session then accepts the removal before it
-                    // rejects the re-add, and the accepted removal still hands the quad to the app.
+                    // settles the re-add, and the accepted removal still hands the quad to the app.
                     (handOver.startsWith("removeLayer") ? [false, true] : [false]).flatMap((sameTurn) =>
-                        (["disable", "detach", "re-enable", "end session"] as Release[]).map((release) => ({ backend, host, handOver, sameTurn, release }))
+                        reAdds
+                            .filter((reAdd) => host === "promise" || !reAdd.includes("pending"))
+                            .flatMap((reAdd) =>
+                                (["disable", "detach", "re-enable", "end session"] as Release[]).map((release) => ({ backend, host, handOver, sameTurn, reAdd, release }))
+                            )
                     )
                 )
         )
     );
 
     it.each(handOverCases)(
-        "$backend, $host host: leaves a quad handed to the app by $handOver alone on $release after a rejected re-add (same turn: $sameTurn)",
-        async ({ backend, host, handOver, sameTurn, release }) => {
+        "$backend, $host host: after $handOver and a re-add ($reAdd, same turn: $sameTurn), $release releases the quad only if the session accepted the re-add or never handed it over",
+        async ({ backend, host, handOver, sameTurn, reAdd, release }) => {
             const { harness, featuresManager, feature } = await startSession(backend, host);
-            if (handOver.includes("rejected")) {
+            if (handOver.includes("rejected addition") || handOver.includes("addition rejected")) {
                 harness.rejectNextRequest();
             }
             const quad = feature.createQuadLayer()!;
@@ -1708,6 +1719,10 @@ describe("WebXRLayers lifecycle", () => {
             if (handOver !== "an addition rejected during a pending removeLayer(dispose: false)") {
                 await flush();
                 harness.frame();
+            }
+            const handedOver = !handOver.startsWith("no hand-over");
+            if (!handedOver) {
+                harness.rejectNextRequest();
             }
             expect(feature.removeLayer(quad, false)).toBe(true);
             if (handOver === "detach during a pending removeLayer(dispose: false)") {
@@ -1725,14 +1740,24 @@ describe("WebXRLayers lifecycle", () => {
                 }
             }
 
-            // The app adds its layer to the feature again; the session rejects it.
-            harness.rejectNextRequest();
+            // The app adds its layer to the feature again.
+            const held = reAdd.startsWith("pending") ? harness.holdNextRequest() : null;
+            if (reAdd === "rejected") {
+                harness.rejectNextRequest();
+            }
             feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
             for (let frame = 0; frame < (sameTurn ? 3 : 1); frame++) {
                 await flush();
                 harness.frame();
             }
-            expect(harness.renderState.layers).not.toContain(quadLayer);
+            if (held) {
+                // The session accepted the removal (if any); the re-add is the request it has not answered.
+                expect(harness.requests.at(-1)).toEqual(expect.objectContaining({ state: "pending" }));
+                expect(harness.requests.at(-1)!.layers).toContain(quadLayer);
+            } else {
+                // A quad the session refused to remove is still composed, whatever became of the re-add.
+                expect(harness.renderState.layers.includes(quadLayer)).toBe(reAdd === "accepted" || !handedOver);
+            }
             expect(disposeWrapper).not.toHaveBeenCalled();
 
             if (release === "disable") {
@@ -1745,11 +1770,91 @@ describe("WebXRLayers lifecycle", () => {
                 harness.markEnded();
                 await sessionManager.exitXRAsync();
             }
-            for (let frame = 0; frame < 2 && sessionManager.inXRSession; frame++) {
+            if (held) {
+                // The session answers the re-add only now.
+                await flush();
+                if (reAdd === "pending, then rejected") {
+                    held.reject();
+                } else {
+                    held.resolve();
+                }
+            }
+            for (let frame = 0; frame < 3 && sessionManager.inXRSession; frame++) {
                 await flush();
                 harness.frame();
             }
             if (sessionManager.inXRSession) {
+                expect(harness.renderState.layers).not.toContain(quadLayer);
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+            }
+            await flush();
+
+            // The feature releases the quad, once, if the last edit of it the session accepted before the release was an
+            // addition; a quad the session rejected the removal of was never the app's.
+            const releasedByFeature = !handedOver || reAdd === "accepted";
+            expect({
+                wrapperDisposed: disposeWrapper.mock.calls.length,
+                destroyed: quadLayer.destroy.mock.calls.length,
+                transformNodeDisposed: quad.transformNode.isDisposed(),
+            }).toEqual({
+                wrapperDisposed: releasedByFeature ? 1 : 0,
+                destroyed: releasedByFeature ? 1 : 0,
+                transformNodeDisposed: releasedByFeature,
+            });
+            expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.rejectedSubImages).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+        }
+    );
+
+    // A re-add the session answers only after the feature was detached belongs to that detach, which already left the quad
+    // to the app: it must not make the quad the feature's again for an addition made after re-attaching.
+    it.each((["disable", "detach", "end session"] as Release[]).flatMap((release) => [true, false].map((accepted) => ({ release, accepted }))))(
+        "leaves a quad handed to the app alone on $release when a re-add from before a detach settles (accepted: $accepted) while a later re-add is queued",
+        async ({ release, accepted }) => {
+            const { harness, featuresManager, feature } = await startSession("WebGL", "promise");
+            const quad = feature.createQuadLayer()!;
+            const quadLayer = quad.layer as unknown as MockLayer;
+            const disposeWrapper = vi.spyOn(quad, "dispose");
+            await flush();
+            harness.frame();
+            expect(feature.removeLayer(quad, false)).toBe(true);
+            await flush();
+            harness.frame();
+
+            const firstReAdd = harness.holdNextRequest();
+            feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
+            feature.detach();
+            feature.attach();
+            feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
+            // The request after the first re-add stays pending, so the second re-add stays queued behind it.
+            const next = harness.holdNextRequest();
+            if (accepted) {
+                firstReAdd.resolve();
+            } else {
+                firstReAdd.reject();
+            }
+            await flush();
+            harness.frame();
+            expect(harness.requests.at(-1)!.state).toBe("pending");
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            if (release === "disable") {
+                featuresManager.disableFeature(WebXRFeatureName.LAYERS);
+            } else if (release === "detach") {
+                featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+            } else {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+            }
+            next.resolve();
+            for (let frame = 0; frame < 3 && sessionManager.inXRSession; frame++) {
+                await flush();
+                harness.frame();
+            }
+            if (sessionManager.inXRSession) {
+                expect(harness.renderState.layers).not.toContain(quadLayer);
                 harness.markEnded();
                 await sessionManager.exitXRAsync();
             }
@@ -1757,8 +1862,8 @@ describe("WebXRLayers lifecycle", () => {
 
             expect(disposeWrapper).not.toHaveBeenCalled();
             expect(quadLayer.destroy).not.toHaveBeenCalled();
-            expect(quad.transformNode.isDisposed()).toBe(false);
             expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.rejectedSubImages).toEqual([]);
         }
     );
 

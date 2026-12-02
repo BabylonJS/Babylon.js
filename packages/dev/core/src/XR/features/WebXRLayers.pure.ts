@@ -211,6 +211,15 @@ export class WebXRLayers extends WebXRAbstractFeature {
     /** The layers this feature's factories created, which it releases when it is detached unless the app took them over. */
     private _ownedLayers = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
     /**
+     * Layers the app took over (the session accepted their removal without disposal, or the feature stopped tracking them
+     * without disposing them) and that no addition the session accepted has made this feature's to release again. Kept apart
+     * from the pending edits: adding such a layer again tracks it at once, but until the session accepts that addition the
+     * layer is still the app's, whatever stops tracking it meanwhile.
+     */
+    private _keptByApp = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
+    /** Counts the detaches: a request made before a detach no longer decides anything about its layer once it settles. */
+    private _detachCount = 0;
+    /**
      * Owned layers whose addition the session rejected: not among this feature's layers or its layer count, but still
      * released when the feature is detached. Adding one again or removing it takes it out. The app can still put one in the
      * render state through the session manager, so removing or detaching one takes it out of the render state first.
@@ -316,11 +325,15 @@ export class WebXRLayers extends WebXRAbstractFeature {
         }
         for (const tracked of [this._existingLayers, this._rejectedLayers]) {
             for (const layer of tracked) {
-                // A layer the app asked to remove without disposing it is the app's from now on.
-                this._releaseLayer(layer, this._pendingRemovals.get(layer)?.dispose !== false);
+                // A layer the app asked to remove without disposing it is the app's from now on. So is a layer it took over
+                // earlier and added again, while the session has not accepted that addition: the last edit the session
+                // accepted decides, unless a removal requested since asks otherwise.
+                const pendingRemoval = this._pendingRemovals.get(layer);
+                this._releaseLayer(layer, pendingRemoval ? pendingRemoval.dispose : !this._keptByApp.has(layer));
             }
             tracked.length = 0;
         }
+        this._detachCount++;
         this._pendingRemovals.clear();
         this._pendingAdditions.clear();
         this._additionsNotInEffect.clear();
@@ -1099,6 +1112,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         // the layer: this addition, which applies after it, decides.
         this._pendingRemovals.delete(wrappedLayer);
         const addition = {};
+        const detachCount = this._detachCount;
         this._pendingAdditions.set(wrappedLayer, addition);
         if (this._existingLayers.indexOf(wrappedLayer) === -1) {
             this._existingLayers.push(wrappedLayer);
@@ -1128,6 +1142,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
             isProjection,
             added,
             (accepted) => {
+                if (detachCount !== this._detachCount) {
+                    // Detached meanwhile: the layer was released then, and an addition made since settles on its own.
+                    return;
+                }
                 const latest = this._pendingAdditions.get(wrappedLayer) === addition;
                 if (latest) {
                     this._pendingAdditions.delete(wrappedLayer);
@@ -1140,6 +1158,8 @@ export class WebXRLayers extends WebXRAbstractFeature {
                     }
                     return;
                 }
+                // The session holds the layer through this feature again: the feature releases it like any layer it tracks.
+                this._keptByApp.delete(wrappedLayer);
                 if (this._additionsNotInEffect.has(wrappedLayer)) {
                     // The render state with it takes effect when a later frame starts.
                     this._additionsNotInEffect.set(wrappedLayer, { frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
@@ -1223,8 +1243,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             (accepted) => {
                 if (accepted && !removal.dispose) {
                     // The layer is the app's from now on, even if a later edit of it supersedes this removal: adding it
-                    // again does not make it this feature's to release, whether or not the session accepts that addition.
+                    // again does not make it this feature's to release unless the session accepts that addition.
                     this._ownedLayers.delete(wrappedLayer);
+                    this._keptByApp.add(wrappedLayer);
                 }
                 if (this._pendingRemovals.get(wrappedLayer) !== removal) {
                     // Detached, or added again (which supersedes this removal), meanwhile.
@@ -1262,6 +1283,8 @@ export class WebXRLayers extends WebXRAbstractFeature {
         this._ownedLayers.delete(wrappedLayer);
         if (dispose) {
             this._xrSessionManager._retireLayerWrapper(wrappedLayer);
+        } else {
+            this._keptByApp.add(wrappedLayer);
         }
     }
 
