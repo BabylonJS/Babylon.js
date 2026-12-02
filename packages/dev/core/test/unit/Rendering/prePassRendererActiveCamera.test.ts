@@ -6,6 +6,7 @@ import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "core/Rendering/prePassRendererSceneComponent";
 import "core/Engines/Extensions/engine.multiRender";
 import "core/Shaders/pass.fragment";
+import "core/Materials/standardMaterial";
+import "core/Shaders/default.vertex";
+import "core/Shaders/default.fragment";
 
 // The prepass renders what the post-processes of the active camera read (PrePassRenderer._update). A pipeline can be attached to a camera
 // that is not active yet, as one attached to the camera of an XR experience before the session starts: the session makes that camera
@@ -245,6 +249,76 @@ describe("PrePassRenderer and the active camera", () => {
                 }
                 expect(markAsDirty).toHaveBeenCalledTimes(1);
                 expect(layout()).toEqual({ enabled: requirement.b, depth: false, normal: requirement.b });
+            });
+        }
+    }
+
+    // The scene binds what the first camera renders into (its output, else the canvas) unless the prepass renders the scene, then updates the
+    // prepass for the frame, then clears. When the update stops the prepass ([A, B] becomes [B], only A reading it), the first camera has to
+    // be bound by then: a custom render target rendered before leaves the canvas bound, and B would clear and draw there.
+    const outputs = [
+        { name: "B renders into an output texture", output: true },
+        { name: "B renders into the canvas", output: false },
+    ];
+    for (const { name, change } of listChanges) {
+        for (const { name: outputName, output } of outputs) {
+            it(`clears and draws into what the new first camera renders into when ${name} stops the prepass (${outputName})`, async () => {
+                stubMultiRenderTargets();
+                const a = new FreeCamera("a", new Vector3(0, 0, -5), scene);
+                const b = new FreeCamera("b", new Vector3(0, 0, -5), scene);
+                const postProcess = new PassPostProcess("pass a", 1, a);
+                postProcess._prePassEffectConfiguration = { name: "reads depth", texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+                if (output) {
+                    b.outputRenderTarget = new RenderTargetTexture("output b", 16, scene);
+                }
+                // a render target rendered before the cameras (it leaves the canvas bound)
+                const target = new RenderTargetTexture("target", 16, scene);
+                target.renderList = [CreateBox("wall", { size: 1 }, scene)];
+                scene.customRenderTargets.push(target);
+                CreateBox("box", { size: 1 }, scene);
+                scene.activeCameras = [a, b];
+                const prePassRenderer = scene.enablePrePassRenderer()!;
+                // (the materials compile)
+                await scene.whenReadyAsync();
+                scene.render();
+                scene.render();
+                expect(prePassRenderer.defaultRT.enabled).toBe(true);
+
+                change(b);
+                // what is bound when the scene clears, and when the first camera draws
+                const clears: unknown[] = [];
+                const draws: unknown[] = [];
+                const clear = engine.clear.bind(engine);
+                vi.spyOn(engine, "clear").mockImplementation((...args) => {
+                    clears.push(engine._currentRenderTarget);
+                    clear(...args);
+                });
+                const drawElementsType = engine.drawElementsType.bind(engine);
+                vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
+                    draws.push(engine._currentRenderTarget);
+                    drawElementsType(...args);
+                });
+                let renderTargetsDone = false;
+                scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                    renderTargetsDone = true;
+                    clears.length = 0;
+                    draws.length = 0;
+                });
+                let cameraClears: unknown[] = [];
+                let cameraDraws: unknown[] = [];
+                scene.onAfterCameraRenderObservable.addOnce(() => {
+                    cameraClears = clears.slice();
+                    cameraDraws = draws.slice();
+                });
+                scene.render();
+
+                expect(renderTargetsDone).toBe(true);
+                expect(prePassRenderer.defaultRT.enabled).toBe(false);
+                const expected = output ? b.outputRenderTarget!.renderTarget : null;
+                expect(cameraClears.length).toBeGreaterThan(0);
+                expect(cameraClears[0]).toBe(expected);
+                expect(cameraDraws.length).toBeGreaterThan(0);
+                expect(cameraDraws[0]).toBe(expected);
             });
         }
     }

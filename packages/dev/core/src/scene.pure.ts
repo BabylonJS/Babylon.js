@@ -5935,13 +5935,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Restore back buffer
             this.activeCamera = currentActiveCamera;
-            if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+            const bindsFrameBuffer = !!this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM;
+            const prePassBeforeClear = this.prePass;
+            if (bindsFrameBuffer && !prePassBeforeClear) {
                 this._bindFrameBuffer(this._activeCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
             for (const step of this._beforeClearStage) {
                 step.action();
+            }
+
+            // The prepass is updated for the frame above: if it stopped rendering the scene (the camera it is set up from changed), what the
+            // first camera renders into was not bound
+            if (bindsFrameBuffer && prePassBeforeClear && !this.prePass) {
+                this._bindFrameBuffer(this._activeCamera, false);
             }
 
             // Clear
