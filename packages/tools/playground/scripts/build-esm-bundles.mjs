@@ -223,6 +223,7 @@ async function readModuleExports(file, cache, visiting = new Map()) {
     const ambiguousStarExports = new Set();
     const explicitExportNames = new Set();
     const importedBindings = new Map();
+    const unresolvedImportedBindings = new Set();
     const reexportFor = (exported) =>
         imports.find((imported) => imported.n && exported.s >= imported.ss && exported.e <= imported.se && source.slice(imported.ss, imported.se).match(/^export\s+\{/));
     const localExportNames = new Set(
@@ -252,7 +253,14 @@ async function readModuleExports(file, cache, visiting = new Map()) {
             }
             const target = await readModuleExports(targetFile, cache, visiting);
             complete &&= target.complete;
-            importedBindings.set(localName, target.exports.get(importedName) ?? { sourceName: importedName, origin: targetFile });
+            const binding = target.exports.get(importedName);
+            if (binding) {
+                importedBindings.set(localName, binding);
+            } else if (target.complete) {
+                importedBindings.set(localName, { sourceName: importedName, origin: targetFile });
+            } else {
+                unresolvedImportedBindings.add(localName);
+            }
         }
     }
 
@@ -260,6 +268,10 @@ async function readModuleExports(file, cache, visiting = new Map()) {
         explicitExportNames.add(exported.n);
         const reexport = reexportFor(exported);
         if (!reexport?.n) {
+            if (unresolvedImportedBindings.has(exported.ln)) {
+                complete = false;
+                continue;
+            }
             result.set(exported.n, importedBindings.get(exported.ln) ?? { sourceName: exported.n, origin: file });
             continue;
         }
@@ -276,7 +288,14 @@ async function readModuleExports(file, cache, visiting = new Map()) {
                 ?.split(",")
                 .map((part) => part.trim().split(/\s+as\s+/))
                 .find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ?? exported.n;
-        result.set(exported.n, target.exports.get(importedName) ?? { sourceName: importedName, origin: targetFile });
+        const binding = target.exports.get(importedName);
+        if (binding) {
+            result.set(exported.n, binding);
+        } else if (target.complete) {
+            result.set(exported.n, { sourceName: importedName, origin: targetFile });
+        } else {
+            complete = false;
+        }
     }
 
     for (const imported of imports) {
@@ -545,13 +564,12 @@ if (inspectModuleIndex !== -1) {
         throw new Error("--inspect-module-exports requires a path.");
     }
     const inspected = (await readModuleExports(resolve(process.cwd(), modulePath), new Map())).exports;
-    console.log(
-        JSON.stringify(
-            Object.fromEntries(
-                [...inspected].map(([name, binding]) => [name, { sourceName: binding.sourceName, origin: relative(process.cwd(), binding.origin).split(sep).join("/") }])
-            )
+    const output = JSON.stringify(
+        Object.fromEntries(
+            [...inspected].map(([name, binding]) => [name, { sourceName: binding.sourceName, origin: relative(process.cwd(), binding.origin).split(sep).join("/") }])
         )
     );
+    await new Promise((resolve, reject) => process.stdout.write(`${output}\n`, (error) => (error ? reject(error) : resolve())));
     process.exit(0);
 }
 

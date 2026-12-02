@@ -1,2 +1,2 @@
 export * from "./entry.js";
-export { Foo } from "./foo.js";
+export { Foo, Foo as Bar } from "./foo.js";

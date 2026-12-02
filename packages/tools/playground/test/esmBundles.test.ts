@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
@@ -10,32 +10,33 @@ const baseUrl = "http://127.0.0.1:1374/esm/";
 const buildScript = resolve(__dirname, "../scripts/build-esm-bundles.mjs");
 const serverScript = resolve(__dirname, "../scripts/serve-esm-bundles.mjs");
 const execFileAsync = promisify(execFile);
-let server: ChildProcess;
-let testRoot: string;
+let server: ChildProcess | undefined;
+let testRoot: string | undefined;
 
 test.beforeAll(async () => {
     testRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-test-"));
-    await cp(resolve(__dirname, "../.temp/esm"), resolve(testRoot, "esm"), { recursive: true });
-    server = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
+    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot], { cwd: process.cwd() });
+    const child = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
     });
+    server = child;
 
     let stderr = "";
-    server.stderr?.on("data", (chunk) => (stderr += chunk.toString()));
+    child.stderr?.on("data", (chunk) => (stderr += chunk.toString()));
     await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("Timed out waiting for the Playground ESM bundle server.")), 10000);
-        server.stdout?.on("data", (chunk) => {
+        child.stdout?.on("data", (chunk) => {
             if (chunk.toString().includes("Playground ESM bundles available")) {
                 clearTimeout(timeout);
                 resolve();
             }
         });
-        server.once("exit", (code) => {
+        child.once("exit", (code) => {
             clearTimeout(timeout);
             reject(new Error(`The Playground ESM bundle server exited with code ${code}.\n${stderr}`));
         });
-        server.once("error", (error) => {
+        child.once("error", (error) => {
             clearTimeout(timeout);
             reject(error);
         });
@@ -48,11 +49,13 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    if (server.exitCode === null && server.signalCode === null) {
+    if (server && server.exitCode === null && server.signalCode === null) {
         server.kill("SIGTERM");
         await new Promise((resolve) => server.once("exit", resolve));
     }
-    await rm(testRoot, { recursive: true, force: true });
+    if (testRoot) {
+        await rm(testRoot, { recursive: true, force: true });
+    }
 });
 
 test("module export inspection preserves aliases through a cyclic barrel", async () => {
@@ -63,6 +66,12 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     expect(exports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
     expect(exports.Entry.sourceName).toBe("Entry");
     expect(exports.Entry.origin).toMatch(/fixtures\/esm-export-cycle\/entry\.js$/);
+
+    const barrel = resolve(__dirname, "fixtures/esm-export-cycle/barrel.js");
+    const { stdout: barrelStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", barrel], { cwd: process.cwd() });
+    const barrelExports = JSON.parse(barrelStdout);
+    expect(barrelExports.Bar).toEqual(barrelExports.Foo);
+    expect(barrelExports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
 });
 
 test("module-shaped Babylon bundles share one core and preserve registrations", async ({ page }) => {
@@ -147,12 +156,12 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
 
     const originalManifest = await (await fetch(`${baseUrl}manifest.json`)).text();
     const originalCore = Buffer.from(await (await fetch(`${baseUrl}babylon.esm.js`)).arrayBuffer());
-    const replacementDirectory = resolve(testRoot, "esm-next");
+    const replacementDirectory = resolve(testRoot!, "esm-next");
     await mkdir(replacementDirectory);
     await writeFile(resolve(replacementDirectory, "manifest.json"), '{"schemaVersion":999}\n');
     await writeFile(resolve(replacementDirectory, "babylon.esm.js"), "export const replacement = true;\n");
-    const esmDirectory = resolve(testRoot, "esm");
-    const backupDirectory = resolve(testRoot, "esm-previous");
+    const esmDirectory = resolve(testRoot!, "esm");
+    const backupDirectory = resolve(testRoot!, "esm-previous");
     await rename(esmDirectory, backupDirectory);
     await rename(replacementDirectory, esmDirectory);
 
