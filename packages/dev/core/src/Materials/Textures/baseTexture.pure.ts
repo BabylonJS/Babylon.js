@@ -758,10 +758,9 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
         let maxWidth = size.width;
         let maxHeight = size.height;
         if (level !== 0) {
-            maxWidth = maxWidth / Math.pow(2, level);
-            maxHeight = maxHeight / Math.pow(2, level);
-            maxWidth = Math.round(maxWidth);
-            maxHeight = Math.round(maxHeight);
+            const divisor = 2 ** level;
+            maxWidth = Math.max(1, Math.floor(maxWidth / divisor));
+            maxHeight = Math.max(1, Math.floor(maxHeight / divisor));
         }
 
         width = Math.min(maxWidth, width);
@@ -796,11 +795,9 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
         }
 
         if (level != 0) {
-            width = width / Math.pow(2, level);
-            height = height / Math.pow(2, level);
-
-            width = Math.round(width);
-            height = Math.round(height);
+            const divisor = 2 ** level;
+            width = Math.max(1, Math.floor(width / divisor));
+            height = Math.max(1, Math.floor(height / divisor));
         }
 
         try {
