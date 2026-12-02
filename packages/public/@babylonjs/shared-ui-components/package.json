@@ -1,6 +1,6 @@
 {
     "name": "@babylonjs/shared-ui-components",
-    "version": "9.38.0",
+    "version": "9.38.1",
     "exports": {
         "./lite": {
             "types": "./lite/index.d.ts",
@@ -46,6 +46,9 @@
         "compile": "tsc -b tsconfig.build.json --verbose && build-tools -c tp --outDir . --buildType es6 --basePackage @babylonjs/shared-ui-components --appendJS",
         "precompile": "build-tools -c process-assets --path-prefix ../../../dev/sharedUiComponents/ --output-dir ./",
         "postcompile": "build-tools -c add-js-to-es6"
+    },
+    "dependencies": {
+        "fflate": "^0.8.3"
     },
     "devDependencies": {
         "@babylonjs/lite": "1.40.2",

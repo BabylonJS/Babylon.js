@@ -16,7 +16,6 @@
         "ws": "^8.22.0"
     },
     "optionalDependencies": {
-        "bufferutil": "^4.1.0",
-        "utf-8-validate": "^6.0.6"
+        "bufferutil": "^4.1.0"
     }
 }
