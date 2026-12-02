@@ -28,26 +28,30 @@ export function RegisterBaseTexturePolynomial(): void {
 
     Object.defineProperty(BaseTexture.prototype, "sphericalPolynomial", {
         get: function (this: BaseTexture) {
-            if (this._texture) {
-                if (this._texture._sphericalPolynomial || this._texture._sphericalPolynomialComputed) {
-                    return this._texture._sphericalPolynomial;
+            const internalTexture = this._texture;
+            if (internalTexture) {
+                if (internalTexture._sphericalPolynomial || internalTexture._sphericalPolynomialComputed) {
+                    return internalTexture._sphericalPolynomial;
                 }
 
-                if (this._texture.isReady) {
-                    if (!this._texture._sphericalPolynomialPromise) {
-                        this._texture._sphericalPolynomialPromise = CubeMapToSphericalPolynomialTools.ConvertCubeMapTextureToSphericalPolynomial(this);
-                        if (this._texture._sphericalPolynomialPromise === null) {
-                            this._texture._sphericalPolynomialComputed = true;
-                        } else {
-                            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                            this._texture._sphericalPolynomialPromise.then((sphericalPolynomial) => {
-                                this._texture!._sphericalPolynomial = sphericalPolynomial;
-                                this._texture!._sphericalPolynomialComputed = true;
-                            });
-                        }
+                if (internalTexture.isReady && !internalTexture._sphericalPolynomialPromise) {
+                    const promise = CubeMapToSphericalPolynomialTools.ConvertCubeMapTextureToSphericalPolynomial(this);
+                    internalTexture._sphericalPolynomialPromise = promise;
+                    if (!promise) {
+                        internalTexture._sphericalPolynomialComputed = true;
+                    } else {
+                        const finish = (polynomial: Nullable<SphericalPolynomial>) => {
+                            if (internalTexture._sphericalPolynomialPromise === promise) {
+                                internalTexture._sphericalPolynomial = polynomial;
+                                internalTexture._sphericalPolynomialComputed = true;
+                                if (!polynomial) {
+                                    internalTexture._sphericalPolynomialPromise = null;
+                                }
+                            }
+                        };
+                        // eslint-disable-next-line github/no-then
+                        promise.then(finish, () => finish(null));
                     }
-
-                    return null;
                 }
             }
 

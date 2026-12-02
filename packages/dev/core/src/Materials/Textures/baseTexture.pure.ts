@@ -730,8 +730,8 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      * @param noDataConversion false to convert the data to Uint8Array (if texture type is UNSIGNED_BYTE) or to Float32Array (if texture type is anything but UNSIGNED_BYTE). If true, the type of the generated buffer (if buffer==null) will depend on the type of the texture
      * @param x defines the region x coordinates to start reading from (default to 0)
      * @param y defines the region y coordinates to start reading from (default to 0)
-     * @param width defines the region width to read from (default to the texture size at level)
-     * @param height defines the region height to read from (default to the texture size at level)
+     * @param width defines the region width to read (defaults to the mip width, or the remaining width from x for compressed WebGPU textures)
+     * @param height defines the region height to read (defaults to the mip height, or the remaining height from y for compressed WebGPU textures)
      * @returns The Array buffer promise containing the pixels data.
      */
     public readPixels(

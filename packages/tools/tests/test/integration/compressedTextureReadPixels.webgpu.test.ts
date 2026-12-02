@@ -47,6 +47,9 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
                 const raw = (await texture.readPixels(3, 1, null, false, true, 0, 0, 2 * blockWidth, 2 * blockWidth)) as Uint8Array;
                 // The center 2 x 2 texels touch all four blocks.
                 const crop = (await texture.readPixels(3, 1, null, false, false, blockWidth - 1, blockWidth - 1, 2, 2)) as Uint8Array;
+                const edge = (await texture.readPixels(3, 1, null, false, false, 1, 2)) as Uint8Array;
+                const mipWidth = size / 2;
+                const expectedEdge = texels.filter((_, index) => Math.floor(index / 4) % mipWidth >= 1 && Math.floor(index / (4 * mipWidth)) >= 2);
                 const lastMip = (await texture.readPixels(3, lastLevel)) as Uint8Array;
                 const bounds = [];
                 for (const raw of [false, true]) {
@@ -68,6 +71,7 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
                 }
                 return {
                     bounds,
+                    edgeMatches: edge.length === expectedEdge.length && edge.every((value, i) => value === expectedEdge[i]),
                     lastMip: Array.from(lastMip),
                     length: texels.length,
                     expectedLength: (size / 2) ** 2 * 4,
@@ -92,6 +96,7 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
         expect(Math.abs(readback.crop[12] - (format === "astc-8x8-unorm-srgb" ? 55 : 59))).toBeLessThanOrEqual(1);
         expect(readback.crop.slice(13)).toEqual([0, 0, 255]);
         expect(readback.rawMatches).toBe(true);
+        expect(readback.edgeMatches).toBe(true);
         expect(readback.lastMip).toEqual([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
     });
 }
@@ -138,4 +143,75 @@ test("decodes signed and HDR compressed texels to floats", async ({ page }) => {
         { float: true, rgba: [-1, 0, 0, 1] },
         { float: true, rgba: [65504, 65504, 65504, 1] },
     ]);
+});
+
+test("computes irradiance from the available mips of a wrapped sRGB cube", async ({ page }) => {
+    const { baseUrl } = getGlobalConfig();
+    await page.goto(baseUrl + "/empty.html");
+    await page.waitForFunction(() => window.BABYLON?.Tools);
+    const supported = await page.evaluate(async () => (await navigator.gpu?.requestAdapter())?.features.has("texture-compression-bc"));
+    test.skip(!supported, "Requires texture-compression-bc");
+    await page.evaluate(evaluateInitEngineForVisualization, {
+        engineName: "webgpu",
+        useLargeWorldRendering: false,
+        useReverseDepthBuffer: "false",
+        useNonCompatibilityMode: "false",
+        baseUrl,
+    });
+    const result = await page.evaluate(async () => {
+        const engine = window.engine as import("core/Engines/webgpuEngine").WebGPUEngine;
+        const device = engine._device;
+        device.pushErrorScope("validation");
+        const coefficients = [];
+        let rejected = false;
+        let settled = false;
+        for (const mipLevelCount of [5, 3]) {
+            const gpuTexture = device.createTexture({
+                size: [24, 24, 6],
+                format: "bc1-rgba-unorm-srgb",
+                mipLevelCount,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+            });
+            const internal = engine.wrapWebGPUTexture(gpuTexture);
+            internal.isCube = true;
+            internal.generateMipMaps = true;
+            const texture = new window.BABYLON.BaseTexture(engine, internal);
+            texture._sphericalPolynomialTargetSize = 1;
+            try {
+                // Only the last available level is red. Its logical face is 1x1 or 6x6.
+                const mipLevel = mipLevelCount - 1;
+                const extent = 4 * Math.ceil(Math.floor(24 / 2 ** mipLevel) / 4);
+                const blocks = new Uint8Array((extent / 4) ** 2 * 8);
+                for (let i = 0; i < blocks.length; i += 8) {
+                    blocks[i + 1] = 128; // RGB565 red endpoint 16/31, or about 0.23 in linear space.
+                }
+                for (let face = 0; face < 6; face++) {
+                    device.queue.writeTexture({ texture: gpuTexture, mipLevel, origin: [0, 0, face] }, blocks, { bytesPerRow: (extent / 4) * 8 }, [extent, extent]);
+                }
+                void texture.sphericalPolynomial;
+                coefficients.push((await internal._sphericalPolynomialPromise)!.xx.x);
+                if (mipLevelCount === 5) {
+                    texture.forceSphericalPolynomialsRecompute();
+                    const error = new Error("readback failed");
+                    texture.readPixels = () => Promise.reject(error);
+                    void texture.sphericalPolynomial;
+                    try {
+                        await internal._sphericalPolynomialPromise;
+                    } catch (reason) {
+                        rejected = reason === error;
+                    }
+                    settled = internal._sphericalPolynomialComputed && internal._sphericalPolynomialPromise === null;
+                }
+            } finally {
+                texture.dispose();
+            }
+        }
+        return { coefficients, rejected, settled, error: (await device.popErrorScope())?.message };
+    });
+    expect(result.error).toBeUndefined();
+    for (const coefficient of result.coefficients) {
+        expect(coefficient).toBeCloseTo(59 / 255, 2);
+    }
+    expect(result.rejected).toBe(true);
+    expect(result.settled).toBe(true);
 });
