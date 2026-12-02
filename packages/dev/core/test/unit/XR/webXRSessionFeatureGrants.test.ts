@@ -11,7 +11,7 @@ import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { WebXRFeatureName, WebXRFeaturesManager, type IWebXRFeature } from "core/XR/webXRFeaturesManager";
 import { WebXRAbstractFeature } from "core/XR/features/WebXRAbstractFeature";
 import { RegisterWebXRAnchorSystem, type WebXRAnchorSystem } from "core/XR/features/WebXRAnchorSystem.pure";
-import { RegisterWebXRHitTest } from "core/XR/features/WebXRHitTest.pure";
+import { type IWebXRHitResult, RegisterWebXRHitTest, type WebXRHitTest } from "core/XR/features/WebXRHitTest.pure";
 import { RegisterWebXRFeaturePointSystem, WebXRFeaturePointSystem } from "core/XR/features/WebXRFeaturePointSystem.pure";
 import { RegisterWebXRMeshDetector, WebXRMeshDetector } from "core/XR/features/WebXRMeshDetector.pure";
 import { RegisterWebXRPlaneDetector, WebXRPlaneDetector } from "core/XR/features/WebXRPlaneDetector.pure";
@@ -317,6 +317,16 @@ const ManagedFeatures: IManagedFeature[] = [
     { nativeName: "bjsfeature-points", name: WebXRFeatureName.FEATURE_POINTS, results: (feature: any) => feature.onFeaturePointsAddedObservable },
 ];
 
+// The hit a device that serves hit tests reports: 1, 2, 3 in WebXR's right-handed space.
+const HitTestPose = {
+    transform: {
+        position: { x: 1, y: 2, z: 3, w: 1 },
+        orientation: { x: 0, y: 0, z: 0, w: 1 },
+        matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1]),
+    },
+};
+const HitTestResult = { getPose: () => HitTestPose } as unknown as XRHitTestResult;
+
 const SessionCases = SessionRuntimes.flatMap((runtime) =>
     ManagedFeatures.filter((feature) => runtime.attached[feature.nativeName]).flatMap((feature) =>
         EnableTimes.map((when, index) => ({ runtime, feature, when, attached: runtime.attached[feature.nativeName][index] }))
@@ -390,7 +400,8 @@ describe("WebXR session feature grants through the features manager", () => {
         const frame = {
             session: sessionManager.session,
             getPose: () => null,
-            getHitTestResults: () => [],
+            // a device that serves hit tests reports one hit, at a known pose
+            getHitTestResults: () => (supports("hit-test") ? [HitTestResult] : []),
             createAnchor,
             trackedAnchors,
             detectedPlanes: supports("plane-detection") ? new Set([{ polygon: [], planeSpace: {}, lastChangedTime: 0 }]) : undefined,
@@ -414,7 +425,12 @@ describe("WebXR session feature grants through the features manager", () => {
     async function CountResultsAsync(runtime: ISessionRuntime, feature: IManagedFeature, implementation: IWebXRFeature): Promise<number> {
         let results = 0;
         const observable = feature.results(implementation);
-        const observer = observable.add(() => results++);
+        // a notification that carries no result (a hit test without a hit) is not a result
+        const observer = observable.add((payload: unknown) => {
+            if (!Array.isArray(payload) || payload.length > 0) {
+                results++;
+            }
+        });
         feature.request?.(implementation);
         await RunFramesAsync(runtime);
         observable.remove(observer);
@@ -495,6 +511,33 @@ describe("WebXR session feature grants through the features manager", () => {
             expect(results > 0).toBe(attached && runtime.supported.includes(feature.nativeName));
             // a session that reports the list never leaves a feature attached that it cannot serve
             expect(!!runtime.report && attached && results === 0).toBe(false);
+        });
+    }
+
+    for (const runtime of SessionRuntimes) {
+        const feature = ManagedFeatures[0];
+        const attachedLate = runtime.attached[feature.nativeName][2];
+        const served = attachedLate && runtime.supported.includes(feature.nativeName);
+
+        it(`${runtime.name}: a hit test enabled mid-session ${served ? "reports the device's hit at its pose" : "reports no hit"}`, async () => {
+            UseRuntime(runtime);
+            await EnterSessionAsync();
+            const hitTest = Enable(runtime, feature) as WebXRHitTest;
+            hitTest.autoCloneTransformation = true;
+            const notifications: IWebXRHitResult[][] = [];
+            hitTest.onHitTestResultObservable.add((results) => notifications.push(results));
+
+            await RunFramesAsync(runtime);
+
+            const hits = notifications.flat();
+            expect(hits.length > 0).toBe(served);
+            for (const hit of hits) {
+                // the scene is left-handed: z is mirrored
+                expect(hit.position.asArray()).toEqual([1, 2, -3]);
+                expect(hit.transformationMatrix.getTranslation().asArray()).toEqual([1, 2, -3]);
+                expect(hit.xrHitResult).toBe(HitTestResult);
+                expect(hit.isTransient).toBe(false);
+            }
         });
     }
 
