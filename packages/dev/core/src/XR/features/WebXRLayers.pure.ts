@@ -57,9 +57,10 @@ export interface IWebXRLayersOptions {
     preferMultiviewOnInit?: boolean;
 
     /**
-     * Optional configuration for the base projection layer.
+     * Optional configuration for the base projection layer. On WebGPU, textureUsage
+     * defaults to GPUTextureUsage.RENDER_ATTACHMENT; specify the full mask when overriding it.
      */
-    projectionLayerInit?: Partial<XRProjectionLayerInit>;
+    projectionLayerInit?: Partial<XRProjectionLayerInit> & Pick<XRGPUProjectionLayerInit, "textureUsage">;
 }
 
 /**
@@ -250,6 +251,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrWebGLBinding = binding.binding;
 
             const projectionLayerInit = { ...DefaultXRProjectionLayerInit, ...this._options.projectionLayerInit };
+            delete projectionLayerInit.textureUsage;
             this._isMultiviewEnabled = this._options.preferMultiviewOnInit && engine.getCaps().multiview;
             this.createProjectionLayer(projectionLayerInit /*, projectionLayerMultiview*/);
         }
@@ -602,6 +604,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
+        init.textureUsage = this._options.projectionLayerInit?.textureUsage ?? init.textureUsage;
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this.addXRSessionLayer(layer);

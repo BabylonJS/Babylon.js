@@ -3,6 +3,7 @@
  */
 
 import { NullEngine } from "core/Engines/nullEngine";
+import { TextureUsage } from "core/Engines/WebGPU/webgpuConstants";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
@@ -298,7 +299,13 @@ describe("WebXRLayers", () => {
     });
 
     describe("WebGPU projection layer initialization", () => {
-        it.each([undefined, 0.75, 1.5])("uses the requested scale (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor) => {
+        it.each([
+            [undefined, undefined],
+            [0.75, TextureUsage.RenderAttachment | TextureUsage.CopySrc],
+            [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding],
+            [undefined, 0],
+            [undefined, TextureUsage.TextureBinding],
+        ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage) => {
             const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
             testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
                 return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
@@ -306,13 +313,13 @@ describe("WebXRLayers", () => {
             (engine as any)._isWebGPU = true;
             (engine as any)._device = {};
             initializeSession();
-            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, colorFormat: 0x1908 } });
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, textureUsage, colorFormat: 0x1908 } });
 
             expect(feature.attach()).toBe(true);
             expect(createProjectionLayer).toHaveBeenCalledExactlyOnceWith({
                 colorFormat: "rgba8unorm",
                 depthStencilFormat: "depth24plus-stencil8",
-                textureUsage: 0x10,
+                textureUsage: textureUsage ?? TextureUsage.RenderAttachment,
                 scaleFactor: scaleFactor ?? 1,
             });
         });
@@ -355,7 +362,9 @@ describe("WebXRLayers", () => {
             (engine as any)._gl = glContext;
             initializeSession();
             sessionManager.worldScalingFactor = 2;
-            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor: 0.75 } });
+            const feature = new WebXRLayers(sessionManager, {
+                projectionLayerInit: { scaleFactor: 0.75, textureUsage: TextureUsage.RenderAttachment | TextureUsage.TextureBinding },
+            });
 
             expect(feature.attach()).toBe(true);
 
