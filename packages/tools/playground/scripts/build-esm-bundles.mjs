@@ -323,16 +323,16 @@ async function readModuleExports(file, cache, visiting = new Map()) {
         }
     }
 
-    for (const exported of exports) {
-        const pending = unresolvedImportedBindings.get(exported.ln);
-        if (!pending) {
-            continue;
-        }
+    for (const [localName, pending] of unresolvedImportedBindings) {
         const target = await readModuleExports(pending.targetFile, cache, visiting);
         const binding = target.exports.get(pending.importedName);
         if (binding) {
-            result.set(exported.n, binding);
-            unresolvedImportedBindings.delete(exported.ln);
+            for (const exported of exports) {
+                if (exported.ln === localName) {
+                    result.set(exported.n, binding);
+                }
+            }
+            unresolvedImportedBindings.delete(localName);
         }
     }
     for (const pending of pendingReexports) {
@@ -435,6 +435,7 @@ async function createEntry(bundle) {
             rootTable[name] = name;
         }
         subpathExports["."] = rootTable;
+        subpathExports.index = rootTable;
     }
 
     const bindingIdentityGaps = [];

@@ -65,6 +65,7 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     const exports = JSON.parse(stdout);
     expect(exports.Bar.sourceName).toBe("Foo");
     expect(exports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
+    expect(exports.Baz).toEqual(exports.Bar);
     expect(exports.Entry.sourceName).toBe("Entry");
     expect(exports.Entry.origin).toMatch(/fixtures\/esm-export-cycle\/entry\.js$/);
 
@@ -78,6 +79,7 @@ test("module export inspection preserves aliases through a cyclic barrel", async
 test("module-shaped Babylon bundles share one core and preserve registrations", async ({ page }) => {
     const manifestResponse = await fetch(`${baseUrl}manifest.json`);
     const manifest = await manifestResponse.json();
+    const coreManifest = manifest.bundles.find((bundle: { packageName: string }) => bundle.packageName === "@babylonjs/core");
     const loaderManifest = manifest.bundles.find((bundle: { packageName: string }) => bundle.packageName === "@babylonjs/loaders");
     const gltfLoaderConflict = loaderManifest.deepImportConflicts.find((conflict: { name: string }) => conflict.name === "GLTFLoader");
     const gltfFileLoaderConflict = loaderManifest.deepImportConflicts.find((conflict: { name: string }) => conflict.name === "GLTFFileLoader");
@@ -86,6 +88,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     const gltf2LoaderExport = loaderManifest.subpathExports["glTF/2.0"].GLTFLoader;
     const gltfFileLoaderExport = loaderManifest.subpathExports["glTF/2.0"].GLTFFileLoader;
     expect(manifest.schemaVersion).toBe(1);
+    expect(coreManifest.subpathExports.index.Scene).toBe(coreManifest.subpathExports["."].Scene);
     expect(gltfLoaderConflict.origins).toHaveLength(2);
     expect(gltfFileLoaderConflict).toBeUndefined();
     expect(gltfFileLoaderExport).toBeDefined();
@@ -108,7 +111,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
 
     await page.goto(`${baseUrl}manifest.json`);
     const result = await page.evaluate(
-        async ({ url, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }) => {
+        async ({ url, sceneExport, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }) => {
             const core = await import(`${url}babylon.esm.js`);
             const coreDebugLayerGetter = Object.getOwnPropertyDescriptor(core.Scene.prototype, "debugLayer")?.get;
             const gui = await import(`${url}babylon.gui.esm.js`);
@@ -127,6 +130,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
 
             return {
                 coreExports: Object.keys(core).length,
+                explicitIndexSceneUsesRootBinding: core[sceneExport] === core.Scene,
                 guiUsesCoreDynamicTexture: Object.getPrototypeOf(gui.AdvancedDynamicTexture.prototype) === core.DynamicTexture.prototype,
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
@@ -139,10 +143,11 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 inspectorUsesCoreObservable: inspector.Inspector.OnSelectionChangeObservable instanceof core.Observable,
             };
         },
-        { url: baseUrl, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }
+        { url: baseUrl, sceneExport: coreManifest.subpathExports.index.Scene, gltf1LoaderExport, gltf2LoaderExport, gltfFileLoaderExport }
     );
 
     expect(result.coreExports).toBeGreaterThan(0);
+    expect(result.explicitIndexSceneUsesRootBinding).toBe(true);
     expect(result.guiUsesCoreDynamicTexture).toBe(true);
     expect(result.materialUsesCorePushMaterial).toBe(true);
     expect(result.gltfRegistered).toBe(true);
