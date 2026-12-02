@@ -277,6 +277,9 @@ export class GeometryBufferRenderer {
     private _irradianceIndex: number = -1;
     private _objectIdIndex: number = -1;
     private _meshBlendTagIndex: number = -1;
+    // Number of color attachments in the layout above. The texture list of the render target cannot give it: it also holds the depth texture
+    // where the engine creates one, and MultiRenderTarget.count follows that list once setInternalTexture has been called.
+    private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
     private _prePassRenderer: PrePassRenderer;
@@ -1203,7 +1206,7 @@ export class GeometryBufferRenderer {
         if (this._linkedWithPrePass) {
             defines.push("#define SCENE_MRT_COUNT " + this._attachmentsFromPrePass.length);
         } else {
-            defines.push("#define SCENE_MRT_COUNT " + this._multiRenderTarget.count);
+            defines.push("#define SCENE_MRT_COUNT " + this._colorAttachmentCount);
         }
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
@@ -1365,6 +1368,8 @@ export class GeometryBufferRenderer {
                 samplingMode: Constants.TEXTURE_NEAREST_SAMPLINGMODE,
             });
         }
+
+        this._colorAttachmentCount = count;
 
         return [count, textureNames, textureTypesAndFormats];
     }

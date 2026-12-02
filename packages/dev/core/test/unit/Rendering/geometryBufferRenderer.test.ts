@@ -17,6 +17,7 @@ import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type MultiRenderTarget } from "core/Materials/Textures/multiRenderTarget";
 import { Matrix } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { type SubMesh } from "core/Meshes/subMesh";
@@ -63,6 +64,58 @@ describe("GeometryBufferRenderer color outputs", () => {
                 await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
                 expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
             }
+        } finally {
+            renderer.dispose();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it.each<{ change: string; slot: number; disposePrevious?: boolean; then?: (target: MultiRenderTarget) => void }>([
+        { change: "replacing the first color texture", slot: 0 },
+        { change: "replacing the last color texture", slot: 7 },
+        { change: "replacing a color texture without disposing the previous one", slot: 3, disposePrevious: false },
+        { change: "replacing the depth texture", slot: 8 },
+        { change: "replacing a color texture, then resizing", slot: 3, then: (target) => target.resize({ width: 64, height: 32 }) },
+        {
+            change: "replacing a color texture, then restoring a lost context",
+            slot: 3,
+            then: (target) => {
+                target.renderTarget!._rebuild();
+                target._rebuild(true);
+            },
+        },
+    ])("keeps eight color outputs at the draw-buffer limit after $change", async ({ slot, disposePrevious, then }) => {
+        const engine = new NullEngine();
+        mockMultipleRenderTargets(engine);
+        const scene = new Scene(engine);
+        const renderer = new GeometryBufferRenderer(scene);
+        try {
+            const mesh = CreateBox("box", {}, scene);
+            mesh.material = new StandardMaterial("material", scene);
+            const expectColorOutputs = async (colors: number) => {
+                expect(renderer.getGBuffer().textures).toHaveLength(colors + 1);
+                await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
+                expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
+            };
+            renderer.enableVelocity = true;
+            renderer.enablePosition = true;
+            renderer.enableReflectivity = true;
+            renderer.enableScreenspaceDepth = true;
+            renderer.enableIrradiance = true;
+            renderer.enableObjectId = true;
+            await expectColorOutputs(8);
+
+            const target = renderer.getGBuffer();
+            target.setInternalTexture(new InternalTexture(engine, InternalTextureSource.MultiRenderTarget), slot, disposePrevious);
+            then?.(target);
+            await expectColorOutputs(8);
+
+            // Toggling a buffer builds a new target each time.
+            renderer.enableObjectId = false;
+            await expectColorOutputs(7);
+            renderer.enableObjectId = true;
+            await expectColorOutputs(8);
         } finally {
             renderer.dispose();
             scene.dispose();
