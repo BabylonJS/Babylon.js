@@ -90,13 +90,8 @@ export class UtilityLayerRenderer implements IDisposable {
      */
     public static _CreateDefaultUtilityLayerFromScene(scene: Scene): UtilityLayerRenderer {
         const layer = new UtilityLayerRenderer(scene);
+        // The layer stops being the default when it is disposed (see dispose), which its scene's disposal does
         UtilityLayerRenderer._DefaultUtilityLayer = layer;
-        layer.originalScene.onDisposeObservable.addOnce(() => {
-            // Another scene may have replaced the default layer since: its layer is still live
-            if (UtilityLayerRenderer._DefaultUtilityLayer === layer) {
-                UtilityLayerRenderer._DefaultUtilityLayer = null;
-            }
-        });
 
         return layer;
     }
@@ -117,14 +112,9 @@ export class UtilityLayerRenderer implements IDisposable {
      */
     public static _CreateDefaultKeepUtilityLayerFromScene(scene: Scene): UtilityLayerRenderer {
         const layer = new UtilityLayerRenderer(scene);
+        // The layer stops being the default when it is disposed (see dispose), which its scene's disposal does
         UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = layer;
         layer.utilityLayerScene.autoClearDepthAndStencil = false;
-        layer.originalScene.onDisposeObservable.addOnce(() => {
-            // Another scene may have replaced the default layer since: its layer is still live
-            if (UtilityLayerRenderer._DefaultKeepDepthUtilityLayer === layer) {
-                UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
-            }
-        });
 
         return layer;
     }
@@ -406,8 +396,16 @@ export class UtilityLayerRenderer implements IDisposable {
 
     /**
      * Disposes of the renderer
+     * If it is a default utility layer, it stops being one: the next use of the default layer creates a new one.
      */
     public dispose() {
+        // Only while it is still the default: another scene may have replaced it since
+        if (UtilityLayerRenderer._DefaultUtilityLayer === this) {
+            UtilityLayerRenderer._DefaultUtilityLayer = null;
+        }
+        if (UtilityLayerRenderer._DefaultKeepDepthUtilityLayer === this) {
+            UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
+        }
         this.onPointerOutObservable.clear();
 
         if (this._afterRenderObserver) {

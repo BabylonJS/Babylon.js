@@ -52,6 +52,9 @@ describe("UtilityLayerRenderer default layers and scene disposal", () => {
         return scene;
     };
 
+    // Observable.remove() defers the removal: count the observers a notification still reaches
+    const liveObservers = (scene: Scene) => scene.onDisposeObservable.observers.filter((observer) => !observer._willBeUnregistered).length;
+
     // The pick an XR pointer does on the default layer: a ray against the meshes of the layer's scene
     const pickOnLayer = (layer: Nullable<UtilityLayerRenderer>) => {
         if (!layer) {
@@ -117,6 +120,62 @@ describe("UtilityLayerRenderer default layers and scene disposal", () => {
                 scene.dispose();
                 expect(kind.current()).toBe(third);
                 expect(second).not.toBe(third);
+            });
+
+            // What GUI3DManager.dispose() does: it disposes its layer while the scene stays live
+            it("stops being the default when it is disposed while its scene stays live, and the lazy getter then creates a live layer", () => {
+                const scene = createScene("live");
+                const layer = kind.create(scene);
+
+                layer.dispose();
+
+                expect(kind.current()).toBeNull();
+                const next = kind.lazy();
+                expect(next).not.toBe(layer);
+                expect(next.utilityLayerScene.isDisposed).toBe(false);
+                expect(next.originalScene).toBe(scene);
+                expect(kind.current()).toBe(next);
+            });
+
+            it("does not keep a layer disposed while its scene stays live as the default once the scene of the layer it replaced is disposed", () => {
+                const sceneB = createScene("b");
+                const sceneA = createScene("a");
+                kind.create(sceneB);
+                const layerA = kind.create(sceneA);
+
+                layerA.dispose();
+                sceneB.dispose();
+
+                expect(kind.current()).toBeNull();
+                const next = kind.lazy();
+                expect(next).not.toBe(layerA);
+                expect(next.utilityLayerScene.isDisposed).toBe(false);
+            });
+
+            it("does not clear a later default when a former default is disposed again", () => {
+                const sceneB = createScene("b");
+                const sceneA = createScene("a");
+                const layerB = kind.create(sceneB);
+                layerB.dispose();
+                const layerA = kind.create(sceneA);
+
+                layerB.dispose();
+                sceneB.dispose();
+
+                expect(kind.current()).toBe(layerA);
+                expect(layerA.utilityLayerScene.isDisposed).toBe(false);
+            });
+
+            it("leaves no observer on a live scene for the default layers it created and disposed", () => {
+                const scene = createScene("live");
+                const observers = liveObservers(scene);
+
+                for (let i = 0; i < 3; i++) {
+                    kind.create(scene).dispose();
+                }
+
+                expect(liveObservers(scene)).toBe(observers);
+                expect(kind.current()).toBeNull();
             });
         });
     }
