@@ -428,6 +428,24 @@ jobs:
                 npx nx run-many --target=prepublishOnly --all
             displayName: "Make sure es6 packages are ready"
 
+          # The internal release pipeline is network-isolated, so the standalone
+          # MCP server packages are verified here, on every PR and master commit.
+          - script: |
+                set -euo pipefail
+                # A release-triggered run checks out the latest version tag, which can
+                # predate the standalone MCP packages. Skip only when none exist.
+                shopt -s nullglob
+                standalonePackages=(packages/public/@babylonjs/*-mcp-server/package.json)
+                if (( ${#standalonePackages[@]} == 0 )) && \
+                    [[ "$BUILD_REASON" == "ResourceTrigger" || "$BUILD_REASON" == "BuildCompletion" ]]; then
+                    echo "This release checkout predates the standalone MCP server packages; nothing to verify."
+                    exit 0
+                fi
+                npm run verify:mcp-packages
+            displayName: "Verify standalone MCP server packages"
+            env:
+                BUILD_REASON: $(Build.Reason)
+
           - task: Npm@1
             displayName: "Test ES6 packages"
             inputs:

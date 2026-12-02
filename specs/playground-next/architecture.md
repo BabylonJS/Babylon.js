@@ -17,6 +17,7 @@ The preview is a second Vite entry in `packages/tools/playground`, built beside 
 Commands, from `packages/tools/playground`:
 
 - `npm run serve:next` serves the preview at `http://localhost:1339/next/`.
+  When testing against this dev server, the [runner browser test](runner-isolation.md#runner-browser-test) also needs `PLAYGROUND_NEXT_DEV=1` alongside `PLAYGROUND_NEXT_URL`.
 - `npm run build:next` builds the preview only. `npm run build` and `npm run build:deployment` build legacy first, then the preview.
 - Run browser tests against a build with `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` from the repo root while `npx vite preview --port 1338` serves `dist`. That runs the legacy and preview tests together, as CI does against the deployed snapshot.
 - Preview tests are opt-in: without `PLAYGROUND_BASE_URL` or `PLAYGROUND_NEXT_URL` (for example `http://localhost:1339/next/` with `serve:next`) they are skipped, so legacy-only runs need no preview server. Every preview test file must follow this pattern and wait for `#root[data-playground-next-ready="true"]`, which `src/next/readyService.ts` sets once the shell and all core services exist.

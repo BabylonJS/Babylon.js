@@ -1,0 +1,24 @@
+{
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "com.babylonjs/flow-graph",
+    "description": "MCP server for AI-driven Flow Graph operations in Babylon.js",
+    "title": "Babylon.js Flow Graph MCP Server",
+    "websiteUrl": "https://www.babylonjs.com",
+    "repository": {
+        "url": "https://github.com/BabylonJS/Babylon.js",
+        "source": "github",
+        "subfolder": "packages/tools/flow-graph-mcp-server"
+    },
+    "version": "9.38.0",
+    "packages": [
+        {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@babylonjs/flow-graph-mcp-server",
+            "version": "9.38.0",
+            "transport": {
+                "type": "stdio"
+            }
+        }
+    ]
+}
