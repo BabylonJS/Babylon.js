@@ -81,12 +81,12 @@ async function runPage(context, pageUrl) {
         await client.send("Network.enable");
         client.on("Network.requestWillBeSent", ({ requestId, request, type }) => {
             if (type === "Script") {
-                scripts.set(requestId, { url: request.url, bytes: 0, cached: false });
+                scripts.set(requestId, { url: request.url, cached: false });
             }
         });
         client.on("Network.responseReceived", ({ requestId, response, type }) => {
             if (type === "Script") {
-                const script = scripts.get(requestId) ?? { url: response.url, bytes: 0, cached: false };
+                const script = scripts.get(requestId) ?? { url: response.url, cached: false };
                 script.url = response.url;
                 script.cached ||= response.fromDiskCache || response.fromPrefetchCache || false;
                 scripts.set(requestId, script);
@@ -101,7 +101,13 @@ async function runPage(context, pageUrl) {
         client.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
             const script = scripts.get(requestId);
             if (script) {
-                script.bytes = encodedDataLength;
+                script.completedBytes = encodedDataLength;
+            }
+        });
+        client.on("Network.loadingFailed", ({ requestId }) => {
+            const script = scripts.get(requestId);
+            if (script) {
+                script.failed = true;
             }
         });
 
@@ -123,7 +129,8 @@ async function runPage(context, pageUrl) {
             ...result,
             requestCount: requests.length,
             cachedRequestCount: requests.filter((request) => request.cached).length,
-            transferredBytes: requests.reduce((total, script) => total + script.bytes, 0),
+            unfinishedRequestCount: requests.filter((request) => request.completedBytes === undefined && !request.failed).length,
+            completedRequestBytes: requests.reduce((total, request) => total + (request.completedBytes ?? 0), 0),
             moduleUrls: [...new Set(requests.map((request) => request.url))],
         };
     } finally {
