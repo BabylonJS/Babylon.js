@@ -472,6 +472,46 @@ describe("Clear of a camera's target", () => {
             expect(mayDraw.mock.calls.filter(([observable]) => observables.has(observable)).length).toBe(2);
         });
 
+        // A dirty skeleton's before-compute observers and the LOD callbacks run in the evaluation of the active meshes: with no render
+        // target, the clear would come last.
+        it.each([
+            {
+                callback: "a dirty skeleton's before-compute observer",
+                add: (paint: () => void) => {
+                    const skeleton = new Skeleton("skeleton", "skeleton", scene);
+                    new Bone("bone", skeleton);
+                    scene.getMeshByName("box")!.skeleton = skeleton;
+                    scene.onAfterCameraRenderObservable.add(() => skeleton._markAsDirty());
+                    skeleton.onBeforeComputeObservable.add(paint);
+                },
+            },
+            {
+                callback: "the scene's custom LOD selector",
+                add: (paint: () => void) =>
+                    (scene.customLODSelector = (mesh) => {
+                        paint();
+                        return mesh;
+                    }),
+            },
+            {
+                callback: "a mesh's LOD level selection callback",
+                add: (paint: () => void) => {
+                    const box = scene.getMeshByName("box") as Mesh;
+                    box.addLODLevel(1000, null);
+                    box.onLODLevelSelection = paint;
+                },
+            },
+        ])("keeps $callback's drawing into the camera's target, with no render target", ({ add }) => {
+            scene.activeCameras![1].customRenderTargets.length = 0;
+            add(() => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    events.push(`paint into ${Bound()}`);
+                }
+            });
+
+            expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "paint into output", "draw texture camera into output"]);
+        });
+
         it("clears the camera's target after its render targets past the particles' observers when particles are disabled", () => {
             scene.particlesEnabled = false;
             scene.onBeforeParticlesRenderingObservable.add(() => events.push(`paint into ${Bound()}`));
