@@ -266,7 +266,18 @@ export class RenderingGroup {
                 if (useAlphaIndex) {
                     subMesh._alphaIndex = subMesh.getMesh().alphaIndex;
                 }
-                subMesh._distanceToCamera = Vector3.Distance(subMesh.getBoundingInfo().boundingSphere.centerWorld, cameraPosition);
+                const boundingInfo = subMesh.getBoundingInfo();
+                if (boundingInfo) {
+                    subMesh._distanceToCamera = Vector3.Distance(boundingInfo.boundingSphere.centerWorld, cameraPosition);
+                } else {
+                    // A partial submesh can be queued without bounds: created with createBoundingBox set to false on a mesh that never synced them,
+                    // or left behind by a geometry change or a dispose earlier in the frame. Its key is the world position of its mesh.
+                    const world = subMesh.getMesh().worldMatrixFromCache.m;
+                    const x = world[12] - cameraPosition.x;
+                    const y = world[13] - cameraPosition.y;
+                    const z = world[14] - cameraPosition.z;
+                    subMesh._distanceToCamera = Math.sqrt(x * x + y * y + z * z);
+                }
             }
         }
 
