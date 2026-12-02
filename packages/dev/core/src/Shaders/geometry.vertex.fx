@@ -202,7 +202,7 @@ void main(void)
 	vPositionW = worldPos.xyz / worldPos.w;
 	#endif
 
-	gl_Position = viewProjection * finalWorld * vec4(positionUpdated, 1.0);
+	gl_Position = viewProjection * worldPos;
 
 	#include<clipPlaneVertex>
 
