@@ -225,8 +225,10 @@ export class WebGPUComputeContext implements IComputeContext {
         }
         // Two signatures cover alternating storage buffers. Keep them on the dispatch context,
         // not on the pipeline: unrelated systems can share a compiled effect.
+        // The last slot holds the most recently used signature, so a third signature replaces the least recently used one.
         const recent = (this._recentGroups[index] ??= []);
-        for (const cached of recent) {
+        for (let slot = 0; slot < recent.length; ++slot) {
+            const cached = recent[slot];
             if (cached.resources.length !== entries.length) {
                 continue;
             }
@@ -243,12 +245,24 @@ export class WebGPUComputeContext implements IComputeContext {
                 }
             }
             if (i === entries.length) {
+                if (slot === 0 && recent.length === 2) {
+                    recent[0] = recent[1];
+                    recent[1] = cached;
+                }
                 return cached.group;
             }
         }
         const group = this._device.createBindGroup({ layout: pipeline.getBindGroupLayout(index), entries });
-        const record = recent.length === 2 ? recent.shift()! : { group, resources: [] as GPUBindingResource[] };
-        record.group = group;
+        let record: ICachedComputeGroup;
+        if (recent.length === 2) {
+            record = recent[0];
+            recent[0] = recent[1];
+            recent[1] = record;
+            record.group = group;
+        } else {
+            record = { group, resources: [] };
+            recent.push(record);
+        }
         for (let i = 0; i < entries.length; ++i) {
             const r = entries[i].resource;
             const old = record.resources[i];
@@ -260,7 +274,6 @@ export class WebGPUComputeContext implements IComputeContext {
             }
         }
         record.resources.length = entries.length;
-        recent.push(record);
         return group;
     }
 

@@ -72,14 +72,36 @@ describe("WebGPU compute binding reuse", () => {
     });
 
     it("bounds retained signatures, detects buffer range changes, and honors full invalidation", () => {
-        const { context, pipeline } = setup();
-        const data = { underlyingResource: {}, capacity: 16 };
+        const { context, pipeline, createBindGroup } = setup();
+        const a = {},
+            b = {},
+            c = {};
+        const data = { underlyingResource: a, capacity: 16 };
         const bindings = { data: { type: ComputeBindingType.DataBuffer, object: data } };
         const mapping = { data: { group: 0, binding: 0 } };
         const get = (p = pipeline) => context.getBindGroups(bindings, p, mapping)[0];
+        const use = (buffer: object) => {
+            data.underlyingResource = buffer;
+            context.clear(true);
+            return get();
+        };
         get();
-        context.clear(true);
-        const first = get();
+        const groupA = use(a);
+        const groupB = use(b);
+        createBindGroup.mockClear();
+        // A → C → A: the hit on A makes B the least recently used signature, so C replaces B.
+        expect(use(a)).toBe(groupA);
+        const groupC = use(c);
+        expect(use(a)).toBe(groupA);
+        expect(use(c)).toBe(groupC);
+        expect(createBindGroup).toHaveBeenCalledTimes(1);
+        // Only two signatures are retained: B is created again and replaces A, the least recently used of A and C.
+        expect(use(b)).not.toBe(groupB);
+        expect(use(c)).toBe(groupC);
+        expect(use(a)).not.toBe(groupA);
+        expect(createBindGroup).toHaveBeenCalledTimes(3);
+
+        const first = use(a);
         for (const size of [32, 64, 16]) {
             data.capacity = size;
             context.clear(true);
