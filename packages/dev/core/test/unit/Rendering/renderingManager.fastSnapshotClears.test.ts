@@ -81,7 +81,7 @@ describe("Rendering group clears in fast snapshot rendering", () => {
             _endRenderingGroups: prototype._endRenderingGroups,
             _clearBetweenRenderingGroups: prototype._clearBetweenRenderingGroups,
             _issueRenderingGroupClearsAgain: prototype._issueRenderingGroupClearsAgain,
-            _scissorIsEmpty: prototype._scissorIsEmpty,
+            _clearIsEmpty: prototype._clearIsEmpty,
             _getScissorTop: prototype._getScissorTop,
             _applyScissor: prototype._applyScissor,
             _clearInScissor: prototype._clearInScissor,

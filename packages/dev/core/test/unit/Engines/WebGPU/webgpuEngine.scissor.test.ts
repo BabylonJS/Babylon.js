@@ -4,6 +4,7 @@ import { WebGPUBundleList } from "core/Engines/WebGPU/webgpuBundleList";
 import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
 import { WebGPUSnapshotRendering } from "core/Engines/WebGPU/webgpuSnapshotRendering";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { type Nullable } from "core/types";
 
 /**
  * The frames are rendered with the code of WebGPUEngine that starts and ends the render passes, binds the render targets, draws, clears
@@ -110,6 +111,11 @@ interface ITargetOptions {
     /** the number of textures of a multi render target */
     textureCount?: number;
     integer?: boolean;
+    /** the size of the textures, when the wrapper is created on existing textures of another size (the colorAttachment option) */
+    textureWidth?: number;
+    textureHeight?: number;
+    /** the target has a depth texture and no color texture */
+    depthOnly?: boolean;
 }
 
 interface IRenderingGroup {
@@ -149,7 +155,8 @@ function CreateHarness(mode: IMode) {
     const snapshot = new WebGPUSnapshotRendering(engine, mode.snapshot ?? Constants.SNAPSHOTRENDERING_STANDARD, bundleList);
 
     const beginRenderPass = (descriptor: any) => {
-        const attachment = descriptor.colorAttachments.find((colorAttachment: unknown) => colorAttachment);
+        // a render pass without a color attachment has the extent of its depth attachment
+        const attachment = descriptor.colorAttachments.find((colorAttachment: unknown) => colorAttachment) ?? descriptor.depthStencilAttachment;
         const view = attachment.resolveTarget ?? attachment.view;
         frame.passes++;
         if (attachment.loadOp === "clear") {
@@ -301,17 +308,21 @@ function CreateHarness(mode: IMode) {
         target(name: string, options: ITargetOptions): any {
             if (!targets[name]) {
                 const samples = options.samples ?? 1;
-                const createInternalTexture = () => {
-                    const texture = CreateTexture(options.width, options.height);
-                    const msaaTexture = CreateTexture(options.width, options.height);
+                const textureWidth = options.textureWidth ?? options.width;
+                const textureHeight = options.textureHeight ?? options.height;
+                const createInternalTexture = (format: number, gpuFormat: string) => {
+                    const texture = CreateTexture(textureWidth, textureHeight, gpuFormat);
+                    const msaaTexture = CreateTexture(textureWidth, textureHeight, gpuFormat);
                     return {
-                        format: options.integer ? Constants.TEXTUREFORMAT_RGBA_INTEGER : Constants.TEXTUREFORMAT_RGBA,
+                        format,
                         type: Constants.TEXTURETYPE_UNSIGNED_BYTE,
                         generateMipMaps: false,
                         _hardwareTexture: { underlyingResource: texture, format: texture.format, getMSAATexture: () => msaaTexture },
                     };
                 };
-                const textures = Array.from({ length: options.textureCount ?? 1 }, createInternalTexture);
+                const textures = Array.from({ length: options.depthOnly ? 0 : (options.textureCount ?? 1) }, () =>
+                    createInternalTexture(options.integer ? Constants.TEXTUREFORMAT_RGBA_INTEGER : Constants.TEXTUREFORMAT_RGBA, "rgba8unorm")
+                );
                 const isMulti = options.textureCount !== undefined;
                 targets[name] = {
                     label: name,
@@ -320,12 +331,12 @@ function CreateHarness(mode: IMode) {
                     samples,
                     _samples: samples,
                     isMulti,
-                    texture: textures[0],
+                    texture: textures[0] ?? null,
                     textures,
                     _attachments: isMulti ? textures.map(() => ({})) : null,
                     _defaultAttachments: textures.map((_texture, index) => index + 1),
                     getBaseArrayLayer: () => 0,
-                    _depthStencilTexture: null,
+                    _depthStencilTexture: options.depthOnly ? createInternalTexture(Constants.TEXTUREFORMAT_DEPTH32_FLOAT, "depth32float") : null,
                     resolveMSAAColors: true,
                 };
             }
@@ -357,6 +368,26 @@ const Targets: Array<{ name: string; options: ITargetOptions; lodLevel?: number;
     { name: "a 32x16 multi render target", options: { width: 32, height: 16, textureCount: 2 }, extent: "32x16" },
     { name: "layer 1, mip level 1 of a 48x24 target", options: { width: 48, height: 24 }, lodLevel: 1, layer: 1, extent: "24x12" },
     { name: "a 512x512 target, larger than the canvas", options: { width: 512, height: 512 }, extent: "512x512" },
+    // the extent is the one of the texture the render pass renders to, which a wrapper created on an existing texture does not give
+    { name: "a 128x128 wrapper on a 64x64 texture", options: { width: 128, height: 128, textureWidth: 64, textureHeight: 64 }, extent: "64x64" },
+    { name: "a 16x16 wrapper on a 64x48 texture", options: { width: 16, height: 16, textureWidth: 64, textureHeight: 48 }, extent: "64x48" },
+    { name: "mip level 2 of a 128x128 wrapper on a 64x64 texture", options: { width: 128, height: 128, textureWidth: 64, textureHeight: 64 }, lodLevel: 2, extent: "16x16" },
+    {
+        name: "a 128x128 wrapper on a 64x64 texture with 4 samples",
+        options: { width: 128, height: 128, textureWidth: 64, textureHeight: 64, samples: 4 },
+        extent: "64x64",
+    },
+    {
+        name: "a 128x128 multi render target wrapper on 32x16 textures",
+        options: { width: 128, height: 128, textureWidth: 32, textureHeight: 16, textureCount: 2 },
+        extent: "32x16",
+    },
+    { name: "a 64x32 target with a depth texture only", options: { width: 64, height: 32, depthOnly: true }, extent: "64x32" },
+    {
+        name: "a 128x128 wrapper with a 64x32 depth texture only",
+        options: { width: 128, height: 128, textureWidth: 64, textureHeight: 32, depthOnly: true },
+        extent: "64x32",
+    },
 ];
 
 const Scenarios: IScenario[] = [
@@ -597,6 +628,76 @@ const Scenarios: IScenario[] = [
     ]),
 ];
 
+// The empty rectangles a clear is issued with, for each attachment extent: those the attachment contains, and those it does not, with
+// what WebGPU reports (null for the TypeError of a value that is not an unsigned integer)
+const ClearTargets: Array<{ name: string; options?: ITargetOptions; lodLevel?: number; inside: number[][]; outside: Array<[number[], string | null]> }> = [
+    {
+        name: "the canvas",
+        inside: [
+            [0, 0, 0, 0],
+            [400, 300, 0, 0],
+            [400, 0, 0, 300],
+            [0, 300, 400, 0],
+            [399, 299, 1, 0],
+        ],
+        outside: [
+            [[401, 0, 0, 5], "401,295,0,5 is not contained in the 400x300"],
+            [[0, -1, 5, 0], "0,301,5,0 is not contained in the 400x300"],
+            [[396, 0, 5, 0], "396,300,5,0 is not contained in the 400x300"],
+            // above the canvas: a negative top
+            [[0, 301, 5, 0], null],
+            [[0, 0, 0, 301], null],
+            [[-1, 0, 0, 5], null],
+            [[NaN, 0, 0, 5], null],
+            [[0, 0, 0, -1], null],
+        ],
+    },
+    {
+        name: "a 64x64 target",
+        options: { width: 64, height: 64 },
+        inside: [
+            [64, 64, 0, 0],
+            [0, 64, 64, 0],
+        ],
+        outside: [
+            [[65, 0, 0, 5], "65,0,0,5 is not contained in the 64x64"],
+            [[0, 65, 5, 0], "0,65,5,0 is not contained in the 64x64"],
+            [[0, 60, 0, 5], "0,60,0,5 is not contained in the 64x64"],
+            [[0, -1, 5, 0], null],
+        ],
+    },
+    {
+        // a rectangle that the wrapper contains and the texture does not
+        name: "a 128x128 wrapper on a 64x64 texture",
+        options: { width: 128, height: 128, textureWidth: 64, textureHeight: 64 },
+        inside: [[64, 0, 0, 64]],
+        outside: [
+            [[100, 0, 0, 5], "100,0,0,5 is not contained in the 64x64"],
+            [[0, 128, 5, 0], "0,128,5,0 is not contained in the 64x64"],
+        ],
+    },
+    {
+        // a rectangle that the texture contains and the wrapper does not
+        name: "a 16x16 wrapper on a 64x48 texture",
+        options: { width: 16, height: 16, textureWidth: 64, textureHeight: 48 },
+        inside: [[40, 48, 5, 0]],
+        outside: [[[40, 49, 5, 0], "40,49,5,0 is not contained in the 64x48"]],
+    },
+    {
+        name: "mip level 2 of a 64x64 target",
+        options: { width: 64, height: 64 },
+        lodLevel: 2,
+        inside: [[16, 16, 0, 0]],
+        outside: [[[17, 0, 0, 1], "17,0,0,1 is not contained in the 16x16"]],
+    },
+    {
+        name: "a 128x128 wrapper with a 64x32 depth texture only",
+        options: { width: 128, height: 128, textureWidth: 64, textureHeight: 32, depthOnly: true },
+        inside: [[0, 32, 64, 0]],
+        outside: [[[0, 33, 5, 0], "0,33,5,0 is not contained in the 64x32"]],
+    },
+];
+
 describe.each(Modes)("WebGPU scissor, $name", (mode) => {
     it.each(Scenarios)("$name", (scenario) => {
         const harness = CreateHarness(mode);
@@ -660,5 +761,401 @@ describe.each(Modes)("WebGPU scissor, $name", (mode) => {
                 })
             ).toThrow("scissored clears of integer color attachments are not supported");
         }
+    });
+
+    describe.each(ClearTargets)("with an empty rectangle, a clear of $name", (clearTarget) => {
+        const clearFrame = (harness: Harness, rectangle: number[], when: string) => {
+            const wrapper = clearTarget.options ? harness.target(clearTarget.name, clearTarget.options) : null;
+            const clear = () => {
+                harness.engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+                try {
+                    if (when === "between two rendering groups") {
+                        harness.renderGroups([{}, { clear: true }]);
+                    } else {
+                        harness.engine.clear(when === "of the depth, before the render pass starts" ? null : Black, true, true, true);
+                    }
+                } finally {
+                    harness.engine.disableScissor();
+                }
+            };
+            if (wrapper) {
+                harness.engine.bindFramebuffer(wrapper, 0, undefined, undefined, true, clearTarget.lodLevel);
+            }
+            try {
+                if (when === "in the open render pass") {
+                    harness.draw("before");
+                }
+                if (wrapper && when === "in the callback of unBindFramebuffer") {
+                    harness.draw("before");
+                    harness.engine.unBindFramebuffer(wrapper, true, clear);
+                    return;
+                }
+                clear();
+            } finally {
+                if (wrapper && harness.engine._currentRenderTarget) {
+                    harness.engine.unBindFramebuffer(wrapper, true);
+                }
+            }
+        };
+        const whens = ["before the render pass starts", "of the depth, before the render pass starts", "in the open render pass", "between two rendering groups"];
+        if (clearTarget.options) {
+            whens.push("in the callback of unBindFramebuffer");
+        }
+        const startSnapshot = (harness: Harness) => {
+            if (mode.snapshot !== undefined) {
+                harness.engine.snapshotRenderingMode = mode.snapshot;
+                harness.engine.snapshotRendering = true;
+            }
+        };
+
+        describe.each(whens)("%s", (when) => {
+            const drawsBefore = when === "in the open render pass" || when === "in the callback of unBindFramebuffer";
+
+            // the attachment contains the rectangle: there is no pixel to clear, and nothing for WebGPU to report
+            it.each(clearTarget.inside.map((rectangle) => ({ rectangle })))("clears nothing with $rectangle", ({ rectangle }) => {
+                const harness = CreateHarness(mode);
+                startSnapshot(harness);
+                const first = harness.renderFrame(() => clearFrame(harness, rectangle, when));
+                expect(first.errors).toEqual([]);
+                expect(first.scissorCommands).toBe(0);
+                expect(Object.keys(first.clips)).toEqual(drawsBefore ? ["before"] : []);
+                expect(first.colorLoadClears).toBe(0);
+                // the clear starts no render pass (a snapshot starts the one of a render target when the target is bound)
+                expect(first.passes).toBe(drawsBefore || (clearTarget.options && mode.snapshot !== undefined) ? 1 : 0);
+                expect(harness.renderFrame(() => clearFrame(harness, rectangle, when))).toEqual(first);
+            });
+
+            // the attachment does not contain the rectangle: WebGPU reports it, as it does for a rectangle with pixels
+            it.each(clearTarget.outside.filter((row) => row[1] !== null))("lets WebGPU report %j", (rectangle, error) => {
+                const harness = CreateHarness(mode);
+                startSnapshot(harness);
+                const first = harness.renderFrame(() => clearFrame(harness, rectangle, when));
+                expect(first.errors).toEqual([`scissor ${error} attachment`]);
+                const second = harness.renderFrame(() => clearFrame(harness, rectangle, when));
+                expect(second.errors).toEqual(first.errors);
+            });
+
+            // a coordinate that is not an unsigned integer
+            it.each(clearTarget.outside.filter((row) => row[1] === null))("lets WebGPU throw for %j", (rectangle) => {
+                const harness = CreateHarness(mode);
+                startSnapshot(harness);
+                expect(() => harness.renderFrame(() => clearFrame(harness, rectangle, when))).toThrow(TypeError);
+            });
+        });
+
+        it("does not clear an integer attachment with an empty rectangle that the attachment does not contain", () => {
+            if (!clearTarget.options || clearTarget.options.depthOnly) {
+                return;
+            }
+            const harness = CreateHarness(mode);
+            const target = harness.target("integer", { ...clearTarget.options, integer: true });
+            const rectangle = clearTarget.outside[0][0];
+            expect(() =>
+                harness.renderFrame(() => {
+                    harness.engine.bindFramebuffer(target, 0, undefined, undefined, true, clearTarget.lodLevel);
+                    harness.engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+                    try {
+                        harness.engine.clear(Black, true, true, true);
+                    } finally {
+                        harness.engine.unBindFramebuffer(target, true);
+                    }
+                })
+            ).toThrow("scissored clears of integer color attachments are not supported");
+        });
+    });
+});
+
+// The draws of a render pass are encoded in the pass, or in the bundle list the pass runs when it ends. When they go from one to the
+// other in an open render pass, the scissor they were last encoded with is not the one of where they are now encoded.
+const StreamTargets: Array<{ name: string; options?: ITargetOptions; extent: string }> = [
+    { name: "the canvas", extent: "400x300" },
+    { name: "a 64x64 target", options: { width: 64, height: 64 }, extent: "64x64" },
+    { name: "a 128x128 wrapper on a 64x64 texture", options: { width: 128, height: 128, textureWidth: 64, textureHeight: 64 }, extent: "64x64" },
+];
+
+const RectangleA = [1, 1, 3, 2];
+const RectangleB = [4, 4, 8, 8];
+
+interface IStreamScenario {
+    name: string;
+    /** the bundle list is where the draws are encoded when the frame starts (default: the render pass) */
+    bundleList?: boolean;
+    /** a snapshot is being recorded when the first frame starts */
+    recording?: boolean;
+    frame: (harness: Harness, steps: IStreamSteps) => void;
+    /** the rectangle each draw ran with in the first frame: null for the whole attachment */
+    clips: { [name: string]: Nullable<number[]> };
+    /** the same for the frames a snapshot plays, if the frame leaves one */
+    played?: { [name: string]: Nullable<number[]> };
+}
+
+interface IStreamSteps {
+    scissor: (rectangle: Nullable<number[]>) => void;
+    // in the first frame only: the next ones are those the snapshot plays, if it is left enabled
+    startSnapshot: () => void;
+    stopSnapshot: () => void;
+    resetSnapshot: () => void;
+}
+
+const StreamScenarios: IStreamScenario[] = [
+    {
+        name: "sets the rectangle of the first recorded draw, after a draw in the render pass with the same rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            h.draw("recorded");
+            h.draw("recorded next");
+        },
+        clips: { direct: RectangleA, recorded: RectangleA, "recorded next": RectangleA },
+        played: { recorded: RectangleA, "recorded next": RectangleA },
+    },
+    {
+        name: "sets the rectangle of the first recorded draw, after a draw in the render pass and a clear of the snapshot with the same rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            h.engine.clear(null, false, true, true);
+            h.draw("recorded");
+        },
+        clips: { direct: RectangleA, clear: RectangleA, recorded: RectangleA },
+        played: { clear: RectangleA, recorded: RectangleA },
+    },
+    {
+        name: "sets the rectangle of the first recorded draw, after a draw in the render pass and a clear of the snapshot with another rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            steps.scissor(RectangleB);
+            h.engine.clear(null, false, true, true);
+            steps.scissor(RectangleA);
+            h.draw("recorded");
+        },
+        clips: { direct: RectangleA, clear: RectangleB, recorded: RectangleA },
+        played: { clear: RectangleB, recorded: RectangleA },
+    },
+    {
+        name: "sets the rectangle of the first recorded draw, after a clear in the render pass with the same rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.engine.clear(null, false, true, true);
+            steps.startSnapshot();
+            h.draw("recorded");
+        },
+        clips: { clear: RectangleA, recorded: RectangleA },
+        played: { clear: RectangleA, recorded: RectangleA },
+    },
+    {
+        name: "sets the whole attachment for the first recorded draw, after a draw in the render pass with a rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            steps.scissor(null);
+            h.draw("recorded");
+        },
+        clips: { direct: RectangleA, recorded: null },
+        played: { recorded: null },
+    },
+    {
+        name: "sets the whole attachment for the first recorded draw, after draws in the render pass that restored it",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.scissor(null);
+            h.draw("restored");
+            steps.startSnapshot();
+            h.draw("recorded");
+            steps.scissor(RectangleA);
+            h.draw("recorded clipped");
+        },
+        clips: { direct: RectangleA, restored: null, recorded: null, "recorded clipped": RectangleA },
+        played: { recorded: null, "recorded clipped": RectangleA },
+    },
+    {
+        name: "sets the rectangle of the first draw in the render pass, after a recorded draw with the same rectangle",
+        recording: true,
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("recorded");
+            steps.stopSnapshot();
+            h.draw("direct");
+            h.draw("direct next");
+        },
+        // the bundle list of a snapshot that is not recorded any more is not run
+        clips: { direct: RectangleA, "direct next": RectangleA },
+    },
+    {
+        name: "sets the whole attachment for the first draw in the render pass, after a recorded draw with a rectangle",
+        recording: true,
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("recorded");
+            steps.stopSnapshot();
+            steps.scissor(null);
+            h.draw("direct");
+        },
+        clips: { direct: null },
+    },
+    {
+        name: "sets the rectangle of the next draw in the render pass, after a clear of a snapshot that recorded no draw",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            steps.scissor(RectangleB);
+            h.engine.clear(null, false, true, true);
+            steps.stopSnapshot();
+            steps.scissor(RectangleA);
+            h.draw("direct again");
+        },
+        clips: { direct: RectangleA, clear: RectangleB, "direct again": RectangleA },
+    },
+    {
+        name: "sets the rectangle of the next draw in the render pass, after a clear of a snapshot with the same rectangle",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            h.engine.clear(null, false, true, true);
+            steps.stopSnapshot();
+            h.draw("direct again");
+        },
+        clips: { direct: RectangleA, clear: RectangleA, "direct again": RectangleA },
+    },
+    {
+        name: "sets the rectangle each time the draws go to the render pass or to the bundle list of a snapshot",
+        recording: true,
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("recorded");
+            steps.stopSnapshot();
+            h.draw("direct");
+            steps.startSnapshot();
+            h.draw("recorded again");
+            steps.scissor(null);
+            h.draw("recorded whole");
+        },
+        clips: { recorded: RectangleA, direct: RectangleA, "recorded again": RectangleA, "recorded whole": null },
+        played: { recorded: RectangleA, "recorded again": RectangleA, "recorded whole": null },
+    },
+    {
+        name: "keeps the commands of a snapshot that is recorded again in the render pass",
+        recording: true,
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("recorded");
+            steps.resetSnapshot();
+            h.draw("recorded again");
+        },
+        clips: { recorded: RectangleA, "recorded again": RectangleA },
+        played: { recorded: RectangleA, "recorded again": RectangleA },
+    },
+    {
+        name: "sets the rectangle of the first draw in the render pass, after a draw in the bundle list with the same rectangle",
+        bundleList: true,
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("bundled");
+            h.engine.compatibilityMode = true;
+            h.draw("direct");
+            h.engine.compatibilityMode = false;
+            h.draw("bundled again");
+        },
+        clips: { bundled: RectangleA, direct: RectangleA, "bundled again": RectangleA },
+    },
+    {
+        name: "sets the whole attachment for the first draw in the bundle list, after draws in the render pass",
+        frame: (h, steps) => {
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.scissor(null);
+            h.draw("restored");
+            steps.scissor(RectangleA);
+            h.draw("direct again");
+            h.engine.compatibilityMode = false;
+            steps.scissor(null);
+            h.draw("bundled");
+            steps.scissor(RectangleA);
+            h.draw("bundled clipped");
+        },
+        clips: { direct: RectangleA, restored: null, "direct again": RectangleA, bundled: null, "bundled clipped": RectangleA },
+    },
+];
+
+describe.each(StreamTargets)("WebGPU scissor, when the draws change of command stream in the render pass of $name", (streamTarget) => {
+    const clipsOf = (clips: { [name: string]: Nullable<number[]> }) => {
+        const [width, height] = streamTarget.extent.split("x").map(Number);
+        const result: { [name: string]: string } = {};
+        for (const name in clips) {
+            const rectangle = clips[name];
+            // from the bottom of the canvas, from the top of a render target
+            const top = rectangle ? (streamTarget.options ? rectangle[1] : height - rectangle[3] - rectangle[1]) : 0;
+            result[name] = (rectangle ? [rectangle[0], top, rectangle[2], rectangle[3]] : [0, 0, width, height]).join(",") + ` of ${streamTarget.extent}`;
+        }
+        return result;
+    };
+
+    describe.each([
+        { name: "standard", snapshot: Constants.SNAPSHOTRENDERING_STANDARD },
+        { name: "fast", snapshot: Constants.SNAPSHOTRENDERING_FAST },
+    ])("$name snapshot", (snapshotMode) => {
+        it.each(StreamScenarios)("$name", (scenario) => {
+            const harness = CreateHarness({ name: "", compatibilityMode: !scenario.bundleList });
+            harness.engine.snapshotRenderingMode = snapshotMode.snapshot;
+            if (scenario.recording) {
+                harness.engine.snapshotRendering = true;
+            }
+            let frameIndex = 0;
+            const steps: IStreamSteps = {
+                scissor: (rectangle) => {
+                    if (rectangle) {
+                        harness.engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+                    } else {
+                        harness.engine.disableScissor();
+                    }
+                },
+                startSnapshot: () => {
+                    if (frameIndex === 0) {
+                        harness.engine.snapshotRendering = true;
+                    }
+                },
+                stopSnapshot: () => {
+                    if (frameIndex === 0) {
+                        harness.engine.snapshotRendering = false;
+                    }
+                },
+                resetSnapshot: () => {
+                    if (frameIndex === 0) {
+                        harness.engine.snapshotRenderingReset();
+                    }
+                },
+            };
+            const render = () =>
+                harness.renderFrame(() => {
+                    const wrapper = streamTarget.options ? harness.target(streamTarget.name, streamTarget.options) : null;
+                    if (wrapper) {
+                        harness.engine.bindFramebuffer(wrapper);
+                    }
+                    scenario.frame(harness, steps);
+                    if (wrapper) {
+                        harness.engine.unBindFramebuffer(wrapper, true);
+                    }
+                });
+
+            const first = render();
+            expect(first.errors).toEqual([]);
+            expect(first.clips).toEqual(clipsOf(scenario.clips));
+
+            expect(harness.snapshot.play).toBe(scenario.played !== undefined);
+            // the bundle list recorded from the middle of a render pass runs in a render pass that starts on its whole attachment
+            for (frameIndex = 1; scenario.played && frameIndex < 3; frameIndex++) {
+                const played = render();
+                expect(played.errors).toEqual([]);
+                expect(played.clips).toEqual(clipsOf(scenario.played));
+            }
+        });
     });
 });
