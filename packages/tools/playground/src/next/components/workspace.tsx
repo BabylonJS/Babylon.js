@@ -148,8 +148,9 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
     const { editorService, runService, controller } = props;
     const classes = useStyles();
     const panesRef = useRef<HTMLDivElement>(null);
+    const resizerRef = useRef<HTMLDivElement>(null);
     const previewHostRef = useRef<HTMLDivElement>(null);
-    const dragStart = useRef<{ clientX: number; percent: number; availableWidth: number } | null>(null);
+    const dragStart = useRef<{ pointerId: number; clientX: number; percent: number; width: number; height: number; handleWidth: number } | null>(null);
     const codePaneId = useId();
     const [codePercent, setCodePercent] = useState(50);
     const view = useObservableState(
@@ -173,25 +174,58 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
         return runService.attach(previewHost);
     }, [runService]);
 
+    useLayoutEffect(() => {
+        const panes = panesRef.current;
+        const resizer = resizerRef.current;
+        if (!panes || !resizer) {
+            return;
+        }
+
+        const observer = new ResizeObserver(() => {
+            const start = dragStart.current;
+            if (start && (panes.clientWidth !== start.width || panes.clientHeight !== start.height || resizer.offsetWidth !== start.handleWidth)) {
+                dragStart.current = null;
+                if (resizer.hasPointerCapture(start.pointerId)) {
+                    resizer.releasePointerCapture(start.pointerId);
+                }
+            }
+        });
+        observer.observe(panes);
+        observer.observe(resizer);
+        return () => observer.disconnect();
+    }, []);
+
     const updateCodePercent = useCallback((value: number) => setCodePercent(ClampPanePercent(value)), []);
 
     const onResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-        const availableWidth = (panesRef.current?.clientWidth ?? 0) - event.currentTarget.offsetWidth;
-        if (event.isPrimary && event.button === 0 && availableWidth > 0) {
-            dragStart.current = { clientX: event.clientX, percent: codePercent, availableWidth };
+        const panes = panesRef.current;
+        if (!panes || dragStart.current || !event.isPrimary || event.button !== 0) {
+            return;
+        }
+
+        const width = panes.clientWidth;
+        const handleWidth = event.currentTarget.offsetWidth;
+        if (width > handleWidth) {
             event.currentTarget.setPointerCapture(event.pointerId);
+            dragStart.current = { pointerId: event.pointerId, clientX: event.clientX, percent: codePercent, width, height: panes.clientHeight, handleWidth };
         }
     };
 
     const onResizePointerMove = useCallback(
         (event: PointerEvent<HTMLDivElement>) => {
             const start = dragStart.current;
-            if (start && event.currentTarget.hasPointerCapture(event.pointerId)) {
-                updateCodePercent(start.percent + ((event.clientX - start.clientX) / start.availableWidth) * 100);
+            if (start?.pointerId === event.pointerId) {
+                updateCodePercent(start.percent + ((event.clientX - start.clientX) / (start.width - start.handleWidth)) * 100);
             }
         },
         [updateCodePercent]
     );
+
+    const onResizeLostPointerCapture = (event: PointerEvent<HTMLDivElement>) => {
+        if (dragStart.current?.pointerId === event.pointerId) {
+            dragStart.current = null;
+        }
+    };
 
     const onResizeKeyDown = useCallback(
         (event: KeyboardEvent<HTMLDivElement>) => {
@@ -226,6 +260,7 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
                     </div>
                 </div>
                 <div
+                    ref={resizerRef}
                     className={mergeClasses(classes.resizer, view !== "split" && classes.hidden)}
                     role="separator"
                     aria-label="Code pane"
@@ -239,7 +274,7 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
                     onKeyDown={onResizeKeyDown}
                     onPointerDown={onResizePointerDown}
                     onPointerMove={onResizePointerMove}
-                    onLostPointerCapture={() => (dragStart.current = null)}
+                    onLostPointerCapture={onResizeLostPointerCapture}
                 />
                 <div className={mergeClasses(classes.pane, !showPreview && classes.hidden)} data-testid="playground-next-preview-pane" aria-hidden={!showPreview}>
                     <div ref={previewHostRef} className={classes.previewHost} data-testid="playground-next-preview-host" />

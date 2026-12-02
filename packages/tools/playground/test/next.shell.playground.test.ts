@@ -86,12 +86,68 @@ test.describe("Playground next workspace", () => {
         expect(Number(await separator.getAttribute("aria-valuenow"))).toBeGreaterThan(50);
     });
 
+    test("cancels the drag when the workspace resizes", async ({ page }) => {
+        await page.setViewportSize({ width: 1200, height: 800 });
+        await OpenWorkspaceAsync(page);
+
+        const separator = page.getByRole("separator", { name: "Code pane" });
+        await separator.evaluate((element) => {
+            element.addEventListener("gotpointercapture", (event) => element.setAttribute("data-drag-pointer", String(event.pointerId)), { once: true });
+        });
+        const bounds = (await separator.boundingBox())!;
+        const grabX = bounds.x + bounds.width / 2;
+        const grabY = bounds.y + bounds.height / 2;
+        await page.mouse.move(grabX, grabY);
+        await page.mouse.down();
+        await page.mouse.move(grabX + 120, grabY);
+        await expect(separator).toHaveAttribute("aria-valuenow", "60");
+        const pointerId = Number(await separator.getAttribute("data-drag-pointer"));
+        const hasCapture = () => separator.evaluate((element, id) => element.hasPointerCapture(id), pointerId);
+        expect(await hasCapture()).toBe(true);
+
+        await page.setViewportSize({ width: 900, height: 800 });
+        await expect.poll(hasCapture).toBe(false);
+        const resizedBounds = (await separator.boundingBox())!;
+        await page.mouse.move(grabX + 180, grabY);
+        await page.mouse.up();
+        await expect(separator).toHaveAttribute("aria-valuenow", "60");
+
+        const newGrabX = resizedBounds.x + resizedBounds.width / 2;
+        await page.mouse.move(newGrabX, grabY);
+        await page.mouse.down();
+        await page.mouse.move(newGrabX + 90, grabY);
+        await page.mouse.up();
+        await expect(separator).toHaveAttribute("aria-valuenow", "70");
+    });
+
     test.describe("touch input", () => {
         test.use({ hasTouch: true, viewport: { width: 900, height: 800 } });
 
         test("has a wider split handle for a coarse pointer", async ({ page }) => {
             await OpenWorkspaceAsync(page);
             await expect(page.getByRole("separator", { name: "Code pane" })).toHaveCSS("width", "24px");
+        });
+
+        test("keeps the first contact in control after the second is released", async ({ page, browserName }) => {
+            test.skip(browserName !== "chromium", "Independent touch contacts use Chromium's DevTools protocol.");
+            await OpenWorkspaceAsync(page);
+
+            const separator = page.getByRole("separator", { name: "Code pane" });
+            const bounds = (await separator.boundingBox())!;
+            const first = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, id: 0 };
+            const second = { ...first, y: first.y + 24, id: 1 };
+            const session = await page.context().newCDPSession(page);
+
+            await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [first] });
+            await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [second] });
+            const movedSecond = { ...second, x: second.x + 120 };
+            await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [movedSecond] });
+            await expect(separator).toHaveAttribute("aria-valuenow", "50");
+
+            await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [movedSecond] });
+            await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ ...first, x: first.x + 90 }] });
+            await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+            await expect(separator).toHaveAttribute("aria-valuenow", "60");
         });
     });
 
