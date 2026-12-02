@@ -20,7 +20,9 @@
 #
 # Checks that need neither secrets nor the deployed snapshot (formatting,
 # linting, TypeDoc, unit tests, Node/Windows compatibility, the full ES6 build,
-# and viewer tests) run in GitHub Actions: .github/workflows/ci.yml.
+# and viewer tests) run in GitHub Actions: .github/workflows/ci.yml. Deploy runs
+# re-validate unit tests and the ES6 build here (DeployUnitTests and
+# DeployES6Checks) because they can deploy a revision Actions never checked.
 # =============================================================================
 
 trigger:
@@ -319,10 +321,11 @@ jobs:
     # ============================================================================
     # ES6 (libs + visualization)
     # Builds only the ES6 lib packages (core/gui/loaders/…) that the ES6
-    # visualization tests consume, runs those tests, then generates and uploads
-    # the file-size report. The full ES6 build (editor/tool packages and
-    # check:treeshaking-all), publishability checks, and ES6 package tests run
-    # in GitHub Actions (.github/workflows/ci.yml).
+    # visualization tests consume, then runs those tests. The file-size report
+    # runs in the sibling FileSizes job. The full ES6 build (editor/tool packages
+    # and check:treeshaking-all), publishability checks, and ES6 package tests
+    # run in GitHub Actions (.github/workflows/ci.yml), and again in
+    # DeployES6Checks before a deployment.
     # No dependencies - runs immediately
     # ============================================================================
     - job: ES6
@@ -346,7 +349,7 @@ jobs:
                 PUPPETEER_SKIP_DOWNLOAD: "true"
 
           # Only the lib packages (core/gui/loaders/…) are needed for the
-          # visualization tests and file-size report below.
+          # visualization tests below.
           - bash: |
                 npm run build:assets:smart-filters && npm run build:es6:libs
             displayName: "npm build es6 libs"
@@ -393,35 +396,76 @@ jobs:
                 testResultsFormat: JUnit
                 testResultsFiles: "./junit.xml"
 
-          # The file-size report bundles only the ES6 libs built above. It runs
-          # after the visualization tests to keep them off its critical path, and
-          # stays in Azure DevOps because the upload needs the deployment token
-          # and Deploy reads fileSizes.json from the snapshot.
-          - task: Npm@1
+    # ============================================================================
+    # FILE SIZES
+    # Bundles the ES6 size-test cases, compares them with the production CDN
+    # (failing on excessive growth), and publishes fileSizes.json to the
+    # snapshot, where Deploy reads it. Kept apart from the BrowserStack jobs so
+    # the public upload never shares a job with browser-test credentials, and
+    # only a freshly packaged, schema-validated report is uploaded.
+    # No dependencies - runs immediately
+    # ============================================================================
+    - job: FileSizes
+      displayName: "File sizes"
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
+            retryCountOnTaskFailure: 1
+            inputs:
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
+            retryCountOnTaskFailure: 1
+            env:
+                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+                PUPPETEER_SKIP_DOWNLOAD: "true"
+
+          - bash: |
+                npm run build:assets:smart-filters && npm run build:es6:libs
+            displayName: "npm build es6 libs"
+
+          - script: npm run build -w @tools/tests
             displayName: "npm build modules size"
-            condition: succeededOrFailed()
-            inputs:
-                command: custom
-                customCommand: "run build -w @tools/tests"
 
-          - task: Npm@1
+          - script: npm run generate-file-size-report -w @tools/tests
             displayName: "npm generate modules size"
-            condition: succeededOrFailed()
-            inputs:
-                command: custom
-                customCommand: "run generate-file-size-report -w @tools/tests"
 
-          - script: |
-                cd packages/tools/tests/dist
-                zip ../../../../snapshot.zip fileSizes.json
-                cd ../../../..
+          - bash: |
+                set -euo pipefail
+                REPORT_DIR="$(Agent.TempDirectory)/file-size-report"
+                rm -rf "$REPORT_DIR"
+                mkdir -p "$REPORT_DIR"
+                # Re-serialize only a validated { case: { main, async } } map so nothing
+                # else from the workspace can reach the public snapshot.
+                node -e '
+                    const fs = require("fs");
+                    const sizes = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                    const valid =
+                        sizes && typeof sizes === "object" && !Array.isArray(sizes) && Object.keys(sizes).length > 0 &&
+                        Object.entries(sizes).every(([name, size]) =>
+                            /^[A-Za-z0-9_-]+$/.test(name) && size && typeof size === "object" && !Array.isArray(size) &&
+                            Object.keys(size).sort().join() === "async,main" &&
+                            Number.isInteger(size.main) && size.main > 0 && Number.isInteger(size.async) && size.async >= -1);
+                    if (!valid) {
+                        console.error("##[error]fileSizes.json does not match the expected schema.");
+                        process.exit(1);
+                    }
+                    fs.writeFileSync(process.argv[2], JSON.stringify(sizes, null, 2));
+                ' packages/tools/tests/dist/fileSizes.json "$REPORT_DIR/fileSizes.json"
+                (cd "$REPORT_DIR" && zip -q fileSizes.zip fileSizes.json)
 
                 curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=$(BuildName)" \
                   -F "storageAccount=$(SNAPSHOTS_STORAGE_ACCOUNT)" \
-                  -F "zip=@snapshot.zip"
+                  -F "zip=@$REPORT_DIR/fileSizes.zip"
             displayName: "Upload file size results"
 
     # ============================================================================
@@ -972,11 +1016,124 @@ jobs:
           alwaysComment: false
 
     # ============================================================================
+    # DEPLOYMENT VALIDATION
+    # Unit tests and the full ES6 checks run in GitHub Actions for pull requests
+    # and master pushes. A deployment can run on a revision those runs never
+    # validated (manual preview runs, or release-tag runs that start before CI
+    # finishes on the tag commit), so these jobs re-validate the exact checked-out
+    # revision and gate Deploy. They use Deploy's condition, so they are skipped
+    # on pull requests.
+    # ============================================================================
+    - job: DeployUnitTests
+      displayName: "Deployment validation - unit tests"
+      condition: >-
+          and(
+            succeeded(),
+            or(
+              eq(variables['DeployBranch'], 'master'),
+              eq(variables['DeployBranch'], 'preview')
+            ),
+            or(
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.Reason'], 'ResourceTrigger'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              eq(variables['Build.Reason'], 'BuildCompletion')
+            )
+          )
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
+            retryCountOnTaskFailure: 1
+            inputs:
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
+            retryCountOnTaskFailure: 1
+
+          - script: npm run test:unit -- --retry=2
+            displayName: "Unit tests"
+            env:
+                CI: "true"
+                HEADLESS: "true"
+
+          - task: PublishTestResults@2
+            displayName: "Publish unit test results"
+            condition: succeededOrFailed()
+            inputs:
+                testResultsFormat: JUnit
+                testResultsFiles: "./junit.xml"
+
+    - job: DeployES6Checks
+      displayName: "Deployment validation - ES6 build and package checks"
+      condition: >-
+          and(
+            succeeded(),
+            or(
+              eq(variables['DeployBranch'], 'master'),
+              eq(variables['DeployBranch'], 'preview')
+            ),
+            or(
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.Reason'], 'ResourceTrigger'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              eq(variables['Build.Reason'], 'BuildCompletion')
+            )
+          )
+      steps:
+          - template: templates/checkout-with-tag-override.yml
+
+          - task: UseNode@1
+            displayName: "Use Node 24.x"
+            continueOnError: true
+            retryCountOnTaskFailure: 1
+            inputs:
+                version: "24.x"
+
+          - template: templates/cache-steps.yml
+
+          - script: npm ci
+            displayName: "npm ci"
+            retryCountOnTaskFailure: 1
+            env:
+                PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+                PUPPETEER_SKIP_DOWNLOAD: "true"
+
+          - script: npm run build:es6
+            displayName: "npm build es6"
+
+          - script: npx nx run-many --target=prepublishOnly --all
+            displayName: "Make sure es6 packages are ready"
+
+          - script: |
+                set -euo pipefail
+                # A release-triggered run checks out the latest version tag, which can
+                # predate the standalone MCP packages. Skip only when none exist.
+                shopt -s nullglob
+                standalonePackages=(packages/public/@babylonjs/*-mcp-server/package.json)
+                if (( ${#standalonePackages[@]} == 0 )) && \
+                    [[ "$BUILD_REASON" == "ResourceTrigger" || "$BUILD_REASON" == "BuildCompletion" ]]; then
+                    echo "This release checkout predates the standalone MCP server packages; nothing to verify."
+                    exit 0
+                fi
+                npm run verify:mcp-packages
+            displayName: "Verify standalone MCP server packages"
+            env:
+                BUILD_REASON: $(Build.Reason)
+
+          - script: npm run test:es6-packages -w @tools/tests
+            displayName: "Test ES6 packages"
+
+    # ============================================================================
     # DEPLOY
-    # Depends on: Build, VisualizationWebGL2, ES6, VisualizationWebGPU,
-    #             InteractionTests
-    # (Unit tests and the full ES6 build run in GitHub Actions and do not gate
-    # this job.)
+    # Depends on: Build, VisualizationWebGL2, ES6, FileSizes,
+    #             VisualizationWebGPU, InteractionTests, DeployUnitTests,
+    #             DeployES6Checks
     # Only runs on master/preview branch for Manual/ResourceTrigger/Schedule/
     # BuildCompletion builds
     # ============================================================================
@@ -986,8 +1143,11 @@ jobs:
           - Build
           - VisualizationWebGL2
           - ES6
+          - FileSizes
           - VisualizationWebGPU
           - InteractionTests
+          - DeployUnitTests
+          - DeployES6Checks
       condition: >-
           and(
             succeeded(),
