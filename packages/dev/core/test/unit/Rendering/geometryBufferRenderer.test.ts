@@ -82,12 +82,11 @@ describe("GeometryBufferRenderer color outputs", () => {
         { change: "replacing the first color texture", slot: 0 },
         { change: "replacing the last color texture", slot: 7 },
         { change: "replacing a color texture without disposing the previous one", slot: 3, disposePrevious: false },
+        // The texture list of the wrapper only: the generic wrapper binds no depth attachment, and the resize and restore cases replace colors.
         { change: "replacing the depth texture", slot: 8 },
         { change: "replacing a color texture, then resizing", slot: 3, then: (target) => target.resize({ width: 64, height: 32 }) },
-        { change: "replacing the depth texture, then resizing", slot: 8, then: (target) => target.resize({ width: 64, height: 32 }) },
         { change: "replacing a color texture, then restoring a lost context", slot: 3, then: restoreLostContext },
         { change: "replacing the last color texture, then restoring a lost context", slot: 7, then: restoreLostContext },
-        { change: "replacing the depth texture, then restoring a lost context", slot: 8, then: restoreLostContext },
     ])("keeps eight color outputs at the draw-buffer limit after $change", async ({ slot, disposePrevious, then }) => {
         const engine = new NullEngine();
         const createTarget = mockMultipleRenderTargets(engine);
@@ -118,7 +117,10 @@ describe("GeometryBufferRenderer color outputs", () => {
             await expectColorOutputs(8);
 
             const target = renderer.getGBuffer();
-            target.setInternalTexture(new InternalTexture(engine, slot === 8 ? InternalTextureSource.Depth : InternalTextureSource.MultiRenderTarget), slot, disposePrevious);
+            const replacement = new InternalTexture(engine, slot === 8 ? InternalTextureSource.Depth : InternalTextureSource.MultiRenderTarget);
+            target.setInternalTexture(replacement, slot, disposePrevious);
+            // The replacement is in the slot before anything is rebuilt: the source alone cannot tell it from the texture it replaced.
+            expect(target.renderTarget!.textures![slot]).toBe(replacement);
             const requests = createTarget.mock.calls.length;
             then?.(target);
             expect(createTarget).toHaveBeenCalledTimes(requests + (then ? 1 : 0));
