@@ -32,11 +32,14 @@ function mockMultipleRenderTargets(engine: NullEngine) {
     engine.getCaps().maxDrawBuffers = 8;
     engine.getCaps().drawBuffersExtension = true;
     vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
-    vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+    // As the WebGL engine does: the color textures, then the sampleable depth texture, which its source tells apart.
+    return vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
         const target = new RenderTargetWrapper(true, false, size, engine);
-        target.setTextures(
-            Array.from({ length: options.textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget))
-        );
+        const textures = Array.from({ length: options.textureCount }, () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget));
+        if (options.generateDepthTexture) {
+            textures.push(new InternalTexture(engine, InternalTextureSource.Depth));
+        }
+        target.setTextures(textures);
         return target;
     });
 }
@@ -71,29 +74,37 @@ describe("GeometryBufferRenderer color outputs", () => {
         }
     });
 
+    const restoreLostContext = (target: MultiRenderTarget) => {
+        target.renderTarget!._rebuild();
+        target._rebuild(true);
+    };
     it.each<{ change: string; slot: number; disposePrevious?: boolean; then?: (target: MultiRenderTarget) => void }>([
         { change: "replacing the first color texture", slot: 0 },
         { change: "replacing the last color texture", slot: 7 },
         { change: "replacing a color texture without disposing the previous one", slot: 3, disposePrevious: false },
         { change: "replacing the depth texture", slot: 8 },
         { change: "replacing a color texture, then resizing", slot: 3, then: (target) => target.resize({ width: 64, height: 32 }) },
-        {
-            change: "replacing a color texture, then restoring a lost context",
-            slot: 3,
-            then: (target) => {
-                target.renderTarget!._rebuild();
-                target._rebuild(true);
-            },
-        },
+        { change: "replacing the depth texture, then resizing", slot: 8, then: (target) => target.resize({ width: 64, height: 32 }) },
+        { change: "replacing a color texture, then restoring a lost context", slot: 3, then: restoreLostContext },
+        { change: "replacing the last color texture, then restoring a lost context", slot: 7, then: restoreLostContext },
+        { change: "replacing the depth texture, then restoring a lost context", slot: 8, then: restoreLostContext },
     ])("keeps eight color outputs at the draw-buffer limit after $change", async ({ slot, disposePrevious, then }) => {
         const engine = new NullEngine();
-        mockMultipleRenderTargets(engine);
+        const createTarget = mockMultipleRenderTargets(engine);
         const scene = new Scene(engine);
         const renderer = new GeometryBufferRenderer(scene);
         try {
             const mesh = CreateBox("box", {}, scene);
             mesh.material = new StandardMaterial("material", scene);
             const expectColorOutputs = async (colors: number) => {
+                // The last target the engine was asked for, and the one in use: the color attachments, then the sampleable depth texture.
+                // Nine colors and no depth texture would fill as many slots, over the draw-buffer limit.
+                expect(createTarget.mock.lastCall![1]).toMatchObject({ textureCount: colors, generateDepthTexture: true });
+                const depth = [InternalTextureSource.Depth];
+                expect(renderer.getGBuffer().renderTarget!.textures!.map((texture) => texture.source)).toEqual([
+                    ...Array(colors).fill(InternalTextureSource.MultiRenderTarget),
+                    ...depth,
+                ]);
                 expect(renderer.getGBuffer().textures).toHaveLength(colors + 1);
                 await vi.waitFor(() => expect(renderer.isReady(mesh.subMeshes[0], false)).toBe(true));
                 expect(mesh.subMeshes[0].effect!.defines.split("\n")).toContain(`#define SCENE_MRT_COUNT ${colors}`);
@@ -107,8 +118,10 @@ describe("GeometryBufferRenderer color outputs", () => {
             await expectColorOutputs(8);
 
             const target = renderer.getGBuffer();
-            target.setInternalTexture(new InternalTexture(engine, InternalTextureSource.MultiRenderTarget), slot, disposePrevious);
+            target.setInternalTexture(new InternalTexture(engine, slot === 8 ? InternalTextureSource.Depth : InternalTextureSource.MultiRenderTarget), slot, disposePrevious);
+            const requests = createTarget.mock.calls.length;
             then?.(target);
+            expect(createTarget).toHaveBeenCalledTimes(requests + (then ? 1 : 0));
             await expectColorOutputs(8);
 
             // Toggling a buffer builds a new target each time.
