@@ -12,6 +12,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
 import { Color3 } from "core/Maths/math.color";
@@ -29,6 +30,7 @@ import { type Nullable } from "core/types";
 import { WebXRWebGPUProjectionLayerWrapper } from "core/XR/features/Layers/WebXRWebGPUProjectionLayer";
 import { type WebXRSessionManager } from "core/XR/webXRSessionManager";
 
+import "core/Engines/Extensions/engine.multiview";
 import "core/Shaders/default.fragment";
 import "core/Shaders/default.vertex";
 // the glow layer's blur, compiled while the test runs
@@ -231,6 +233,43 @@ describe("Clear of a camera's target", () => {
 
             expect(RenderFrame()).toEqual(["clear canvas", "clear left", "draw left into left", "clear right", "draw right into right"]);
         });
+
+        // The background leaves no target bound: the camera's target is bound for its clear only.
+        it.each([
+            {
+                rig: "each eye in a pass of its own",
+                multiview: false,
+                expected: [
+                    "render background for left",
+                    "clear left",
+                    "paint into canvas",
+                    "draw left into left",
+                    "render background for right",
+                    "clear right",
+                    "paint into canvas",
+                    "draw right into right",
+                ],
+            },
+            {
+                rig: "both eyes in a multiview pass",
+                multiview: true,
+                expected: ["render background for head", "clear views", "paint into canvas", "draw head into views"],
+            },
+        ])("leaves the canvas bound for the bind observers of a render target after another, with $rig", ({ multiview, expected }) => {
+            if (multiview) {
+                const head = scene.activeCamera!;
+                engine.getCaps().multiview = {};
+                head.outputRenderTarget = Name(new MultiviewRenderTarget(scene, { width: 32, height: 32 }), "views");
+                head._renderingMultiview = true;
+            }
+            const next = Name(new RenderTargetTexture("next", 32, scene), "next");
+            next.renderList = [scene.getMeshByName("box")!];
+            scene.activeCamera!.customRenderTargets.push(next);
+            next.onBeforeBindObservable.add(() => events.push(`paint into ${Bound()}`));
+
+            const frame = RenderFrame().filter((event) => event !== "clear next");
+            expect(frame.slice(frame.indexOf("clear canvas") + 1)).toEqual(expected);
+        });
     });
 
     describe("of cameras rendering to the canvas and to a texture", () => {
@@ -284,6 +323,42 @@ describe("Clear of a camera's target", () => {
             scene.render();
 
             expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "paint background into output", "draw texture camera into output"]);
+        });
+
+        // An observer known not to draw into the camera's target left the canvas bound and made a later one draw: that one drew
+        // into the canvas when the target was cleared before them. The target is bound for its clear only, and again for the
+        // camera's draws.
+        it.each([
+            { renderTargets: "no render target", withBackground: false },
+            { renderTargets: "a render target", withBackground: true },
+        ])("leaves the canvas bound for an observer that one which unbound the camera's target makes draw, with $renderTargets", ({ withBackground }) => {
+            let dirty = false;
+            const unbinder = scene.onBeforeCameraRenderObservable.add((camera) => {
+                if (camera.outputRenderTarget === output) {
+                    engine.unBindFramebuffer(output.renderTarget!);
+                    dirty = true;
+                }
+            });
+            scene._observersDrawingIntoCameraTarget.set(unbinder, () => false);
+            const painter = scene.onAfterActiveMeshesEvaluationObservable.add(() => {
+                if (dirty) {
+                    events.push(`paint into ${Bound()}`);
+                }
+                dirty = false;
+            });
+            scene._observersDrawingIntoCameraTarget.set(painter, () => dirty);
+            if (!withBackground) {
+                scene.activeCameras![1].customRenderTargets.length = 0;
+            }
+
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "clear output",
+                "paint into canvas",
+                ...(withBackground ? ["render background for texture camera"] : []),
+                "draw texture camera into output",
+            ]);
         });
 
         it("keeps an active-mesh evaluation observer's drawing into the camera's target", () => {
@@ -655,11 +730,30 @@ describe("Clear of a camera's target", () => {
                     auxiliaryCamera.onViewMatrixChangedObservable.add(paint);
                 },
             },
-            // after the background, with the camera's target bound again by its clear
-            { hook: "the bind observers of a render target after another", draw: (camera, paint) => NextRenderTarget(camera).onBeforeBindObservable.add(paint) },
+            // After the background, which leaves no target bound: the camera's target is bound for its clear only, and the hooks
+            // find the canvas bound again, as they did when the target was cleared before the render targets.
+            {
+                hook: "the bind observers of a render target after another",
+                whileNoTargetIsBound: true,
+                draw: (camera, paint) => NextRenderTarget(camera).onBeforeBindObservable.add(paint),
+            },
             {
                 hook: "the init observers of the object renderer of a render target after another",
+                whileNoTargetIsBound: true,
                 draw: (camera, paint) => NextRenderTarget(camera)._renderer.onInitRenderingObservable.add(paint),
+            },
+            {
+                hook: "the view matrix observers of the own camera of a render target after another",
+                whileNoTargetIsBound: true,
+                draw: (camera, paint) => {
+                    NextRenderTarget(camera).activeCamera = auxiliaryCamera;
+                    auxiliaryCamera.onViewMatrixChangedObservable.add(paint);
+                },
+            },
+            {
+                hook: "the bind observers of an effect layer's main texture, after a render target",
+                whileNoTargetIsBound: true,
+                draw: (_camera, paint) => HighlightedBox().mainTexture.onBeforeBindObservable.add(paint),
             },
             { hook: "a render target's unbind observers", whileNoTargetIsBound: true, draw: (_camera, paint) => background.onAfterUnbindObservable.add(paint) },
             {
@@ -712,8 +806,7 @@ describe("Clear of a camera's target", () => {
 
         // Records the render of an effect layer's main texture, with an observer known not to draw
         function RecordRender(layer: EffectLayer, name: string): string {
-            const mainTexture: RenderTargetTexture = (layer as any)._mainTexture;
-            const observer = mainTexture.onAfterUnbindObservable.add(() => events.push(`render ${name} for ${rendering?.name}`));
+            const observer = layer.mainTexture.onAfterUnbindObservable.add(() => events.push(`render ${name} for ${rendering?.name}`));
             scene._observersDrawingIntoCameraTarget.set(observer, () => false);
             return name;
         }
@@ -746,6 +839,9 @@ describe("Clear of a camera's target", () => {
                     expect(own).toEqual(
                         drawsIntoTarget ? [`clear ${target}`, `paint into ${target}`, `draw ${name} into ${target}`] : [`clear ${target}`, `draw ${name} into ${target}`]
                     );
+                    // ... into the canvas only: bound before the clear, it is bound again after it
+                    const painted = new Set(events.filter((event) => event === "paint into canvas" || event === `paint into ${target}`));
+                    expect([...painted]).toEqual([drawsIntoTarget ? `paint into ${target}` : "paint into canvas"]);
                 });
             });
 
@@ -772,9 +868,9 @@ describe("Clear of a camera's target", () => {
                 scene.activeCameras = [first, camera];
                 const layer = HighlightedBox();
                 // the main texture does not render in the camera's render
-                const mainTexture: RenderTargetTexture = (layer as any)._mainTexture;
-                const shouldRender = mainTexture._shouldRender.bind(mainTexture);
-                vi.spyOn(mainTexture, "_shouldRender").mockImplementation(() => rendering !== camera && shouldRender());
+                const mainTexture = layer.mainTexture;
+                const shouldRender = mainTexture._shouldRender;
+                vi.spyOn(mainTexture, "_shouldRender").mockImplementation(() => rendering !== camera && shouldRender.call(mainTexture));
                 layer.onAfterBlurObservable.add(PaintIntoCameraTarget(camera, () => rendering === camera && events.push(`paint into ${Bound()}`)));
                 scene._onRenderTargetsRenderedObservable.add(() => rendering === camera && events.push(`render targets rendered for ${name}`));
 

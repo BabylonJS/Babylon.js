@@ -5326,16 +5326,22 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Clears the camera's target, whose clear was deferred, before a hook that may draw into it: binds it again first if needed, and
-     * clears it with the camera's pass state (not as an intermediate rendering, which a clear observer that draws would see)
+     * clears it with the camera's pass state (not as an intermediate rendering, which a clear observer that draws would see).
+     * When no render target was bound (a render target that rendered leaves none bound), the camera's target is bound for the
+     * clear only: the hook finds the default framebuffer bound, as it did when the target was cleared before the render targets.
+     * Another render target left bound is not bound again after the clear (the engine does not track its face, layer and level).
      * @param camera the camera
      * @param targetsRendered whether a render target rendered already
      * @param inRenderTargets whether the camera's render targets are rendering (the clear is left out of their time)
+     * @returns true if the default framebuffer is bound again: the camera's target must be bound before the camera draws
      */
-    private _clearPendingCameraFrameBuffer(camera: Camera, targetsRendered: boolean, inRenderTargets: boolean): void {
+    private _clearPendingCameraFrameBuffer(camera: Camera, targetsRendered: boolean, inRenderTargets: boolean): boolean {
+        const engine = this._engine;
         const timed = inRenderTargets && this._onCameraClearInRenderTargetsObservable.hasObservers();
         if (timed) {
             this._onCameraClearInRenderTargetsObservable.notifyObservers(true);
         }
+        const defaultFrameBufferWasBound = !engine._currentRenderTarget;
         if (targetsRendered || this._mustBindCameraFrameBufferAgain(camera)) {
             this._bindFrameBuffer(this._activeCamera, false);
         }
@@ -5346,9 +5352,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._intermediateRendering = false;
         this._bindAndClearCameraFrameBuffer(camera, false);
         this._intermediateRendering = intermediateRendering;
+        const restoreDefaultFrameBuffer = defaultFrameBufferWasBound && !!engine._currentRenderTarget;
+        if (restoreDefaultFrameBuffer) {
+            engine.restoreDefaultFramebuffer();
+        }
         if (timed) {
             this._onCameraClearInRenderTargetsObservable.notifyObservers(false);
         }
+        return restoreDefaultFrameBuffer;
     }
 
     /**
@@ -5425,6 +5436,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // as they are bound. Else it is cleared before the first hook that may draw into it, each hook being checked right before it
         // runs (an earlier one may change whether it draws).
         let clearPending = false;
+        // Whether the camera's target must be bound again before the camera draws
+        let needRebind = false;
         if (!this.prePass && bindFrameBuffer) {
             if (
                 engine.snapshotRendering ||
@@ -5448,7 +5461,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // A matrix observer may have changed what a before-camera observer does (dirtied a GUI texture, which then renders)
         if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable)) {
-            this._clearPendingCameraFrameBuffer(camera, false, false);
+            needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
             clearPending = false;
         }
 
@@ -5463,7 +5476,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
                 this._particlesObserversMayDraw())
         ) {
-            this._clearPendingCameraFrameBuffer(camera, false, false);
+            needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
             clearPending = false;
         }
 
@@ -5479,7 +5492,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Render targets
         if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)) {
-            this._clearPendingCameraFrameBuffer(camera, false, false);
+            needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
             clearPending = false;
         }
         this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
@@ -5503,7 +5516,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             step.action(this._renderTargets);
         }
 
-        let needRebind = false;
         if (this.renderTargetsEnabled) {
             this._intermediateRendering = true;
 
@@ -5519,7 +5531,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const renderTarget = this._renderTargets.data[renderIndex];
                     if (renderTarget._shouldRender()) {
                         if (clearPending && this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
-                            // Clear the camera's target before the render target's observers run
+                            // Clear the camera's target before the render target's observers run: they find bound what an earlier
+                            // render target left bound
                             this._clearPendingCameraFrameBuffer(camera, needRebind, true);
                             clearPending = false;
                         }
