@@ -82,9 +82,28 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     expect(barrelExports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
 
     const nested = resolve(__dirname, "fixtures/esm-export-cycle/nested.js");
-    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested], { cwd: process.cwd() });
+    const commented = resolve(__dirname, "fixtures/esm-export-cycle/commented.js");
+    const ambiguityDirectory = resolve(__dirname, "fixtures/esm-export-cycle/ambiguity");
+    const ambiguityFiles = ["a.js", "b.js", "c.js"].map((file) => resolve(ambiguityDirectory, file));
+    const { stdout: commentedStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", commented], { cwd: process.cwd() });
+    expect(JSON.parse(commentedStdout).CommentedFoo).toEqual(barrelExports.Foo);
+    for (const ambiguityFile of ambiguityFiles) {
+        const { stdout: ambiguityStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", ambiguityFile], {
+            cwd: process.cwd(),
+            timeout: 5000,
+        });
+        expect(JSON.parse(ambiguityStdout).X).toBeUndefined();
+    }
+
+    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested, commented, ...ambiguityFiles], {
+        cwd: process.cwd(),
+    });
     const stats = JSON.parse(statsStdout);
-    expect(stats.moduleCount).toBe(7);
+    expect(stats.rootCount).toBe(5);
+    expect(stats.moduleCount).toBe(14);
+    expect(stats.resolutionRuns).toBe(1);
+    expect(stats.resolutionVisits).toBe(stats.resolutionPasses * stats.moduleCount);
+    expect(stats.resolutionPasses).toBeLessThanOrEqual(stats.moduleCount + 1);
     expect(Object.values(stats.parseCounts)).toHaveLength(stats.moduleCount);
     expect(Object.values(stats.parseCounts).every((count) => count === 1)).toBe(true);
 });

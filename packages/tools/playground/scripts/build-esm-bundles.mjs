@@ -177,6 +177,18 @@ function exportMapsAreEqual(left, right) {
     return true;
 }
 
+function setsAreEqual(left, right) {
+    return left.size === right.size && [...left].every((value) => right.has(value));
+}
+
+function parseNamedBindings(declaration) {
+    return declaration
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, " ")
+        .split(",")
+        .map((part) => part.trim().split(/\s+as\s+/))
+        .filter(([name]) => name);
+}
+
 function findWorkspacePackage(specifier) {
     return workspacePackages.find(
         (candidate) =>
@@ -221,7 +233,7 @@ async function resolveModuleFile(fromFile, specifier) {
 }
 
 function createExportResolver() {
-    return { modules: new Map(), parseCounts: new Map() };
+    return { modules: new Map(), parseCounts: new Map(), resolutionRuns: 0, resolutionPasses: 0, resolutionVisits: 0 };
 }
 
 async function loadExportModule(file, resolver) {
@@ -232,6 +244,7 @@ async function loadExportModule(file, resolver) {
 
     const module = {
         exports: new Map(),
+        ambiguousExports: new Set(),
         explicitExportNames: new Set(),
         importedBindings: new Map(),
         localExports: [],
@@ -263,8 +276,7 @@ async function loadExportModule(file, resolver) {
         if (!declaration) {
             continue;
         }
-        for (const part of declaration.split(",")) {
-            const [importedName, localName = importedName] = part.trim().split(/\s+as\s+/);
+        for (const [importedName, localName = importedName] of parseNamedBindings(declaration)) {
             if (!localExportNames.has(localName)) {
                 continue;
             }
@@ -287,10 +299,8 @@ async function loadExportModule(file, resolver) {
         const statement = source.slice(reexport.ss, reexport.se);
         const declaration = statement.match(/\{([^}]+)\}/)?.[1];
         const importedName =
-            declaration
-                ?.split(",")
-                .map((part) => part.trim().split(/\s+as\s+/))
-                .find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ?? exported.n;
+            parseNamedBindings(declaration ?? "").find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ??
+            exported.n;
         module.namedReexports.push({ exportedName: exported.n, importedName, targetFile });
         await loadExportModule(targetFile, resolver);
     }
@@ -311,10 +321,13 @@ async function loadExportModule(file, resolver) {
 }
 
 function resolveExportGraph(resolver) {
+    resolver.resolutionRuns++;
     let changed;
     do {
+        resolver.resolutionPasses++;
         changed = false;
         for (const [file, module] of resolver.modules) {
+            resolver.resolutionVisits++;
             const result = new Map();
             for (const { exportedName, localName } of module.localExports) {
                 const imported = module.importedBindings.get(localName);
@@ -334,7 +347,14 @@ function resolveExportGraph(resolver) {
 
             const ambiguousStarExports = new Set();
             for (const targetFile of module.starTargets) {
-                for (const [name, binding] of resolver.modules.get(targetFile)?.exports ?? []) {
+                const target = resolver.modules.get(targetFile);
+                for (const name of target?.ambiguousExports ?? []) {
+                    if (!module.explicitExportNames.has(name)) {
+                        result.delete(name);
+                        ambiguousStarExports.add(name);
+                    }
+                }
+                for (const [name, binding] of target?.exports ?? []) {
                     if (name === "default" || module.explicitExportNames.has(name) || ambiguousStarExports.has(name)) {
                         continue;
                     }
@@ -347,12 +367,24 @@ function resolveExportGraph(resolver) {
                 }
             }
 
-            if (!exportMapsAreEqual(module.exports, result)) {
+            if (!exportMapsAreEqual(module.exports, result) || !setsAreEqual(module.ambiguousExports, ambiguousStarExports)) {
                 module.exports = result;
+                module.ambiguousExports = ambiguousStarExports;
                 changed = true;
             }
         }
     } while (changed);
+
+    for (const [file, module] of resolver.modules) {
+        for (const { exportedName, importedName, targetFile } of module.namedReexports) {
+            if (module.exports.has(exportedName)) {
+                continue;
+            }
+            const target = resolver.modules.get(targetFile);
+            const reason = target?.ambiguousExports.has(importedName) ? "is ambiguous" : "does not exist";
+            throw new Error(`${relative(repoRoot, file)} re-exports ${importedName} as ${exportedName}, but ${relative(repoRoot, targetFile)} ${reason}.`);
+        }
+    }
 }
 
 async function readModuleExports(file, resolver) {
@@ -370,11 +402,17 @@ async function createEntry(bundle) {
 
     const publicFiles = bundle.publicEntries?.map((entry) => resolve(distDirectory, entry)) ?? (await listCurrentCompiledFiles(bundle));
     const exportResolver = createExportResolver();
+    const rootFile = resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js");
+    const supportedFiles = bundle.supportedExports?.map((declaration) => resolve(distDirectory, declaration.module)) ?? [];
+    for (const file of new Set([rootFile, ...publicFiles, ...supportedFiles])) {
+        await loadExportModule(file, exportResolver);
+    }
+    resolveExportGraph(exportResolver);
     const exportsByName = new Map();
     const exportsByFile = new Map();
-    const rootExports = (await readModuleExports(resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js"), exportResolver)).exports;
+    const rootExports = exportResolver.modules.get(rootFile).exports;
     for (const file of publicFiles) {
-        const moduleExports = (await readModuleExports(file, exportResolver)).exports;
+        const moduleExports = exportResolver.modules.get(file).exports;
         exportsByFile.set(file, moduleExports);
         for (const [name, binding] of moduleExports) {
             const candidates = exportsByName.get(name) ?? new Map();
@@ -406,7 +444,7 @@ async function createEntry(bundle) {
         const rootTable = Object.create(null);
         for (const declaration of bundle.supportedExports) {
             const origin = resolve(distDirectory, declaration.module);
-            const available = (await readModuleExports(origin, exportResolver)).exports;
+            const available = exportResolver.modules.get(origin).exports;
             for (const name of declaration.names) {
                 if (!available.has(name)) {
                     throw new Error(`${bundle.packageName} no longer exports ${name} from ${declaration.module}.`);
@@ -614,14 +652,21 @@ if (inspectModuleIndex !== -1) {
 
 const inspectModuleStatsIndex = process.argv.indexOf("--inspect-module-export-stats");
 if (inspectModuleStatsIndex !== -1) {
-    const modulePath = process.argv[inspectModuleStatsIndex + 1];
-    if (!modulePath) {
-        throw new Error("--inspect-module-export-stats requires a path.");
+    const modulePaths = process.argv.slice(inspectModuleStatsIndex + 1).filter((argument) => !argument.startsWith("--"));
+    if (!modulePaths.length) {
+        throw new Error("--inspect-module-export-stats requires at least one path.");
     }
     const resolver = createExportResolver();
-    await readModuleExports(resolve(process.cwd(), modulePath), resolver);
+    for (const modulePath of modulePaths) {
+        await loadExportModule(resolve(process.cwd(), modulePath), resolver);
+    }
+    resolveExportGraph(resolver);
     const output = JSON.stringify({
+        rootCount: modulePaths.length,
         moduleCount: resolver.modules.size,
+        resolutionRuns: resolver.resolutionRuns,
+        resolutionPasses: resolver.resolutionPasses,
+        resolutionVisits: resolver.resolutionVisits,
         parseCounts: Object.fromEntries([...resolver.parseCounts].map(([file, count]) => [relative(process.cwd(), file).split(sep).join("/"), count])),
     });
     await new Promise((resolve, reject) => process.stdout.write(`${output}\n`, (error) => (error ? reject(error) : resolve())));
