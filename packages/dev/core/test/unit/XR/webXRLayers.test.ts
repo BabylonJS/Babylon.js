@@ -987,7 +987,11 @@ describe("WebXRLayers", () => {
             const nativeWrapper = wrapper as WebXRSpatialLayerWrapper;
 
             nativeWrapper.transformNode.position.set(1, 2, 3);
-            sessionManager.onXRFrameObservable.notifyObservers({ getViewerPose: vi.fn() } as unknown as XRFrame);
+            // The first frame after the session accepted the layer: the render state with it is in effect.
+            const frame = { getViewerPose: vi.fn() } as unknown as XRFrame;
+            sessionManager.currentFrame = frame;
+            sessionManager.currentTimestamp += 1;
+            sessionManager.onXRFrameObservable.notifyObservers(frame);
 
             expect(quadLayer).toHaveProperty("transform");
             const transform = (quadLayer as typeof quadLayer & { transform: XRRigidTransform }).transform;

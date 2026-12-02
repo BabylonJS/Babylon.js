@@ -192,6 +192,12 @@ export class WebXRLayers extends WebXRAbstractFeature {
     private _layerCleanupFunctions = new WeakMap<WebXRLayerWrapper<WebXRSupportedLayerType>, () => void>();
     /** Removals the session has not accepted yet: the layer stays tracked (and rendered, if it was) until it does. */
     private _pendingRemovals = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, { dispose: boolean }>();
+    /**
+     * Composition layers tracked (and counted) whose addition is not in effect yet, with the XR frame (and its timestamp) in
+     * which the session accepted it, or null while the request is queued or pending. The runtime rejects sub-image requests
+     * for a layer that the render state in effect does not hold, so frames leave these alone until it does.
+     */
+    private _additionsNotInEffect = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, Nullable<{ frame: Nullable<XRFrame>; timestamp: number }>>();
     /** The layers this feature's factories created, which it releases when it is detached unless the app took them over. */
     private _ownedLayers = new WeakSet<WebXRLayerWrapper<WebXRSupportedLayerType>>();
     /**
@@ -306,6 +312,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             tracked.length = 0;
         }
         this._pendingRemovals.clear();
+        this._additionsNotInEffect.clear();
         for (const layer of this._fallbackLayers) {
             layer.dispose();
         }
@@ -1081,6 +1088,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const isProjection = wrappedLayer.layerType === "XRProjectionLayer";
         // The first layer of an attach (its projection layer) becomes the base layer, which feeds the WebXR camera.
         const becomesBaseLayer = !this._projectionLayerInitialized && this._existingLayers[0] === wrappedLayer;
+        if (!isProjection) {
+            // Not rendered into until the render state with it is in effect (projection layers follow the base layer).
+            this._additionsNotInEffect.set(wrappedLayer, null);
+        }
         this._editRenderStateLayers(
             (layer) => layer === added,
             isProjection,
@@ -1088,7 +1099,13 @@ export class WebXRLayers extends WebXRAbstractFeature {
             (accepted) => {
                 if (!accepted) {
                     this._untrackRejectedLayer(wrappedLayer, disposeIfRejected);
-                } else if (becomesBaseLayer) {
+                    return;
+                }
+                if (this._additionsNotInEffect.has(wrappedLayer)) {
+                    // The render state with it takes effect when a later frame starts.
+                    this._additionsNotInEffect.set(wrappedLayer, { frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
+                }
+                if (becomesBaseLayer) {
                     // The camera switches to it once the render state with it is in effect.
                     this._xrSessionManager._useBaseLayerWrapperWhenInEffect(wrappedLayer as WebXRLayerWrapper);
                 }
@@ -1103,6 +1120,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             return;
         }
         this._existingLayers.splice(index, 1);
+        this._additionsNotInEffect.delete(wrappedLayer);
         // A removal requested meanwhile has nothing left to take out of the render state, but may still ask to dispose.
         const pendingRemoval = this._pendingRemovals.get(wrappedLayer);
         this._pendingRemovals.delete(wrappedLayer);
@@ -1193,6 +1211,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * which owns it from now on even if this feature created it
      */
     private _releaseLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
+        this._additionsNotInEffect.delete(wrappedLayer);
         this._releaseLayerBindings(wrappedLayer);
         this._ownedLayers.delete(wrappedLayer);
         if (dispose) {
@@ -1393,14 +1412,41 @@ export class WebXRLayers extends WebXRAbstractFeature {
         super.dispose();
     }
 
+    /**
+     * Whether the render state that adds a layer is in effect in the current XR frame: the session accepted it in an
+     * earlier frame, and the render state in effect holds the layer (see WebXRSessionManager._isLayerInEffect). From then
+     * on the layer is rendered like any other.
+     * @param wrappedLayer a layer whose addition was not in effect yet
+     * @returns whether the layer is in effect in this frame
+     */
+    private _takesEffectInThisFrame(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): boolean {
+        const accepted = this._additionsNotInEffect.get(wrappedLayer);
+        const sessionManager = this._xrSessionManager;
+        // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        if (
+            !accepted ||
+            (accepted.frame === sessionManager.currentFrame && accepted.timestamp === sessionManager.currentTimestamp) ||
+            !sessionManager._isLayerInEffect(wrappedLayer.layer)
+        ) {
+            return false;
+        }
+        this._additionsNotInEffect.delete(wrappedLayer);
+        return true;
+    }
+
     protected _onXRFrame(_xrFrame: XRFrame): void {
         for (let i = 0; i < this._fallbackLayers.length; ++i) {
             this._fallbackLayers[i].updateFromTransformNode(this._xrSessionManager.worldScalingFactor);
         }
 
         const layers = this._existingLayers;
+        const additionsNotInEffect = this._additionsNotInEffect;
         for (let i = 0; i < layers.length; ++i) {
             const layer = layers[i];
+            if (additionsNotInEffect.size && additionsNotInEffect.has(layer) && !this._takesEffectInThisFrame(layer)) {
+                // Queued, pending, or accepted but not in effect yet: no sub-image, no layer update.
+                continue;
+            }
             if (layer instanceof WebXRSpatialLayerWrapper) {
                 layer.updateFromTransformNode(this._xrSessionManager.scene.useRightHandedSystem, this._xrSessionManager.worldScalingFactor);
             }

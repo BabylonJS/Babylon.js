@@ -1001,13 +1001,27 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     private _isBaseLayerInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): boolean {
         const layer = wrappedLayer?.layer;
+        if (layer) {
+            return this._isLayerInEffect(layer);
+        }
+        // A render state without layers is in effect unless the runtime reports one with layers.
+        const renderState = this.session?.renderState;
+        return !(renderState && (renderState.baseLayer || renderState.layers?.length));
+    }
+
+    /**
+     * Whether a layer is in the render state in effect, from a frame after the one in which the session accepted the
+     * render state that adds it, with the same rule as {@link _isBaseLayerInEffect}: what the runtime reports if it names a
+     * base layer or a layer, otherwise the layers of the last request accepted through this session manager.
+     * @param layer the layer to check
+     * @returns whether the session composes the layer in this frame
+     * @internal
+     */
+    public _isLayerInEffect(layer: XRLayer): boolean {
         const renderState = this.session?.renderState;
         const effective = renderState?.layers;
         if (renderState && (renderState.baseLayer || (effective && effective.length))) {
-            return !!layer && (renderState.baseLayer === layer || !!effective?.includes(layer));
-        }
-        if (!layer) {
-            return true;
+            return renderState.baseLayer === layer || !!effective?.includes(layer);
         }
         const requests = this._layerRequests;
         const accepted = requests && requests.session === this.session ? requests.accepted : null;

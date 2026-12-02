@@ -5,6 +5,7 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { Logger } from "core/Misc/logger";
 import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
+import { type Nullable } from "core/types";
 import { WebXRCamera } from "core/XR/webXRCamera";
 import { RegisterWebXRLayers, type WebXRLayers } from "core/XR/features/WebXRLayers.pure";
 import { WebXRFeatureName, WebXRFeaturesManager } from "core/XR/webXRFeaturesManager";
@@ -75,11 +76,13 @@ describe("WebXRLayers lifecycle", () => {
     // always holds them.
     function createHarness(backend: Backend, host: Host, reportsLayers = true) {
         const destroyedInUse: string[] = [];
-        // Sub-images requested for a projection layer that the render state in effect does not hold: a runtime rejects them.
+        // Sub-images requested for a layer that the render state in effect does not hold: a runtime rejects them.
         const rejectedSubImages: string[] = [];
         const requests: Request[] = [];
         let ended = false;
         let rejectNext = false;
+        // The next request on a promise host stays pending until the test settles it.
+        let holdNext: Nullable<{ resolve: () => void; reject: () => void }> = null;
         let delayedFrames = 0;
         let applied = -1;
         let layerCount = 0;
@@ -130,6 +133,20 @@ describe("WebXRLayers lifecycle", () => {
                     request.state = "accepted";
                     return undefined;
                 }
+                if (holdNext) {
+                    const held = holdNext;
+                    holdNext = null;
+                    return new Promise<void>((resolve, reject) => {
+                        held.resolve = () => {
+                            request.state = "accepted";
+                            resolve();
+                        };
+                        held.reject = () => {
+                            request.state = "rejected";
+                            reject(new DOMException("rejected", "InvalidStateError"));
+                        };
+                    });
+                }
                 return (async () => {
                     await Promise.resolve();
                     request.state = "accepted";
@@ -148,7 +165,13 @@ describe("WebXRLayers lifecycle", () => {
         const binding = {
             createProjectionLayer: vi.fn(() => createLayer("projection", { textureWidth: 512, textureHeight: 512 })),
             createQuadLayer: vi.fn(() => createLayer("quad", { layout: "mono", width: 1, height: 1, needsRedraw: true })),
-            getSubImage: vi.fn(() => subImage),
+            getSubImage: vi.fn((layer: MockLayer) => {
+                if (!ended && !renderState.layers.includes(layer)) {
+                    rejectedSubImages.push(layer.name);
+                    throw new TypeError("The layer is not in the render state in effect.");
+                }
+                return subImage;
+            }),
             getViewSubImage: vi.fn((layer: MockLayer) => {
                 if (!ended && !renderState.layers.includes(layer)) {
                     rejectedSubImages.push(layer.name);
@@ -194,6 +217,12 @@ describe("WebXRLayers lifecycle", () => {
             renderState,
             rejectNextRequest: () => {
                 rejectNext = true;
+            },
+            // Holds the next request (promise host only) pending until the returned callbacks settle it.
+            holdNextRequest: () => {
+                const held = { resolve: () => {}, reject: () => {} };
+                holdNext = held;
+                return held;
             },
             markEnded: () => {
                 ended = true;
@@ -1749,6 +1778,123 @@ describe("WebXRLayers lifecycle", () => {
             expect(quadLayer.destroy).not.toHaveBeenCalled();
             expect(quad.transformNode.isDisposed()).toBe(false);
             expect(harness.destroyedInUse).toEqual([]);
+        }
+    );
+
+    // A layer added while an earlier render state request is pending is queued: the session has not taken it, and the
+    // runtime rejects sub-image requests for a layer that the render state in effect does not hold. Each case holds the
+    // earlier request across one or two XR frames, then settles it one way or acts on the queued layer.
+    const queuedOutcomes = ["earlier accepted", "earlier rejected", "addition rejected", "removed while queued", "detach while queued", "session ends while queued"] as const;
+    const queuedLayerFrameCases = (["WebGL", "WebGPU", "native"] as const).flatMap((backend) =>
+        [true, false].flatMap((reportsLayers) =>
+            [1, 2].flatMap((heldFrames) =>
+                [false, true].flatMap((throughRenderLoop) => queuedOutcomes.map((outcome) => ({ backend, reportsLayers, heldFrames, throughRenderLoop, outcome })))
+            )
+        )
+    );
+
+    it.each(queuedLayerFrameCases)(
+        "$backend: keeps a quad layer queued behind a request pending for $heldFrames frame(s) out of every frame until it is in effect, then $outcome (reports layers: $reportsLayers, render loop: $throughRenderLoop)",
+        async ({ backend, reportsLayers, heldFrames, throughRenderLoop, outcome }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, "promise", reportsLayers);
+            if (throughRenderLoop) {
+                sessionManager.runXRRenderLoop();
+            }
+            // An earlier request through the session manager, held pending.
+            const appLayer = harness.createLayer("app");
+            const held = harness.holdNextRequest();
+            sessionManager.updateRenderStateAsync({ layers: [...harness.renderState.layers, appLayer] } as unknown as XRRenderState).catch(() => {});
+            await flush();
+
+            const quad = feature.createQuadLayer()!;
+            const quadLayer = quad.layer as unknown as MockLayer & { transform?: unknown };
+            quad.transformNode.position.set(1, 2, 3);
+            const subImagesFor = (layer: MockLayer) => harness.binding.getSubImage.mock.calls.filter((call) => call[0] === layer).length;
+            for (let frame = 0; frame < heldFrames; frame++) {
+                harness.frame(throughRenderLoop);
+                await flush();
+            }
+            // Queued: no sub-image, no transform update.
+            expect(harness.rejectedSubImages).toEqual([]);
+            expect(subImagesFor(quadLayer)).toBe(0);
+            expect(quadLayer.transform).toBeUndefined();
+
+            let rendered = true;
+            if (outcome === "earlier accepted") {
+                held.resolve();
+            } else if (outcome === "earlier rejected") {
+                held.reject();
+            } else if (outcome === "addition rejected") {
+                harness.rejectNextRequest();
+                held.resolve();
+                rendered = false;
+            } else if (outcome === "removed while queued") {
+                // Requested behind the addition: the quad never takes effect.
+                rendered = !feature.removeLayer(quad);
+                held.resolve();
+            } else if (outcome === "detach while queued") {
+                featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+                held.resolve();
+                rendered = false;
+            } else {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+                held.resolve();
+                rendered = false;
+            }
+            await flush();
+            await flush();
+            for (let frame = 0; frame < 3 && sessionManager.inXRSession; frame++) {
+                // The harness rejects (and records) a sub-image request for the quad in any frame it is not in effect.
+                harness.frame(throughRenderLoop);
+                expect(harness.rejectedSubImages).toEqual([]);
+                await flush();
+            }
+            expect(subImagesFor(quadLayer) > 0).toBe(rendered);
+            expect(quadLayer.transform !== undefined).toBe(rendered);
+            expect(harness.renderState.layers.includes(quadLayer)).toBe(rendered);
+
+            if (sessionManager.inXRSession) {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+            }
+            await flush();
+            expect(harness.rejectedSubImages).toEqual([]);
+            expect(harness.destroyedInUse).toEqual([]);
+            expect(appLayer.destroy).not.toHaveBeenCalled();
+            // Babylon created the quad: it is released once, whatever happened to it.
+            expect(quadLayer.destroy).toHaveBeenCalledTimes(1);
+            expect((feature as any)._existingLayers).toHaveLength(0);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+        }
+    );
+
+    // A void host accepts a request at once, but the render state takes effect when the next frame starts: a layer added
+    // during a frame (before Layers renders that frame) is not in effect in that frame.
+    it.each((["WebGL", "WebGPU", "native"] as const).flatMap((backend) => [true, false].map((reportsLayers) => ({ backend, reportsLayers }))))(
+        "$backend: does not render into a quad layer added and accepted during a frame until the next frame (reports layers: $reportsLayers)",
+        async ({ backend, reportsLayers }) => {
+            const { harness, feature } = await startSession(backend, "void", reportsLayers);
+            let quad: Nullable<ReturnType<WebXRLayers["createQuadLayer"]>> = null;
+            const observer = sessionManager.onXRFrameObservable.add(
+                () => {
+                    quad ??= feature.createQuadLayer();
+                },
+                undefined,
+                true
+            );
+            harness.frame();
+            sessionManager.onXRFrameObservable.remove(observer);
+            const quadLayer = quad!.layer as unknown as MockLayer;
+            expect(harness.renderState.layers).not.toContain(quadLayer);
+            expect(harness.rejectedSubImages).toEqual([]);
+            expect(harness.binding.getSubImage).not.toHaveBeenCalled();
+            harness.frame();
+            expect(harness.renderState.layers).toContain(quadLayer);
+            expect(harness.binding.getSubImage).toHaveBeenCalledTimes(1);
+            expect(harness.rejectedSubImages).toEqual([]);
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
         }
     );
 });
