@@ -680,6 +680,46 @@ describe("LightingVolume with compute shaders not ready yet", () => {
                 expect(v.createBindGroup).not.toHaveBeenCalled();
             }
         );
+
+        // The far plane shader is ready long before the side planes one. Only a frequency of 1 asks for a far plane on every update;
+        // otherwise the retries of the initial update must not submit it again and again while the side planes wait.
+        it.each([
+            { frequency: 0, farPlanes: 1 },
+            { frequency: 2, farPlanes: 1 },
+            { frequency: 1, farPlanes: 5 },
+        ])("submits the far plane $farPlanes time(s) while the side planes shader compiles, frequency $frequency", ({ frequency, farPlanes }) => {
+            const v = setup();
+            v.volume.frequency = frequency;
+            let sidePlanesReady = false;
+            v.volume["_cs2"]!.isReady = () => sidePlanesReady;
+            const frame = () => {
+                v.nextFrame();
+                if (askTask) {
+                    v.isTaskReady();
+                }
+                v.execute();
+            };
+
+            for (let i = 0; i < 4; ++i) {
+                frame();
+            }
+            sidePlanesReady = true;
+            frame();
+
+            expect(v.dispatched.filter((shader) => shader === "otherPlanes")).toHaveLength(1);
+            expect(v.dispatched.filter((shader) => shader === "farPlane")).toHaveLength(farPlanes);
+            // The initial update ends with both planes computed from the same inputs.
+            expect(v.dispatched.slice(-2)).toEqual(["otherPlanes", "farPlane"]);
+            expectVolumeIsCurrent(v, v.dispatches.length - 1);
+            expect(v.volume.firstUpdate).toBe(false);
+
+            // A one-shot volume is then done; the others go on at their frequency.
+            v.dispatched.length = 0;
+            for (let i = 0; i < 4; ++i) {
+                frame();
+            }
+            expect(v.dispatched).toEqual(frequency === 0 ? [] : Array(4 / frequency).fill("farPlane"));
+        });
     });
 });
 

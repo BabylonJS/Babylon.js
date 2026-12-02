@@ -282,6 +282,7 @@ export class LightingVolume {
 
             // A dispatch returns false while its shader or one of its resources is not ready: the update it carried stays pending.
             let dispatched = true;
+            let sidePlanesPending = false;
             if (this._needUpdateGeometry()) {
                 this._fullUpdateUBO(true);
 
@@ -291,19 +292,24 @@ export class LightingVolume {
                 if (!this._cs2!.dispatch(dispatchSize, 1, 1)) {
                     this._geometryDirty = true;
                     dispatched = false;
+                    sidePlanesPending = true;
                 }
                 this._engine._debugPopGroup?.();
             } else {
                 this._fullUpdateUBO();
             }
 
-            const dispatchSize = Math.ceil((this._tesselation + 1) / 8);
+            // The initial update is retried on every call until the side planes run. Unless the frequency asks for the far plane
+            // on every update, it waits for them: a one-shot or throttled volume must not submit it again on each retry.
+            if (!sidePlanesPending || !this._firstUpdate || this._frequency === 1) {
+                const dispatchSize = Math.ceil((this._tesselation + 1) / 8);
 
-            this._engine._debugPushGroup?.(`Update vertices of far plane`);
-            if (!this._cs!.dispatch(dispatchSize, dispatchSize, 1)) {
-                dispatched = false;
+                this._engine._debugPushGroup?.(`Update vertices of far plane`);
+                if (!this._cs!.dispatch(dispatchSize, dispatchSize, 1)) {
+                    dispatched = false;
+                }
+                this._engine._debugPopGroup?.();
             }
-            this._engine._debugPopGroup?.();
 
             if (this._engine._enableGPUDebugMarkers) {
                 this._engine._debugPopGroup?.();
