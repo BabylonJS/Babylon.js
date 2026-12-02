@@ -80,6 +80,13 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     expect(barrelExports.Second).toEqual(barrelExports.Foo);
     expect(barrelExports.Third).toEqual(barrelExports.Foo);
     expect(barrelExports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
+
+    const nested = resolve(__dirname, "fixtures/esm-export-cycle/nested.js");
+    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested], { cwd: process.cwd() });
+    const stats = JSON.parse(statsStdout);
+    expect(stats.moduleCount).toBe(7);
+    expect(Object.values(stats.parseCounts)).toHaveLength(stats.moduleCount);
+    expect(Object.values(stats.parseCounts).every((count) => count === 1)).toBe(true);
 });
 
 test("module-shaped Babylon bundles share one core and preserve registrations", async ({ page }) => {
