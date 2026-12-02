@@ -345,6 +345,22 @@ export class UniformBuffer {
     }
 
     /**
+     * Checks that every uniform of another buffer has the same offset and size in this one, so that this buffer can be bound
+     * to an effect compiled for the layout of the other one
+     * @param other the buffer whose layout the effect was compiled for
+     * @returns true if this buffer can be bound in place of the other one
+     * @internal
+     */
+    public _hasCompatibleLayout(other: UniformBuffer): boolean {
+        for (const name in other._uniformLocations) {
+            if (this._uniformLocations[name] !== other._uniformLocations[name] || this._uniformSizes[name] !== other._uniformSizes[name]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Indicates if the WebGL underlying uniform buffer is in sync
      * with the javascript cache data.
      */

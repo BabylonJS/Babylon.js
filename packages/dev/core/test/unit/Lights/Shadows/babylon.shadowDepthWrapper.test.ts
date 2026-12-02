@@ -174,6 +174,100 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
     });
 
+    it("recovers when the caster stays in the shadow map but is no longer drawn by the camera", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        new DisplacePlugin(material);
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        // the caster is masked out of the camera, but stays in the render list of the shadow generator
+        sphere.layerMask = 0x10000000;
+        const cameraDraws = vi.spyOn(sphere, "render");
+        drawnSources.length = 0;
+        new ShiftPlugin(material);
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        expect(cameraDraws).not.toHaveBeenCalled();
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
+    });
+
+    it("does not bind the uniform buffer of a render pass material whose layout differs from the material the depth effect is built from", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        // the depth effect comes from the material of the camera pass...
+        const sourceMaterial = new StandardMaterial("source", scene);
+        sphere.material = sourceMaterial;
+        new DisplacePlugin(sourceMaterial);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene);
+        sourceMaterial.shadowDepthWrapper = wrapper;
+
+        // ...and the shadow map binds another material, set for its render pass
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        const boundMaterial = new StandardMaterial("bound", scene);
+        new DisplacePlugin(boundMaterial);
+        boundMaterial.shadowDepthWrapper = wrapper;
+        sphere.setMaterialForRenderPass(generator.getShadowMap()!.renderPassId, boundMaterial);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        const errors = vi.spyOn(Logger, "Error");
+        const warnings = vi.spyOn(Logger, "Warn");
+        const uboErrors = () => errors.mock.calls.filter(([message]) => String(message).includes("Cannot add an uniform after UBO has been created"));
+
+        // the bound material gets a plugin that shifts "displacement": its buffer no longer matches the depth effect
+        drawnSources.length = 0;
+        new ShiftPlugin(boundMaterial);
+        for (let i = 0; i < 5; ++i) {
+            scene.render();
+        }
+
+        expect(uboErrors()).toEqual([]);
+        expect(uniformOffset(boundMaterial, "displacement")).toBeGreaterThan(uniformOffset(sourceMaterial, "displacement"));
+        expect(drawnSources).toEqual([]);
+        expect(warnings).toHaveBeenCalledTimes(1);
+
+        // the source material gets the same plugin: both layouts match again
+        new ShiftPlugin(sourceMaterial);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        expect(uboErrors()).toEqual([]);
+        expect(uniformOffset(boundMaterial, "displacement")).toBe(uniformOffset(sourceMaterial, "displacement"));
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
+    });
+
     it.each([
         ["StandardMaterial", (s: Scene): PushMaterial => new StandardMaterial("mat", s)],
         ["PBRMaterial", (s: Scene): PushMaterial => new PBRMaterial("mat", s)],
