@@ -455,11 +455,12 @@ export class ComputeShader {
             }
         }
 
-        if (this._contextIsDirty || this.triggerContextRebuild) {
-            this._context.clear(!this.triggerContextRebuild);
-            this.triggerContextRebuild = false;
+        if (this._contextIsDirty) {
             this._contextIsDirty = false;
+            this._context.clear(!this.triggerContextRebuild);
         }
+        // The trigger asks for this check in fast mode. With unchanged bindings there is nothing to rebuild, and the next dispatch skips the check again.
+        this.triggerContextRebuild = false;
         return true;
     }
 

@@ -21,21 +21,34 @@ const createComputeShader = (dispatch: () => boolean, getCompilationError: () =>
 };
 
 describe("ComputeShader context invalidation", () => {
-    it("honors an explicit rebuild even with clean bindings in fast mode", () => {
+    it.each([
+        // An explicit trigger makes fast mode check the context once. Only a changed binding rebuilds it.
+        { fastMode: true, trigger: true, changed: false, clears: [], checks: 1 },
+        { fastMode: true, trigger: true, changed: true, clears: [false], checks: 1 },
+        { fastMode: true, trigger: false, changed: true, clears: [], checks: 0 },
+        { fastMode: false, trigger: true, changed: false, clears: [], checks: 3 },
+        { fastMode: false, trigger: true, changed: true, clears: [false], checks: 3 },
+        { fastMode: false, trigger: false, changed: true, clears: [true], checks: 3 },
+        { fastMode: false, trigger: false, changed: false, clears: [], checks: 3 },
+    ])("clears the context only for a changed binding (fastMode=$fastMode, trigger=$trigger, changed=$changed)", ({ fastMode, trigger, changed, clears, checks }) => {
         const computeShader = Object.create(ComputeShader.prototype) as ComputeShader;
         const clear = vi.fn();
+        const isReady = vi.fn(() => true);
         Object.assign(computeShader, {
-            fastMode: true,
-            triggerContextRebuild: true,
-            _bindings: {},
+            fastMode,
+            triggerContextRebuild: trigger,
+            _bindings: { data: { type: ComputeBindingType.DataBuffer, object: {} } },
+            _contextIsDirty: changed,
             _context: { clear },
-            _options: { bindingsMapping: {} },
+            _options: { bindingsMapping: { data: { group: 0, binding: 0 } } },
             _engine: { computeDispatch: vi.fn() },
-            isReady: () => true,
+            isReady,
         });
-        expect(computeShader.dispatch(1)).toBe(true);
-        expect(computeShader.dispatch(1)).toBe(true);
-        expect(clear).toHaveBeenCalledExactlyOnceWith(false);
+        for (let i = 0; i < 3; ++i) {
+            expect(computeShader.dispatch(1)).toBe(true);
+        }
+        expect(clear.mock.calls).toEqual(clears.map((reuseMatchingGroups) => [reuseMatchingGroups]));
+        expect(isReady).toHaveBeenCalledTimes(checks);
         expect(computeShader.triggerContextRebuild).toBe(false);
     });
 });

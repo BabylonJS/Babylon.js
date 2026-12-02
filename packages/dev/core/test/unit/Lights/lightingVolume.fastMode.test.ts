@@ -193,11 +193,13 @@ const Cases: { name: string; steps: IStep[] }[] = [
             First,
             Unchanged,
             {
-                ...First,
+                // Entering fast mode asks for a context check and a geometry update. The bindings are unchanged, so no group is created.
                 run: (v) => {
                     v.volume._setComputeShaderFastMode(false);
                     Cycle(v);
                 },
+                groups: 0,
+                dispatched: ["otherPlanes", "farPlane"],
             },
             Unchanged,
         ],
