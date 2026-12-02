@@ -40,6 +40,8 @@ export class WebGPUCacheBindGroups {
     public static NumBindGroupsNoLookupLastFrame = 0;
 
     private static _Cache: WebGPUBindGroupCacheNode = new WebGPUBindGroupCacheNode();
+    // A whole-set miss often changes a mesh group but leaves the view group untouched.
+    private static _LastBufferGroups = new WeakMap<GPUBindGroupLayout, GPUBufferBinding & { binding: number; group: GPUBindGroup }>();
 
     private static _NumBindGroupsCreatedCurrentFrame = 0;
     private static _NumBindGroupsLookupCurrentFrame = 0;
@@ -62,6 +64,7 @@ export class WebGPUCacheBindGroups {
 
     public static ResetCache() {
         WebGPUCacheBindGroups._Cache = new WebGPUBindGroupCacheNode();
+        WebGPUCacheBindGroups._LastBufferGroups = new WeakMap();
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedLastFrame = 0;
         WebGPUCacheBindGroups.NumBindGroupsLookupLastFrame = 0;
@@ -163,6 +166,7 @@ export class WebGPUCacheBindGroups {
             const setDefinition = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i];
 
             const entries = webgpuPipelineContext.shaderProcessingContext.bindGroupEntries[i];
+            let singleBuffer: GPUBufferBinding | undefined;
             for (let j = 0; j < setDefinition.length; j++) {
                 const entry = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntries[i][j];
                 const entryInfo = webgpuPipelineContext.shaderProcessingContext.bindGroupLayoutEntryInfo[i][entry.binding];
@@ -273,8 +277,12 @@ export class WebGPUCacheBindGroups {
                     const dataBuffer = drawContext.buffers[name];
                     if (dataBuffer) {
                         const webgpuBuffer = dataBuffer.underlyingResource as GPUBuffer;
-                        (entries[j].resource as GPUBufferBinding).buffer = webgpuBuffer;
-                        (entries[j].resource as GPUBufferBinding).size = dataBuffer.capacity;
+                        const resource = entries[j].resource as GPUBufferBinding;
+                        resource.buffer = webgpuBuffer;
+                        resource.size = dataBuffer.capacity;
+                        if (!cacheIsDisabled && setDefinition.length === 1) {
+                            singleBuffer = resource;
+                        }
                     } else {
                         Logger.Error(
                             `Can't find buffer "${name}" in the draw context. Make sure you bound it. entry=${JSON.stringify(entry)}, buffers=${JSON.stringify(drawContext.buffers)}, drawContext.uniqueId=${
@@ -286,13 +294,31 @@ export class WebGPUCacheBindGroups {
                 }
             }
 
-            const groupLayout = bindGroupLayouts[i];
-            bindGroups[i] = this._device.createBindGroup({
-                layout: groupLayout,
-                entries,
-            });
+            const layout = bindGroupLayouts[i];
+            bindGroups[i] = singleBuffer ? this._getSingleBufferGroup(layout, entries, singleBuffer) : this._device.createBindGroup({ layout, entries });
         }
 
         return bindGroups;
+    }
+
+    private _getSingleBufferGroup(layout: GPUBindGroupLayout, entries: GPUBindGroupEntry[], resource: GPUBufferBinding): GPUBindGroup {
+        const binding = entries[0].binding;
+        const { buffer, offset, size } = resource;
+        const last = WebGPUCacheBindGroups._LastBufferGroups.get(layout);
+        if (last && last.binding === binding && last.buffer === buffer && last.offset === offset && last.size === size) {
+            return last.group;
+        }
+
+        const group = this._device.createBindGroup({ layout, entries });
+        if (last) {
+            last.binding = binding;
+            last.buffer = buffer;
+            last.offset = offset;
+            last.size = size;
+            last.group = group;
+        } else {
+            WebGPUCacheBindGroups._LastBufferGroups.set(layout, { binding, buffer, offset, size, group });
+        }
+        return group;
     }
 }
