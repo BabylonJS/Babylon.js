@@ -223,7 +223,8 @@ async function readModuleExports(file, cache, visiting = new Map()) {
     const ambiguousStarExports = new Set();
     const explicitExportNames = new Set();
     const importedBindings = new Map();
-    const unresolvedImportedBindings = new Set();
+    const unresolvedImportedBindings = new Map();
+    const pendingReexports = [];
     const reexportFor = (exported) =>
         imports.find((imported) => imported.n && exported.s >= imported.ss && exported.e <= imported.se && source.slice(imported.ss, imported.se).match(/^export\s+\{/));
     const localExportNames = new Set(
@@ -259,7 +260,7 @@ async function readModuleExports(file, cache, visiting = new Map()) {
             } else if (target.complete) {
                 importedBindings.set(localName, { sourceName: importedName, origin: targetFile });
             } else {
-                unresolvedImportedBindings.add(localName);
+                unresolvedImportedBindings.set(localName, { importedName, targetFile });
             }
         }
     }
@@ -295,6 +296,7 @@ async function readModuleExports(file, cache, visiting = new Map()) {
             result.set(exported.n, { sourceName: importedName, origin: targetFile });
         } else {
             complete = false;
+            pendingReexports.push({ exportedName: exported.n, importedName, targetFile });
         }
     }
 
@@ -309,19 +311,38 @@ async function readModuleExports(file, cache, visiting = new Map()) {
         const nested = await readModuleExports(targetFile, cache, visiting);
         complete &&= nested.complete;
         for (const [name, binding] of nested.exports) {
-            if (name === "default" || ambiguousStarExports.has(name)) {
+            if (name === "default" || explicitExportNames.has(name) || ambiguousStarExports.has(name)) {
                 continue;
             }
             if (!result.has(name)) {
                 result.set(name, binding);
-            } else if (explicitExportNames.has(name)) {
-                continue;
             } else if (!bindingsAreEqual(result.get(name), binding)) {
                 result.delete(name);
                 ambiguousStarExports.add(name);
             }
         }
     }
+
+    for (const exported of exports) {
+        const pending = unresolvedImportedBindings.get(exported.ln);
+        if (!pending) {
+            continue;
+        }
+        const target = await readModuleExports(pending.targetFile, cache, visiting);
+        const binding = target.exports.get(pending.importedName);
+        if (binding) {
+            result.set(exported.n, binding);
+            unresolvedImportedBindings.delete(exported.ln);
+        }
+    }
+    for (const pending of pendingReexports) {
+        const target = await readModuleExports(pending.targetFile, cache, visiting);
+        const binding = target.exports.get(pending.importedName);
+        if (binding) {
+            result.set(pending.exportedName, binding);
+        }
+    }
+    complete &&= unresolvedImportedBindings.size === 0 && pendingReexports.every(({ exportedName }) => result.has(exportedName));
 
     visiting.delete(file);
     const moduleExports = { exports: result, complete };

@@ -15,7 +15,7 @@ let testRoot: string | undefined;
 
 test.beforeAll(async () => {
     testRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-test-"));
-    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot], { cwd: process.cwd() });
+    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot], { cwd: process.cwd(), timeout: 45_000 });
     const child = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -49,9 +49,10 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    if (server && server.exitCode === null && server.signalCode === null) {
-        server.kill("SIGTERM");
-        await new Promise((resolve) => server.once("exit", resolve));
+    const child = server;
+    if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        await new Promise((resolve) => child.once("exit", resolve));
     }
     if (testRoot) {
         await rm(testRoot, { recursive: true, force: true });
