@@ -186,6 +186,13 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
         return "FrameGraphPostProcessTask";
     }
 
+    /**
+     * Records the post process task into the frame graph.
+     * @param skipCreationOfDisabledPasses defines whether disabled passes should be skipped
+     * @param additionalExecute defines an optional callback executed by the pass, before the post process is applied
+     * @param additionalBindings defines an optional callback used to bind extra resources
+     * @returns the recorded render pass
+     */
     public record(
         skipCreationOfDisabledPasses = false,
         additionalExecute?: (context: FrameGraphRenderContext) => void,
