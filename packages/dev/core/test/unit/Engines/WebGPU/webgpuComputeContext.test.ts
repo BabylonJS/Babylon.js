@@ -137,4 +137,30 @@ describe("WebGPU compute binding reuse", () => {
         expect(new Set(rebuilds.slice(1).map((groups) => groups[bufferGroup])).size).toBe(bufferGroupsAfterWarmup);
         expect(createBindGroup).toHaveBeenCalledTimes(created);
     });
+
+    it("keeps its group list storage across retaining clears and releases it on a full clear", () => {
+        const { context, pipeline } = setup();
+        const a = {},
+            b = {};
+        const data = { underlyingResource: a, capacity: 16 };
+        const bindings = { data: { type: ComputeBindingType.DataBuffer, object: data } };
+        const mapping = { data: { group: 1, binding: 0 } };
+        const bound: unknown[] = [];
+        const pass = { setBindGroup: (_slot: number, group: unknown) => bound.push(group) } as unknown as GPUComputePassEncoder;
+        const dispatch = () => context.bindGroupsToPass(pass, bindings, pipeline, mapping);
+        dispatch();
+        context.clear(true);
+        // The list keeps its length while invalid, but a stale group is never bound: the next dispatch refreshes every slot first.
+        expect(context["_bindGroups"]).toHaveLength(2);
+        data.underlyingResource = b;
+        dispatch();
+        expect(bound[1]).not.toBe(bound[0]);
+        // Without a clear, the same groups are bound again.
+        dispatch();
+        expect(bound[2]).toBe(bound[1]);
+        context.clear();
+        expect(context["_bindGroups"]).toHaveLength(0);
+        dispatch();
+        expect(bound[3]).not.toBe(bound[2]);
+    });
 });

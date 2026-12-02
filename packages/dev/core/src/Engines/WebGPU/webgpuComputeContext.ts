@@ -35,6 +35,7 @@ export class WebGPUComputeContext implements IComputeContext {
     private _device: GPUDevice;
     private _cacheSampler: WebGPUCacheSampler;
     private _bindGroups: GPUBindGroup[] = [];
+    private _bindGroupsValid = false;
     private _bindGroupsExposed = false;
     private _bindGroupEntries: GPUBindGroupEntry[][];
     // Groups with an external texture, marked while their entries are refreshed. The imported handle expires, so their bind groups are never retained.
@@ -66,7 +67,7 @@ export class WebGPUComputeContext implements IComputeContext {
             this.clear();
             this._pipeline = computePipeline;
         }
-        if (this._bindGroups.length === 0) {
+        if (!this._bindGroupsValid) {
             const bindGroupEntriesExist = this._bindGroupEntries.length > 0;
             for (const key in bindings) {
                 const binding = bindings[key],
@@ -207,6 +208,7 @@ export class WebGPUComputeContext implements IComputeContext {
             }
 
             this._bindGroups.length = this._bindGroupEntries.length;
+            this._bindGroupsValid = true;
         }
     }
 
@@ -281,13 +283,15 @@ export class WebGPUComputeContext implements IComputeContext {
 
     public clear(reuseMatchingGroups = false): void {
         this._recentGroups = reuseMatchingGroups ? (this._recentGroups ?? []) : undefined;
+        this._bindGroupsValid = false;
         // Dispatch consumes the list immediately. Only detach storage returned to a caller.
         if (this._bindGroupsExposed) {
             this._bindGroups = [];
             this._bindGroupsExposed = false;
-        } else {
+        } else if (!reuseMatchingGroups) {
             this._bindGroups.length = 0;
         }
+        // A retaining clear keeps the list as is: the next dispatch overwrites every slot, and truncating the list would only make it allocate its storage again.
         // Don't reset _bindGroupEntries if they have already been created, they are still ok even if we have to clear _bindGroups (the layout of the compute shader can't change once created)
     }
 }
