@@ -277,7 +277,7 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
         }
     }
 
-    // Start the lazy computation and keep its promise while the specular faces are encoded.
+    // Start the lazy computation before encoding the specular faces.
     const sphericalPolynomial = texture.sphericalPolynomial;
     const sphericalPolynomialPromise = internalTexture._sphericalPolynomialPromise;
     if (!sphericalPolynomial && internalTexture._sphericalPolynomialComputed && sphericalPolynomialPromise) {
@@ -322,9 +322,15 @@ export async function CreateEnvTextureAsync(texture: BaseTexture, options: Creat
     // We can delete the hosting scene keeping track of all the creation objects
     hostingScene.dispose();
 
-    // Ensure completion of the polynomial creation promise.
-    if (sphericalPolynomialPromise) {
-        await sphericalPolynomialPromise;
+    // An explicitly assigned polynomial can supersede the readback during encoding.
+    if (!texture.sphericalPolynomial && internalTexture._sphericalPolynomialPromise) {
+        try {
+            await internalTexture._sphericalPolynomialPromise;
+        } catch (error) {
+            if (!internalTexture._sphericalPolynomial) {
+                throw error;
+            }
+        }
     }
 
     // Creates the json header for the env texture

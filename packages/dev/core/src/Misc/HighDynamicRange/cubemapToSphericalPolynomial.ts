@@ -98,24 +98,11 @@ export class CubeMapToSphericalPolynomialTools {
         const gammaSpace = texture.gammaSpace && !hardwareTexture?.readPixelsInLinearSpace;
         // Always read as RGBA.
         const format = Constants.TEXTUREFORMAT_RGBA;
-        const needsCpuDownsample = targetSize > 0 && targetSize < mipSize;
 
         // eslint-disable-next-line github/no-then
         return Promise.all([leftPromise, rightPromise, upPromise, downPromise, frontPromise, backPromise]).then(([left, right, up, down, front, back]) => {
-            let effectiveSize = mipSize;
-            if (needsCpuDownsample) {
-                const stride = 4; // RGBA
-                left = this._DownsampleFace(left!, mipSize, targetSize, stride);
-                right = this._DownsampleFace(right!, mipSize, targetSize, stride);
-                up = this._DownsampleFace(up!, mipSize, targetSize, stride);
-                down = this._DownsampleFace(down!, mipSize, targetSize, stride);
-                front = this._DownsampleFace(front!, mipSize, targetSize, stride);
-                back = this._DownsampleFace(back!, mipSize, targetSize, stride);
-                effectiveSize = targetSize;
-            }
-
             const cubeInfo: CubeMapInfo = {
-                size: effectiveSize,
+                size: mipSize,
                 right,
                 left,
                 up,
@@ -127,7 +114,7 @@ export class CubeMapToSphericalPolynomialTools {
                 gammaSpace,
             };
 
-            return this.ConvertCubeMapToSphericalPolynomial(cubeInfo);
+            return this.ConvertCubeMapToSphericalPolynomial(cubeInfo, targetSize);
         });
     }
 
@@ -145,49 +132,38 @@ export class CubeMapToSphericalPolynomialTools {
     /**
      * Box-filter downsample a single cubemap face.
      * @param data Source face data
-     * @param srcSize Source face width/height
+     * @param cubeInfo Source face size, color space and pixel format
      * @param dstSize Target face width/height
-     * @param stride Number of components per pixel
-     * @returns Downsampled face data
+     * @returns Linear floating-point pixel data
      */
-    private static _DownsampleFace(data: ArrayBufferView, srcSize: number, dstSize: number, stride: number): ArrayBufferView {
-        // Build a Float32Array view over the source for uniform accumulation.
-        // Float32Array: use directly. Any integer typed array: convert element values.
-        const src = data instanceof Float32Array ? data : Float32Array.from(data as Uint8Array);
-        const dstLength = dstSize * dstSize * stride;
-        const avg = new Float32Array(dstLength);
+    private static _DownsampleFace(data: ArrayBufferView, cubeInfo: CubeMapInfo, dstSize: number): Float32Array {
+        const { size: srcSize, gammaSpace } = cubeInfo;
+        const stride = cubeInfo.format === Constants.TEXTUREFORMAT_RGBA ? 4 : 3;
+        const src = data as Uint8Array | Float32Array;
+        const scale = cubeInfo.type === Constants.TEXTURETYPE_UNSIGNED_BYTE ? 1 / 255 : 1;
+        const dst = new Float32Array(dstSize * dstSize * stride);
         const blockSize = srcSize / dstSize;
-        const invArea = 1.0 / (blockSize * blockSize);
+        const invArea = 1 / (blockSize * blockSize);
 
         for (let dy = 0; dy < dstSize; dy++) {
-            const sy0 = Math.floor(dy * blockSize);
-            const sy1 = Math.floor((dy + 1) * blockSize);
+            const top = dy * blockSize;
+            const bottom = (dy + 1) * blockSize;
             for (let dx = 0; dx < dstSize; dx++) {
-                const sx0 = Math.floor(dx * blockSize);
-                const sx1 = Math.floor((dx + 1) * blockSize);
-                const dstIdx = (dy * dstSize + dx) * stride;
+                const left = dx * blockSize;
+                const right = (dx + 1) * blockSize;
                 for (let c = 0; c < stride; c++) {
                     let sum = 0;
-                    for (let sy = sy0; sy < sy1; sy++) {
-                        for (let sx = sx0; sx < sx1; sx++) {
-                            sum += src[(sy * srcSize + sx) * stride + c];
+                    for (let sy = Math.floor(top); sy < bottom; sy++) {
+                        const height = Math.min(bottom, sy + 1) - Math.max(top, sy);
+                        for (let sx = Math.floor(left); sx < right; sx++) {
+                            const width = Math.min(right, sx + 1) - Math.max(left, sx);
+                            const value = src[(sy * srcSize + sx) * stride + c] * scale;
+                            sum += (gammaSpace && c < 3 ? Math.pow(Clamp(value), ToLinearSpace) : value) * width * height;
                         }
                     }
-                    avg[dstIdx + c] = sum * invArea;
+                    dst[(dy * dstSize + dx) * stride + c] = sum * invArea;
                 }
             }
-        }
-
-        // Return the same typed-array kind as the input so downstream type
-        // detection (Float32Array vs UNSIGNED_BYTE) keeps working.
-        if (data instanceof Float32Array) {
-            return avg;
-        }
-        // Integer path: round back into the original array type.
-        const ctor = (data as any).constructor as { new (length: number): ArrayBufferView };
-        const dst = new ctor(dstLength);
-        for (let i = 0; i < dstLength; i++) {
-            (dst as any)[i] = (avg[i] + 0.5) | 0;
         }
         return dst;
     }
@@ -204,13 +180,11 @@ export class CubeMapToSphericalPolynomialTools {
         // Clamp target to power of two and downsample faces if requested
         const effectiveTarget = targetSize > 0 ? this._NearestPow2Floor(targetSize) : 0;
         if (effectiveTarget > 0 && cubeInfo.size > effectiveTarget) {
-            const stride = cubeInfo.format === Constants.TEXTUREFORMAT_RGBA ? 4 : 3;
-            const faces = ["right", "left", "up", "down", "front", "back"] as const;
-            const downsampled: Record<string, ArrayBufferView> = {};
-            for (const face of faces) {
-                downsampled[face] = this._DownsampleFace((<any>cubeInfo)[face], cubeInfo.size, effectiveTarget, stride);
+            const downsampled = { ...cubeInfo, size: effectiveTarget, type: Constants.TEXTURETYPE_FLOAT, gammaSpace: false };
+            for (const face of ["right", "left", "up", "down", "front", "back"] as const) {
+                downsampled[face] = this._DownsampleFace(cubeInfo[face]!, cubeInfo, effectiveTarget);
             }
-            cubeInfo = { ...cubeInfo, ...downsampled, size: effectiveTarget };
+            cubeInfo = downsampled;
         }
 
         const sphericalHarmonics = new SphericalHarmonics();

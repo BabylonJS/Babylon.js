@@ -145,7 +145,7 @@ test("decodes signed and HDR compressed texels to floats", async ({ page }) => {
     ]);
 });
 
-test("computes irradiance from the available mips of a wrapped sRGB cube", async ({ page }) => {
+test("computes irradiance in linear space from the available mips of a wrapped cube", async ({ page }) => {
     const { baseUrl } = getGlobalConfig();
     await page.goto(baseUrl + "/empty.html");
     await page.waitForFunction(() => window.BABYLON?.Tools);
@@ -167,10 +167,18 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
         let settled = false;
         let lateExportRejected = false;
         let suppliedPolynomialSurvived = false;
-        for (const mipLevelCount of [5, 3]) {
+        let exportedCoefficient: number | undefined;
+        let uniformLinearTerms: number[] = [];
+        for (const [mipLevelCount, targetSize, format, uniform] of [
+            [5, 1, "bc1-rgba-unorm-srgb", false],
+            [3, 1, "bc1-rgba-unorm-srgb", false],
+            [3, 4, "bc1-rgba-unorm-srgb", true],
+            [3, 1, "bc1-rgba-unorm", false],
+        ] as const) {
+            const size = mipLevelCount === 5 ? 16 : 24;
             const gpuTexture = device.createTexture({
-                size: [24, 24, 6],
-                format: "bc1-rgba-unorm-srgb",
+                size: [size, size, 6],
+                format,
                 mipLevelCount,
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
             });
@@ -178,21 +186,28 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
             internal.isCube = true;
             internal.generateMipMaps = true;
             const texture = new window.BABYLON.BaseTexture(engine, internal);
-            texture._sphericalPolynomialTargetSize = 1;
+            texture._sphericalPolynomialTargetSize = targetSize;
             try {
                 // Only the last available level is red. Its logical face is 1x1 or 6x6.
                 const mipLevel = mipLevelCount - 1;
-                const extent = 4 * Math.ceil(Math.floor(24 / 2 ** mipLevel) / 4);
+                const extent = 4 * Math.ceil(Math.floor(size / 2 ** mipLevel) / 4);
                 const blocks = new Uint8Array((extent / 4) ** 2 * 8);
                 // For the 6x6 mip, only the first 4x4 block is red. Downsampling to 1x1
                 // averages its 16 red texels with the 20 black texels at the edges.
-                blocks[1] = 128; // RGB565 red endpoint 16/31, or about 0.23 in linear space.
+                for (let block = 0; block < (uniform ? blocks.length : 8); block += 8) {
+                    blocks[block + 1] = 128; // RGB565 red endpoint 16/31.
+                }
                 for (let face = 0; face < 6; face++) {
                     device.queue.writeTexture({ texture: gpuTexture, mipLevel, origin: [0, 0, face] }, blocks, { bytesPerRow: (extent / 4) * 8 }, [extent, extent]);
                 }
                 void texture.sphericalPolynomial;
-                coefficients.push((await internal._sphericalPolynomialPromise)!.xx.x);
+                const polynomial = (await internal._sphericalPolynomialPromise)!;
+                coefficients.push(polynomial.xx.x);
+                if (uniform) {
+                    uniformLinearTerms = [polynomial.x.x, polynomial.y.x, polynomial.z.x];
+                }
                 if (mipLevelCount === 5) {
+                    const readPixels = texture.readPixels.bind(texture);
                     texture.forceSphericalPolynomialsRecompute();
                     const error = new Error("readback failed");
                     texture.readPixels = () => Promise.reject(error);
@@ -218,7 +233,10 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
                     texture.readPixels = () => face;
                     void texture.sphericalPolynomial;
                     const pending = internal._sphericalPolynomialPromise!;
+                    texture.readPixels = readPixels;
+                    const exporting = window.BABYLON.EnvironmentTextureTools.CreateEnvTextureAsync(texture);
                     const supplied = new window.BABYLON.SphericalPolynomial();
+                    supplied.xx.x = 0.375;
                     texture.sphericalPolynomial = supplied;
                     rejectFace(error);
                     try {
@@ -226,18 +244,35 @@ test("computes irradiance from the available mips of a wrapped sRGB cube", async
                     } catch {
                         suppliedPolynomialSurvived = texture.sphericalPolynomial === supplied && internal._sphericalPolynomialPromise === null;
                     }
+                    const env = window.BABYLON.EnvironmentTextureTools.GetEnvInfo(new Uint8Array(await exporting));
+                    exportedCoefficient = env?.irradiance?.xx[0];
                 }
             } finally {
                 texture.dispose();
             }
         }
-        return { coefficients, rejected, settled, lateExportRejected, suppliedPolynomialSurvived, error: (await device.popErrorScope())?.message };
+        return {
+            coefficients,
+            uniformLinearTerms,
+            rejected,
+            settled,
+            lateExportRejected,
+            suppliedPolynomialSurvived,
+            exportedCoefficient,
+            error: (await device.popErrorScope())?.message,
+        };
     });
     expect(result.error).toBeUndefined();
     expect(result.coefficients[0]).toBeCloseTo(59 / 255, 2);
     expect(result.coefficients[1]).toBeCloseTo((59 / 255) * (16 / 36), 2);
+    expect(result.coefficients[2]).toBeCloseTo(59 / 255, 2);
+    for (const term of result.uniformLinearTerms) {
+        expect(term).toBeCloseTo(0, 4);
+    }
+    expect(result.coefficients[3]).toBeCloseTo((132 / 255) ** 2.2 * (16 / 36), 3);
     expect(result.rejected).toBe(true);
     expect(result.settled).toBe(true);
     expect(result.lateExportRejected).toBe(true);
     expect(result.suppliedPolynomialSurvived).toBe(true);
+    expect(result.exportedCoefficient).toBe(0.375);
 });
