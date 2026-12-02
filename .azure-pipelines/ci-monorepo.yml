@@ -403,10 +403,13 @@ jobs:
     # snapshot, where Deploy reads it. These are the file-size steps of the
     # former ES6Tools job; the rest of that job runs in GitHub Actions. Kept
     # apart from the BrowserStack jobs, as ES6Tools was.
-    # No dependencies - runs immediately
+    # Depends on: Build, so the upload lands after Build clears the snapshot
+    # path. It still finishes before the visualization jobs.
     # ============================================================================
     - job: FileSizes
       displayName: "File sizes"
+      dependsOn:
+          - Build
       steps:
           - template: templates/checkout-with-tag-override.yml
 
@@ -980,8 +983,7 @@ jobs:
     # templates/memory-leak-job.yml. Each runs memlab locally (BrowserStack is
     # not viable for heap snapshots) and is non-blocking. Running them in
     # parallel instead of sequentially shortens the post-Build critical-path
-    # tail; together with the other post-Build jobs this keeps the peak
-    # parallel jobs per PR at <= 8.
+    # tail.
     # ============================================================================
     - template: templates/memory-leak-job.yml
       parameters:
