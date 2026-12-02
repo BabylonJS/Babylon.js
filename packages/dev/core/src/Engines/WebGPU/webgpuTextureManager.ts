@@ -290,6 +290,16 @@ const invertYPreMultiplyAlphaFragmentSource = `
     }
     `;
 
+const readCompressedPixelsFragmentSource = `
+    var img: texture_2d<f32>;
+    uniform sourceOrigin: vec2u;
+
+    @fragment
+    fn main(input: FragmentInputs) -> FragmentOutputs {
+        fragmentOutputs.color = textureLoad(img, uniforms.sourceOrigin + vec2u(input.position.xy), 0);
+    }
+    `;
+
 const invertYPreMultiplyAlphaWithOfstVertexSource = invertYPreMultiplyAlphaVertexSource;
 
 const invertYPreMultiplyAlphaWithOfstFragmentSource = `
@@ -459,7 +469,7 @@ const shadersForPipelineType = [
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("f32") },
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("i32") },
     { vertex: mipmap3DVertexSource, fragment: mipmap3DLoadFragmentSource("u32") },
-    { vertex: invertYPreMultiplyAlphaVertexSource, fragment: invertYPreMultiplyAlphaFragmentSource },
+    { vertex: invertYPreMultiplyAlphaVertexSource, fragment: readCompressedPixelsFragmentSource },
 ];
 
 /**
@@ -533,6 +543,7 @@ export class WebGPUTextureManager {
     private _mipmap3DSampler: GPUSampler;
     private _videoSampler: GPUSampler;
     private _ubCopyWithOfst: GPUBuffer;
+    private _ubCompressedReadOrigin?: GPUBuffer;
     private _pipelines: { [format: string]: Array<[GPURenderPipeline, GPUBindGroupLayout]> } = {};
     private _compiledShaders: GPUShaderModule[][] = [];
     private _videoPipelines: { [format: string]: Array<[GPURenderPipeline, GPUBindGroupLayout]> } = {};
@@ -1804,12 +1815,17 @@ export class WebGPUTextureManager {
         }
     }
 
-    private _decodeCompressedPixels(source: GPUTexture, width: number, height: number, layer: number, mipLevel: number, commandEncoder: GPUCommandEncoder): GPUTexture {
-        const sourceFormat = source.format;
-        // textureLoad performs the source format's sRGB conversion. Signed and HDR blocks also need a target that can hold values outside [0, 1].
-        const floatTarget =
-            sourceFormat.endsWith("snorm") || sourceFormat === WebGPUConstants.TextureFormat.BC6HRGBFloat || sourceFormat === WebGPUConstants.TextureFormat.BC6HRGBUFloat;
-        const format = floatTarget ? WebGPUConstants.TextureFormat.RGBA32Float : WebGPUConstants.TextureFormat.RGBA8Unorm;
+    private _decodeCompressedPixels(
+        source: GPUTexture,
+        format: GPUTextureFormat,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        layer: number,
+        mipLevel: number,
+        commandEncoder: GPUCommandEncoder
+    ): GPUTexture {
         const target = this._device.createTexture({
             label: "TempTextureForCompressedReadPixels",
             size: { width, height },
@@ -1824,7 +1840,20 @@ export class WebGPUTextureManager {
             baseArrayLayer: layer,
             arrayLayerCount: 1,
         });
-        const group = this._device.createBindGroup({ layout, entries: [{ binding: 0, resource: view }] });
+        this._ubCompressedReadOrigin ??= this._bufferManager.createRawBuffer(
+            16,
+            WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
+            false,
+            "CompressedReadOrigin"
+        );
+        this._device.queue.writeBuffer(this._ubCompressedReadOrigin, 0, new Uint32Array([x, y]));
+        const group = this._device.createBindGroup({
+            layout,
+            entries: [
+                { binding: 0, resource: view },
+                { binding: 1, resource: { buffer: this._ubCompressedReadOrigin } },
+            ],
+        });
         const pass = commandEncoder.beginRenderPass({
             colorAttachments: [{ view: target.createView(), clearValue: [0, 0, 0, 0], loadOp: WebGPUConstants.LoadOp.Clear, storeOp: WebGPUConstants.StoreOp.Store }],
         });
@@ -1855,6 +1884,25 @@ export class WebGPUTextureManager {
         let decoded: GPUTexture | undefined;
         faceIndex = Math.max(faceIndex, 0);
         if (compressed) {
+            const mipWidth = Math.max(1, Math.floor(texture.width / 2 ** mipLevel));
+            const mipHeight = Math.max(1, Math.floor(texture.height / 2 ** mipLevel));
+            if (
+                !Number.isInteger(mipLevel) ||
+                mipLevel < 0 ||
+                mipLevel >= texture.mipLevelCount ||
+                !Number.isInteger(x) ||
+                !Number.isInteger(y) ||
+                !Number.isInteger(width) ||
+                !Number.isInteger(height) ||
+                x < 0 ||
+                y < 0 ||
+                width <= 0 ||
+                height <= 0 ||
+                x + width > mipWidth ||
+                y + height > mipHeight
+            ) {
+                return Promise.reject(new RangeError(`readPixels: rectangle (${x}, ${y}, ${width}, ${height}) is outside compressed mip ${mipLevel} (${mipWidth}x${mipHeight}).`));
+            }
             // Copies of compressed textures use whole blocks, even for the last mip or a subrectangle that cuts through a block.
             const left = Math.floor(x / blockInformation.width) * blockInformation.width;
             const top = Math.floor(y / blockInformation.height) * blockInformation.height;
@@ -1862,18 +1910,23 @@ export class WebGPUTextureManager {
                 width: Math.ceil((x + width - left) / blockInformation.width) * blockInformation.width,
                 height: Math.ceil((y + height - top) / blockInformation.height) * blockInformation.height,
             };
+            // Signed and HDR blocks need a target that can hold values outside [0, 1].
+            const floatTarget = format.endsWith("snorm") || format === WebGPUConstants.TextureFormat.BC6HRGBFloat || format === WebGPUConstants.TextureFormat.BC6HRGBUFloat;
+            const decodedFormat = floatTarget ? WebGPUConstants.TextureFormat.RGBA32Float : WebGPUConstants.TextureFormat.RGBA8Unorm;
+            const requiredBytes = noDataConversion
+                ? (blockSize.width / blockInformation.width) * (blockSize.height / blockInformation.height) * blockInformation.length
+                : width * height * (floatTarget ? 16 : 4);
+            if (buffer && buffer.byteLength < requiredBytes) {
+                return Promise.reject(new RangeError(`readPixels: destination has ${buffer.byteLength} bytes, but the compressed read requires ${requiredBytes}.`));
+            }
             if (noDataConversion) {
                 x = left;
                 y = top;
                 width = blockSize.width;
                 height = blockSize.height;
             } else {
-                // Stage only the intersecting blocks when a direct 2D view is unavailable or the requested region is away from the origin.
-                if (
-                    !(texture.usage & WebGPUConstants.TextureUsage.TextureBinding) ||
-                    texture.dimension === WebGPUConstants.TextureDimension.E3d ||
-                    ((left || top) && texture.usage & WebGPUConstants.TextureUsage.CopySrc)
-                ) {
+                // Stage just the intersecting blocks if we cannot bind a 2D view of the source.
+                if (!(texture.usage & WebGPUConstants.TextureUsage.TextureBinding) || texture.dimension === WebGPUConstants.TextureDimension.E3d) {
                     sourceSlice = this._device.createTexture({
                         size: blockSize,
                         format,
@@ -1886,7 +1939,8 @@ export class WebGPUTextureManager {
                     x -= left;
                     y -= top;
                 }
-                decoded = this._decodeCompressedPixels(texture, x + width, y + height, faceIndex, mipLevel, commandEncoder);
+                decoded = this._decodeCompressedPixels(texture, decodedFormat, x, y, width, height, faceIndex, mipLevel, commandEncoder);
+                x = y = 0;
                 texture = decoded;
                 format = decoded.format;
                 blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
@@ -1949,8 +2003,7 @@ export class WebGPUTextureManager {
             // The staging buffer contains aligned rows. Copy the compact result into exactly the requested view.
             // eslint-disable-next-line github/no-then
             return read.then((data) => {
-                const length = Math.min(buffer.byteLength, data.byteLength);
-                new Uint8Array(buffer.buffer, buffer.byteOffset, length).set(new Uint8Array(data.buffer, data.byteOffset, length));
+                new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
                 return buffer;
             });
         }

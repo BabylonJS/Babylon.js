@@ -48,7 +48,26 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
                 // The center 2 x 2 texels touch all four blocks.
                 const crop = (await texture.readPixels(3, 1, null, false, false, blockWidth - 1, blockWidth - 1, 2, 2)) as Uint8Array;
                 const lastMip = (await texture.readPixels(3, lastLevel)) as Uint8Array;
+                const bounds = [];
+                for (const raw of [false, true]) {
+                    const size = raw ? red.length : 4;
+                    const storage = new Uint8Array(size + 2).fill(42);
+                    const destination = storage.subarray(1, -1);
+                    const result = await texture.readPixels(3, lastLevel, destination, false, raw, 1, 1, 1, 1);
+                    const invalid = await Promise.allSettled([
+                        texture.readPixels(3, lastLevel, null, false, raw, 2, 1, 1, 1),
+                        texture.readPixels(3, lastLevel, null, false, raw, 0, 0, 3, 1),
+                        texture.readPixels(3, lastLevel, destination.subarray(1), false, raw, 1, 1, 1, 1),
+                    ]);
+                    bounds.push({
+                        sameView: result === destination,
+                        bytes: Array.from(storage),
+                        expected: [42, ...(raw ? red : [255, 0, 0, 255]), 42],
+                        rejected: invalid.map((read) => read.status === "rejected" && read.reason instanceof RangeError),
+                    });
+                }
                 return {
+                    bounds,
                     lastMip: Array.from(lastMip),
                     length: texels.length,
                     expectedLength: (size / 2) ** 2 * 4,
@@ -62,6 +81,11 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
         }, format);
 
         expect(readback.error).toBeUndefined();
+        for (const region of readback.bounds) {
+            expect(region.sameView).toBe(true);
+            expect(region.bytes).toEqual(region.expected);
+            expect(region.rejected).toEqual([true, true, true]);
+        }
         expect(readback.length).toBe(readback.expectedLength);
         expect(readback.crop.slice(0, 12)).toEqual([255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
         // Hardware sRGB decoding maps the half-intensity endpoint to linear. The BC1 endpoint uses 5 bits.
@@ -71,3 +95,47 @@ for (const format of ["astc-8x8-unorm-srgb", "bc1-rgba-unorm-srgb"] as const) {
         expect(readback.lastMip).toEqual([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
     });
 }
+
+test("decodes signed and HDR compressed texels to floats", async ({ page }) => {
+    const { baseUrl } = getGlobalConfig();
+    await page.goto(baseUrl + "/empty.html");
+    await page.waitForFunction(() => window.BABYLON?.Tools);
+    const supported = await page.evaluate(async () => (await navigator.gpu?.requestAdapter())?.features.has("texture-compression-bc"));
+    test.skip(!supported, "Requires texture-compression-bc");
+    await page.evaluate(evaluateInitEngineForVisualization, {
+        engineName: "webgpu",
+        useLargeWorldRendering: false,
+        useReverseDepthBuffer: "false",
+        useNonCompatibilityMode: "false",
+        baseUrl,
+    });
+    const result = await page.evaluate(async () => {
+        const engine = window.engine as import("core/Engines/webgpuEngine").WebGPUEngine;
+        const device = engine._device;
+        const pixels = [];
+        const samples = [
+            // BC4: signed endpoint -127, with every index selecting that endpoint.
+            { format: "bc4-r-snorm", block: [129, 0, 0, 0, 0, 0, 0, 0] },
+            // BC6H mode 11: both RGB endpoints have all ten bits set.
+            { format: "bc6h-rgb-ufloat", block: [227, 255, 255, 255, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0] },
+        ] as const;
+        device.pushErrorScope("validation");
+        for (const { format, block } of samples) {
+            const gpuTexture = device.createTexture({ size: [4, 4], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+            device.queue.writeTexture({ texture: gpuTexture }, Uint8Array.from(block), {}, [4, 4]);
+            const texture = new window.BABYLON.BaseTexture(engine, engine.wrapWebGPUTexture(gpuTexture));
+            try {
+                const values = await texture.readPixels(0, 0, null, false, false, 3, 3, 1, 1);
+                pixels.push({ float: values instanceof Float32Array, rgba: Array.from(values as Float32Array) });
+            } finally {
+                texture.dispose();
+            }
+        }
+        return { pixels, error: (await device.popErrorScope())?.message };
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.pixels).toEqual([
+        { float: true, rgba: [-1, 0, 0, 1] },
+        { float: true, rgba: [65504, 65504, 65504, 1] },
+    ]);
+});

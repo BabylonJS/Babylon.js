@@ -719,10 +719,10 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
     }
 
     /**
-     * Reads the pixels stored in the webgl texture and returns them as an ArrayBuffer.
-     * This will returns an RGBA array buffer containing either in values (0-255) or
-     * float values (0-1) depending of the underlying buffer type.
-     * Note that you can use {@link GetTextureDataAsync} instead, which will also support reading from a compressed texture (by rendering it to an intermediate RGBA texture and retrieving the bytes from it).
+     * Reads the pixels in a texture region. On WebGPU, compressed textures decode to RGBA in a Uint8Array,
+     * or a Float32Array for signed normalized and HDR formats. Sampling an sRGB texture converts its RGB channels to linear values.
+     * With noDataConversion, compressed WebGPU textures return the tightly packed bytes of every block intersecting the texel rectangle.
+     * {@link GetTextureDataAsync} also supports compressed textures by rendering them to an intermediate RGBA texture.
      * @param faceIndex defines the face of the texture to read (in case of cube texture)
      * @param level defines the LOD level of the texture to read (in case of Mip Maps)
      * @param buffer defines a user defined buffer to fill with data (can be null)
@@ -731,7 +731,7 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
      * @param x defines the region x coordinates to start reading from (default to 0)
      * @param y defines the region y coordinates to start reading from (default to 0)
      * @param width defines the region width to read from (default to the texture size at level)
-     * @param height defines the region width to read from (default to the texture size at level)
+     * @param height defines the region height to read from (default to the texture size at level)
      * @returns The Array buffer promise containing the pixels data.
      */
     public readPixels(
@@ -763,8 +763,14 @@ export class BaseTexture extends ThinTexture implements IAnimatable {
             maxHeight = Math.max(1, Math.floor(maxHeight / divisor));
         }
 
-        width = Math.min(maxWidth, width);
-        height = Math.min(maxHeight, height);
+        if (this._texture._hardwareTexture?.isCompressed) {
+            // Preserve explicit sizes so the backend can validate them before rounding the region to blocks.
+            width = width === Number.MAX_VALUE ? maxWidth - x : width;
+            height = height === Number.MAX_VALUE ? maxHeight - y : height;
+        } else {
+            width = Math.min(maxWidth, width);
+            height = Math.min(maxHeight, height);
+        }
 
         try {
             if (this._texture.isCube || this._texture.is2DArray) {
