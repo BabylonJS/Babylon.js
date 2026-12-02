@@ -3,12 +3,17 @@ import { ComputeBindingType } from "core/Engines/Extensions/engine.computeShader
 import { WebGPUComputeContext } from "core/Engines/WebGPU/webgpuComputeContext";
 import { type WebGPUCacheSampler } from "core/Engines/WebGPU/webgpuCacheSampler";
 
+function createPipeline() {
+    const layout = {};
+    return { layout, pipeline: { getBindGroupLayout: vi.fn(() => layout) } as unknown as GPUComputePipeline };
+}
+
 function setup() {
-    const createBindGroup = vi.fn(() => ({}));
+    const createBindGroup = vi.fn((_descriptor: GPUBindGroupDescriptor) => ({}));
     const importExternalTexture = vi.fn(() => ({}));
     const device = { createBindGroup, importExternalTexture } as unknown as GPUDevice;
     const context = new WebGPUComputeContext(device, {} as WebGPUCacheSampler);
-    const pipeline = { getBindGroupLayout: vi.fn(() => ({})) } as unknown as GPUComputePipeline;
+    const { pipeline } = createPipeline();
     return { context, pipeline, createBindGroup, importExternalTexture };
 }
 
@@ -112,6 +117,44 @@ describe("WebGPU compute binding reuse", () => {
         const afterClear = get();
         expect(afterClear).not.toBe(beforeClear);
         expect(get(setup().pipeline)).not.toBe(afterClear);
+    });
+
+    it.each([
+        { name: "a retaining clear before the switch", clearBeforeSwitch: true },
+        { name: "no clear before the switch", clearBeforeSwitch: false },
+    ])("creates groups with the new pipeline's layout after a pipeline switch: $name", ({ clearBeforeSwitch }) => {
+        const { context, createBindGroup } = setup();
+        const first = createPipeline(),
+            second = createPipeline();
+        const data = { underlyingResource: {}, capacity: 16 };
+        const bindings = { data: { type: ComputeBindingType.DataBuffer, object: data } };
+        const mapping = { data: { group: 0, binding: 0 } };
+        const get = (p: GPUComputePipeline) => context.getBindGroups(bindings, p, mapping)[0];
+        const lastLayout = () => createBindGroup.mock.lastCall![0].layout;
+        get(first.pipeline);
+        context.clear(true);
+        // The first pipeline now has a retained signature for these resources.
+        const retained = get(first.pipeline);
+        context.clear(true);
+        expect(get(first.pipeline)).toBe(retained);
+        expect(lastLayout()).toBe(first.layout);
+
+        if (clearBeforeSwitch) {
+            context.clear(true);
+        }
+        createBindGroup.mockClear();
+        const replacement = get(second.pipeline);
+        expect(replacement).not.toBe(retained);
+        expect(createBindGroup).toHaveBeenCalledTimes(1);
+        expect(lastLayout()).toBe(second.layout);
+        expect(second.pipeline.getBindGroupLayout).toHaveBeenCalledWith(0);
+
+        // Switching back must not return a group made for either earlier layout binding.
+        context.clear(true);
+        const back = get(first.pipeline);
+        expect(back).not.toBe(replacement);
+        expect(back).not.toBe(retained);
+        expect(lastLayout()).toBe(first.layout);
     });
 
     it.each([
