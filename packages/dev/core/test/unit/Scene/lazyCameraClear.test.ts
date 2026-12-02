@@ -342,6 +342,12 @@ const Hooks: { [name: string]: (world: IWorld) => Observable<any> | ((callback: 
         };
     },
     onBeforeRenderTargetsRenderObservable: (world) => world.scene.onBeforeRenderTargetsRenderObservable,
+    "the view matrix observers of a render target's own camera": (world) => {
+        const own = new FreeCamera("own", new Vector3(0, 1, -5), world.scene);
+        world.auxiliary.activeCamera = own;
+        world.scene.onBeforeRenderObservable.add(() => (own.position.x += 0.001));
+        return own.onViewMatrixChangedObservable;
+    },
     "a render target's onBeforeBindObservable": (world) => world.auxiliary.onBeforeBindObservable,
     "a render target's onClearObservable": (world) => world.auxiliary.onClearObservable,
     "a render target's onBeforeRenderObservable": (world) => world.auxiliary.onBeforeRenderObservable,
@@ -359,12 +365,22 @@ const Hooks: { [name: string]: (world: IWorld) => Observable<any> | ((callback: 
     "a render target's object renderer's onFinishRenderingObservable": (world) => (world.auxiliary as any)._objectRenderer.onFinishRenderingObservable,
     "a render target's onAfterRenderObservable": (world) => world.auxiliary.onAfterRenderObservable,
     "a render target's onAfterUnbindObservable": (world) => world.auxiliary.onAfterUnbindObservable,
+    "an effect layer's main texture's onBeforeBindObservable": (world) => CreateHighlightLayer(world).mainTexture.onBeforeBindObservable,
+    "a highlight layer's onBeforeBlurObservable": (world) => CreateHighlightLayer(world).onBeforeBlurObservable,
+    "a highlight layer's onAfterBlurObservable": (world) => CreateHighlightLayer(world).onAfterBlurObservable,
     onAfterRenderTargetsRenderObservable: (world) => world.scene.onAfterRenderTargetsRenderObservable,
     onBeforeDrawPhaseObservable: (world) => world.scene.onBeforeDrawPhaseObservable,
     onBeforeRenderingGroupObservable: (world) => world.scene.onBeforeRenderingGroupObservable,
     onAfterDrawPhaseObservable: (world) => world.scene.onAfterDrawPhaseObservable,
     onAfterCameraRenderObservable: (world) => world.scene.onAfterCameraRenderObservable,
 };
+
+function CreateHighlightLayer(world: IWorld): HighlightLayer {
+    const layer = new HighlightLayer("highlight", world.scene, { mainTextureFixedSize: 16, blurTextureSizeRatio: 1 });
+    layer.addMesh(world.box, Color3.Red());
+    world.name(layer.mainTexture, "highlight");
+    return layer;
+}
 
 // What a hook does
 const Actions: { [name: string]: (world: IWorld) => void } = {
