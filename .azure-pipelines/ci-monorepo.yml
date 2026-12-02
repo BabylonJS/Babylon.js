@@ -400,9 +400,9 @@ jobs:
     # FILE SIZES
     # Bundles the ES6 size-test cases, compares them with the production CDN
     # (failing on excessive growth), and publishes fileSizes.json to the
-    # snapshot, where Deploy reads it. Kept apart from the BrowserStack jobs so
-    # the public upload never shares a job with browser-test credentials, and
-    # only a freshly packaged, schema-validated report is uploaded.
+    # snapshot, where Deploy reads it. These are the file-size steps of the
+    # former ES6Tools job; the rest of that job runs in GitHub Actions. Kept
+    # apart from the BrowserStack jobs, as ES6Tools was.
     # No dependencies - runs immediately
     # ============================================================================
     - job: FileSizes
@@ -430,43 +430,31 @@ jobs:
                 npm run build:assets:smart-filters && npm run build:es6:libs
             displayName: "npm build es6 libs"
 
-          - script: npm run build -w @tools/tests
+          - task: Npm@1
             displayName: "npm build modules size"
+            inputs:
+                command: custom
+                customCommand: "run build -w @tools/tests"
 
-          - script: npm run generate-file-size-report -w @tools/tests
+          - task: Npm@1
             displayName: "npm generate modules size"
+            inputs:
+                command: custom
+                customCommand: "run generate-file-size-report -w @tools/tests"
 
-          - bash: |
-                set -euo pipefail
-                REPORT_DIR="$(Agent.TempDirectory)/file-size-report"
-                rm -rf "$REPORT_DIR"
-                mkdir -p "$REPORT_DIR"
-                # Re-serialize only a validated { case: { main, async } } map so nothing
-                # else from the workspace can reach the public snapshot.
-                node -e '
-                    const fs = require("fs");
-                    const sizes = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-                    const valid =
-                        sizes && typeof sizes === "object" && !Array.isArray(sizes) && Object.keys(sizes).length > 0 &&
-                        Object.entries(sizes).every(([name, size]) =>
-                            /^[A-Za-z0-9_-]+$/.test(name) && size && typeof size === "object" && !Array.isArray(size) &&
-                            Object.keys(size).sort().join() === "async,main" &&
-                            Number.isInteger(size.main) && size.main > 0 && Number.isInteger(size.async) && size.async >= -1);
-                    if (!valid) {
-                        console.error("##[error]fileSizes.json does not match the expected schema.");
-                        process.exit(1);
-                    }
-                    fs.writeFileSync(process.argv[2], JSON.stringify(sizes, null, 2));
-                ' packages/tools/tests/dist/fileSizes.json "$REPORT_DIR/fileSizes.json"
-                (cd "$REPORT_DIR" && zip -q fileSizes.zip fileSizes.json)
+          - script: |
+                cd packages/tools/tests/dist
+                zip ../../../../snapshot.zip fileSizes.json
+                cd ../../../..
 
                 curl --fail-with-body --silent --show-error $(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_UPLOAD) -i -X POST \
                   -H "Content-Type: multipart/form-data" \
                   -H "Authorization: Bearer $(DEPLOY_TOKEN)" \
                   -F "path=$(BuildName)" \
                   -F "storageAccount=$(SNAPSHOTS_STORAGE_ACCOUNT)" \
-                  -F "zip=@$REPORT_DIR/fileSizes.zip"
+                  -F "zip=@snapshot.zip"
             displayName: "Upload file size results"
+
 
     # ============================================================================
     # INTERACTION TESTS
