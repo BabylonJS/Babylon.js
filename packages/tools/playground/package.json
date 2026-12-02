@@ -15,7 +15,7 @@
         "serve:https": "vite --host :: --https",
         "serve:dev": "vite",
         "serve:next": "vite -c vite.next.config.ts",
-        "test:esm": "npm run build:esm && playwright test --config playwright.esm.config.ts",
+        "test:esm": "playwright test --config playwright.esm.config.ts",
         "clean": "rimraf dist"
     },
     "devDependencies": {
