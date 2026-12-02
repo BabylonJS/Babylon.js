@@ -8,6 +8,7 @@ import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Color4 } from "core/Maths/math.color";
 
 import "core/Engines/Extensions/engine.multiRender";
+import "core/Engines/Extensions/engine.multiview";
 import "core/Engines/Extensions/engine.readTexture";
 import "core/Engines/Extensions/engine.renderTarget";
 import "core/Engines/Extensions/engine.transformFeedback";
@@ -40,6 +41,24 @@ interface IContext {
     mipmapped: RenderTargetWrapper;
     /** A render target with an integer format */
     integer: RenderTargetWrapper;
+    /** A multiview render target */
+    views: RenderTargetWrapper;
+    /** Another multiview render target, over the texture arrays of the first */
+    sameViews: RenderTargetWrapper;
+    /** A multiview render target with the color texture array of the first, and a depth texture array of its own */
+    sameColorViews: RenderTargetWrapper;
+    /** A multiview render target with the depth texture array of the first, and a color texture array of its own */
+    sameDepthViews: RenderTargetWrapper;
+    /** A multiview render target with texture arrays of its own */
+    otherViews: RenderTargetWrapper;
+    /** A space warp render target with the depth texture array of the first multiview render target */
+    spaceWarp: RenderTargetWrapper;
+    /** Gives a multiview render target the texture arrays of another, as an XR layer does with the images of a frame */
+    repoint: (target: RenderTargetWrapper, source: RenderTargetWrapper) => void;
+    /** Gives a multiview render target new texture arrays */
+    repointToNew: (target: RenderTargetWrapper) => void;
+    /** A 2D array texture that wraps the color texture array of a multiview render target */
+    wrapViews: (target: RenderTargetWrapper) => InternalTexture;
     /** The contents of the framebuffers, by name */
     contents: Record<string, IBuffers>;
     /** What each read saw */
@@ -101,6 +120,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         colorTextures: new Map<unknown, unknown>(),
         // the framebuffers that do not draw into their color attachment
         noDrawBuffer: new Set<unknown>(),
+        // the depth texture array of each multiview framebuffer
+        depthTextures: new Map<unknown, unknown>(),
     };
     let label = "mesh";
     let nextId = 0;
@@ -108,7 +129,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     // A framebuffer holds what its color texture holds: a framebuffer without a name (the one the engine reads a texture with) is
     // told by the render target its texture belongs to
     const nameOf = (framebuffer: unknown): string => {
-        let name = framebuffer ? names.get(framebuffer) : "canvas";
+        // a multiview framebuffer holds what the texture array attached to it holds: two of them can share one
+        let name = framebuffer ? (names.get(state.colorTextures.get(framebuffer)) ?? names.get(framebuffer)) : "canvas";
         if (!name) {
             const texture = state.colorTextures.get(framebuffer);
             for (const [other, otherTexture] of state.colorTextures) {
@@ -126,7 +148,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const buffers = (framebuffer: unknown): IBuffers => {
         const name = nameOf(framebuffer);
         if (!contents[name]) {
-            const key = state.renderbuffers.get(framebuffer) ?? framebuffer;
+            const key = state.depthTextures.get(framebuffer) ?? state.renderbuffers.get(framebuffer) ?? framebuffer;
             let depthStencil = depthStencils.get(key);
             if (!depthStencil) {
                 depthStencils.set(key, (depthStencil = { depth: [], stencil: [] }));
@@ -174,6 +196,22 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             state.textureFramebuffers.set(texture, (framebuffers = new Set()));
         }
         framebuffers.add(state.framebuffer);
+    };
+    // OVR_multiview2: the texture arrays of a multiview render target are attached at every bind
+    const multiview = {
+        framebufferTextureMultiviewOVR: (_target: number, attachment: number, texture: unknown) => {
+            if (attachment === gl.COLOR_ATTACHMENT0) {
+                state.colorTextures.set(state.framebuffer, texture);
+                calls.push(`attach ${names.get(texture)}`);
+                let framebuffers = state.textureFramebuffers.get(texture);
+                if (!framebuffers) {
+                    state.textureFramebuffers.set(texture, (framebuffers = new Set()));
+                }
+                framebuffers.add(state.framebuffer);
+            } else {
+                state.depthTextures.set(state.framebuffer, texture);
+            }
+        },
     };
     gl.framebufferRenderbuffer = (_target: number, attachment: number, _renderbufferTarget: number, renderbuffer: unknown) => {
         if (attachment !== gl.COLOR_ATTACHMENT0 && renderbuffer) {
@@ -341,6 +379,20 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const multisampled = create("multisampled", { samples: 4 });
     const mipmapped = create("mipmapped", { generateMipMaps: true });
     const integer = create("integer", { format: Constants.TEXTUREFORMAT_RGBA_INTEGER, type: Constants.TEXTURETYPE_UNSIGNED_INTEGER });
+    engine.getCaps().multiview = multiview;
+    const createViews = (name: string, color?: unknown, depth?: unknown): RenderTargetWrapper => {
+        const target = engine.createMultiviewRenderTargetTexture(16, 16, color as WebGLTexture, depth as WebGLTexture);
+        if (!color) {
+            names.set((target as any)._colorTextureArray, name);
+        }
+        return target;
+    };
+    const views = createViews("views");
+    const sameViews = createViews("", (views as any)._colorTextureArray, (views as any)._depthStencilTextureArray);
+    const sameColorViews = createViews("", (views as any)._colorTextureArray);
+    const sameDepthViews = createViews("views with the same depth", undefined, (views as any)._depthStencilTextureArray);
+    const otherViews = createViews("other views");
+    const spaceWarp = createViews("motion vectors", undefined, (views as any)._depthStencilTextureArray);
     engine.restoreDefaultFramebuffer();
     calls.length = 0;
     reads.length = 0;
@@ -362,6 +414,25 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         multisampled,
         mipmapped,
         integer,
+        views,
+        sameViews,
+        sameColorViews,
+        sameDepthViews,
+        otherViews,
+        spaceWarp,
+        repoint: (target, source) => {
+            (target as any)._colorTextureArray = (source as any)._colorTextureArray;
+            (target as any)._depthStencilTextureArray = (source as any)._depthStencilTextureArray;
+        },
+        repointToNew: (target) => {
+            names.set(((target as any)._colorTextureArray = gl.createTexture()), "new views");
+            (target as any)._depthStencilTextureArray = gl.createTexture();
+        },
+        wrapViews: (target) => {
+            const texture = engine.wrapWebGLTexture((target as any)._colorTextureArray, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE, 16, 16);
+            texture.is2DArray = true;
+            return texture;
+        },
         contents,
         reads,
         calls,
@@ -405,7 +476,7 @@ function Run(steps: Step[], lazy: boolean, options?: { useReverseDepthBuffer?: b
 
 // What an application, or the engine, can do between the clear of a camera's target and the camera's first draw into it. Each
 // scenario starts with the target bound.
-const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multisampled" | "mipmapped"; steps: Step[]; reverseDepth?: boolean } } = {
+const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multisampled" | "mipmapped" | "views"; steps: Step[]; reverseDepth?: boolean } } = {
     "draws at once": { steps: [(c) => c.clearLazily(), (c) => c.draw()] },
     "draws nothing": { steps: [(c) => c.clearLazily()] },
     "renders another target first": {
@@ -772,10 +843,63 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
     },
 };
 
+// A multiview render target keeps its attachments in two texture arrays, outside its textures, and attaches them at every bind.
+// Each scenario clears the first multiview render target, then uses another render target, or a texture, before drawing into it.
+const MultiviewUses: { [name: string]: { steps: Step[]; shares: boolean } } = {
+    "another multiview render target over the same texture arrays": { shares: true, steps: [(c) => c.engine.bindMultiviewFramebuffer(c.sameViews), (c) => c.draw("other")] },
+    "another multiview render target over the same color texture array": {
+        shares: true,
+        steps: [(c) => c.engine.bindMultiviewFramebuffer(c.sameColorViews), (c) => c.draw("other")],
+    },
+    "another multiview render target over the same depth texture array": {
+        shares: true,
+        steps: [(c) => c.engine.bindMultiviewFramebuffer(c.sameDepthViews), (c) => c.draw("other")],
+    },
+    "a space warp render target over the same depth texture array": { shares: true, steps: [(c) => c.engine.bindSpaceWarpFramebuffer(c.spaceWarp), (c) => c.draw("other")] },
+    "a multiview render target that is given its texture arrays, and is bound again": {
+        shares: true,
+        steps: [
+            (c) => c.engine.bindMultiviewFramebuffer(c.otherViews),
+            (c) => c.repoint(c.otherViews, c.views),
+            (c) => c.engine.bindMultiviewFramebuffer(c.otherViews),
+            (c) => c.draw("other"),
+        ],
+    },
+    "a multiview render target that is given its texture arrays while another target is bound": {
+        shares: true,
+        steps: [(c) => c.engine.bindFramebuffer(c.b), (c) => c.repoint(c.otherViews, c.views), (c) => c.engine.bindMultiviewFramebuffer(c.otherViews), (c) => c.draw("other")],
+    },
+    "a texture that wraps its color texture array, sampled into another target": {
+        shares: true,
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => {
+                c.engine._bindTexture(0, c.wrapViews(c.views), "sampler");
+                c.draw("other");
+                c.engine._bindTexture(0, null, "sampler");
+            },
+        ],
+    },
+    "new texture arrays of its own, given while another target is bound": {
+        shares: true,
+        steps: [(c) => c.engine.bindFramebuffer(c.b), (c) => c.draw("other"), (c) => c.repointToNew(c.views)],
+    },
+    "a multiview render target with texture arrays of its own": { shares: false, steps: [(c) => c.engine.bindMultiviewFramebuffer(c.otherViews), (c) => c.draw("other")] },
+    "a render target": { shares: false, steps: [(c) => c.engine.bindFramebuffer(c.b), (c) => c.draw("other")] },
+};
+for (const name in MultiviewUses) {
+    Scenarios[`is a multiview render target, and uses ${name} first`] = {
+        target: "views",
+        steps: [(c) => c.clearLazily(), ...MultiviewUses[name].steps, (c) => c.engine.bindMultiviewFramebuffer(c.views), (c) => c.draw()],
+    };
+}
+
 function RunScenario(name: string, lazy: boolean): IContext {
     const scenario = Scenarios[name];
     const bind: Step = (c) => {
-        if (scenario.target && scenario.target !== "canvas") {
+        if (scenario.target === "views") {
+            c.engine.bindMultiviewFramebuffer(c.views);
+        } else if (scenario.target && scenario.target !== "canvas") {
             c.engine.bindFramebuffer(c[scenario.target]);
         }
     };
@@ -871,6 +995,27 @@ describe("Lazy clear with WebGL", () => {
             const lazy = RunScenario(name, true);
             expect(lazy.calls.indexOf("clear a")).toBeGreaterThanOrEqual(0);
             expect(lazy.calls.indexOf("clear a")).toBeLessThan(lazy.calls.indexOf("draw b into b"));
+        }
+    });
+
+    // The model tells two multiview render targets over the same texture array apart only by their contents: the order of the
+    // calls tells the clear is issued before the other render target draws, and stays recorded when nothing is shared.
+    it.each(Object.keys(MultiviewUses))("issues the clear of a multiview render target before %s is drawn into or sampled, and only then", (name) => {
+        const lazy = RunScenario(`is a multiview render target, and uses ${name} first`, true);
+        const clear = lazy.calls.indexOf("clear views");
+        const other = lazy.calls.findIndex((call) => call.startsWith("draw other"));
+
+        expect(lazy.calls.filter((call) => call.startsWith("clear"))).toEqual(["clear views"]);
+        expect(other).toBeGreaterThanOrEqual(0);
+        if (name.startsWith("new texture arrays")) {
+            // the clear is the one of the arrays it was recorded for: it is issued before the new ones are attached
+            expect(clear).toBeGreaterThan(other);
+            expect(clear).toBeLessThan(lazy.calls.lastIndexOf("attach new views"));
+        } else if (MultiviewUses[name].shares) {
+            expect(clear).toBeLessThan(other);
+        } else {
+            expect(clear).toBeGreaterThan(other);
+            expect(lazy.calls.slice(-2)).toEqual(["clear views", "draw mesh into views"]);
         }
     });
 

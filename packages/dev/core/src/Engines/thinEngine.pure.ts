@@ -1145,6 +1145,30 @@ export class ThinEngine extends AbstractEngine {
         this._lazyClearDepthMask = this._depthCullingState.depthMask;
         this._lazyClearColorWrite = this._colorWrite;
         this._lazyClearStencilMask = this._stencilState.mask;
+        // A multiview render target keeps its attachments, two texture arrays, outside its textures: they are the resources
+        // other render targets and textures are checked against
+        const renderTarget = this._currentRenderTarget as Nullable<WebGLRenderTargetWrapper>;
+        if (renderTarget && (renderTarget._colorTextureArray || renderTarget._depthStencilTextureArray)) {
+            this._lazyClearColorResource = renderTarget._colorTextureArray;
+            this._lazyClearDepthResource = renderTarget._depthStencilTextureArray;
+        }
+    }
+
+    protected override _lazyClearBeforeBind(renderTarget: RenderTargetWrapper, subTarget: number): void {
+        if (this._lazyClearTarget === renderTarget) {
+            // A multiview render target attaches its texture arrays at every bind. If they were replaced since the clear was
+            // recorded, the clear is the one of the arrays still attached: it is issued before the new ones are.
+            const colorTextureArray = (renderTarget as WebGLRenderTargetWrapper)._colorTextureArray;
+            const depthStencilTextureArray = (renderTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray;
+            if (
+                (colorTextureArray || depthStencilTextureArray) &&
+                (colorTextureArray !== this._lazyClearColorResource || depthStencilTextureArray !== this._lazyClearDepthResource)
+            ) {
+                this._flushLazyClear();
+                return;
+            }
+        }
+        super._lazyClearBeforeBind(renderTarget, subTarget);
     }
 
     protected override _lazyClearRecorded(depth: boolean, _stencil: boolean): void {
@@ -1156,7 +1180,16 @@ export class ThinEngine extends AbstractEngine {
 
     protected override _lazyClearSharesBuffersWith(target: RenderTargetWrapper, renderTarget: RenderTargetWrapper): boolean {
         const depthStencilBuffer = (target as WebGLRenderTargetWrapper)._depthStencilBuffer;
-        return !!depthStencilBuffer && depthStencilBuffer === (renderTarget as WebGLRenderTargetWrapper)._depthStencilBuffer;
+        if (depthStencilBuffer && depthStencilBuffer === (renderTarget as WebGLRenderTargetWrapper)._depthStencilBuffer) {
+            return true;
+        }
+        // the texture arrays of a multiview render target: another one can be created over the same arrays
+        const colorTextureArray = (renderTarget as WebGLRenderTargetWrapper)._colorTextureArray;
+        const depthStencilTextureArray = (renderTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray;
+        return (
+            (!!colorTextureArray && (colorTextureArray === this._lazyClearColorResource || colorTextureArray === this._lazyClearDepthResource)) ||
+            (!!depthStencilTextureArray && (depthStencilTextureArray === this._lazyClearColorResource || depthStencilTextureArray === this._lazyClearDepthResource))
+        );
     }
 
     /**
