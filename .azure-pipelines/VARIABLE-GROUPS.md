@@ -171,7 +171,9 @@ match.
    deploys the tools (including the Playground), and Monorepo CI builds and
    deploys the general CDN (`cdn/master`). Runs triggered from a release tag
    (`refs/tags/X`) use the `refs/heads/master` snapshot path and deploy to
-   `cdn/master`.
+   `cdn/master`. Before deploying, Monorepo CI re-runs the unit tests and the
+   full ES6 checks on the checked-out tag (`DeployUnitTests` and
+   `DeployES6Checks`). For pull requests these checks run in GitHub Actions.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
 a manual emergency fallback.
@@ -215,13 +217,15 @@ One-time setup:
 - Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
   `cd-mcp-registry` only. Never store it in the repository.
 
-`npm run verify:mcp-packages` is a required check that runs in Monorepo CI
-(`ci-monorepo`, job "ES6 tools") on every PR and master commit, because the
-network-isolated release pipeline cannot run extra steps. It validates the
-manifests, packs each standalone package, checks the packed `server.json`,
-`mcpName`, bin, and Node shebang, and completes an MCP `initialize` handshake
-with each packed entry point. A release is cut from master, so a broken package
-fails CI before it can be released.
+`npm run verify:mcp-packages` is a required check because the network-isolated
+release pipeline cannot run extra steps. It runs in the GitHub Actions `CI`
+workflow (`.github/workflows/ci.yml`, job "ES6 build, tree-shaking, and package
+checks", reported through the required `CI result` check) on every PR and
+master push. Monorepo CI runs it again in `DeployES6Checks` before a deployment.
+It validates the manifests, packs each standalone package, checks the packed
+`server.json`, `mcpName`, bin, and Node shebang, and completes an MCP
+`initialize` handshake with each packed entry point. A release is cut from
+master, so a broken package fails CI before it can be released.
 
 ## Linking the Variable Group
 
