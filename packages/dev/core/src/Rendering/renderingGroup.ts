@@ -1,5 +1,5 @@
 import { SmartArray, SmartArrayNoDuplicate } from "../Misc/smartArray";
-import { type SubMesh } from "../Meshes/subMesh";
+import { SubMesh } from "../Meshes/subMesh.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
 import { type Nullable, type DeepImmutable } from "../types";
 import { Vector3 } from "../Maths/math.vector.pure";
@@ -20,10 +20,11 @@ import { type Camera } from "../Cameras/camera";
  */
 export class RenderingGroup {
     private static _ZeroVector: DeepImmutable<Vector3> = Vector3.Zero();
-    // Incremented by each sort key read from a world matrix getter (see _RenderSorted).
-    private static _WorldMatrixKeyings = 0;
-    // The value of _WorldMatrixKeyings when the queues of this group were last emptied or checked for retired entries.
-    private _checkedWorldMatrixKeyings = RenderingGroup._WorldMatrixKeyings;
+    // The value of SubMesh._DisposeCount when each queue was last emptied or checked for retired entries (see _RemoveRetired).
+    private _depthOnlyDisposeCount = SubMesh._DisposeCount;
+    private _opaqueDisposeCount = SubMesh._DisposeCount;
+    private _alphaTestDisposeCount = SubMesh._DisposeCount;
+    private _transparentDisposeCount = SubMesh._DisposeCount;
     private _scene: Scene;
     private _opaqueSubMeshes = new SmartArray<SubMesh>(256);
     /** @internal */
@@ -143,16 +144,22 @@ export class RenderingGroup {
         renderTransparentMeshes: boolean = true,
         customRenderTransparentSubMeshes?: (transparentSubMeshes: SmartArray<SubMesh>, renderingGroup?: RenderingGroup) => void
     ): void {
-        this._removeRetiredEntries();
-
         if (customRenderFunction) {
+            this._removeRetiredEntries();
             customRenderFunction(this._opaqueSubMeshes, this._alphaTestSubMeshes, this._transparentSubMeshes, this._depthOnlySubMeshes);
             return;
         }
 
         const engine = this._scene.getEngine();
 
+        // A submesh disposed since a queue was filled (by a world matrix observer run for a sort key, for instance) may be one of its entries.
+        // Only then is the queue checked, at its turn to be drawn: the other renders compare two numbers per queue.
+
         // Depth only
+        if (this._depthOnlyDisposeCount !== SubMesh._DisposeCount) {
+            this._depthOnlyDisposeCount = SubMesh._DisposeCount;
+            RenderingGroup._RemoveRetired(this._depthOnlySubMeshes);
+        }
         if (renderDepthOnlyMeshes && this._depthOnlySubMeshes.length !== 0) {
             engine.setColorWrite(false);
             this._renderAlphaTest(this._depthOnlySubMeshes);
@@ -160,13 +167,19 @@ export class RenderingGroup {
         }
 
         // Opaque
-        this._removeRetiredEntries();
+        if (this._opaqueDisposeCount !== SubMesh._DisposeCount) {
+            this._opaqueDisposeCount = SubMesh._DisposeCount;
+            RenderingGroup._RemoveRetired(this._opaqueSubMeshes);
+        }
         if (renderOpaqueMeshes && this._opaqueSubMeshes.length !== 0) {
             this._renderOpaque(this._opaqueSubMeshes);
         }
 
         // Alpha test
-        this._removeRetiredEntries();
+        if (this._alphaTestDisposeCount !== SubMesh._DisposeCount) {
+            this._alphaTestDisposeCount = SubMesh._DisposeCount;
+            RenderingGroup._RemoveRetired(this._alphaTestSubMeshes);
+        }
         if (renderAlphaTestMeshes && this._alphaTestSubMeshes.length !== 0) {
             this._renderAlphaTest(this._alphaTestSubMeshes);
         }
@@ -191,7 +204,10 @@ export class RenderingGroup {
         }
 
         // Transparent
-        this._removeRetiredEntries();
+        if (this._transparentDisposeCount !== SubMesh._DisposeCount) {
+            this._transparentDisposeCount = SubMesh._DisposeCount;
+            RenderingGroup._RemoveRetired(this._transparentSubMeshes);
+        }
         if (renderTransparentMeshes && (customRenderTransparentSubMeshes || this._transparentSubMeshes.length !== 0 || this._scene.useOrderIndependentTransparency)) {
             engine.setStencilBuffer(stencilState);
             if (customRenderTransparentSubMeshes) {
@@ -273,17 +289,25 @@ export class RenderingGroup {
         subMeshes.length = write;
     }
 
-    // A sort key read from a world matrix getter can run world matrix observers, which can retire an entry of any queue already filled.
-    // Only then are the queues checked before they are drawn: the other renders compare two numbers per queue.
+    // The four queues are handed to a custom render function together: each one is checked if a submesh was disposed since its last check.
     private _removeRetiredEntries(): void {
-        if (this._checkedWorldMatrixKeyings === RenderingGroup._WorldMatrixKeyings) {
-            return;
+        const disposeCount = SubMesh._DisposeCount;
+        if (this._depthOnlyDisposeCount !== disposeCount) {
+            this._depthOnlyDisposeCount = disposeCount;
+            RenderingGroup._RemoveRetired(this._depthOnlySubMeshes);
         }
-        this._checkedWorldMatrixKeyings = RenderingGroup._WorldMatrixKeyings;
-        RenderingGroup._RemoveRetired(this._depthOnlySubMeshes);
-        RenderingGroup._RemoveRetired(this._opaqueSubMeshes);
-        RenderingGroup._RemoveRetired(this._alphaTestSubMeshes);
-        RenderingGroup._RemoveRetired(this._transparentSubMeshes);
+        if (this._opaqueDisposeCount !== disposeCount) {
+            this._opaqueDisposeCount = disposeCount;
+            RenderingGroup._RemoveRetired(this._opaqueSubMeshes);
+        }
+        if (this._alphaTestDisposeCount !== disposeCount) {
+            this._alphaTestDisposeCount = disposeCount;
+            RenderingGroup._RemoveRetired(this._alphaTestSubMeshes);
+        }
+        if (this._transparentDisposeCount !== disposeCount) {
+            this._transparentDisposeCount = disposeCount;
+            RenderingGroup._RemoveRetired(this._transparentSubMeshes);
+        }
     }
 
     /**
@@ -306,7 +330,9 @@ export class RenderingGroup {
         const useAlphaIndex = transparent || sortCompareFn === RenderingGroup.defaultTransparentSortCompare;
         if (useAlphaIndex || sortCompareFn === RenderingGroup.frontToBackSortCompare || sortCompareFn === RenderingGroup.backToFrontSortCompare) {
             const cameraPosition = camera ? camera.globalPosition : RenderingGroup._ZeroVector;
-            // Set when an entry may have been retired after it was queued: the queue is then checked once all the keys are prepared.
+            // A key read from a world matrix getter can run world matrix observers, which can retire any entry of the queue, including
+            // one already keyed. The queue is checked once all the keys are prepared, and only if a submesh was disposed meanwhile.
+            const disposeCount = SubMesh._DisposeCount;
             let checkRetired = false;
             for (; subIndex < subMeshes.length; subIndex++) {
                 subMesh = subMeshes.data[subIndex];
@@ -326,10 +352,6 @@ export class RenderingGroup {
                     // A partial submesh created with createBoundingBox set to false has no bounds until its mesh synchronizes them.
                     // Its key is the world position of its mesh, from the getter the draw uses: the cached matrix is the one of the
                     // previous frame when a render target renders before the scene evaluates its active meshes.
-                    // That getter can run world matrix observers, which can retire any entry of the queue, including one already keyed.
-                    checkRetired = true;
-                    // The queues not drawn yet, in this group and the next ones, are checked too before they are drawn.
-                    RenderingGroup._WorldMatrixKeyings++;
                     const world = subMesh.getMesh().getWorldMatrix().m;
                     const x = world[12] - cameraPosition.x;
                     const y = world[13] - cameraPosition.y;
@@ -337,7 +359,7 @@ export class RenderingGroup {
                     subMesh._distanceToCamera = Math.sqrt(x * x + y * y + z * z);
                 }
             }
-            if (checkRetired) {
+            if (checkRetired || disposeCount !== SubMesh._DisposeCount) {
                 RenderingGroup._RemoveRetired(subMeshes);
             }
             if (subMeshes.length === 0) {
@@ -466,7 +488,7 @@ export class RenderingGroup {
         this._transparentSubMeshes.reset();
         this._alphaTestSubMeshes.reset();
         this._depthOnlySubMeshes.reset();
-        this._checkedWorldMatrixKeyings = RenderingGroup._WorldMatrixKeyings;
+        this._depthOnlyDisposeCount = this._opaqueDisposeCount = this._alphaTestDisposeCount = this._transparentDisposeCount = SubMesh._DisposeCount;
         this._particleSystems.reset();
         this.prepareSprites();
         this._edgesRenderers.reset();

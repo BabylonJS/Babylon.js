@@ -208,6 +208,8 @@ export class SubMesh implements ICullable {
     public _wasDispatched = false;
     /** @internal Set by dispose: an entry already queued for rendering must not be drawn. */
     public _isDisposed = false;
+    /** @internal Incremented by each dispose: the rendering groups check their queues for disposed entries only when it changed. */
+    public static _DisposeCount = 0;
 
     /** @internal */
     public _renderId = 0;
@@ -802,6 +804,7 @@ export class SubMesh implements ICullable {
      */
     public dispose(immediate = false): void {
         this._isDisposed = true;
+        SubMesh._DisposeCount++;
 
         if (this._linesIndexBuffer) {
             this._mesh.getScene().getEngine()._releaseBuffer(this._linesIndexBuffer);

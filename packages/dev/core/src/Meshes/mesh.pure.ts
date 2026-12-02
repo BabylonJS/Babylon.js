@@ -4516,10 +4516,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 }
 
                 //indices are now reordered
-                // Detached while the indices are set, which recreates the global submesh and would dispose them: they stay live
-                const originalSubMeshes = this.subMeshes.splice(0);
+                const originalSubMeshes = this.subMeshes.slice(0);
                 this.setIndices(indices);
-                this.releaseSubMeshes();
                 this.subMeshes = originalSubMeshes;
                 if (successCallback) {
                     successCallback(this);
@@ -5403,11 +5401,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         const internalDataInfo = this._internalMeshDataInfo;
 
         if (!internalDataInfo._sourcePositions) {
-            // Detached while the position buffer is set up: a new buffer recreates the global submesh of an unindexed mesh, which disposes
-            // the submeshes of the mesh. They stay live (they can already be queued for rendering), and the recreated one is released.
-            const submeshes = this.subMeshes.splice(0);
+            const submeshes = this.subMeshes.slice();
             this.setPositionsForCPUSkinning();
-            this.releaseSubMeshes();
             this.subMeshes = submeshes;
         }
 

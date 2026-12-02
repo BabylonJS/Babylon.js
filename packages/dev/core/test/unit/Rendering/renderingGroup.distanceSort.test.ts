@@ -3,11 +3,13 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { Material } from "core/Materials/material";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { MultiMaterial } from "core/Materials/multiMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
+import "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Skeleton } from "core/Bones/skeleton";
 import { Bone } from "core/Bones/bone";
@@ -435,8 +437,8 @@ it.each(
 const SubMeshRestorations = [
     {
         setup: "CPU skinning set up on first use for an unindexed mesh",
-        // Babylon's own setups no longer dispose the submeshes they keep.
-        disposed: false,
+        // Disposed by the geometry change, then attached again: live all the same.
+        disposed: true,
         prepare: (mesh: Mesh) => {
             mesh.convertToUnIndexedMesh();
             const vertices = mesh.getTotalVertices();
@@ -454,12 +456,11 @@ const SubMeshRestorations = [
     },
     {
         setup: "optimizeIndices",
-        disposed: false,
+        disposed: true,
         prepare: async (mesh: Mesh) => await new Promise<void>((resolve) => mesh.optimizeIndices(() => resolve())),
     },
     {
         setup: "application code saving and restoring the submeshes around new positions",
-        // Disposed by the geometry change, then attached again: live all the same.
         disposed: true,
         prepare: (mesh: Mesh) => {
             mesh.convertToUnIndexedMesh();
@@ -610,3 +611,281 @@ it.each(LaterQueues)(
         }
     }
 );
+
+it("keeps the submesh layout of the instances of an indexed mesh when CPU skinning is set up on first use", async () => {
+    const { engine, scene, material } = CreateSortedScene(Material.MATERIAL_OPAQUE, RenderingGroup.frontToBackSortCompare);
+    try {
+        const draws: string[] = [];
+        let drawing = "";
+        vi.spyOn(engine, "drawElementsType").mockImplementation((_fillMode: number, start: number, count: number) => {
+            draws.push(`${drawing} ${start}+${count}`);
+        });
+        const originalRender = SubMesh.prototype.render;
+        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+            drawing = this.getMesh().name;
+            return originalRender.call(this, enableAlphaMode);
+        });
+
+        // An indexed box with one submesh per material, skinned on the CPU.
+        const source = CreateBox("source", {}, scene);
+        const vertices = source.getTotalVertices();
+        const weights = new Float32Array(vertices * 4);
+        for (let i = 0; i < vertices; i++) {
+            weights[i * 4] = 1;
+        }
+        source.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(vertices * 4));
+        source.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+        const skeleton = new Skeleton("skeleton", "skeleton", scene);
+        new Bone("root", skeleton);
+        source.skeleton = skeleton;
+        source.computeBonesUsingShaders = false;
+        const materials = new MultiMaterial("materials", scene);
+        materials.subMaterials.push(material, material.clone("second"));
+        source.material = materials;
+        source.releaseSubMeshes();
+        new SubMesh(0, 0, vertices, 0, 18, source);
+        new SubMesh(1, 0, vertices, 18, 18, source);
+        const layout = [...source.subMeshes];
+        // A mirrored instance is drawn as a regular mesh, from its own submeshes.
+        const mirrored = source.createInstance("mirrored");
+        mirrored.position.x = 3;
+        mirrored.scaling.x = -1;
+        const ranges = (mesh: { subMeshes: SubMesh[] }) => mesh.subMeshes.map((sub) => `${sub.materialIndex}: ${sub.indexStart}+${sub.indexCount}`);
+        expect(ranges(mirrored)).toEqual(["0: 0+18", "1: 18+18"]);
+        expect(source.isVertexBufferUpdatable(VertexBuffer.PositionKind)).toBe(false);
+
+        // The first render sets up CPU skinning, which replaces the position buffer by an updatable one.
+        scene.render();
+        await scene.whenReadyAsync();
+        expect(source.isVertexBufferUpdatable(VertexBuffer.PositionKind)).toBe(true);
+        expect(source.subMeshes).toEqual(layout);
+        expect(layout.every((sub) => !sub._isDisposed)).toBe(true);
+        expect(ranges(mirrored)).toEqual(["0: 0+18", "1: 18+18"]);
+        for (let frame = 0; frame < 2; frame++) {
+            draws.length = 0;
+            scene.render();
+            expect(draws).toEqual(["source 0+18", "source 18+18", "mirrored 0+18", "mirrored 18+18"]);
+        }
+    } finally {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    }
+});
+
+it("builds the wireframe index buffer of a kept submesh from the indices remapped by optimizeIndices", async () => {
+    const { engine, scene, material } = CreateSortedScene(Material.MATERIAL_OPAQUE, RenderingGroup.frontToBackSortCompare);
+    try {
+        const lineBuffers: number[][] = [];
+        const originalCreateIndexBuffer = engine.createIndexBuffer;
+        vi.spyOn(engine, "createIndexBuffer").mockImplementation(function (this: NullEngine, indices, updatable, label) {
+            lineBuffers.push(Array.from(indices as ArrayLike<number>));
+            return originalCreateIndexBuffer.call(this, indices, updatable, label);
+        });
+        const lines = (indices: ArrayLike<number>) => {
+            const result: number[] = [];
+            for (let index = 0; index < indices.length; index += 3) {
+                result.push(indices[index], indices[index + 1], indices[index + 1], indices[index + 2], indices[index + 2], indices[index]);
+            }
+            return result;
+        };
+
+        const box = CreateBox("box", {}, scene);
+        material.wireframe = true;
+        box.material = material;
+        const kept = box.subMeshes[0];
+        const before = Array.from(box.getIndices()!);
+
+        // Warm the wireframe cache of the submesh.
+        scene.render();
+        await scene.whenReadyAsync();
+        scene.render();
+        expect(lineBuffers).toContainEqual(lines(before));
+        lineBuffers.length = 0;
+        scene.render();
+        expect(lineBuffers).toEqual([]);
+        expect((kept as any)._linesIndexBuffer).not.toBeNull();
+
+        await new Promise<void>((resolve) => box.optimizeIndices(() => resolve()));
+        const after = Array.from(box.getIndices()!);
+        expect(after).not.toEqual(before);
+        expect(box.subMeshes).toEqual([kept]);
+
+        // The next wireframe draw builds its lines from the remapped indices, once.
+        lineBuffers.length = 0;
+        scene.render();
+        scene.render();
+        expect(lineBuffers).toEqual([lines(after)]);
+
+        // A wireframe drawn for the first time after the optimization binds the same lines.
+        box.releaseSubMeshes();
+        box._createGlobalSubMesh(true);
+        lineBuffers.length = 0;
+        scene.render();
+        expect(lineBuffers).toEqual([lines(after)]);
+    } finally {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    }
+});
+
+// Two rendering groups, each with a box keyed from its world matrix (no bounds) in its sorted opaque and transparent queues.
+// A render target draws them before the scene evaluates its active meshes: its sort keys are the first reads of the world matrices.
+function CreateKeyedGroups() {
+    const { engine, scene, material, camera } = CreateSortedScene(Material.MATERIAL_OPAQUE, RenderingGroup.frontToBackSortCompare);
+    scene.setRenderingOrder(1, RenderingGroup.frontToBackSortCompare, null, null);
+    const transparent = new StandardMaterial("transparent", scene);
+    transparent.transparencyMode = Material.MATERIAL_ALPHABLEND;
+    const boxes: Mesh[] = [];
+    for (const renderingGroupId of [0, 1]) {
+        for (const boxMaterial of [material, transparent]) {
+            const box = CreateBox(`${boxMaterial.name}${renderingGroupId}`, {}, scene);
+            box.material = boxMaterial;
+            box.renderingGroupId = renderingGroupId;
+            box.position.x = boxes.length * 3;
+            box.alwaysSelectAsActiveMesh = true;
+            const vertices = box.getTotalVertices();
+            box.releaseSubMeshes();
+            new SubMesh(0, 0, vertices, 0, 18, box, undefined, false);
+            new SubMesh(0, 0, vertices, 18, 18, box, undefined, false);
+            boxes.push(box);
+        }
+    }
+    const target = new RenderTargetTexture("target", 16, scene);
+    target.activeCamera = camera;
+    target.renderList = boxes;
+    target.setRenderingOrder(0, RenderingGroup.frontToBackSortCompare, null, null);
+    target.setRenderingOrder(1, RenderingGroup.frontToBackSortCompare, null, null);
+    scene.customRenderTargets.push(target);
+    const state = { inTarget: false };
+    target.onBeforeRenderObservable.add(() => (state.inTarget = true));
+    target.onAfterRenderObservable.add(() => (state.inTarget = false));
+    // The queue checks of the scene and of the target, named after the queue checked.
+    const checks: string[] = [];
+    const removeRetired = (RenderingGroup as any)._RemoveRetired;
+    vi.spyOn(RenderingGroup as any, "_RemoveRetired").mockImplementation((queue: unknown) => {
+        const managers = { scene: (scene as any)._renderingManager, target: (target as any)._objectRenderer._renderingManager };
+        for (const [pass, manager] of Object.entries(managers)) {
+            for (const group of manager._renderingGroups) {
+                for (const name of ["depthOnly", "opaque", "alphaTest", "transparent"]) {
+                    if (group && group[`_${name}SubMeshes`] === queue) {
+                        checks.push(`${pass} ${name} ${group.index}`);
+                    }
+                }
+            }
+        }
+        removeRetired(queue);
+    });
+    // The draws of the target pass.
+    const draws: string[] = [];
+    const originalRender = SubMesh.prototype.render;
+    vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+        if (state.inTarget) {
+            draws.push(`${this.getMesh().name} ${this.indexStart}+${this.indexCount}`);
+        }
+        return originalRender.call(this, enableAlphaMode);
+    });
+    return { engine, scene, boxes, checks, draws, state };
+}
+
+it.each([{ queues: "queues emptied each frame" }, { queues: "frozen active meshes", frozen: true }])(
+    "checks no queue for retired entries on steady frames with submeshes keyed from their world matrix ($queues)",
+    async ({ frozen }) => {
+        const { engine, scene, checks, draws } = CreateKeyedGroups();
+        try {
+            scene.render();
+            await scene.whenReadyAsync();
+            scene.render();
+            if (frozen) {
+                scene.freezeActiveMeshes();
+                scene.render();
+            }
+            checks.length = 0;
+            for (let frame = 0; frame < 5; frame++) {
+                draws.length = 0;
+                scene.render();
+                expect(draws).toEqual([
+                    "material0 0+18",
+                    "material0 18+18",
+                    "transparent0 0+18",
+                    "transparent0 18+18",
+                    "material1 0+18",
+                    "material1 18+18",
+                    "transparent1 0+18",
+                    "transparent1 18+18",
+                ]);
+            }
+            expect(checks).toEqual([]);
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+);
+
+it.each([
+    {
+        stage: "the opaque sort of the first group",
+        observed: 0,
+        // The queue being keyed, then the ones not drawn yet. The depth only queue of the first group is already drawn.
+        checked: ["target opaque 0", "target alphaTest 0", "target transparent 0", "target depthOnly 1", "target opaque 1", "target alphaTest 1", "target transparent 1"],
+        drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
+    },
+    {
+        stage: "the transparent sort of the first group",
+        observed: 1,
+        // The opaque and alpha test queues of the first group are already drawn: they are not checked again.
+        checked: ["target transparent 0", "target depthOnly 1", "target opaque 1", "target alphaTest 1", "target transparent 1"],
+        drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
+    },
+    {
+        stage: "the opaque sort of the second group",
+        observed: 2,
+        checked: ["target opaque 1", "target alphaTest 1", "target transparent 1"],
+        drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
+    },
+])("checks only the queues still to draw, once, when a sort key observer retires a submesh during $stage", async ({ observed, checked, drawn }) => {
+    const { engine, scene, boxes, checks, draws, state } = CreateKeyedGroups();
+    try {
+        scene.render();
+        await scene.whenReadyAsync();
+        scene.render();
+
+        // The observer gives the last box drawn (the transparent queue of the second group) three indices, which retires its two submeshes.
+        const last = boxes[3];
+        const retired = [...last.subMeshes];
+        let retirements = 0;
+        const observer = boxes[observed].onAfterWorldMatrixUpdateObservable.add(() => {
+            if (state.inTarget && retirements++ === 0) {
+                last.setIndices([0, 1, 2]);
+            }
+        });
+        boxes[observed].position.y = 1;
+        checks.length = 0;
+        draws.length = 0;
+        scene.blockfreeActiveMeshesAndRenderingGroups = true;
+        scene.render();
+        scene.blockfreeActiveMeshesAndRenderingGroups = false;
+        expect(retirements).toBe(1);
+        expect(retired.every((sub) => sub._isDisposed)).toBe(true);
+        expect(checks).toEqual(checked);
+        expect(draws).toEqual(drawn);
+
+        // The following frames queue the replacement, with no check.
+        boxes[observed].onAfterWorldMatrixUpdateObservable.remove(observer);
+        checks.length = 0;
+        for (let frame = 0; frame < 3; frame++) {
+            draws.length = 0;
+            scene.render();
+            expect(draws).toEqual([...drawn, "transparent1 0+3"]);
+        }
+        expect(checks).toEqual([]);
+    } finally {
+        vi.restoreAllMocks();
+        scene.blockfreeActiveMeshesAndRenderingGroups = false;
+        scene.dispose();
+        engine.dispose();
+    }
+});
