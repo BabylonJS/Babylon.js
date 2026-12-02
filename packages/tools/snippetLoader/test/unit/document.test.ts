@@ -130,6 +130,17 @@ describe("Playground V3 document codec", () => {
         expect(() => ParsePlaygroundDocumentPayload({ version: 3, code: JSON.stringify(invalid) })).toThrow("resolution snapshot is invalid");
     });
 
+    it("round-trips an absolute dependency URL when URL.canParse is unavailable", () => {
+        const UrlWithoutCanParse = class extends URL {};
+        Object.defineProperty(UrlWithoutCanParse, "canParse", { value: undefined });
+        vi.stubGlobal("URL", UrlWithoutCanParse);
+        try {
+            expect(ParsePlaygroundDocumentPayload(BuildPlaygroundDocumentPayload(document))).toEqual(document);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("does not reinterpret an invalid legacy envelope as V3", () => {
         expect(
             ParsePlaygroundDocumentResponse({

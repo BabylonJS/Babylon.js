@@ -41,9 +41,9 @@ export interface IResolvedDependency {
     specifier: string;
     /** Exact resolved version, when the source is a versioned package. */
     version?: string;
-    /** Absolute URL the specifier resolves to at run time. */
+    /** Absolute URL recorded for replay. For framework deep imports this is the canonical bundle URL; use the execution snapshot's import map for the executable target. */
     url: string;
-    /** False for mutable sources that cannot be reproduced later. */
+    /** False for mutable sources (unversioned URLs, local builds) that cannot be reproduced later. */
     immutable: boolean;
 }
 
@@ -133,6 +133,14 @@ function IsFrameworkPin(value: unknown): value is IFrameworkPin {
     }
 }
 
+function IsAbsoluteUrl(value: string): boolean {
+    try {
+        return new URL(value).protocol !== "";
+    } catch {
+        return false;
+    }
+}
+
 function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
     if (!IsRecord(value) || !Number.isInteger(value.policyVersion) || !IsRecord(value.dependencies)) {
         return false;
@@ -145,7 +153,7 @@ function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
             dependency.specifier === specifier &&
             (dependency.version === undefined || typeof dependency.version === "string") &&
             typeof dependency.url === "string" &&
-            URL.canParse(dependency.url) &&
+            IsAbsoluteUrl(dependency.url) &&
             typeof dependency.immutable === "boolean"
     );
 }

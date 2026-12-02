@@ -1,4 +1,4 @@
-import * as React from "react";
+import type * as React from "react";
 import { ClassNames } from "../classNames";
 
 import * as style from "./CommandButton.module.scss";

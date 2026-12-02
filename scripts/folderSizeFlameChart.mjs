@@ -13,7 +13,7 @@ import path from "path";
 import os from "os";
 import https from "https";
 import { glob } from "glob";
-import chalk from "chalk";
+import { styleText } from "util";
 import open from "open";
 
 async function downloadFlameGraphScript(tempDirectory) {
@@ -109,7 +109,7 @@ export async function generateFlameChart(folder, pattern, outputFile, chartSubti
             "Folder/File",
             tempFilePath,
         ];
-        console.log(`${chalk.bold(chalk.italic("Running command"))}: ${chalk.italic(`perl ${flameGraphArgs.join(" ")}`)}`);
+        console.log(`${styleText(["bold", "italic"], "Running command")}: ${styleText("italic", `perl ${flameGraphArgs.join(" ")}`)}`);
 
         const outputPath = `${outputFile}.svg`;
         const outputDescriptor = fs.openSync(outputPath, "w");
@@ -134,7 +134,7 @@ export async function generateFlameChart(folder, pattern, outputFile, chartSubti
 if (import.meta.url === `file://${process.argv[1]}`) {
     const [scriptPath, folder = ".", pattern = "**", outputFile = "FoldersSizes"] = process.argv.slice(1);
 
-    console.log(chalk.bold(`${path.basename(scriptPath)} ${folder} ${pattern} ${outputFile}`));
+    console.log(styleText("bold", `${path.basename(scriptPath)} ${folder} ${pattern} ${outputFile}`));
 
     generateFlameChart(folder, pattern, outputFile, `Sizes of files and folders matching glob '${pattern}' under '${folder}'`).then(() => {
         // Open the svg (will generally open in the default browser, where it can be interacted with)

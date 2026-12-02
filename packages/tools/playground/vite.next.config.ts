@@ -28,6 +28,7 @@ export default defineConfig({
             ...base.build?.rollupOptions,
             input: {
                 next: path.resolve(__dirname, "next/index.html"),
+                runner: path.resolve(__dirname, "next/runner.html"),
             },
         },
     },

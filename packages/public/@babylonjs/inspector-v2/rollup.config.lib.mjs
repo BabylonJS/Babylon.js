@@ -39,11 +39,6 @@ const commonConfig = {
             return true;
         }
 
-        // Check for other external packages
-        if (id === "usehooks-ts") {
-            return true;
-        }
-
         return false;
     },
 };
