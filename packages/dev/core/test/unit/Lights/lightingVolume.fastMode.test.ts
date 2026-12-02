@@ -721,6 +721,51 @@ describe("LightingVolume with compute shaders not ready yet", () => {
             expect(v.dispatched).toEqual(frequency === 0 ? [] : Array(4 / frequency).fill("farPlane"));
         });
     });
+
+    // Without a task asking for readiness, only update() starts the shaders: the first cold update starts both, even when it
+    // holds the far plane back, so that the far plane does not compile only after the side planes did.
+    it.each([
+        { frequency: 0, farPlanes: 1 },
+        { frequency: 2, farPlanes: 1 },
+        { frequency: 1, farPlanes: 4 },
+    ])("starts both shaders on the first cold update and submits the far plane $farPlanes time(s), frequency $frequency", ({ frequency, farPlanes }) => {
+        const v = setup();
+        v.volume.frequency = frequency;
+        const isReady = { farPlane: false, otherPlanes: false };
+        const started = { farPlane: 0, otherPlanes: 0 };
+        for (const [shader, cs] of [
+            ["farPlane", v.volume["_cs"]!],
+            ["otherPlanes", v.volume["_cs2"]!],
+        ] as const) {
+            cs.isReady = () => {
+                // Asking a compute shader for readiness is what creates (and starts compiling) its effect.
+                started[shader]++;
+                return isReady[shader];
+            };
+        }
+        const frame = () => {
+            v.nextFrame();
+            v.execute();
+        };
+
+        frame();
+        expect({ farPlane: started.farPlane > 0, otherPlanes: started.otherPlanes > 0 }).toEqual({ farPlane: true, otherPlanes: true });
+        expect(v.dispatched).toEqual([]);
+
+        // The far plane compiles first; the side planes are still compiling.
+        isReady.farPlane = true;
+        for (let i = 0; i < 3; ++i) {
+            frame();
+        }
+        expect(v.dispatched).toEqual(frequency === 1 ? ["farPlane", "farPlane", "farPlane"] : []);
+
+        isReady.otherPlanes = true;
+        frame();
+        expect(v.dispatched.slice(-2)).toEqual(["otherPlanes", "farPlane"]);
+        expect(v.dispatched.filter((shader) => shader === "farPlane")).toHaveLength(farPlanes);
+        expectVolumeIsCurrent(v, v.dispatches.length - 1);
+        expect(v.volume.firstUpdate).toBe(false);
+    });
 });
 
 describe("LightingVolume without compute shaders", () => {

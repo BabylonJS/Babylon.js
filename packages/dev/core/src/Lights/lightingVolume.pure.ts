@@ -309,6 +309,9 @@ export class LightingVolume {
                     dispatched = false;
                 }
                 this._engine._debugPopGroup?.();
+            } else {
+                // Not submitted yet, but compiled meanwhile: the far plane can then run as soon as the side planes do.
+                this._cs!.isReady();
             }
 
             if (this._engine._enableGPUDebugMarkers) {
