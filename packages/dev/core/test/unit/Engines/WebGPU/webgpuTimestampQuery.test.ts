@@ -612,3 +612,114 @@ describe("WebGPU frame time capture released when disabled", () => {
         expect(f.submits.every((s) => !s.dropped)).toBe(true);
     });
 });
+
+// A query set whose buffers are distinct and record what happens to them. The buffer manager destroys the buffers released to it at
+// the end of a frame; mapAsync stays pending until the test completes it.
+function pooledQuerySet(canUseMultipleBuffers: boolean) {
+    const t = setup();
+    const buffers: { label: string; destroy: ReturnType<typeof vi.fn>; unmap: ReturnType<typeof vi.fn>; mapped: () => void }[] = [];
+    const deferred: unknown[] = [];
+    t.bufferManager.createRawBuffer = vi.fn((_size: number, _usage: number, _mapped: boolean, label: string) => {
+        const buffer = {
+            label,
+            destroy: vi.fn(),
+            unmap: vi.fn(),
+            mapped: () => {},
+            mapAsync: async () => await new Promise<void>((resolve) => (buffer.mapped = resolve)),
+            getMappedRange: t.getMappedRange,
+        };
+        buffers.push(buffer);
+        return buffer;
+    }) as any;
+    t.bufferManager.releaseBuffer = vi.fn((buffer: unknown) => deferred.push(buffer)) as any;
+    const querySet = new WebGPUQuerySet(t.engine as any, 2, "occlusion" as GPUQueryType, t.device as any, t.bufferManager as any, canUseMultipleBuffers);
+    const destroyed = () => buffers.filter((buffer) => buffer.destroy.mock.calls.length > 0);
+    return { ...t, querySet, buffers, deferred, destroyed };
+}
+
+const Readers = [
+    { reader: "readValues", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValues(0, 2), value: new BigUint64Array([1000n, 3500n]) },
+    { reader: "readValue", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readValue(0), value: 1000 },
+    { reader: "readTwoValuesAndSubtract", read: async (querySet: WebGPUQuerySet): Promise<unknown> => await querySet.readTwoValuesAndSubtract(0), value: 2500 },
+];
+const Pools = [
+    { pool: "one readback buffer, as occlusion queries", canUseMultipleBuffers: false },
+    { pool: "readback buffers on demand", canUseMultipleBuffers: true },
+];
+const Disposals = [
+    { disposal: "the default disposal", destroyBuffersNow: false },
+    { disposal: "a disposal that destroys the buffers now", destroyBuffersNow: true },
+];
+
+describe("WebGPU query set disposed during a readback", () => {
+    it.each(Readers.flatMap((reader) => Pools.flatMap((pool) => Disposals.map((disposal) => ({ ...reader, ...pool, ...disposal })))))(
+        "destroys the buffer of a pending $reader once unmapped, after $disposal, with no other frame ($pool)",
+        async ({ read, value, canUseMultipleBuffers, destroyBuffersNow }) => {
+            const q = pooledQuerySet(canUseMultipleBuffers);
+            const pending = read(q.querySet);
+            await tick();
+            const readback = q.buffers[q.buffers.length - 1];
+            const idle = q.buffers.filter((buffer) => buffer !== readback);
+
+            // The buffers the query set holds are released as the disposal asks; the one a readback has out is not touched yet.
+            q.querySet.dispose(destroyBuffersNow);
+            expect(q.deferred).toEqual(destroyBuffersNow ? [] : idle);
+            expect(q.destroyed()).toEqual(destroyBuffersNow ? idle : []);
+            expect(readback.unmap).not.toHaveBeenCalled();
+
+            // The readback completes later: its value is delivered, and its buffer is destroyed now rather than left for a frame
+            // of the engine, which may be idle.
+            readback.mapped();
+            await expect(pending).resolves.toEqual(value);
+            expect(readback.unmap).toHaveBeenCalledOnce();
+            expect(readback.destroy).toHaveBeenCalledOnce();
+            expect(readback.unmap.mock.invocationCallOrder[0]).toBeLessThan(readback.destroy.mock.invocationCallOrder[0]);
+            expect(q.deferred).not.toContain(readback);
+            expect(q.buffers.every((buffer) => buffer.destroy.mock.calls.length + q.deferred.filter((released) => released === buffer).length === 1)).toBe(true);
+        }
+    );
+
+    it("destroys the buffer of a readback resolved in the frame's encoder, once that encoder is submitted and the buffer unmapped", async () => {
+        const q = pooledQuerySet(false);
+        const pending = q.querySet.readValues(0, 2, encoder() as any);
+        q.querySet.dispose();
+        const readback = q.buffers[q.buffers.length - 1];
+        await tick();
+        expect(readback.destroy).not.toHaveBeenCalled();
+
+        q.submitEncoders();
+        await tick();
+        readback.mapped();
+        await expect(pending).resolves.toEqual(new BigUint64Array([1000n, 3500n]));
+        expect(readback.destroy).toHaveBeenCalledOnce();
+        expect(q.deferred).not.toContain(readback);
+    });
+
+    it.each(Pools)("hands every buffer to the buffer manager on the default disposal when no readback is pending ($pool)", async ({ canUseMultipleBuffers }) => {
+        const q = pooledQuerySet(canUseMultipleBuffers);
+        const pending = q.querySet.readValues(0, 2);
+        await tick();
+        q.buffers[q.buffers.length - 1].mapped();
+        await pending;
+
+        q.querySet.dispose();
+        expect(q.deferred).toEqual(q.buffers);
+        expect(q.buffers).toHaveLength(2);
+        expect(q.destroyed()).toEqual([]);
+    });
+
+    it.each(Pools)("reuses the buffer of a completed readback while the query set is alive ($pool)", async ({ canUseMultipleBuffers }) => {
+        const q = pooledQuerySet(canUseMultipleBuffers);
+        for (let readback = 0; readback < 3; readback++) {
+            const pending = q.querySet.readValues(0, 2);
+            await tick();
+            q.buffers[q.buffers.length - 1].mapped();
+            await expect(pending).resolves.toEqual(new BigUint64Array([1000n, 3500n]));
+        }
+        // The query buffer and one readback buffer, for the three readbacks.
+        expect(q.buffers).toHaveLength(2);
+        expect(q.buffers[1].unmap).toHaveBeenCalledTimes(3);
+        expect(q.destroyed()).toEqual([]);
+        expect(q.deferred).toEqual([]);
+    });
+});

@@ -17,7 +17,6 @@ export class WebGPUQuerySet {
     private _queryBuffer: GPUBuffer;
     private _dstBuffers: GPUBuffer[] = [];
     private _disposed = false;
-    private _buffersDestroyedOnDispose = false;
 
     public get querySet(): GPUQuerySet {
         return this._querySet;
@@ -175,14 +174,13 @@ export class WebGPUQuerySet {
         return this._engine.isDisposed || this._engine.uniqueId !== engineId || (err as { name?: unknown } | null)?.name === "AbortError";
     }
 
-    // A buffer whose readback is done goes back to the pool, or is released if the query set was disposed meanwhile
+    // A buffer whose readback is done goes back to the pool. If the query set was disposed meanwhile, however it was, the buffer is
+    // destroyed: its copy was submitted and it is unmapped, so nothing uses it, and no frame may come to destroy it later.
     private _recycleBuffer(buffer: GPUBuffer): void {
         if (!this._disposed) {
             this._dstBuffers[this._dstBuffers.length] = buffer;
-        } else if (this._buffersDestroyedOnDispose) {
-            buffer.destroy();
         } else {
-            this._bufferManager.releaseBuffer(buffer);
+            buffer.destroy();
         }
     }
 
@@ -193,7 +191,6 @@ export class WebGPUQuerySet {
      */
     public dispose(destroyBuffersNow = false) {
         this._disposed = true;
-        this._buffersDestroyedOnDispose = destroyBuffersNow;
         this._querySet.destroy();
         const buffers = [this._queryBuffer, ...this._dstBuffers];
         this._dstBuffers.length = 0;
