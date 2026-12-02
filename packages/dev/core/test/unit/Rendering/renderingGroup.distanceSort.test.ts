@@ -8,6 +8,9 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type Mesh } from "core/Meshes/mesh";
 import { SubMesh } from "core/Meshes/subMesh";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { Skeleton } from "core/Bones/skeleton";
+import { Bone } from "core/Bones/bone";
 import { RenderingGroup } from "core/Rendering/renderingGroup";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
@@ -320,15 +323,18 @@ it.each(
             { ...queue, ...retirement, reason: "gives its mesh more indices", retire: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!, 0, 1, 2]) },
         ])
     )
-)("draws no stale range when a world matrix observer run for a sort key $reason, for $target ($queue)", ({ mode, compare, indices, retire }) => {
+)("draws no stale range when a world matrix observer run for a sort key $reason, for $target ($queue)", async ({ mode, compare, nearFirst, indices, retire }) => {
     const { engine, scene, material, camera } = CreateSortedScene(mode, compare);
     try {
         // The draws the engine receives, with the submesh that submitted each of them.
         const draws: { mesh: Mesh; start: number; count: number }[] = [];
         const rendered: SubMesh[] = [];
         let drawing: Nullable<Mesh> = null;
+        // Only the draws of the target pass: the main camera pass draws the meshes too.
         const record = (_fillMode: number, start: number, count: number) => {
-            draws.push({ mesh: drawing!, start, count });
+            if (inTarget) {
+                draws.push({ mesh: drawing!, start, count });
+            }
         };
         vi.spyOn(engine, "drawElementsType").mockImplementation(record);
         vi.spyOn(engine, "drawArraysType").mockImplementation(record);
@@ -371,6 +377,12 @@ it.each(
             scene.render();
         };
         render();
+        // The materials compile asynchronously: until they are ready, no submesh draws and the range checks below would check nothing.
+        await scene.whenReadyAsync();
+        render();
+        expect(draws.map((draw) => `${draw.mesh.name} ${draw.start}+${draw.count}`)).toEqual(
+            nearFirst ? ["mesh0 0+36", "mesh1 0+18", "mesh1 18+18", "mesh2 0+36"] : ["mesh2 0+36", "mesh1 0+18", "mesh1 18+18", "mesh0 0+36"]
+        );
 
         const victims = indices.map((index) => meshes[index]);
         const retired = victims.flatMap((mesh) => [...mesh.subMeshes]);
@@ -395,7 +407,12 @@ it.each(
             expect(sub._isDisposed).toBe(true);
             expect(rendered).not.toContain(sub);
         }
-        // Every draw fits the indices its mesh has now, and the other entries are still drawn.
+        // Exactly the surviving entries draw, in distance order (the moved box is still between the two others), with the ranges they were queued with.
+        const expectedDraws = (nearFirst ? meshes : [...meshes].reverse())
+            .filter((mesh) => !victims.includes(mesh))
+            .flatMap((mesh) => (mesh === keyed ? [`${mesh.name} 0+18`, `${mesh.name} 18+18`] : [`${mesh.name} 0+36`]));
+        expect(draws.map((draw) => `${draw.mesh.name} ${draw.start}+${draw.count}`)).toEqual(expectedDraws);
+        // Every draw fits the indices its mesh has now.
         for (const draw of draws) {
             expect(draw.start + draw.count).toBeLessThanOrEqual(draw.mesh.getTotalIndices());
         }
@@ -413,3 +430,183 @@ it.each(
         engine.dispose();
     }
 });
+
+// Ways a mesh keeps its submesh objects across a geometry change that recreates its global submesh (which disposes them).
+const SubMeshRestorations = [
+    {
+        setup: "CPU skinning set up on first use for an unindexed mesh",
+        // Babylon's own setups no longer dispose the submeshes they keep.
+        disposed: false,
+        prepare: (mesh: Mesh) => {
+            mesh.convertToUnIndexedMesh();
+            const vertices = mesh.getTotalVertices();
+            const weights = new Float32Array(vertices * 4);
+            for (let i = 0; i < vertices; i++) {
+                weights[i * 4] = 1;
+            }
+            mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(vertices * 4));
+            mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            const skeleton = new Skeleton("skeleton", "skeleton", mesh.getScene());
+            new Bone("root", skeleton);
+            mesh.skeleton = skeleton;
+            mesh.computeBonesUsingShaders = false;
+        },
+    },
+    {
+        setup: "optimizeIndices",
+        disposed: false,
+        prepare: async (mesh: Mesh) => await new Promise<void>((resolve) => mesh.optimizeIndices(() => resolve())),
+    },
+    {
+        setup: "application code saving and restoring the submeshes around new positions",
+        // Disposed by the geometry change, then attached again: live all the same.
+        disposed: true,
+        prepare: (mesh: Mesh) => {
+            mesh.convertToUnIndexedMesh();
+            const subMeshes = mesh.subMeshes.slice();
+            mesh.setVerticesData(VertexBuffer.PositionKind, mesh.getVerticesData(VertexBuffer.PositionKind)!, true);
+            mesh.subMeshes = subMeshes;
+        },
+    },
+];
+
+it.each(SortedQueues.flatMap((queue) => SubMeshRestorations.map((restoration) => ({ ...queue, ...restoration }))))(
+    "draws a mesh whose submeshes were kept across $setup, next to submeshes without bounds ($queue)",
+    async ({ mode, compare, prepare, disposed }) => {
+        const { engine, scene, material } = CreateSortedScene(mode, compare);
+        try {
+            const draws = new Map<string, number>();
+            const originalRender = SubMesh.prototype.render;
+            vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+                const name = this.getMesh().name;
+                draws.set(name, (draws.get(name) ?? 0) + 1);
+                return originalRender.call(this, enableAlphaMode);
+            });
+            const kept = CreateBox("kept", {}, scene);
+            kept.material = material;
+            kept.position.x = -3;
+            await prepare(kept);
+            // In the same queue, a box whose submeshes have no bounds: its key comes from its world matrix.
+            const keyed = CreateBox("keyed", {}, scene);
+            keyed.material = material;
+            keyed.position.x = 3;
+            keyed.alwaysSelectAsActiveMesh = true;
+            const vertices = keyed.getTotalVertices();
+            keyed.releaseSubMeshes();
+            new SubMesh(0, 0, vertices, 0, 18, keyed, undefined, false);
+            new SubMesh(0, 0, vertices, 18, 18, keyed, undefined, false);
+
+            scene.render();
+            await scene.whenReadyAsync();
+            for (let frame = 0; frame < 2; frame++) {
+                draws.clear();
+                scene.render();
+                expect(draws.get("kept")).toBe(kept.subMeshes.length);
+                expect(draws.get("keyed")).toBe(2);
+            }
+            expect(kept.subMeshes.every((sub) => sub._isDisposed === disposed)).toBe(true);
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+);
+
+// The queue of the mesh a world matrix observer retires, drawn after the sorted opaque queue whose key ran the observer.
+const LaterQueues = [
+    { queue: "transparent queue, default order", mode: Material.MATERIAL_ALPHABLEND, renderingGroupId: 0 },
+    { queue: "alpha test queue, material order", mode: Material.MATERIAL_ALPHATEST, renderingGroupId: 0 },
+    { queue: "transparent queue of a later rendering group", mode: Material.MATERIAL_ALPHABLEND, renderingGroupId: 1 },
+];
+
+it.each(LaterQueues)(
+    "draws no stale range from the $queue when an opaque sort key observer gives a mesh with bounded partial submeshes three indices",
+    async ({ mode, renderingGroupId }) => {
+        const { engine, scene, material, camera } = CreateSortedScene(Material.MATERIAL_OPAQUE, RenderingGroup.frontToBackSortCompare);
+        try {
+            const draws: string[] = [];
+            const rendered: SubMesh[] = [];
+            let drawing: Nullable<Mesh> = null;
+            let inTarget = false;
+            const record = (_fillMode: number, start: number, count: number) => {
+                if (inTarget) {
+                    draws.push(`${drawing!.name} ${start}+${count}`);
+                    expect(start + count).toBeLessThanOrEqual(drawing!.getTotalIndices());
+                }
+            };
+            vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+            vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+            const originalRender = SubMesh.prototype.render;
+            vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+                drawing = this.getMesh() as Mesh;
+                if (inTarget) {
+                    rendered.push(this);
+                }
+                return originalRender.call(this, enableAlphaMode);
+            });
+
+            // An opaque box sorted front to back from its world matrix (its submeshes have no bounds).
+            const keyed = CreateBox("keyed", {}, scene);
+            keyed.material = material;
+            keyed.alwaysSelectAsActiveMesh = true;
+            const vertices = keyed.getTotalVertices();
+            keyed.releaseSubMeshes();
+            new SubMesh(0, 0, vertices, 0, 18, keyed, undefined, false);
+            new SubMesh(0, 0, vertices, 18, 18, keyed, undefined, false);
+            // A box of the later queue whose partial submeshes have bounds: they keep them when their mesh releases them.
+            const later = CreateBox("later", {}, scene);
+            const laterMaterial = new StandardMaterial("later", scene);
+            laterMaterial.transparencyMode = mode;
+            later.material = laterMaterial;
+            later.position.x = 3;
+            later.alwaysSelectAsActiveMesh = true;
+            later.renderingGroupId = renderingGroupId;
+            later.releaseSubMeshes();
+            new SubMesh(0, 0, vertices, 0, 18, later);
+            new SubMesh(0, 0, vertices, 18, 18, later);
+            const retired = [...later.subMeshes];
+
+            const target = new RenderTargetTexture("target", 16, scene);
+            target.activeCamera = camera;
+            target.renderList = [keyed, later];
+            target.setRenderingOrder(0, RenderingGroup.frontToBackSortCompare, null, null);
+            scene.customRenderTargets.push(target);
+            target.onBeforeRenderObservable.add(() => (inTarget = true));
+            target.onAfterRenderObservable.add(() => (inTarget = false));
+            const render = () => {
+                draws.length = 0;
+                rendered.length = 0;
+                scene.render();
+                return draws;
+            };
+            render();
+            await scene.whenReadyAsync();
+            expect(render()).toEqual(["keyed 0+18", "keyed 18+18", "later 0+18", "later 18+18"]);
+
+            let retirements = 0;
+            keyed.onAfterWorldMatrixUpdateObservable.add(() => {
+                if (inTarget && retirements++ === 0) {
+                    later.setIndices([0, 1, 2]);
+                }
+            });
+            keyed.position.y = 1;
+            scene.blockfreeActiveMeshesAndRenderingGroups = true;
+            expect(render()).toEqual(["keyed 0+18", "keyed 18+18"]);
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            expect(retirements).toBe(1);
+            for (const sub of retired) {
+                expect(sub.getBoundingInfo()).toBeDefined();
+                expect(rendered).not.toContain(sub);
+            }
+
+            // The next frame queues the submesh that replaced them.
+            expect(render()).toEqual(["keyed 0+18", "keyed 18+18", "later 0+3"]);
+        } finally {
+            vi.restoreAllMocks();
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+);
