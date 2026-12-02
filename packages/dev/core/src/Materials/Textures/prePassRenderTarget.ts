@@ -64,6 +64,13 @@ export class PrePassRenderTarget extends MultiRenderTarget {
     public _output: Nullable<RenderTargetTexture> = null;
 
     /**
+     * The outputs (null: the canvas) of the cameras that rendered the scene through this target since it was last given to an output of
+     * another size. When they are all resized away from its size, it follows them (instead of a new target being created for them).
+     * @internal
+     */
+    public readonly _outputs: Nullable<RenderTargetTexture>[] = [];
+
+    /**
      * The render of the scene (counted by the prepass renderer) in which a camera last rendered through this target (-1: none did yet)
      * @internal
      */
@@ -89,9 +96,11 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      * @internal
      */
     public _checkSize() {
-        // An independent render target sizes its prepass. A target of the scene has the size of the output it renders for: the prepass
-        // renderer selects it by that size, so this only resizes it when that output itself (or the canvas) was resized.
-        const output = (this.renderTargetTexture ?? this._output)?.renderTarget;
+        // An independent render target sizes its prepass, unless its prepass must keep the size of the canvas (renderers sharing textures of
+        // the prepass, post-processes keeping state sized from their input). A target of the scene has the size of the output it renders
+        // for: the prepass renderer selects it by that size, so this only resizes it when that output itself (or the canvas) was resized.
+        const rtt = this.renderTargetTexture && !this._scene?.prePassRenderer?._keepsCanvasSizeFor(this) ? this.renderTargetTexture : null;
+        const output = (rtt ?? this._output)?.renderTarget;
         const requiredWidth = output?.width ?? this._engine.getRenderWidth(true);
         const requiredHeight = output?.height ?? this._engine.getRenderHeight(true);
 
@@ -144,6 +153,10 @@ export class PrePassRenderTarget extends MultiRenderTarget {
         }
 
         this._output = null;
+        // (undefined when the base constructor disposes an unsupported target)
+        if (this._outputs) {
+            this._outputs.length = 0;
+        }
 
         if (this.imageProcessingPostProcess) {
             this.imageProcessingPostProcess.dispose();

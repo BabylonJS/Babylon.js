@@ -373,6 +373,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         if (this.reprojectHistory) {
             this._taaPostProcess._prePassEffectConfiguration = new TAAEffectConfiguration();
         }
+        // The history is shared by the cameras of the pipeline and recreated when the size of the post process changes
+        this._taaPostProcess._requiresCanvasSizedPrePass = true;
 
         this._taaPostProcess.samples = this._msaaSamples;
 

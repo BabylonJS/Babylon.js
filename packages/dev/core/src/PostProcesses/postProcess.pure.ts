@@ -326,6 +326,13 @@ export class PostProcess {
     public _prePassEffectConfiguration: PrePassEffectConfiguration;
 
     /**
+     * True if this post process keeps, across the cameras it is attached to, state sized from its input (a history, a depth map): the
+     * prepass renderer then renders these cameras in a target of the size of the canvas, so the input of the post process keeps that size.
+     * @internal
+     */
+    public _requiresCanvasSizedPrePass = false;
+
+    /**
      * Returns the fragment url or shader name used in the post process.
      * @returns the fragment url or name in the shader store.
      */
