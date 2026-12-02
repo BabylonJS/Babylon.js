@@ -68,11 +68,12 @@ class FakeRenderPass {
         this._scissor = [0, 0, _width, _height];
     }
 
-    public setScissorRect(x: number, y: number, width: number, height: number): void {
+    public setScissorRect(...coordinates: number[]): void {
         this._frame.scissorCommands++;
+        // GPUIntegerCoordinate is an [EnforceRange] unsigned long: the integer part of the number is taken
+        const [x, y, width, height] = coordinates.map(Math.trunc);
         if (!(x >= 0 && y >= 0 && width >= 0 && height >= 0)) {
-            // GPUIntegerCoordinate is an [EnforceRange] unsigned long
-            throw new TypeError(`setScissorRect(${x}, ${y}, ${width}, ${height}): value is outside the range of unsigned long`);
+            throw new TypeError(`setScissorRect(${coordinates.join(", ")}): value is outside the range of unsigned long`);
         }
         if (x + width > this._width || y + height > this._height) {
             this._frame.errors.push(`scissor ${x},${y},${width},${height} is not contained in the ${this._width}x${this._height} attachment`);
@@ -639,6 +640,10 @@ const ClearTargets: Array<{ name: string; options?: ITargetOptions; lodLevel?: n
             [400, 0, 0, 300],
             [0, 300, 400, 0],
             [399, 299, 1, 0],
+            // WebGPU takes the integer part of each coordinate of the command
+            [400.5, 0, 0, 5],
+            [0, 300.5, 5, 0],
+            [2, 2, 0.5, 4],
         ],
         outside: [
             [[401, 0, 0, 5], "401,295,0,5 is not contained in the 400x300"],
@@ -650,6 +655,8 @@ const ClearTargets: Array<{ name: string; options?: ITargetOptions; lodLevel?: n
             [[-1, 0, 0, 5], null],
             [[NaN, 0, 0, 5], null],
             [[0, 0, 0, -1], null],
+            [[401.5, 0, 0, 5], "401,295,0,5 is not contained in the 400x300"],
+            [[0, 0.5, 0, 301], null],
         ],
     },
     {
@@ -658,12 +665,17 @@ const ClearTargets: Array<{ name: string; options?: ITargetOptions; lodLevel?: n
         inside: [
             [64, 64, 0, 0],
             [0, 64, 64, 0],
+            [64.5, 0, 0, 4],
+            [0, 0, 4, 0.5],
+            [-0.5, 0, 0, 4],
         ],
         outside: [
             [[65, 0, 0, 5], "65,0,0,5 is not contained in the 64x64"],
             [[0, 65, 5, 0], "0,65,5,0 is not contained in the 64x64"],
             [[0, 60, 0, 5], "0,60,0,5 is not contained in the 64x64"],
             [[0, -1, 5, 0], null],
+            [[65.5, 0, 0, 5], "65,0,0,5 is not contained in the 64x64"],
+            [[-1.5, 0, 0, 4], null],
         ],
     },
     {
@@ -687,8 +699,14 @@ const ClearTargets: Array<{ name: string; options?: ITargetOptions; lodLevel?: n
         name: "mip level 2 of a 64x64 target",
         options: { width: 64, height: 64 },
         lodLevel: 2,
-        inside: [[16, 16, 0, 0]],
-        outside: [[[17, 0, 0, 1], "17,0,0,1 is not contained in the 16x16"]],
+        inside: [
+            [16, 16, 0, 0],
+            [16.5, 0, 0, 4],
+        ],
+        outside: [
+            [[17, 0, 0, 1], "17,0,0,1 is not contained in the 16x16"],
+            [[17.5, 0, 0, 1], "17,0,0,1 is not contained in the 16x16"],
+        ],
     },
     {
         name: "a 128x128 wrapper with a 64x32 depth texture only",
@@ -760,6 +778,30 @@ describe.each(Modes)("WebGPU scissor, $name", (mode) => {
                     }
                 })
             ).toThrow("scissored clears of integer color attachments are not supported");
+        }
+    });
+
+    // the rectangle WebGPU gets is empty and in the target: there is nothing to clear, and no clear is drawn
+    it("clears nothing in an integer render target with a rectangle that WebGPU gets empty", () => {
+        const harness = CreateHarness(mode);
+        const target = harness.target("integer", { width: 16, height: 16, integer: true });
+        for (const rectangle of [
+            [16.5, 0, 0, 4],
+            [0, 16.5, 4, 0],
+            [2, 2, 0.5, 4],
+        ]) {
+            const frame = harness.renderFrame(() => {
+                harness.engine.bindFramebuffer(target);
+                harness.engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+                try {
+                    harness.engine.clear(Black, true, true, true);
+                } finally {
+                    harness.engine.disableScissor();
+                    harness.engine.unBindFramebuffer(target, true);
+                }
+            });
+            expect(frame.errors).toEqual([]);
+            expect(frame.scissorCommands).toBe(0);
         }
     });
 
@@ -1041,6 +1083,36 @@ const StreamScenarios: IStreamScenario[] = [
         clips: { recorded: RectangleA, direct: RectangleA, "recorded again": RectangleA, "recorded whole": null },
         played: { recorded: RectangleA, "recorded again": RectangleA, "recorded whole": null },
     },
+    // the first recorded draw has no scissor command: the bundle list runs it with the whole attachment, after the draw in the pass
+    {
+        name: "keeps the whole attachment for the first recorded draw, after a draw in the render pass with a rectangle (snapshot recorded again, without a rectangle)",
+        recording: true,
+        frame: (h, steps) => {
+            h.draw("recorded");
+            steps.stopSnapshot();
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            steps.scissor(null);
+            h.draw("recorded whole");
+        },
+        clips: { recorded: null, direct: RectangleA, "recorded whole": null },
+        played: { recorded: null, "recorded whole": null },
+    },
+    {
+        name: "keeps the whole attachment for the first recorded draw, after a draw in the render pass with a rectangle (snapshot recorded again, with it)",
+        recording: true,
+        frame: (h, steps) => {
+            h.draw("recorded");
+            steps.stopSnapshot();
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            steps.startSnapshot();
+            h.draw("recorded clipped");
+        },
+        clips: { recorded: null, direct: RectangleA, "recorded clipped": RectangleA },
+        played: { recorded: null, "recorded clipped": RectangleA },
+    },
     {
         name: "keeps the commands of a snapshot that is recorded again in the render pass",
         recording: true,
@@ -1065,6 +1137,19 @@ const StreamScenarios: IStreamScenario[] = [
             h.draw("bundled again");
         },
         clips: { bundled: RectangleA, direct: RectangleA, "bundled again": RectangleA },
+    },
+    {
+        name: "keeps the whole attachment for the first draw in the bundle list, after a draw in the render pass with a rectangle",
+        bundleList: true,
+        frame: (h, steps) => {
+            h.draw("bundled");
+            h.engine.compatibilityMode = true;
+            steps.scissor(RectangleA);
+            h.draw("direct");
+            h.engine.compatibilityMode = false;
+            h.draw("bundled clipped");
+        },
+        clips: { bundled: null, direct: RectangleA, "bundled clipped": RectangleA },
     },
     {
         name: "sets the whole attachment for the first draw in the bundle list, after draws in the render pass",

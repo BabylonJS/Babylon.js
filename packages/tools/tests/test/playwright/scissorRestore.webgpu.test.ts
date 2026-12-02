@@ -439,6 +439,10 @@ for (const compatibilityMode of [true, false]) {
                             // on the edges of the target
                             [16, 16, 0, 0],
                             [0, 16, 16, 0],
+                            // empty once WebGPU takes the integer part of each coordinate
+                            [16.5, 0, 0, 4],
+                            [0, 16.5, 4, 0],
+                            [2, 2, 0.5, 4],
                         ]) {
                             engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
                             try {
@@ -673,6 +677,62 @@ test("WebGPU sets the scissor of the first draw in a render pass once a snapshot
     }
 });
 
+// The first draw recorded in the bundle list has no scissor command: it relies on the whole attachment the render pass starts on. The
+// snapshot stops being recorded and a draw in the pass sets a rectangle before it is recorded again: the pass is set on its whole
+// attachment again before it runs the bundle list when it ends.
+test("WebGPU keeps the whole attachment for the first recorded draw when a snapshot is recorded again after a draw in the render pass", async ({ page }) => {
+    await InitAsync(page);
+
+    try {
+        const result = await page.evaluate(async () => {
+            const BABYLON = window.BABYLON;
+            const engine = window.engine as WebGPUEngine;
+            const helpers = (window as any).scissorTest as IScissorTestHelpers;
+            engine.compatibilityMode = true;
+
+            const target = engine.createRenderTargetTexture(64, {
+                generateMipMaps: false,
+                generateDepthBuffer: false,
+                generateStencilBuffer: false,
+                type: BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            });
+
+            engine.beginFrame();
+            engine.snapshotRendering = true;
+            engine.bindFramebuffer(target, 0, undefined, undefined, true);
+            // in the open render pass, which the clear leaves on its whole attachment
+            engine.enableScissor(0, 0, 64, 64);
+            engine.clear(new BABYLON.Color4(1, 0, 0, 1), true, false);
+            engine.disableScissor();
+            // recorded in the bundle list without a scissor command
+            helpers.drawQuad("blue");
+            engine.snapshotRendering = false;
+            // encoded in the render pass, with a rectangle
+            engine.enableScissor(0, 0, 8, 8);
+            helpers.drawQuad("red");
+            engine.snapshotRendering = true;
+            // recorded in the bundle list again, after the scissor command of its rectangle
+            helpers.drawQuad("green");
+            engine.unBindFramebuffer(target, true);
+            engine.disableScissor();
+            engine.endFrame();
+
+            const pixels = await engine._readTexturePixels(target.texture!, 64, 64);
+            await engine._device.queue.onSubmittedWorkDone();
+            engine.snapshotRendering = false;
+            target.dispose();
+            return { counts: helpers.count(pixels), gpuErrors: helpers.gpuErrors };
+        });
+
+        expect(result.gpuErrors).toEqual([]);
+        expect(result.counts).toEqual({ red: 0, green: 8 * 8, blue: 64 * 64 - 8 * 8, other: 0 });
+    } finally {
+        await page.evaluate(evaluateDisposeEngine);
+    }
+});
+
 // An empty rectangle that the attachment does not contain is not a clear of nothing: WebGPU reports it, as it does for a draw.
 for (const compatibilityMode of [true, false]) {
     test(`WebGPU reports an empty scissor rectangle outside of the render target that a clear is issued with (compatibilityMode = ${compatibilityMode})`, async ({ page }) => {
@@ -694,6 +754,8 @@ for (const compatibilityMode of [true, false]) {
                     samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
                 });
 
+                // open from the clear to the end of the frame: the render pass ends, and runs its bundle list, in it
+                engine._device.pushErrorScope("validation");
                 engine.beginFrame();
                 engine.bindFramebuffer(target);
                 engine.enableScissor(17, 0, 0, 4);
@@ -701,15 +763,13 @@ for (const compatibilityMode of [true, false]) {
                 engine.disableScissor();
                 engine.unBindFramebuffer(target, true);
                 engine.endFrame();
-                await engine._device.queue.onSubmittedWorkDone();
-                // the error event is dispatched in a task of its own
-                await new Promise((resolve) => setTimeout(resolve, 100));
+                const error = await engine._device.popErrorScope();
                 target.dispose();
-                return helpers.gpuErrors;
+                return { error: error?.message ?? null, gpuErrors: helpers.gpuErrors };
             }, compatibilityMode);
 
-            expect(result.length).toBeGreaterThan(0);
-            expect(result[0]).toMatch(/scissor/i);
+            expect(result.error).toMatch(/scissor/i);
+            expect(result.gpuErrors).toEqual([]);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
