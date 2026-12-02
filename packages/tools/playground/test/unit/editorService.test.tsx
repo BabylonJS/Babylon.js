@@ -254,15 +254,21 @@ describe("PlaygroundEditorService", () => {
         documentService.updateDocument({
             ...documentService.document,
             entry: "main",
-            files: { main: "export {};", "helper.js": "", "shader.wgsl": "", "effect.fx": "fn main() {}" },
+            files: {
+                main: "export {};",
+                "helper.js": "",
+                "shader.wgsl": "",
+                "effect.fx": "// GLSL equivalent: void main()\nfn main() {}",
+                "nested.fx": "/* outer /* nested */ void main() {} */\nfn main() {}",
+            },
         });
         const service = new PlaygroundEditorService(documentService);
-        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl", "wgsl"]);
 
         documentService.updateDocument({ ...documentService.document, language: "JS" });
-        models[3].setValue("uniform sampler2D textureSampler;\nvoid main() { gl_FragColor = texture2D(textureSampler, vec2(0.0)); }");
+        models[3].setValue("uniform sampler2D textureSampler;\nvoid /* caveat */ main() { gl_FragColor = texture2D(textureSampler, vec2(0.0)); }");
 
-        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl"]);
         expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
         service.dispose();
     });

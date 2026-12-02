@@ -116,6 +116,46 @@ type EditorModel = {
     editingContent?: string;
 };
 
+function StripShaderComments(content: string): string {
+    const comments = /\/\/[^\r\n]*|\/\*/g;
+    const blockTokens = /\/\*|\*\/|[\r\n]/g;
+    const source: string[] = [];
+    let start = 0;
+    for (let comment = comments.exec(content); comment; comment = comments.exec(content)) {
+        source.push(content.slice(start, comment.index), " ");
+        if (comment[0] === "/*") {
+            // WGSL block comments can nest. Keep newlines for line-start directives.
+            blockTokens.lastIndex = comments.lastIndex;
+            let depth = 1;
+            while (depth) {
+                const token = blockTokens.exec(content)?.[0];
+                if (!token) {
+                    return source.join("");
+                }
+                if (token === "/*") {
+                    depth++;
+                } else if (token === "*/") {
+                    depth--;
+                } else {
+                    source.push(token);
+                }
+            }
+            comments.lastIndex = blockTokens.lastIndex;
+        }
+        start = comments.lastIndex;
+    }
+    return source.join("") + content.slice(start);
+}
+
+function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string) {
+    if (ExtFromPath(path) !== "fx") {
+        return MonacoLanguageFor(path, fallback);
+    }
+    const source = StripShaderComments(content);
+    // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
+    return /(?:^\s*#\s*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m.test(source) ? "glsl" : MonacoLanguageFor(path, fallback, source);
+}
+
 export class PlaygroundEditorService implements IEditorService, IDisposable {
     public readonly component: FunctionComponent = () => <EditorSurface service={this} />;
     public readonly onDiagnosticsChanged = new Observable<void>();
@@ -282,11 +322,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                     continue;
                 }
 
-                // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
-                const language =
-                    ExtFromPath(path) === "fx" && /(?:^\s*#\s*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m.test(content)
-                        ? "glsl"
-                        : MonacoLanguageFor(path, fallback, content);
+                const language = GetModelLanguage(path, fallback, content);
                 if (language === "glsl") {
                     RegisterGlsl();
                 }
