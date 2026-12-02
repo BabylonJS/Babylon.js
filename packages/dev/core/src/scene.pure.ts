@@ -6,7 +6,7 @@ import { Tools } from "./Misc/tools.pure";
 import { TimingTools, _RetryWithInterval } from "./Misc/timingTools";
 import { type IAnimatable } from "./Animations/animatable.interface";
 import { PrecisionDate } from "./Misc/precisionDate";
-import { type Observer, Observable } from "./Misc/observable.pure";
+import { type Observer, Observable, type _RegisteredObservable } from "./Misc/observable.pure";
 import { type ISmartArrayLike, SmartArrayNoDuplicate, SmartArray } from "./Misc/smartArray";
 import { StringDictionary } from "./Misc/stringDictionary";
 import { Tags } from "./Misc/tags";
@@ -5261,77 +5261,84 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         );
     }
 
-    /** The observables that had an observer added (see _addObservableRunningBeforeCameraClear), and that have observers still */
-    private _observablesRunningBeforeCameraClear: Observable<any>[] = [];
-    private _observablesRunningBeforeCameraClearSet = new Set<Observable<any>>();
-    /** The meshes that had an LOD level added, and that have LOD levels still */
-    private _meshesWithLODLevels: Mesh[] = [];
+    /**
+     * The registered observables whose observers may run before a camera's target is cleared: the world matrix observables of the
+     * nodes and the before-compute observables of the skeletons that had an observer added, were not cleared since, and still had
+     * observers when last checked
+     */
+    private _registeredObservables: _RegisteredObservable<any>[] = [];
 
     /**
      * @internal
-     * Registers an observable, when an observer is added to it, whose observers may run before a camera's target is cleared, in
-     * the update of the camera's transform, in the evaluation of the active meshes or while the render targets render: the world
-     * matrix observers of a node (a parent of the camera, a mesh or its parent) and the before-compute observers of a skeleton.
-     * Deciding whether to defer the clear checks the observers of the registered observables only.
-     * @param observable the observable
+     * The number of meshes with LOD levels, not disposed, whose LOD level selection callback is set (it runs when their LOD is
+     * selected, in the evaluation of the active meshes or while the render targets render, before a camera's target is cleared)
      */
-    public _addObservableRunningBeforeCameraClear(observable: Observable<any>): void {
-        if (!this._observablesRunningBeforeCameraClearSet.has(observable)) {
-            this._observablesRunningBeforeCameraClearSet.add(observable);
-            this._observablesRunningBeforeCameraClear.push(observable);
-        }
+    public _lodLevelSelectionCallbackCount = 0;
+
+    /**
+     * @internal
+     * Registers an observable that had an observer added, whose observers may run before a camera's target is cleared, in the
+     * update of the camera's transform, in the evaluation of the active meshes or while the render targets render: the world matrix
+     * observable of a node (a parent of the camera, a mesh or its parent) or the before-compute observable of a skeleton. Deciding
+     * whether to defer the clear checks the observers of the registered observables only.
+     * @param observable the observable, not registered
+     */
+    public _addRegisteredObservable(observable: _RegisteredObservable<any>): void {
+        observable._registryIndex = this._registeredObservables.length;
+        this._registeredObservables.push(observable);
     }
 
     /**
      * @internal
-     * Registers a mesh that has LOD levels: its LOD level selection callback runs when its LOD is selected, before a camera's target
-     * is cleared (in the evaluation of the active meshes or while the render targets render)
-     * @param mesh the mesh
+     * Unregisters an observable: it was cleared (its node or skeleton disposed), or none of its observers is left
+     * @param observable the observable, registered
      */
-    public _addMeshWithLODLevels(mesh: Mesh): void {
-        if (this._meshesWithLODLevels.indexOf(mesh) === -1) {
-            this._meshesWithLODLevels.push(mesh);
+    public _removeRegisteredObservable(observable: _RegisteredObservable<any>): void {
+        const observables = this._registeredObservables;
+        const index = observable._registryIndex;
+        const last = observables.pop()!;
+        if (last !== observable) {
+            observables[index] = last;
+            last._registryIndex = index;
         }
+        observable._registryIndex = -1;
     }
 
     /**
      * Whether the observers and callbacks of the scene's nodes and skeletons may draw into the bound target: the world matrix
      * observers of a node that moved, which run when it computes its world matrix, the before-compute observers of a dirty skeleton,
-     * the scene's custom LOD selector and the LOD level selection callbacks of meshes with LOD levels. It checks the registered ones
-     * only, and forgets those with nothing left to call.
+     * the scene's custom LOD selector and the LOD level selection callbacks of meshes with LOD levels. It checks the registered
+     * observables only, and forgets those with no observer left (however their observers were removed): its cost follows the
+     * observables with observers, not the scene's size or past subscriptions.
      * @returns true if an observer or a callback may draw
      */
     private _nodeObserversMayDraw(): boolean {
-        // set, it may be unset again
-        if (this.customLODSelector !== undefined && this.customLODSelector !== null) {
+        if (this._lodLevelSelectionCallbackCount > 0 || (this.customLODSelector !== undefined && this.customLODSelector !== null)) {
             return true;
         }
-        const observables = this._observablesRunningBeforeCameraClear;
+        const observables = this._registeredObservables;
         for (let index = 0; index < observables.length;) {
             const observable = observables[index];
-            if (!observable.hasObservers()) {
-                observables[index] = observables[observables.length - 1];
-                observables.pop();
-                this._observablesRunningBeforeCameraClearSet.delete(observable);
-                continue;
+            // not hasObservers(): it stays true after Observer.remove() removed the last observer
+            const observers = observable.observers;
+            let hasObservers = false;
+            for (let observerIndex = 0; observerIndex < observers.length; observerIndex++) {
+                const observer = observers[observerIndex];
+                if (observer._willBeUnregistered) {
+                    continue;
+                }
+                hasObservers = true;
+                const mayDraw = this._observersDrawingIntoCameraTarget.get(observer);
+                if (!mayDraw || mayDraw()) {
+                    return true;
+                }
             }
-            if (this._mayDrawIntoCameraTarget(observable)) {
-                return true;
+            if (hasObservers) {
+                index++;
+            } else {
+                // the last one takes its index
+                this._removeRegisteredObservable(observable);
             }
-            index++;
-        }
-        const meshes = this._meshesWithLODLevels;
-        for (let index = 0; index < meshes.length;) {
-            const mesh = meshes[index];
-            if (!mesh.hasLODLevels || mesh.isDisposed()) {
-                meshes[index] = meshes[meshes.length - 1];
-                meshes.pop();
-                continue;
-            }
-            if (mesh.onLODLevelSelection !== undefined && mesh.onLODLevelSelection !== null) {
-                return true;
-            }
-            index++;
         }
         return false;
     }
@@ -6553,9 +6560,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.clear();
         this._onRenderTargetsRenderedObservable.clear();
         this._onCameraClearInRenderTargetsObservable.clear();
-        this._observablesRunningBeforeCameraClear.length = 0;
-        this._observablesRunningBeforeCameraClearSet.clear();
-        this._meshesWithLODLevels.length = 0;
+        for (const observable of this._registeredObservables) {
+            observable._registryIndex = -1;
+        }
+        this._registeredObservables.length = 0;
         this.onAfterStepObservable.clear();
         this.onBeforeStepObservable.clear();
         this.onBeforeActiveMeshesEvaluationObservable.clear();

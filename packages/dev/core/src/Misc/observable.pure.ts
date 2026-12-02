@@ -530,3 +530,80 @@ export class Observable<T> implements IReadonlyObservable<T> {
         return false;
     }
 }
+
+/**
+ * @internal
+ * A registry of observables that may have observers (see _RegisteredObservable)
+ */
+export interface _IObservableRegistry {
+    /**
+     * Registers an observable that had an observer added
+     * @param observable the observable, not registered
+     */
+    _addRegisteredObservable(observable: _RegisteredObservable<any>): void;
+    /**
+     * Unregisters an observable that was cleared
+     * @param observable the observable, registered
+     */
+    _removeRegisteredObservable(observable: _RegisteredObservable<any>): void;
+}
+
+/**
+ * @internal
+ * An observable that registers itself with its owner's registry when an observer is added to it, after a clear as well, and
+ * unregisters itself when it is cleared. The registry forgets by itself an observable whose observers were all removed.
+ */
+export class _RegisteredObservable<T> extends Observable<T> {
+    /** The index of the observable in its registry's list, or -1 when it is not registered */
+    public _registryIndex = -1;
+
+    /**
+     * Creates a new observable
+     * @param _owner the owner, whose scene is the registry (read when an observer is added)
+     */
+    constructor(private readonly _owner: { getScene(): _IObservableRegistry }) {
+        super();
+    }
+
+    /**
+     * Create a new Observer with the specified callback, and registers the observable
+     * @param callback the callback that will be executed for that Observer
+     * @param mask the mask used to filter observers
+     * @param insertFirst if true the callback will be inserted at the first position
+     * @param scope optional scope for the callback to be called from
+     * @param unregisterOnFirstCall defines if the observer as to be unregistered after the next notification
+     * @returns the new observer created for the callback
+     */
+    public override add(callback?: null, mask?: number, insertFirst?: boolean, scope?: any, unregisterOnFirstCall?: boolean): null;
+    public override add(callback: (eventData: T, eventState: EventState) => void, mask?: number, insertFirst?: boolean, scope?: any, unregisterOnFirstCall?: boolean): Observer<T>;
+    public override add(
+        callback?: ((eventData: T, eventState: EventState) => void) | null,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Nullable<Observer<T>>;
+    public override add(
+        callback?: ((eventData: T, eventState: EventState) => void) | null,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Nullable<Observer<T>> {
+        const observer = super.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        if (observer && this._registryIndex === -1) {
+            this._owner.getScene()._addRegisteredObservable(this);
+        }
+        return observer;
+    }
+
+    /**
+     * Clear the list of observers, and unregisters the observable
+     */
+    public override clear(): void {
+        super.clear();
+        if (this._registryIndex !== -1) {
+            this._owner.getScene()._removeRegisteredObservable(this);
+        }
+    }
+}

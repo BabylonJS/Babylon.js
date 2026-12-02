@@ -3,7 +3,7 @@
 import { type DeepImmutable, type Nullable } from "../types";
 import { serialize, serializeAsVector3, serializeAsQuaternion } from "../Misc/decorators";
 import { SerializationHelper } from "../Misc/decorators.serialization";
-import { Observable } from "../Misc/observable.pure";
+import { type Observable, _RegisteredObservable } from "../Misc/observable.pure";
 
 import { type Camera } from "../Cameras/camera.pure";
 import { type Scene } from "../scene.pure";
@@ -169,9 +169,7 @@ export class TransformNode extends Node {
     /**
      * An event triggered after the world matrix is updated
      */
-    public onAfterWorldMatrixUpdateObservable: Observable<TransformNode> = new Observable<TransformNode>(() =>
-        this._scene._addObservableRunningBeforeCameraClear(this.onAfterWorldMatrixUpdateObservable)
-    );
+    public onAfterWorldMatrixUpdateObservable: Observable<TransformNode> = new _RegisteredObservable<TransformNode>(this);
 
     /** @internal */
     constructor(name: string, scene: Nullable<Scene> = null, isPure = true) {
