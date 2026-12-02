@@ -162,6 +162,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
                 // the pipeline still lists its cameras, and attaches them again when it is enabled: they keep their histories
                 this._detachCamerasToAttachAgain();
                 this._cameras = this._camerasToBeAttached.slice();
+                // a camera attached with the pipeline manager only is not attached again: its history is released now
+                this._disposeUnlistedHistories();
             }
         } else if (value) {
             if (!this._isDirty) {
@@ -193,8 +195,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     private _histories = new Map<Nullable<Camera>, ITAAHistory>();
     /** the history of the camera being rendered */
     private _history: Nullable<ITAAHistory> = null;
-    /** the cameras are being detached to be attached again (see _detachCamerasToAttachAgain) */
-    private _detachingToAttachAgain = false;
+    /** the cameras being detached keep their histories: they are attached again (see _detachCamerasToAttachAgain), or dispose() releases every history */
+    private _detachKeepsHistories = false;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -274,16 +276,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      * @internal
      */
     public override _detachCameras(cameras: any): void {
-        if (!this._detachingToAttachAgain) {
-            // detached for good (scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline, or the pipeline disposed)
-            const detached: Camera | Camera[] = cameras || this._cameras;
-            if (Array.isArray(detached)) {
-                for (let i = 0; i < detached.length; i++) {
-                    this._disposeHistoriesOf(detached[i]);
-                }
-            } else {
-                this._disposeHistoriesOf(detached);
-            }
+        if (!this._detachKeepsHistories) {
+            // detached for good (scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline)
+            this._disposeHistoriesOf(cameras || this._cameras);
         }
         super._detachCameras(cameras);
     }
@@ -301,7 +296,13 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     public override dispose(): void {
         this._disposePostProcesses();
 
-        this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+        // every history is released below, in one sweep: the detach does not look for the ones of each camera first
+        this._detachKeepsHistories = true;
+        try {
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+        } finally {
+            this._detachKeepsHistories = false;
+        }
 
         this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
 
@@ -371,12 +372,20 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     }
 
     /**
-     * Releases the history of a camera, and the ones of its eyes
-     * @param camera the camera the pipeline no longer renders
+     * Releases the histories of cameras, and the ones of their eyes, in one sweep of the histories
+     * @param cameras the camera, or the cameras, the pipeline no longer renders
      */
-    private _disposeHistoriesOf(camera: Camera): void {
+    private _disposeHistoriesOf(cameras: Camera | Camera[]): void {
+        if (this._histories.size === 0) {
+            return;
+        }
+        const detached = Array.isArray(cameras) ? new Set<Camera>(cameras) : null;
         for (const key of Array.from(this._histories.keys())) {
-            if (key === camera || (key && key.rigParent === camera)) {
+            if (!key) {
+                continue;
+            }
+            const rigParent = key.rigParent;
+            if (detached ? detached.has(key) || (rigParent !== undefined && detached.has(rigParent)) : key === cameras || rigParent === cameras) {
                 this._disposeHistory(key);
             }
         }
@@ -397,11 +406,11 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
      * detached for good (see _detachCameras), they keep their histories
      */
     private _detachCamerasToAttachAgain(): void {
-        this._detachingToAttachAgain = true;
+        this._detachKeepsHistories = true;
         try {
             this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
         } finally {
-            this._detachingToAttachAgain = false;
+            this._detachKeepsHistories = false;
         }
     }
 
