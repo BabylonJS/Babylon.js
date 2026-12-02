@@ -436,6 +436,9 @@ for (const compatibilityMode of [true, false]) {
                             [0, 0, 0, 0],
                             [2, 2, 4, 0],
                             [2, 2, 0, 4],
+                            // on the edges of the target
+                            [16, 16, 0, 0],
+                            [0, 16, 16, 0],
                         ]) {
                             engine.enableScissor(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
                             try {
@@ -491,6 +494,222 @@ for (const compatibilityMode of [true, false]) {
             }, compatibilityMode);
 
             expect(result).toBe("TypeError");
+        } finally {
+            await page.evaluate(evaluateDisposeEngine);
+        }
+    });
+}
+
+// A render target wrapper can be created on an existing texture of another size (the colorAttachment option): the render pass has the
+// extent of the texture, which is what a disabled scissor covers. The wrapper is 128x128 and its texture 64x64, with a 64x64 viewport.
+for (const compatibilityMode of [true, false]) {
+    for (const where of ["the render pass", "onBeforeUnbind"]) {
+        test(`WebGPU disableScissor in ${where} restores the extent of the texture of a larger render target wrapper (compatibilityMode = ${compatibilityMode})`, async ({
+            page,
+        }) => {
+            await InitAsync(page);
+
+            try {
+                const result = await page.evaluate(
+                    async ({ compatibilityMode, where }) => {
+                        const BABYLON = window.BABYLON;
+                        const engine = window.engine as WebGPUEngine;
+                        const helpers = (window as any).scissorTest as IScissorTestHelpers;
+                        engine.compatibilityMode = compatibilityMode;
+
+                        const options = {
+                            generateMipMaps: false,
+                            generateDepthBuffer: false,
+                            generateStencilBuffer: false,
+                            type: BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                            format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                        };
+                        const owner = engine.createRenderTargetTexture(64, options);
+                        const wrapper = engine.createRenderTargetTexture(128, { ...options, colorAttachment: owner.texture! });
+
+                        const restore = () => {
+                            engine.disableScissor();
+                            helpers.drawQuad("green");
+                        };
+                        engine.beginFrame();
+                        engine.bindFramebuffer(wrapper, 0, 64, 64, true);
+                        engine.clear(new BABYLON.Color4(1, 0, 0, 1), true, false);
+                        engine.enableScissor(0, 0, 2, 2);
+                        helpers.drawQuad("blue");
+                        if (where === "the render pass") {
+                            restore();
+                            engine.unBindFramebuffer(wrapper, true);
+                        } else {
+                            engine.unBindFramebuffer(wrapper, true, restore);
+                        }
+                        engine.endFrame();
+
+                        const pixels = await engine._readTexturePixels(owner.texture!, 64, 64);
+                        await engine._device.queue.onSubmittedWorkDone();
+                        return { counts: helpers.count(pixels), gpuErrors: helpers.gpuErrors };
+                    },
+                    { compatibilityMode, where }
+                );
+
+                expect(result.gpuErrors).toEqual([]);
+                expect(result.counts).toEqual({ red: 0, green: 64 * 64, blue: 0, other: 0 });
+            } finally {
+                await page.evaluate(evaluateDisposeEngine);
+            }
+        });
+    }
+}
+
+// In the compatibility mode, the draws of a render pass are encoded in the pass, and those of a snapshot being recorded in a bundle
+// list, which the pass runs when it ends. When a snapshot starts or stops being recorded in an open render pass, the first draw encoded
+// in the other one sets its scissor, be it the rectangle of the last draw: in a played frame, the bundle list runs in a render pass
+// that starts on its whole attachment. The green quad is drawn with the rectangle the quad before it was drawn with.
+for (const snapshot of ["standard", "fast"]) {
+    for (const clear of ["no clear", "a clear with the same rectangle"]) {
+        test(`WebGPU sets the scissor of the first draw of a snapshot recorded from the middle of a render pass (${snapshot} snapshot, ${clear})`, async ({ page }) => {
+            await InitAsync(page);
+
+            try {
+                const result = await page.evaluate(
+                    async ({ snapshot, clear }) => {
+                        const BABYLON = window.BABYLON;
+                        const engine = window.engine as WebGPUEngine;
+                        const helpers = (window as any).scissorTest as IScissorTestHelpers;
+                        engine.compatibilityMode = true;
+                        engine.snapshotRenderingMode = snapshot === "fast" ? BABYLON.Constants.SNAPSHOTRENDERING_FAST : BABYLON.Constants.SNAPSHOTRENDERING_STANDARD;
+
+                        const target = engine.createRenderTargetTexture(64, {
+                            generateMipMaps: false,
+                            generateDepthBuffer: false,
+                            generateStencilBuffer: false,
+                            type: BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                            format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                            samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                        });
+
+                        // the frame that records the snapshot from the middle of its render pass, then two frames that play it
+                        const frames = [];
+                        for (let frame = 0; frame < 3; frame++) {
+                            engine.beginFrame();
+                            engine.bindFramebuffer(target, 0, undefined, undefined, true);
+                            // in the open render pass, for a played frame to go through the render pass of the recorded one
+                            engine.enableScissor(0, 0, 64, 64);
+                            engine.clear(new BABYLON.Color4(1, 0, 0, 1), true, false);
+                            engine.enableScissor(0, 0, 8, 8);
+                            helpers.drawQuad("blue");
+                            if (frame === 0) {
+                                engine.snapshotRendering = true;
+                            }
+                            if (clear !== "no clear") {
+                                engine.clear(new BABYLON.Color4(0, 0, 1, 1), true, false);
+                            }
+                            helpers.drawQuad("green");
+                            engine.unBindFramebuffer(target, true);
+                            engine.disableScissor();
+                            engine.endFrame();
+                            frames.push(helpers.count(await engine._readTexturePixels(target.texture!, 64, 64)));
+                        }
+                        await engine._device.queue.onSubmittedWorkDone();
+                        engine.snapshotRendering = false;
+                        return { frames, gpuErrors: helpers.gpuErrors };
+                    },
+                    { snapshot, clear }
+                );
+
+                expect(result.gpuErrors).toEqual([]);
+                const expected = { red: 64 * 64 - 8 * 8, green: 8 * 8, blue: 0, other: 0 };
+                expect(result.frames).toEqual([expected, expected, expected]);
+            } finally {
+                await page.evaluate(evaluateDisposeEngine);
+            }
+        });
+    }
+}
+
+test("WebGPU sets the scissor of the first draw in a render pass once a snapshot is not recorded any more", async ({ page }) => {
+    await InitAsync(page);
+
+    try {
+        const result = await page.evaluate(async () => {
+            const BABYLON = window.BABYLON;
+            const engine = window.engine as WebGPUEngine;
+            const helpers = (window as any).scissorTest as IScissorTestHelpers;
+            engine.compatibilityMode = true;
+
+            const target = engine.createRenderTargetTexture(64, {
+                generateMipMaps: false,
+                generateDepthBuffer: false,
+                generateStencilBuffer: false,
+                type: BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+            });
+
+            engine.beginFrame();
+            engine.snapshotRendering = true;
+            engine.bindFramebuffer(target, 0, undefined, undefined, true);
+            engine.enableScissor(0, 0, 64, 64);
+            engine.clear(new BABYLON.Color4(1, 0, 0, 1), true, false);
+            engine.enableScissor(0, 0, 8, 8);
+            // recorded in the bundle list of the snapshot
+            helpers.drawQuad("blue");
+            engine.snapshotRendering = false;
+            // encoded in the render pass, which the clear left on its whole attachment
+            helpers.drawQuad("green");
+            engine.unBindFramebuffer(target, true);
+            engine.disableScissor();
+            engine.endFrame();
+
+            const pixels = await engine._readTexturePixels(target.texture!, 64, 64);
+            await engine._device.queue.onSubmittedWorkDone();
+            return { counts: helpers.count(pixels), gpuErrors: helpers.gpuErrors };
+        });
+
+        expect(result.gpuErrors).toEqual([]);
+        expect(result.counts).toEqual({ red: 64 * 64 - 8 * 8, green: 8 * 8, blue: 0, other: 0 });
+    } finally {
+        await page.evaluate(evaluateDisposeEngine);
+    }
+});
+
+// An empty rectangle that the attachment does not contain is not a clear of nothing: WebGPU reports it, as it does for a draw.
+for (const compatibilityMode of [true, false]) {
+    test(`WebGPU reports an empty scissor rectangle outside of the render target that a clear is issued with (compatibilityMode = ${compatibilityMode})`, async ({ page }) => {
+        await InitAsync(page);
+
+        try {
+            const result = await page.evaluate(async (compatibilityMode) => {
+                const BABYLON = window.BABYLON;
+                const engine = window.engine as WebGPUEngine;
+                const helpers = (window as any).scissorTest as IScissorTestHelpers;
+                engine.compatibilityMode = compatibilityMode;
+
+                const target = engine.createRenderTargetTexture(16, {
+                    generateMipMaps: false,
+                    generateDepthBuffer: false,
+                    generateStencilBuffer: false,
+                    type: BABYLON.Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                    format: BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                    samplingMode: BABYLON.Constants.TEXTURE_NEAREST_SAMPLINGMODE,
+                });
+
+                engine.beginFrame();
+                engine.bindFramebuffer(target);
+                engine.enableScissor(17, 0, 0, 4);
+                engine.clear(new BABYLON.Color4(1, 0, 0, 1), true, false);
+                engine.disableScissor();
+                engine.unBindFramebuffer(target, true);
+                engine.endFrame();
+                await engine._device.queue.onSubmittedWorkDone();
+                // the error event is dispatched in a task of its own
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                target.dispose();
+                return helpers.gpuErrors;
+            }, compatibilityMode);
+
+            expect(result.length).toBeGreaterThan(0);
+            expect(result[0]).toMatch(/scissor/i);
         } finally {
             await page.evaluate(evaluateDisposeEngine);
         }
