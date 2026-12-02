@@ -110,4 +110,177 @@ describe("Post-processes of the rig cameras", () => {
             { camera: right.name, doNotPresent: false },
         ]);
     });
+
+    // A reusable post-process can run several times in a chain. A rig camera tells the post-processes its parent gave it from the ones
+    // attached to it by occurrence: one its parent gave can be attached again to one eye, which then runs it once more than the other.
+    type Rig = { camera: Camera; left: Camera; right: Camera; reusable: PostProcess; other: PostProcess; single: PostProcess };
+    const Occurrences: { name: string; steps: (rig: Rig) => void; left: string[]; right: string[] }[] = [
+        {
+            name: "given by the camera, then attached again to the right eye",
+            steps: ({ camera, right, reusable }) => {
+                camera.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+            },
+            left: ["reusable"],
+            right: ["reusable", "reusable"],
+        },
+        {
+            name: "attached to the right eye, then given by the camera",
+            steps: ({ camera, right, reusable }) => {
+                right.attachPostProcess(reusable);
+                camera.attachPostProcess(reusable);
+            },
+            left: ["reusable"],
+            right: ["reusable", "reusable"],
+        },
+        {
+            name: "given by the camera and attached again to the right eye, before the camera attaches another one",
+            steps: ({ camera, right, reusable, other }) => {
+                camera.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+                camera.attachPostProcess(other);
+            },
+            left: ["reusable", "other"],
+            right: ["reusable", "other", "reusable"],
+        },
+        {
+            name: "given twice by the camera, and attached again to the right eye",
+            steps: ({ camera, right, reusable }) => {
+                camera.attachPostProcess(reusable);
+                camera.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+            },
+            left: ["reusable", "reusable"],
+            right: ["reusable", "reusable", "reusable"],
+        },
+        {
+            name: "attached twice to the right eye only",
+            steps: ({ right, reusable }) => {
+                right.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+            },
+            left: [],
+            right: ["reusable", "reusable"],
+        },
+        {
+            name: "attached again to the right eye, then detached from it once",
+            steps: ({ camera, right, reusable, other }) => {
+                camera.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+                right.detachPostProcess(reusable);
+                camera.attachPostProcess(other);
+            },
+            left: ["reusable", "other"],
+            right: ["reusable", "other"],
+        },
+        {
+            name: "attached again to the right eye, then detached from the camera",
+            steps: ({ camera, right, reusable }) => {
+                camera.attachPostProcess(reusable);
+                right.attachPostProcess(reusable);
+                camera.detachPostProcess(reusable);
+            },
+            left: [],
+            right: ["reusable"],
+        },
+        {
+            name: "not reusable: attached to the right eye, then given by the camera, it runs once",
+            steps: ({ camera, right, single }) => {
+                right.attachPostProcess(single);
+                camera.attachPostProcess(single);
+            },
+            left: ["single"],
+            right: ["single"],
+        },
+    ];
+    const Rigs: [string, (scene: Scene) => Camera][] = [
+        [
+            "a side by side rig",
+            (scene) => {
+                const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+                camera.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+                return camera;
+            },
+        ],
+        ["an anaglyph rig (the eyes end with their rig post-process)", (scene) => new AnaglyphFreeCamera("anaglyph", new Vector3(0, 0, -5), 0.0637, scene)],
+    ];
+
+    for (const [rigName, createRig] of Rigs) {
+        const createRigWithPostProcesses = (): Rig => {
+            const camera = createRig(scene);
+            scene.activeCamera = camera;
+            const [left, right] = camera.rigCameras;
+            return {
+                camera,
+                left,
+                right,
+                reusable: new PassPostProcess("reusable", 1, null, undefined, engine, true),
+                other: new PassPostProcess("other", 1, null, undefined, engine),
+                single: new PassPostProcess("single", 1, null, undefined, engine),
+            };
+        };
+        // the chain of an eye, without holes and without its rig post-process
+        const chain = (eye: Camera) => eye._postProcesses.filter((postProcess) => !!postProcess && postProcess !== eye._rigPostProcess).map((postProcess) => postProcess!.name);
+
+        for (const { name, steps, left, right } of Occurrences) {
+            it(`runs a post-process as many times as it is given and attached, on ${rigName}: ${name}`, async () => {
+                const rig = createRigWithPostProcesses();
+
+                steps(rig);
+
+                expect(chain(rig.left)).toEqual(left);
+                expect(chain(rig.right)).toEqual(right);
+                // the rig post-process still ends the chain
+                for (const eye of [rig.left, rig.right]) {
+                    if (eye._rigPostProcess) {
+                        expect(eye._postProcesses[eye._postProcesses.length - 1]).toBe(eye._rigPostProcess);
+                    }
+                }
+
+                // each eye applies the reusable post-process once for each of its occurrences
+                const applied: Record<string, number> = {};
+                rig.reusable.onApplyObservable.add(() => {
+                    const eye = scene.activeCamera!.name;
+                    applied[eye] = (applied[eye] ?? 0) + 1;
+                });
+                await scene.whenReadyAsync();
+                // (the scene waits for the post-processes of its camera, not for the ones attached to an eye only)
+                await vi.waitFor(() => expect(rig.reusable.isReady()).toBe(true));
+                scene.render();
+                const count = (names: string[]) => names.filter((postProcess) => postProcess === "reusable").length;
+                expect(applied[rig.left.name] ?? 0).toBe(count(left));
+                expect(applied[rig.right.name] ?? 0).toBe(count(right));
+            });
+        }
+
+        if (rigName !== "a side by side rig") {
+            continue;
+        }
+
+        it(`keeps a reusable post-process the camera still uses when an eye it was attached to again is disposed, on ${rigName}`, () => {
+            const rig = createRigWithPostProcesses();
+            rig.camera.attachPostProcess(rig.reusable);
+            rig.right.attachPostProcess(rig.reusable);
+            const own = new PassPostProcess("own", 1, rig.right);
+            const disposeReusable = vi.spyOn(rig.reusable, "dispose");
+            const disposeOwn = vi.spyOn(own, "dispose");
+
+            rig.camera.setCameraRigMode(Camera.RIG_MODE_NONE, {});
+
+            expect(disposeOwn).toHaveBeenCalled();
+            expect(disposeReusable).not.toHaveBeenCalled();
+            expect(rig.camera._postProcesses).toEqual([rig.reusable]);
+        });
+
+        it(`disposes a reusable post-process attached to an eye only with the eye, on ${rigName}`, () => {
+            const rig = createRigWithPostProcesses();
+            rig.right.attachPostProcess(rig.reusable);
+            rig.right.attachPostProcess(rig.reusable);
+            const disposeReusable = vi.spyOn(rig.reusable, "dispose");
+
+            rig.camera.setCameraRigMode(Camera.RIG_MODE_NONE, {});
+
+            expect(disposeReusable).toHaveBeenCalledTimes(1);
+        });
+    }
 });

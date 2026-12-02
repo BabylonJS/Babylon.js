@@ -855,17 +855,29 @@ export class Camera extends Node {
 
     /**
      * Gets the post-processes attached to a rig camera of this camera itself: not given by this camera (see _rigParentPostProcesses), and not
-     * the post-process of its rig
+     * the post-process of its rig. They are told apart by occurrence, not by post-process: a reusable post-process can be in a chain several
+     * times, so one this camera gave can also be attached to the rig camera itself, which then runs it once more.
      * @param rigCamera defines the rig camera
      * @returns the post-processes, or null if it has none
      */
     private _getRigCameraOwnPostProcesses(rigCamera: Camera): Nullable<PostProcess[]> {
         let own: Nullable<PostProcess[]> = null;
-        const given = rigCamera._rigParentPostProcesses;
+        // the occurrences this camera gave, each one matched once
+        const given = rigCamera._rigParentPostProcesses ? rigCamera._rigParentPostProcesses.slice(0) : null;
         for (const postProcess of rigCamera._postProcesses) {
-            if (postProcess && postProcess !== rigCamera._rigPostProcess && this._postProcesses.indexOf(postProcess) === -1 && (!given || given.indexOf(postProcess) === -1)) {
-                (own ??= []).push(postProcess);
+            if (!postProcess || postProcess === rigCamera._rigPostProcess) {
+                continue;
             }
+            const givenIndex = given ? given.indexOf(postProcess) : -1;
+            if (givenIndex !== -1) {
+                given![givenIndex] = null;
+                continue;
+            }
+            // a post-process that is not reusable runs once in a chain: when this camera has it too, this camera gives it
+            if (!postProcess.isReusable() && this._postProcesses.indexOf(postProcess) !== -1) {
+                continue;
+            }
+            (own ??= []).push(postProcess);
         }
         return own;
     }
@@ -945,8 +957,12 @@ export class Camera extends Node {
         rigCamera._postProcesses.length = 0;
         rigCamera._rigParentPostProcesses = null;
         if (ownPostProcesses) {
-            for (const postProcess of ownPostProcesses) {
-                postProcess.dispose(rigCamera);
+            for (let index = 0; index < ownPostProcesses.length; index++) {
+                const postProcess = ownPostProcesses[index];
+                // once each, and not the ones this camera still uses (a reusable post-process it gave, attached again to the rig camera)
+                if (ownPostProcesses.indexOf(postProcess) === index && this._postProcesses.indexOf(postProcess) === -1) {
+                    postProcess.dispose(rigCamera);
+                }
             }
         }
         rigCamera.dispose();
