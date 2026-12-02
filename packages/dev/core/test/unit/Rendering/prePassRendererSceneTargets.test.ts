@@ -856,32 +856,86 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(take(created)).toEqual([]);
     });
 
-    it("keeps the prepass of a render target texture sharing the TAA of its camera at the size of the canvas", async () => {
-        const canvas = camera("canvas");
-        const { prePass } = await setup([canvas], {
-            pipeline: (cameras) => {
-                const taa = new TAARenderingPipeline("taa", scene, cameras);
-                taa.reprojectHistory = true;
-                return taa;
-            },
-        });
-        const texture = new RenderTargetTexture("texture", { width: 64, height: 32 }, scene);
-        texture.renderList = [];
-        texture.activeCamera = canvas;
-        texture.useCameraPostProcesses = true;
-        scene.customRenderTargets.push(texture);
-        await settle();
-        const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
-        take(created);
-        take(disposed);
+    // A render target texture rendering the post-processes of a camera feeds the TAA of that camera (its history is kept per camera) from
+    // a prepass of the size of the canvas, and activates it first with the input the TAA was last given. A camera rendering the scene
+    // through the same TAA must feed it at the size of the canvas too, whatever the size of its output: at two sizes, the history would
+    // be created again at every pass, and never blended. A texture rendering through another TAA leaves the camera at the size of its output.
+    // Each case renders the camera and another offscreen camera (48x80), which the texture renders with in the last two.
+    type TextureCamera = "its camera" | "no camera" | "another camera of the pipeline" | "a camera with its own pipeline";
+    const sharedTaa: [name: string, output: Size | undefined, textureCamera: TextureCamera, sceneSize: Size][] = [
+        ["a canvas camera, and a texture rendering with its camera", undefined, "its camera", CanvasSize],
+        ["an offscreen camera, and a texture rendering with its camera", [64, 32], "its camera", CanvasSize],
+        ["an offscreen camera, and a texture rendering with the camera being rendered", [64, 32], "no camera", CanvasSize],
+        ["an offscreen camera, and a texture rendering with another camera of the pipeline", [64, 32], "another camera of the pipeline", CanvasSize],
+        ["an offscreen camera, and a texture rendering with a camera that has its own pipeline", [64, 32], "a camera with its own pipeline", [64, 32]],
+    ];
 
-        frames(4);
-        expect(texture._prePassRenderTarget!.enabled).toBe(true);
-        expect([texture._prePassRenderTarget!.getRenderWidth(), texture._prePassRenderTarget!.getRenderHeight()]).toEqual(CanvasSize);
-        expect(passes.map((pass) => pass.target)).toEqual([prePass.defaultRT]);
-        expect(createRenderTargetTexture).not.toHaveBeenCalled();
-        expect(take(created)).toEqual([]);
-        expect(take(disposed)).toEqual([]);
+    describe.each(sharedTaa)("TAA with reprojection on %s", (_name, output, textureCamera, sceneSize) => {
+        it("keeps the prepass of the texture at the size of the canvas, feeds each history at one size, and blends it after warm-up", async () => {
+            const main = camera("main", output);
+            const other = camera("other", [48, 80]);
+            let taa!: TAARenderingPipeline;
+            await setup([main, other], {
+                pipeline: (cameras) => {
+                    const own = textureCamera === "a camera with its own pipeline";
+                    taa = new TAARenderingPipeline("taa", scene, own ? [main] : cameras);
+                    taa.reprojectHistory = true;
+                    if (own) {
+                        new TAARenderingPipeline("other taa", scene, [other]).reprojectHistory = true;
+                    }
+                    return taa;
+                },
+            });
+            const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
+            texture.renderList = [];
+            if (textureCamera !== "no camera") {
+                texture.activeCamera = textureCamera === "its camera" ? main : other;
+            }
+            texture.useCameraPostProcesses = true;
+            scene.customRenderTargets.push(texture);
+            await settle();
+            frames(4);
+            const histories: { camera: string; texture: Nullable<InternalTexture> }[] = [];
+            const bindTexture = Effect.prototype._bindTexture;
+            vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
+                if (name === "historySampler") {
+                    histories.push({ camera: scene.activeCamera!.name, texture: bound });
+                }
+                bindTexture.call(this, name, bound);
+            });
+            const factors: number[] = [];
+            const setFloat = Effect.prototype.setFloat;
+            vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
+                if (name === "factor") {
+                    factors.push(value);
+                }
+                return setFloat.call(this, name, value);
+            });
+            const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
+            take(created);
+            take(disposed);
+
+            frames(6);
+            expect(texture._prePassRenderTarget!.enabled).toBe(true);
+            expect([texture._prePassRenderTarget!.getRenderWidth(), texture._prePassRenderTarget!.getRenderHeight()]).toEqual(CanvasSize);
+            // the other camera renders through the TAA that the texture renders through, in every case
+            expect(passes.map((pass) => [pass.camera, pass.bound.width, pass.bound.height])).toEqual([
+                ["main", ...sceneSize],
+                ["other", ...CanvasSize],
+            ]);
+            // nothing is reallocated: neither a prepass, nor the textures of the post-processes, nor a history
+            expect(createRenderTargetTexture).not.toHaveBeenCalled();
+            expect(take(created)).toEqual([]);
+            expect(take(disposed)).toEqual([]);
+            // each camera keeps its two history textures, at one size, and blends them with the configured factor
+            expect(histories.length).toBe(18);
+            for (const name of new Set(histories.map((history) => history.camera))) {
+                const own = histories.filter((history) => history.camera === name).map((history) => history.texture);
+                expect(new Set(own).size).toBeLessThanOrEqual(2);
+                expect(new Set(own.map((bound) => `${bound!.width}x${bound!.height}`)).size).toBe(1);
+            }
+            expect(factors).toEqual(histories.map(() => taa.factor));
+        });
     });
 
     describe.each([

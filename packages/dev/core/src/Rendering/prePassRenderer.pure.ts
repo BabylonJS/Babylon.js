@@ -505,6 +505,42 @@ export class PrePassRenderer {
     }
 
     /**
+     * @param camera a camera rendering the scene
+     * @returns true if the camera renders the scene in a target of the size of the canvas, whatever the size of its output: one of its
+     * post-processes keeps state sized from its input that cameras share, or keeps it per camera while a render target texture renders
+     * that post-process too. The prepass of that texture has the size of the canvas (see _keepsCanvasSizeFor), and the post-process is
+     * activated for the texture with the input it was last given: fed at two sizes, the state would be created again at every pass.
+     */
+    private _cameraRequiresCanvasSize(camera: Camera): boolean {
+        const postProcesses = camera._postProcesses;
+        if (this._requiresCanvasSize(postProcesses, true)) {
+            return true;
+        }
+        if (!this._requiresCanvasSize(postProcesses, false)) {
+            return false;
+        }
+        const renderTargets = this.renderTargets;
+        for (let i = 0; i < renderTargets.length; i++) {
+            const texture = renderTargets[i].renderTargetTexture;
+            if (!texture) {
+                continue;
+            }
+            // (a texture without a camera of its own renders with the camera being rendered)
+            const source = texture.useCameraPostProcesses ? (texture.activeCamera ?? camera)._postProcesses : texture.postProcesses;
+            if (!source) {
+                continue;
+            }
+            for (let j = 0; j < postProcesses.length; j++) {
+                const postProcess = postProcesses[j];
+                if (postProcess && postProcess._requiresCanvasSizedPrePass && source.indexOf(postProcess) !== -1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * The cameras drawing to the same output overlay their images there: the scene does not clear the output between them, so each one
      * must render through the target the previous ones drew into. If one of them needs the size of the canvas, they all render at it.
      * @param output the output of the camera
@@ -512,7 +548,7 @@ export class PrePassRenderer {
      * @returns true if a camera drawing to this output has post-processes that need a target of the size of the canvas
      */
     private _outputRequiresCanvasSize(output: RenderTargetTexture, camera: Camera): boolean {
-        if (this._requiresCanvasSize(camera._postProcesses, true)) {
+        if (this._cameraRequiresCanvasSize(camera)) {
             return true;
         }
         const cameras = this._scene.activeCameras;
@@ -521,12 +557,12 @@ export class PrePassRenderer {
         }
         for (let i = 0; i < cameras.length; i++) {
             const other = cameras[i];
-            if (other !== camera && other.outputRenderTarget === output && this._requiresCanvasSize(other._postProcesses, true)) {
+            if (other !== camera && other.outputRenderTarget === output && this._cameraRequiresCanvasSize(other)) {
                 return true;
             }
             const eyes = other._rigCameras;
             for (let j = 0; j < eyes.length; j++) {
-                if (eyes[j] !== camera && eyes[j].outputRenderTarget === output && this._requiresCanvasSize(eyes[j]._postProcesses, true)) {
+                if (eyes[j] !== camera && eyes[j].outputRenderTarget === output && this._cameraRequiresCanvasSize(eyes[j])) {
                     return true;
                 }
             }
