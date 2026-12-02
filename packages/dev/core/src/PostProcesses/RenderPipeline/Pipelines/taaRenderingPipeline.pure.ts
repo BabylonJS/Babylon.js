@@ -159,7 +159,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
         if (!value) {
             if (this._cameras !== null) {
-                this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+                // the pipeline still lists its cameras, and attaches them again when it is enabled: they keep their histories
+                this._detachCamerasToAttachAgain();
                 this._cameras = this._camerasToBeAttached.slice();
             }
         } else if (value) {
@@ -192,6 +193,8 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     private _histories = new Map<Nullable<Camera>, ITAAHistory>();
     /** the history of the camera being rendered */
     private _history: Nullable<ITAAHistory> = null;
+    /** the cameras are being detached to be attached again (see _detachCamerasToAttachAgain) */
+    private _detachingToAttachAgain = false;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -258,7 +261,38 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     public removeCamera(camera: Camera): void {
         const index = this._camerasToBeAttached.indexOf(camera);
         this._camerasToBeAttached.splice(index, 1);
+        // a disabled pipeline does not rebuild before it is enabled again: the history is released now
+        this._disposeUnlistedHistories();
         this._buildPipeline();
+    }
+
+    /** @internal */
+    public override _detachCameras(cameras: Camera): void;
+    /** @internal */
+    public override _detachCameras(cameras: Nullable<Camera[]>): void;
+    /**
+     * @internal
+     */
+    public override _detachCameras(cameras: any): void {
+        if (!this._detachingToAttachAgain) {
+            // detached for good (scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline, or the pipeline disposed)
+            const detached: Camera | Camera[] = cameras || this._cameras;
+            if (Array.isArray(detached)) {
+                for (let i = 0; i < detached.length; i++) {
+                    this._disposeHistoriesOf(detached[i]);
+                }
+            } else {
+                this._disposeHistoriesOf(detached);
+            }
+        }
+        super._detachCameras(cameras);
+    }
+
+    /** @internal */
+    public override _rebuild(): void {
+        // the context was restored: the textures of the histories were created again, and hold no frame
+        this._taaThinPostProcess._reset();
+        super._rebuild();
     }
 
     /**
@@ -288,7 +322,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     }
 
     /**
-     * Gets the history of the camera, (re)creating its textures if it has none or if its TAA texture changed size
+     * Gets the history of the camera the TAA was just switched to, (re)creating its textures if it has none or if its TAA texture changed size.
+     * New textures hold no frame of the camera, whatever its accumulation state says (the state outlives the history of a camera that is
+     * detached, then attached again): the accumulation restarts in the same step, so that a resolve never blends textures that were not written
      * @param camera the camera being rendered
      * @param width the width of its TAA texture
      * @param height the height of its TAA texture
@@ -297,6 +333,10 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     private _getHistory(camera: Nullable<Camera>, width: number, height: number): ITAAHistory {
         let history = this._histories.get(camera);
         if (!history) {
+            if (camera && camera.rigParent) {
+                // the rig renders its eyes instead of its own single view, whose history would be stale when it renders it again
+                this._disposeHistory(camera.rigParent);
+            }
             history = {
                 ping: this._createHistoryTexture(width, height),
                 pong: this._createHistoryTexture(width, height),
@@ -309,7 +349,10 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             history.pong.dispose();
             history.ping = this._createHistoryTexture(width, height);
             history.pong = this._createHistoryTexture(width, height);
+        } else {
+            return history;
         }
+        this._taaThinPostProcess._restartAccumulation();
         return history;
     }
 
@@ -327,12 +370,38 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         }
     }
 
-    /** Releases the histories of the cameras (and of their eyes) the pipeline is no longer attached to */
-    private _disposeDetachedHistories(): void {
+    /**
+     * Releases the history of a camera, and the ones of its eyes
+     * @param camera the camera the pipeline no longer renders
+     */
+    private _disposeHistoriesOf(camera: Camera): void {
+        for (const key of Array.from(this._histories.keys())) {
+            if (key === camera || (key && key.rigParent === camera)) {
+                this._disposeHistory(key);
+            }
+        }
+    }
+
+    /** Releases the histories of the cameras (and of their eyes) the pipeline no longer lists */
+    private _disposeUnlistedHistories(): void {
+        const cameras = this._camerasToBeAttached;
         for (const camera of Array.from(this._histories.keys())) {
-            if (!camera || (this._cameras.indexOf(camera) === -1 && (!camera.rigParent || this._cameras.indexOf(camera.rigParent) === -1))) {
+            if (!camera || (cameras.indexOf(camera) === -1 && (!camera.rigParent || cameras.indexOf(camera.rigParent) === -1))) {
                 this._disposeHistory(camera);
             }
+        }
+    }
+
+    /**
+     * Detaches the cameras to attach them again: to rebuild the effects, or until the pipeline is enabled again. Unlike the cameras
+     * detached for good (see _detachCameras), they keep their histories
+     */
+    private _detachCamerasToAttachAgain(): void {
+        this._detachingToAttachAgain = true;
+        try {
+            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+        } finally {
+            this._detachingToAttachAgain = false;
         }
     }
 
@@ -365,11 +434,11 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
         this._disposePostProcesses();
         if (this._cameras !== null) {
-            this._scene.postProcessRenderPipelineManager.detachCamerasFromRenderPipeline(this._name, this._cameras);
+            this._detachCamerasToAttachAgain();
             // get back cameras to be used to reattach pipeline
             this._cameras = this._camerasToBeAttached.slice();
         }
-        this._disposeDetachedHistories();
+        this._disposeUnlistedHistories();
         this._reset();
 
         this._createTAAPostProcess();

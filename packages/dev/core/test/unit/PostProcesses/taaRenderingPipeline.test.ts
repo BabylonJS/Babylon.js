@@ -11,8 +11,13 @@ import { type ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
 import { Scene } from "core/scene";
 import { vi } from "vitest";
 
+// the TAA effect compiles asynchronously: the tests wait for the effect itself, for at most this long. The bound is below the timeout of
+// the tests, so that a slow worker can only fail on an effect that did not get ready
+const ReadyTimeout = 15000;
+const TestTimeout = 20000;
+
 // one TAA pipeline shared by several cameras (or the eyes of a rig) that render to outputs of different sizes
-describe("TAARenderingPipeline shared by several cameras", () => {
+describe("TAARenderingPipeline shared by several cameras", { timeout: TestTimeout }, () => {
     let engine: NullEngine;
     let scene: Scene;
 
@@ -57,10 +62,8 @@ describe("TAARenderingPipeline shared by several cameras", () => {
         // the history weight must not depend on the cameras' motion
         pipeline.disableOnCameraMove = false;
         const thin = (pipeline as any)._taaThinPostProcess as ThinTAAPostProcess;
-        // the effect compiles asynchronously on the null engine
         scene.render();
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(thin.isReady()).toBe(true);
+        await vi.waitFor(() => expect(thin.isReady()).toBe(true), { timeout: ReadyTimeout, interval: 5 });
 
         const effect = thin.drawWrapper.effect!;
         const bindTexture = vi.spyOn(effect, "_bindTexture");
@@ -99,8 +102,18 @@ describe("TAARenderingPipeline shared by several cameras", () => {
             scene.render();
             return frames[frames.length - 1];
         };
-        return { pipeline, thin, frames, created, frame };
+        // the weight of each camera's current frame, in a frame: 1 starts its accumulation again
+        const factors = () => frame().map((r) => [r.camera, r.factor]);
+        return { pipeline, thin, frames, created, frame, factors };
     };
+
+    const historyTextures = (pipeline: TAARenderingPipeline, camera: Camera) => {
+        const history = (pipeline as any)._histories.get(camera);
+        return [history.ping, history.pong] as RenderTargetWrapper[];
+    };
+    const hasHistory = (pipeline: TAARenderingPipeline, camera: Camera) => (pipeline as any)._histories.has(camera) as boolean;
+    const isAllocated = (target: RenderTargetWrapper) => target.texture !== null;
+    const manager = () => scene.postProcessRenderPipelineManager;
 
     const cases: [string, () => { attached: Camera[]; rendered: Camera[]; sizes: Record<string, number[]> }][] = [
         [
@@ -176,91 +189,313 @@ describe("TAARenderingPipeline shared by several cameras", () => {
     it("starts the accumulation of a camera added to the shared pipeline without restarting the others", async () => {
         const a = camera("canvas");
         const b = camera("target", { width: 64, height: 32 });
-        const { pipeline, thin, frame } = await setup([a], [a, b]);
+        const { pipeline, thin, frame, factors } = await setup([a], [a, b]);
         frame();
-        expect(frame().map((r) => [r.camera, r.factor])).toEqual([["canvas", thin.factor]]);
+        expect(factors()).toEqual([["canvas", thin.factor]]);
         pipeline.addCamera(b);
-        frame();
-        expect(frame().map((r) => [r.camera, r.factor])).toEqual([
+        expect(factors()).toEqual([
+            ["canvas", thin.factor],
+            ["target", 1],
+        ]);
+        expect(factors()).toEqual([
             ["canvas", thin.factor],
             ["target", thin.factor],
         ]);
     });
 
-    it("starts the history of a camera again when its output is resized, and only that camera's", async () => {
-        const a = camera("canvas");
-        const b = camera("target", { width: 64, height: 32 });
-        const { thin, created, frame } = await setup([a, b], [a, b]);
-        frame();
-        frame();
-        b.outputRenderTarget!.resize({ width: 40, height: 24 });
-        created.length = 0;
-        const resized = frame();
-        expect(resized.map((r) => [r.camera, r.factor])).toEqual([
-            ["canvas", thin.factor],
-            ["target", 1],
-        ]);
-        expect([resized[1].read!.width, resized[1].read!.height]).toEqual([40, 24]);
-        // the TAA texture of the new size, and the new history pair
-        expect(created).toEqual([
-            { width: 40, height: 24 },
-            { width: 40, height: 24 },
-            { width: 40, height: 24 },
-        ]);
-        expect(frame().map((r) => r.factor)).toEqual([thin.factor, thin.factor]);
-    });
-
-    describe("releases the history of a camera", () => {
-        const historyTextures = (pipeline: TAARenderingPipeline, camera: Camera) => {
-            const history = (pipeline as any)._histories.get(camera);
-            return [history.ping, history.pong] as RenderTargetWrapper[];
-        };
-        const isAllocated = (target: RenderTargetWrapper) => target.texture !== null;
-
-        const lifecycles: [string, (pipeline: TAARenderingPipeline, cameras: Camera[]) => void, boolean][] = [
-            ["when the camera is disposed", (_, [, b]) => b.dispose(), false],
-            ["when the camera is removed from the pipeline", (pipeline, [, b]) => pipeline.removeCamera(b), false],
-            ["when the pipeline is disposed", (pipeline) => pipeline.dispose(), true],
+    // new history textures hold no frame of the camera: its accumulation restarts with them, and only its own
+    describe("starts the accumulation of a camera again with its new history", () => {
+        // [name, cameras, what replaces the history of the second camera rendered, the size of its new history]
+        const replacements: [string, () => Camera[], (cameras: Camera[]) => void, number[]][] = [
+            [
+                "when the output of one camera is resized",
+                () => [camera("canvas"), camera("target", { width: 64, height: 32 })],
+                ([, b]) => b.outputRenderTarget!.resize({ width: 40, height: 24 }),
+                [40, 24],
+            ],
+            [
+                "when the output of one eye of a rig is resized, the larger one",
+                () => [
+                    rigEyes([
+                        { width: 80, height: 48 },
+                        { width: 96, height: 64 },
+                    ]),
+                ],
+                ([rig]) => rig._rigCameras[1].outputRenderTarget!.resize({ width: 120, height: 72 }),
+                [120, 72],
+            ],
+            [
+                "when the output of one eye of a rig is resized, the smaller one",
+                () => [
+                    rigEyes([
+                        { width: 96, height: 64 },
+                        { width: 80, height: 48 },
+                    ]),
+                ],
+                ([rig]) => rig._rigCameras[1].outputRenderTarget!.resize({ width: 40, height: 24 }),
+                [40, 24],
+            ],
         ];
-        for (const [name, release, releasesAll] of lifecycles) {
+        for (const [name, build, replace, size] of replacements) {
             it(`${name}`, async () => {
-                const a = camera("canvas");
-                const b = camera("target", { width: 64, height: 32 });
-                const { pipeline, frame } = await setup([a, b], [a, b]);
+                const cameras = build();
+                const { thin, created, frame } = await setup(cameras, cameras);
                 frame();
-                const ofA = historyTextures(pipeline, a);
-                const ofB = historyTextures(pipeline, b);
-                expect([...ofA, ...ofB].every(isAllocated)).toBe(true);
-                release(pipeline, [a, b]);
-                expect(ofB.some(isAllocated)).toBe(false);
-                expect(ofA.every(isAllocated)).toBe(!releasesAll);
-                expect((pipeline as any)._histories.has(b)).toBe(false);
+                const [kept, replaced] = frame().map((r) => r.camera);
+                replace(cameras);
+                created.length = 0;
+                const resized = frame();
+                expect(resized.map((r) => [r.camera, r.factor])).toEqual([
+                    [kept, thin.factor],
+                    [replaced, 1],
+                ]);
+                expect([resized[1].read!.width, resized[1].read!.height]).toEqual(size);
+                // the TAA texture of the new size, and the new history pair
+                const [width, height] = size;
+                expect(created).toEqual([
+                    { width, height },
+                    { width, height },
+                    { width, height },
+                ]);
+                const next = frame();
+                expect(next.map((r) => r.factor)).toEqual([thin.factor, thin.factor]);
+                expect(next[1].read).toBe(resized[1].written!.texture);
             });
         }
 
-        it("of the eyes when the rig is torn down, and keeps the one of the camera that renders a single view again", async () => {
-            // a single view, then two eyes (each starting its own history), then a single view again
+        // the history of a camera is released when it is detached: attached again, it gets new textures of the same size
+        const cycles: [string, (pipeline: TAARenderingPipeline, b: Camera, frame: () => unknown) => void][] = [
+            [
+                "when it is removed from the pipeline, then added back after some frames",
+                (pipeline, b, frame) => {
+                    pipeline.removeCamera(b);
+                    frame();
+                    frame();
+                    pipeline.addCamera(b);
+                },
+            ],
+            [
+                "when it is removed from the pipeline and added back before the next frame",
+                (pipeline, b) => {
+                    pipeline.removeCamera(b);
+                    pipeline.addCamera(b);
+                },
+            ],
+            [
+                "when it is detached with the pipeline manager, then attached again",
+                (_, b, frame) => {
+                    manager().detachCamerasFromRenderPipeline("taa", b);
+                    frame();
+                    manager().attachCamerasToRenderPipeline("taa", b);
+                },
+            ],
+            [
+                "when it is removed from the disabled pipeline, and added back once the pipeline is enabled",
+                (pipeline, b, frame) => {
+                    pipeline.isEnabled = false;
+                    pipeline.removeCamera(b);
+                    pipeline.isEnabled = true;
+                    // enabling the pipeline restarts every camera: the other one accumulates again before this one comes back
+                    frame();
+                    frame();
+                    pipeline.addCamera(b);
+                },
+            ],
+        ];
+        for (const [name, cycle] of cycles) {
+            it(`${name}`, async () => {
+                const a = camera("canvas");
+                const b = camera("target", { width: 64, height: 32 });
+                const { pipeline, thin, frame, factors } = await setup([a, b], [a, b]);
+                frame();
+                expect(factors()).toEqual([
+                    ["canvas", thin.factor],
+                    ["target", thin.factor],
+                ]);
+                const before = historyTextures(pipeline, b);
+                cycle(pipeline, b, frame);
+                // the first frame of the camera attached again does not blend its new, unwritten history; the other camera goes on
+                const first = frame();
+                expect(first.map((r) => [r.camera, r.factor])).toEqual([
+                    ["canvas", thin.factor],
+                    ["target", 1],
+                ]);
+                const after = historyTextures(pipeline, b);
+                expect(before.some(isAllocated)).toBe(false);
+                expect(after.every(isAllocated)).toBe(true);
+                expect([after[0].width, after[0].height]).toEqual([64, 32]);
+                // then it reads back what it wrote
+                const second = frame();
+                expect(second.map((r) => [r.camera, r.factor])).toEqual([
+                    ["canvas", thin.factor],
+                    ["target", thin.factor],
+                ]);
+                expect(second[1].read).toBe(first[1].written!.texture);
+            });
+        }
+
+        it("when a rig goes from a single view to two eyes, and back to a single view", async () => {
             const single = camera("single");
-            const { pipeline, thin, frame } = await setup([single], [single]);
+            const { pipeline, thin, frame, factors } = await setup([single], [single]);
             frame();
+            expect(factors()).toEqual([["single", thin.factor]]);
             const ofSingle = historyTextures(pipeline, single);
             single.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
-            const eyes = frame();
-            expect(eyes.map((r) => [r.camera, r.factor])).toEqual([
+            expect(factors()).toEqual([
                 ["single_L", 1],
                 ["single_R", 1],
             ]);
-            expect(frame().map((r) => [r.camera, r.factor])).toEqual([
+            // the rig renders its eyes: its single-view history is released, instead of being blended, stale, when it comes back
+            expect(ofSingle.some(isAllocated)).toBe(false);
+            expect(hasHistory(pipeline, single)).toBe(false);
+            expect(factors()).toEqual([
                 ["single_L", thin.factor],
                 ["single_R", thin.factor],
             ]);
             const [left, right] = single._rigCameras;
             const ofEyes = [...historyTextures(pipeline, left), ...historyTextures(pipeline, right)];
             single.setCameraRigMode(Camera.RIG_MODE_NONE, {});
+            // no history is left: the single view starts a new one, and its accumulation with it
             expect(ofEyes.some(isAllocated)).toBe(false);
-            expect((pipeline as any)._histories.has(left) || (pipeline as any)._histories.has(right)).toBe(false);
-            // the camera itself is still attached: its single-view history is kept
-            expect(ofSingle.every(isAllocated)).toBe(true);
+            expect(hasHistory(pipeline, left) || hasHistory(pipeline, right) || hasHistory(pipeline, single)).toBe(false);
         });
+
+        it("when the textures are created again with a restored context, for every camera", async () => {
+            const a = camera("canvas");
+            const b = camera("target", { width: 64, height: 32 });
+            const { thin, frame, factors } = await setup([a, b], [a, b]);
+            frame();
+            expect(factors().map(([, factor]) => factor)).toEqual([thin.factor, thin.factor]);
+            manager()._rebuild();
+            expect(factors().map(([, factor]) => factor)).toEqual([1, 1]);
+            expect(factors().map(([, factor]) => factor)).toEqual([thin.factor, thin.factor]);
+        });
+    });
+
+    // a canvas camera, and the camera (or the rig) the pipeline stops rendering
+    const subjects: [string, () => { other: Camera; subject: Camera; rendered: () => Camera[] }][] = [
+        [
+            "a camera",
+            () => {
+                const subject = camera("target", { width: 64, height: 32 });
+                return { other: camera("canvas"), subject, rendered: () => [subject] };
+            },
+        ],
+        [
+            "the eyes of a rig",
+            () => {
+                const subject = rigEyes([
+                    { width: 96, height: 64 },
+                    { width: 80, height: 48 },
+                ]);
+                return { other: camera("canvas"), subject, rendered: () => subject._rigCameras.slice() };
+            },
+        ],
+    ];
+
+    describe("releases the history of a camera detached for good", () => {
+        // [name, the detach, whether the other camera is still rendered by the enabled pipeline, whether every history is released]
+        const detaches: [string, (pipeline: TAARenderingPipeline, subject: Camera) => void, boolean, boolean][] = [
+            // (a disposed camera disposes the post-processes it shares with the other one: the pipeline has to be rebuilt to render it)
+            ["when the camera is disposed", (_, subject) => subject.dispose(), false, false],
+            ["when the camera is removed from the pipeline", (pipeline, subject) => pipeline.removeCamera(subject), true, false],
+            [
+                "when the camera is removed from the disabled pipeline",
+                (pipeline, subject) => {
+                    pipeline.isEnabled = false;
+                    pipeline.removeCamera(subject);
+                },
+                false,
+                false,
+            ],
+            ["when the camera is detached with the pipeline manager", (_, subject) => manager().detachCamerasFromRenderPipeline("taa", subject), true, false],
+            ["when the camera is detached with the pipeline manager, in an array", (_, subject) => manager().detachCamerasFromRenderPipeline("taa", [subject]), true, false],
+            [
+                "when the camera is detached with the pipeline manager from the disabled pipeline",
+                (pipeline, subject) => {
+                    pipeline.isEnabled = false;
+                    manager().detachCamerasFromRenderPipeline("taa", subject);
+                },
+                false,
+                false,
+            ],
+            ["when the pipeline is disposed", (pipeline) => pipeline.dispose(), false, true],
+        ];
+        for (const [subjectName, build] of subjects) {
+            for (const [name, detach, otherGoesOn, releasesAll] of detaches) {
+                it(`${subjectName}, ${name}`, async () => {
+                    const { other, subject, rendered } = build();
+                    const { pipeline, thin, frame, factors } = await setup([other, subject], [other, subject]);
+                    frame();
+                    frame();
+                    const keys = rendered();
+                    const ofOther = historyTextures(pipeline, other);
+                    const ofSubject = keys.flatMap((key) => historyTextures(pipeline, key));
+                    expect(ofSubject).toHaveLength(2 * keys.length);
+                    expect([...ofOther, ...ofSubject].every(isAllocated)).toBe(true);
+                    detach(pipeline, subject);
+                    // released at the detach itself, not at a later rebuild of the pipeline
+                    expect(ofSubject.some(isAllocated)).toBe(false);
+                    expect(keys.some((key) => hasHistory(pipeline, key))).toBe(false);
+                    expect(ofOther.every(isAllocated)).toBe(!releasesAll);
+                    // the camera that stays attached keeps its history, and goes on accumulating in it
+                    expect(otherGoesOn ? factors() : null).toEqual(otherGoesOn ? [["canvas", thin.factor]] : null);
+                    expect(hasHistory(pipeline, other) ? historyTextures(pipeline, other) : null).toEqual(releasesAll ? null : ofOther);
+                });
+            }
+        }
+    });
+
+    describe("keeps the histories of the cameras it detaches to attach them again", () => {
+        // [name, what makes the pipeline detach and attach its cameras, whether the accumulations restart (as they did with a single history)]
+        const rebuilds: [string, (pipeline: TAARenderingPipeline) => void, boolean][] = [
+            ["to rebuild its effects for a camera added to it", (pipeline) => pipeline.addCamera(camera("added", { width: 32, height: 32 })), false],
+            [
+                "to rebuild its effects for a camera removed from it",
+                (pipeline) => {
+                    const removed = camera("removed", { width: 32, height: 32 });
+                    pipeline.addCamera(removed);
+                    pipeline.removeCamera(removed);
+                },
+                false,
+            ],
+            [
+                "while it is disabled",
+                (pipeline) => {
+                    pipeline.isEnabled = false;
+                    pipeline.isEnabled = true;
+                },
+                true,
+            ],
+            [
+                "while it is disabled, and rebuilds when it is enabled",
+                (pipeline) => {
+                    pipeline.isEnabled = false;
+                    pipeline.addCamera(camera("added", { width: 32, height: 32 }));
+                    pipeline.isEnabled = true;
+                },
+                true,
+            ],
+        ];
+        for (const [subjectName, build] of subjects) {
+            for (const [name, rebuild, restarts] of rebuilds) {
+                it(`${subjectName}, ${name}`, async () => {
+                    const { other, subject, rendered } = build();
+                    const { pipeline, thin, frame } = await setup([other, subject], [other, subject]);
+                    frame();
+                    const names = frame().map((r) => r.camera);
+                    const keys = [other, ...rendered()];
+                    const before = keys.map((key) => historyTextures(pipeline, key));
+                    rebuild(pipeline);
+                    const first = frame();
+                    expect(first.map((r) => [r.camera, r.factor])).toEqual(names.map((camera) => [camera, restarts ? 1 : thin.factor]));
+                    expect(frame().map((r) => [r.camera, r.factor])).toEqual(names.map((camera) => [camera, thin.factor]));
+                    // the same textures, still allocated, and no other history
+                    expect(keys.map((key) => historyTextures(pipeline, key))).toEqual(before);
+                    expect(before.flat().every(isAllocated)).toBe(true);
+                    expect((pipeline as any)._histories.size).toBe(keys.length);
+                });
+            }
+        }
     });
 });

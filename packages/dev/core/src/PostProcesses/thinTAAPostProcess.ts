@@ -6,8 +6,16 @@ import { EffectWrapper } from "core/Materials/effectRenderer.pure";
 import { TAAMaterialManager } from "./RenderPipeline/Pipelines/taaMaterialManager.pure";
 
 /**
- * The accumulation state of one camera. A TAA shared by several cameras, or by the eyes of a rig, keeps one per camera, so that
- * switching between cameras (whose textures can have different sizes) neither restarts nor mixes their accumulations
+ * The accumulation state of one camera: its jitter sequence and its pending resets. A TAA used for several cameras, or for the eyes of a
+ * rig, keeps one per camera, so that switching to a camera (whose texture can have another size) does not restart the others.
+ *
+ * The color history is not part of this state: it belongs to the owner of the post-process, and resuming the state of a camera is only
+ * right if the history still holds that camera's previous frame.
+ * - TAARenderingPipeline keeps one history per camera, and restarts the accumulation of a camera (_restartAccumulation) whenever it
+ *   creates or replaces its history.
+ * - FrameGraphTAATask keeps a single history per task. Only the first use of a camera restarts the accumulation: when an object renderer
+ *   switches back to a camera it already drew (A, then B, then A), the resolve still blends the image of the other camera. Camera
+ *   switches are not history-safe there.
  */
 interface IThinTAACameraState {
     /** the jitter sequence, scaled for the size of the camera's texture */
@@ -80,7 +88,8 @@ export class ThinTAAPostProcess extends EffectWrapper {
 
     private _camera: Nullable<Camera> = null;
     /**
-     * The camera to use for the post process. Each camera keeps its own accumulation state (jitter sequence, history reset)
+     * The camera to use for the post process. Each camera keeps its own accumulation state (jitter sequence, pending resets); the color
+     * history is the owner's: it must hold the previous frame of the camera it is read for
      */
     public get camera(): Nullable<Camera> {
         return this._camera;
@@ -239,6 +248,15 @@ export class ThinTAAPostProcess extends EffectWrapper {
         this._resetState(this._state);
     }
 
+    /**
+     * Restarts the accumulation of the current camera: its next resolve does not blend the color history. The owner of the history calls
+     * it when the history it gives this camera does not hold the camera's previous frame (it was just created, or replaced)
+     * @internal
+     */
+    public _restartAccumulation(): void {
+        this._state.firstUpdate = true;
+    }
+
     private _createState(): IThinTAACameraState {
         return {
             halton: new Halton2DSequence(this._samples),
@@ -264,7 +282,8 @@ export class ThinTAAPostProcess extends EffectWrapper {
         let state = this._cameraStates.get(camera);
         if (!state) {
             if (this._stateHasCamera) {
-                // a new camera has no history yet: it starts its own accumulation
+                // the first use of a camera starts its accumulation. Coming back to a camera resumes its state: whether its color
+                // history is still its own is up to the owner of the history (see IThinTAACameraState)
                 state = this._createState();
                 this._resetState(state);
             } else {

@@ -216,14 +216,11 @@ export function RegisterEngineMultiview(): void {
         // Consume the multiview texture through a shader for each eye
         for (let index = 0; index < camera._rigCameras.length; index++) {
             const engine = this.getEngine();
-            const eye = camera._rigCameras[index];
-            this._activeCamera = eye;
-            engine.setViewport(eye.viewport);
+            this._activeCamera = camera._rigCameras[index];
+            engine.setViewport(this._activeCamera.viewport);
             if (this.postProcessManager) {
-                // like any camera, the eye sizes its first post-process from its output target, and renders into it (the canvas without one)
-                const output = eye.outputRenderTarget;
-                this.postProcessManager._prepareFrame(output?.getInternalTexture());
-                this.postProcessManager._finalizeFrame(eye.isIntermediate, output ? output.renderTarget! : undefined);
+                this.postProcessManager._prepareFrame();
+                this.postProcessManager._finalizeFrame(this._activeCamera.isIntermediate);
             }
         }
     };
