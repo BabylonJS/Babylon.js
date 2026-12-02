@@ -531,5 +531,161 @@ describe("WebXRControllerPointerSelection", () => {
                 customScene.dispose();
             }
         });
+
+        // The default layers are shared by every scene and are drawn over the scene they were created for.
+        describe("with a second scene", () => {
+            let otherScene: Scene;
+            let lateScene: Scene | undefined;
+
+            beforeEach(() => {
+                otherScene = new Scene(engine);
+                lateScene = undefined;
+            });
+
+            afterEach(() => {
+                otherScene.dispose();
+                lateScene?.dispose();
+                UtilityLayerRenderer._DefaultUtilityLayer?.dispose();
+                UtilityLayerRenderer._DefaultUtilityLayer = null;
+                UtilityLayerRenderer._DefaultKeepDepthUtilityLayer?.dispose();
+                UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
+            });
+
+            const defaultLayerFor = (owner: Scene) => UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(owner);
+            const keepDepthLayerFor = (owner: Scene) => UtilityLayerRenderer._CreateDefaultKeepUtilityLayerFromScene(owner);
+
+            interface IUtilityLayerCase {
+                name: string;
+                /** Sets up the layers after the XR scene has processed a frame, and returns the utility scene that holds the closer hit. */
+                arrange: (xrScene: Scene, other: Scene) => Scene;
+                /** A custom utility scene passed to the feature: the hit is placed there instead. */
+                custom?: (xrScene: Scene, other: Scene) => Scene;
+                picked: "utility scene" | "XR scene";
+            }
+
+            const cases: IUtilityLayerCase[] = [
+                { name: "the default layer of the XR scene", arrange: (xrScene) => defaultLayerFor(xrScene).utilityLayerScene, picked: "utility scene" },
+                {
+                    name: "the default layer an app gets from the getter after creating another scene",
+                    arrange: () => {
+                        // the lazy default layer is created for the last scene created
+                        lateScene = new Scene(engine);
+                        const layer = UtilityLayerRenderer.DefaultUtilityLayer;
+                        expect(layer.originalScene).toBe(lateScene);
+                        return layer.utilityLayerScene;
+                    },
+                    picked: "XR scene",
+                },
+                {
+                    name: "the default keep-depth layer of the XR scene, which pointer selection never picked",
+                    arrange: (xrScene) => keepDepthLayerFor(xrScene).utilityLayerScene,
+                    picked: "XR scene",
+                },
+                { name: "the default keep-depth layer of another scene", arrange: (_xrScene, other) => keepDepthLayerFor(other).utilityLayerScene, picked: "XR scene" },
+                {
+                    name: "both default layers of another scene",
+                    arrange: (_xrScene, other) => {
+                        vi.spyOn(keepDepthLayerFor(other).utilityLayerScene, "pickWithRay").mockReturnValue(createPick(0.5));
+                        return defaultLayerFor(other).utilityLayerScene;
+                    },
+                    picked: "XR scene",
+                },
+                {
+                    name: "the default layer of the XR scene, disposed and created again for another scene",
+                    arrange: (xrScene, other) => {
+                        defaultLayerFor(xrScene).dispose();
+                        return defaultLayerFor(other).utilityLayerScene;
+                    },
+                    picked: "XR scene",
+                },
+                {
+                    name: "the default layer of another scene, disposed and created again for the XR scene",
+                    arrange: (xrScene, other) => {
+                        defaultLayerFor(other).dispose();
+                        return defaultLayerFor(xrScene).utilityLayerScene;
+                    },
+                    picked: "utility scene",
+                },
+                {
+                    name: "the default layer of another scene that is disposed mid-session",
+                    arrange: (_xrScene, other) => {
+                        const utilityScene = defaultLayerFor(other).utilityLayerScene;
+                        other.dispose();
+                        return utilityScene;
+                    },
+                    picked: "XR scene",
+                },
+                {
+                    name: "the default layer of the XR scene after another scene is disposed mid-session",
+                    arrange: (xrScene, other) => {
+                        const utilityScene = defaultLayerFor(xrScene).utilityLayerScene;
+                        other.dispose();
+                        return utilityScene;
+                    },
+                    picked: "utility scene",
+                },
+                {
+                    name: "a custom utility scene, while the default layer belongs to the XR scene",
+                    arrange: (xrScene) => defaultLayerFor(xrScene).utilityLayerScene,
+                    custom: () => new Scene(engine),
+                    picked: "utility scene",
+                },
+                {
+                    name: "a custom utility scene that is another scene's default layer: the explicit option wins",
+                    arrange: (_xrScene, other) => defaultLayerFor(other).utilityLayerScene,
+                    custom: () => UtilityLayerRenderer._DefaultUtilityLayer!.utilityLayerScene,
+                    picked: "utility scene",
+                },
+            ];
+
+            for (const { name, arrange, custom, picked } of cases) {
+                it(`${name}, with the closer hit: picks the ${picked}`, () => {
+                    const main = createPick(2);
+                    vi.spyOn(scene, "pickWithRay").mockReturnValue(main);
+
+                    // The XR scene has already processed a frame without any utility layer.
+                    const firstFrame = prepareFrame();
+                    expect(firstFrame()).toBe(main);
+                    expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+                    expect(UtilityLayerRenderer._DefaultKeepDepthUtilityLayer).toBeNull();
+
+                    const implicitScene = arrange(scene, otherScene);
+                    const implicitPick = vi.spyOn(implicitScene, "pickWithRay").mockReturnValue(createPick(1));
+                    const customScene = custom?.(scene, otherScene);
+                    const closer = createPick(1);
+                    const closerPick = vi.spyOn(customScene ?? implicitScene, "pickWithRay").mockReturnValue(closer);
+                    const defaultLayer = UtilityLayerRenderer._DefaultUtilityLayer;
+                    const keepDepthLayer = UtilityLayerRenderer._DefaultKeepDepthUtilityLayer;
+                    const sceneCount = engine.scenes.length + engine._virtualScenes.length;
+
+                    const frame = customScene ? prepareFrame(customScene) : firstFrame;
+                    expect(frame()).toBe(picked === "utility scene" ? closer : main);
+                    expect(closerPick).toHaveBeenCalledTimes(picked === "utility scene" ? 1 : 0);
+                    // an explicit utility scene replaces the default layer, it does not add to it
+                    const picksImplicitScene = picked === "utility scene" && (!customScene || customScene === implicitScene);
+                    expect(implicitPick).toHaveBeenCalledTimes(picksImplicitScene ? 1 : 0);
+
+                    // picking neither creates nor replaces a layer
+                    expect(UtilityLayerRenderer._DefaultUtilityLayer).toBe(defaultLayer);
+                    expect(UtilityLayerRenderer._DefaultKeepDepthUtilityLayer).toBe(keepDepthLayer);
+                    expect(engine.scenes.length + engine._virtualScenes.length).toBe(sceneCount);
+
+                    if (customScene && customScene !== implicitScene) {
+                        customScene.dispose();
+                    }
+                });
+            }
+
+            it("survives a default layer that was disposed without its scene", () => {
+                const main = createPick(2);
+                vi.spyOn(scene, "pickWithRay").mockReturnValue(main);
+                const frame = prepareFrame();
+                defaultLayerFor(scene).dispose();
+
+                // the disposed utility scene is still the default layer: it has nothing left to pick
+                expect(UtilityLayerRenderer._DefaultUtilityLayer!.utilityLayerScene.isDisposed).toBe(true);
+                expect(frame()).toBe(main);
+            });
+        });
     });
 });
