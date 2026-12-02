@@ -5256,7 +5256,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const prePassRenderer = this.prePassRenderer;
         if (prePassRenderer) {
             // (the camera draws in its own render pass with the prepass renderer: see PrePassRenderer._setRenderTarget)
-            prePassRenderer._setSceneTargetSuspended(camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera);
+            prePassRenderer._setSceneTargetSuspended(!!camera._renderingMultiview && !multiviewPostProcessing?.renderingPrePass, camera);
         }
         // The post-processes of the camera render single views: with both eyes in one target, they run for each eye (above), or not at all
         // until they can (a single view drawn into a target of two views is an error)
