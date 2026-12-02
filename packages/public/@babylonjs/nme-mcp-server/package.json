@@ -24,10 +24,13 @@
                     "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
                 ]
             }
-        }
+        },
+        "implicitDependencies": [
+            "@babylonjs/mcp-servers"
+        ]
     },
     "scripts": {
-        "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/nme-mcp-server && npm run copy:server",
+        "build": "npm run clean && npm run copy:server",
         "clean": "rimraf dist",
         "copy:server": "node ../mcp-servers/scripts/copyMcpServerPackage.mjs nme",
         "prepack": "npm run build"
