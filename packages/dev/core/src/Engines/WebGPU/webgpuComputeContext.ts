@@ -37,6 +37,8 @@ export class WebGPUComputeContext implements IComputeContext {
     private _bindGroups: GPUBindGroup[] = [];
     private _bindGroupsExposed = false;
     private _bindGroupEntries: GPUBindGroupEntry[][];
+    // Groups with an external texture, marked while their entries are refreshed. The imported handle expires, so their bind groups are never retained.
+    private _volatileGroups: boolean[] = [];
     private _pipeline?: GPUComputePipeline;
     private _recentGroups?: ICachedComputeGroup[][];
 
@@ -66,7 +68,6 @@ export class WebGPUComputeContext implements IComputeContext {
         }
         if (this._bindGroups.length === 0) {
             const bindGroupEntriesExist = this._bindGroupEntries.length > 0;
-            let externalGroups: Set<number> | undefined;
             for (const key in bindings) {
                 const binding = bindings[key],
                     location = bindingsMapping[key],
@@ -155,7 +156,7 @@ export class WebGPUComputeContext implements IComputeContext {
                     }
 
                     case ComputeBindingType.ExternalTexture: {
-                        (externalGroups ??= new Set()).add(group);
+                        this._volatileGroups[group] = true;
                         const texture = object as ExternalTexture;
                         const externalTexture = texture.underlyingResource;
                         if (indexInGroupEntries !== undefined && bindGroupEntriesExist) {
@@ -201,7 +202,8 @@ export class WebGPUComputeContext implements IComputeContext {
                     this._bindGroups[i] = undefined as any;
                     continue;
                 }
-                this._bindGroups[i] = this._getBindGroup(computePipeline, i, entries, externalGroups?.has(i) ?? false);
+                this._bindGroups[i] = this._getBindGroup(computePipeline, i, entries, this._volatileGroups[i] === true);
+                this._volatileGroups[i] = false;
             }
 
             this._bindGroups.length = this._bindGroupEntries.length;
@@ -216,8 +218,8 @@ export class WebGPUComputeContext implements IComputeContext {
         this.clear();
     }
 
-    private _getBindGroup(pipeline: GPUComputePipeline, index: number, entries: GPUBindGroupEntry[], external: boolean): GPUBindGroup {
-        if (!this._recentGroups || external) {
+    private _getBindGroup(pipeline: GPUComputePipeline, index: number, entries: GPUBindGroupEntry[], isVolatile: boolean): GPUBindGroup {
+        if (!this._recentGroups || isVolatile) {
             if (this._recentGroups?.[index]) {
                 this._recentGroups[index].length = 0;
             }

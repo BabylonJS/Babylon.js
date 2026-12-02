@@ -114,14 +114,27 @@ describe("WebGPU compute binding reuse", () => {
         expect(get(setup().pipeline)).not.toBe(afterClear);
     });
 
-    it("imports external textures again and never returns a retained group for them", () => {
-        const { context, pipeline, importExternalTexture } = setup();
+    it.each([
+        // The buffer's own group is retained from the first rebuild that can hold it: 4 video groups + 2 buffer groups.
+        { name: "alone in its group", bufferGroup: 1, created: 6, bufferGroupsAfterWarmup: 1 },
+        { name: "sharing its group with a buffer", bufferGroup: 0, created: 4, bufferGroupsAfterWarmup: 3 },
+    ])("imports external textures again and never returns a retained group for them: $name", ({ bufferGroup, created, bufferGroupsAfterWarmup }) => {
+        const { context, pipeline, createBindGroup, importExternalTexture } = setup();
+        // The same imported handle on every dispatch: only the exclusion keeps the group from matching a retained signature.
         importExternalTexture.mockReturnValue({});
-        const bindings = { video: { type: ComputeBindingType.ExternalTexture, object: { underlyingResource: {} } } };
-        const mapping = { video: { group: 0, binding: 0 } };
-        const first = context.getBindGroups(bindings, pipeline, mapping)[0];
-        context.clear(true);
-        expect(context.getBindGroups(bindings, pipeline, mapping)[0]).not.toBe(first);
-        expect(importExternalTexture).toHaveBeenCalledTimes(2);
+        const bindings = {
+            video: { type: ComputeBindingType.ExternalTexture, object: { underlyingResource: {} } },
+            data: { type: ComputeBindingType.DataBuffer, object: { underlyingResource: {}, capacity: 16 } },
+        };
+        const mapping = { video: { group: 0, binding: 0 }, data: { group: bufferGroup, binding: 1 } };
+        const rebuilds = [context.getBindGroups(bindings, pipeline, mapping)];
+        for (let i = 0; i < 3; ++i) {
+            context.clear(true);
+            rebuilds.push(context.getBindGroups(bindings, pipeline, mapping));
+        }
+        expect(new Set(rebuilds.map((groups) => groups[0])).size).toBe(4);
+        expect(importExternalTexture).toHaveBeenCalledTimes(4);
+        expect(new Set(rebuilds.slice(1).map((groups) => groups[bufferGroup])).size).toBe(bufferGroupsAfterWarmup);
+        expect(createBindGroup).toHaveBeenCalledTimes(created);
     });
 });
