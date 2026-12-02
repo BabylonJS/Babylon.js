@@ -22,6 +22,7 @@ import { HighlightLayer } from "core/Layers/highlightLayer";
 import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceViewerCollectionStrategies";
 import { PrecisionDate } from "core/Misc/precisionDate";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { TransformNode } from "core/Meshes/transformNode";
 import { DirectionalLight } from "core/Lights/directionalLight";
 import { CascadedShadowGenerator } from "core/Lights/Shadows/cascadedShadowGenerator";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
@@ -393,6 +394,21 @@ describe("Clear of a camera's target", () => {
             }
         );
 
+        // A moving mesh's world matrix observers run in the evaluation of the active meshes: with no render target, the clear would
+        // come last.
+        it("keeps a moving mesh's world matrix observer's drawing into the camera's target, with no render target", () => {
+            scene.activeCameras![1].customRenderTargets.length = 0;
+            const box = scene.getMeshByName("box")!;
+            scene.onAfterCameraRenderObservable.add(() => (box.position.x += 0.01));
+            box.onAfterWorldMatrixUpdateObservable.add(() => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    events.push(`paint into ${Bound()}`);
+                }
+            });
+
+            expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "paint into output", "draw texture camera into output"]);
+        });
+
         it("clears the camera's target after its render targets past the particles' observers when particles are disabled", () => {
             scene.particlesEnabled = false;
             scene.onBeforeParticlesRenderingObservable.add(() => events.push(`paint into ${Bound()}`));
@@ -542,7 +558,9 @@ describe("Clear of a camera's target", () => {
             { first: "a render target that changes the aspect ratio", ownCamera: false, changesAspectRatio: true },
             { first: "a render target with its own camera that changes the aspect ratio", ownCamera: true, changesAspectRatio: true },
             { first: "a shadow map", ownCamera: false, changesAspectRatio: false, shadows: true },
-        ])("after $first, with a square output on a widescreen canvas", ({ ownCamera, changesAspectRatio, shadows }) => {
+            // the clear computes the camera's new pose: the hook reads the view and the eye position of the pose it rendered from
+            { first: "a render target that moves the camera", ownCamera: false, changesAspectRatio: false, movesCamera: true },
+        ])("after $first, with a square output on a widescreen canvas", ({ ownCamera, changesAspectRatio, shadows, movesCamera }) => {
             it.each([
                 { hook: "a bind observer", add: (next: RenderTargetTexture, read: () => void) => next.onBeforeBindObservable.add(read) },
                 { hook: "an init observer of its object renderer", add: (next: RenderTargetTexture, read: () => void) => next._renderer.onInitRenderingObservable.add(read) },
@@ -561,7 +579,10 @@ describe("Clear of a camera's target", () => {
                         next.dispose();
                         const layer = new HighlightLayer("highlight", scene);
                         layer.addMesh(scene.getMeshByName("box") as any, Color3.Red());
-                        layer.onBeforeBlurObservable.add(read);
+                        // a blur observer that may draw clears the target before the layer's main texture renders: the main
+                        // texture's bind observer reads the transform before the layer installs its own matrices
+                        layer.onBeforeBlurObservable.add(() => {});
+                        layer.mainTexture.onBeforeBindObservable.add(read);
                     },
                 },
             ])("gives $hook of the next render target the transform it had with the clear before the render targets", ({ add }) => {
@@ -577,6 +598,14 @@ describe("Clear of a camera's target", () => {
                     background.activeCamera = new FreeCamera("background camera", new Vector3(0, 5, -5), scene);
                     background.activeCamera.fov = 0.5;
                 }
+                if (movesCamera) {
+                    // The camera renders from one pose and the first render target moves it, in each frame
+                    scene.onBeforeRenderObservable.add(() => textureCamera.position.set(0, 0, -5));
+                    scene._observersDrawingIntoCameraTarget.set(
+                        background.onAfterUnbindObservable.add(() => scene.activeCamera === textureCamera && textureCamera.position.set(1, 2, -5)),
+                        () => false
+                    );
+                }
                 if (shadows) {
                     const light = new DirectionalLight("light", new Vector3(0, -1, 1), scene);
                     new ShadowGenerator(16, light).addShadowCaster(scene.getMeshByName("box")!);
@@ -586,17 +615,19 @@ describe("Clear of a camera's target", () => {
                 next.renderList = [scene.getMeshByName("box")!];
                 textureCamera.customRenderTargets.push(next);
 
+                // the scene's matrices, and the eye position it binds
                 const Matrices = () =>
-                    [scene.getViewMatrix(), scene.getProjectionMatrix(), scene.getTransformMatrix()]
-                        .map((matrix) =>
-                            Array.from(matrix.m)
-                                .map((value) => value.toFixed(3))
-                                .join(" ")
-                        )
+                    [
+                        ...[scene.getViewMatrix(), scene.getProjectionMatrix(), scene.getTransformMatrix()].map((matrix) => Array.from(matrix.m)),
+                        scene.bindEyePosition(null).asArray(),
+                    ]
+                        .map((values) => values.map((value) => value.toFixed(3)).join(" "))
                         .join(" | ");
                 const reads: string[] = [];
                 add(next, () => scene.activeCamera === textureCamera && reads.push(`hook, ${Bound()} bound: ${Matrices()}`));
                 output.onClearObservable.add(() => reads.push(`clear ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
+                // the camera draws with its own eye position again
+                scene.onBeforeDrawPhaseObservable.add(() => scene.activeCamera === textureCamera && reads.push(`eye ${Matrices().split(" | ")[3]}`));
                 scene.onBeforeDrawPhaseObservable.add(() => scene.activeCamera === textureCamera && reads.push(`draw ${scene.getProjectionMatrix().m[0].toFixed(3)}`));
                 // records the first render target's render, and does not draw into the camera's target
                 scene._observersDrawingIntoCameraTarget.set(
@@ -627,6 +658,15 @@ describe("Clear of a camera's target", () => {
                 expect(hookReads(deferred).length).toBeGreaterThan(0);
                 expect(hookReads(deferred)).toEqual(hookReads(early));
                 expect(deferred.at(-1)).toBe(early.at(-1));
+                expect(deferred.at(-2)).toBe(early.at(-2));
+                expect(
+                    deferred.at(-2)!.startsWith(
+                        `eye ${textureCamera.globalPosition
+                            .asArray()
+                            .map((value) => value.toFixed(3))
+                            .join(" ")} `
+                    )
+                ).toBe(true);
             });
         });
 
@@ -810,7 +850,33 @@ describe("Clear of a camera's target", () => {
                     parent.onViewMatrixChangedObservable.add(paint);
                 },
             },
+            {
+                hook: "the world matrix observers of the camera's moving parent",
+                draw: (camera, paint) => {
+                    const parent = new TransformNode("camera parent", scene);
+                    camera.parent = parent;
+                    MoveAfterEachCamera(parent);
+                    parent.onAfterWorldMatrixUpdateObservable.add(paint);
+                },
+            },
             { hook: "onBeforeCameraRenderObservable", draw: (_camera, paint) => scene.onBeforeCameraRenderObservable.add(paint) },
+            {
+                hook: "the world matrix observers of a moving mesh",
+                draw: (_camera, paint) => {
+                    const box = scene.getMeshByName("box")!;
+                    MoveAfterEachCamera(box);
+                    box.onAfterWorldMatrixUpdateObservable.add(paint);
+                },
+            },
+            {
+                hook: "the world matrix observers of a mesh's moving parent",
+                draw: (_camera, paint) => {
+                    const parent = new TransformNode("box parent", scene);
+                    scene.getMeshByName("box")!.parent = parent;
+                    MoveAfterEachCamera(parent);
+                    parent.onAfterWorldMatrixUpdateObservable.add(paint);
+                },
+            },
             { hook: "onBeforeActiveMeshesEvaluationObservable", draw: (_camera, paint) => scene.onBeforeActiveMeshesEvaluationObservable.add(paint) },
             { hook: "onAfterActiveMeshesEvaluationObservable", draw: (_camera, paint) => scene.onAfterActiveMeshesEvaluationObservable.add(paint) },
             { hook: "onBeforeParticlesRenderingObservable", draw: (_camera, paint) => scene.onBeforeParticlesRenderingObservable.add(paint) },
@@ -868,6 +934,11 @@ describe("Clear of a camera's target", () => {
                 draw: (_camera, paint) => HighlightedBox().onAfterBlurObservable.add(paint),
             },
         ];
+
+        // A node that moves after each camera's render computes its world matrix again in the next camera's render
+        function MoveAfterEachCamera(node: TransformNode): void {
+            scene.onAfterCameraRenderObservable.add(() => (node.position.x += 0.01));
+        }
 
         function NextRenderTarget(camera: FreeCamera): RenderTargetTexture {
             const next = Name(new RenderTargetTexture("next", 32, scene), "another target");

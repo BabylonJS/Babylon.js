@@ -2995,6 +2995,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param projectionR defines the right Projection matrix to use (if provided)
      */
     public setTransformMatrix(viewL: Matrix, projectionL: Matrix, viewR?: Matrix, projectionR?: Matrix): void {
+        // The eye position kept with the view kept after a camera's deferred clear goes with that view
+        if (this._forcedViewPosition && this._forcedViewPosition === this._eyePositionBeforeClear && viewL !== this._viewMatrixBeforeClear) {
+            this._forcedViewPosition = null;
+        }
         // Toggle the multiview flag based on whether stereo matrices are provided.
         // The multiview UBO itself is kept alive for the XR session lifetime to avoid per-frame GPU alloc/dealloc.
         this._multiviewSceneUboIsActive = !!(viewR && projectionR && this._multiviewSceneUbo);
@@ -5188,8 +5192,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @internal
      * Observers that run before a camera's target is cleared (of the camera's view and projection matrix observables,
      * onBeforeCameraRenderObservable, onBeforeActiveMeshesEvaluationObservable, onAfterActiveMeshesEvaluationObservable,
-     * onBeforeParticlesRenderingObservable, onAfterParticlesRenderingObservable, onBeforeRenderTargetsRenderObservable, and of the
-     * onBeforeBindObservable and onAfterUnbindObservable of the render targets the camera renders, and of their object renderers'
+     * onBeforeParticlesRenderingObservable, onAfterParticlesRenderingObservable, onBeforeRenderTargetsRenderObservable, of the
+     * onAfterWorldMatrixUpdateObservable of the scene's meshes and transform nodes, of the onBeforeBindObservable and
+     * onAfterUnbindObservable of the render targets the camera renders, and of their object renderers'
      * onInitRenderingObservable and onFinishRenderingObservable) that tell whether they may draw into the camera's target this time,
      * into the bound target or into the camera's target they bind themselves: the function returns true if the observer may. An
      * observer that is not in this map may draw. An observer that computes the matrices of a camera tells whether that camera's
@@ -5255,6 +5260,26 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     /**
+     * Whether the world matrix observers of the scene's meshes and transform nodes may draw into the bound target: they run when a
+     * node that moved computes its world matrix, in the update of the camera's transform (a parent of the camera) and in the
+     * evaluation of the active meshes (a mesh or its parent)
+     * @returns true if an observer may draw
+     */
+    private _worldMatrixObserversMayDraw(): boolean {
+        return this._nodeWorldMatrixObserversMayDraw(this.meshes) || this._nodeWorldMatrixObserversMayDraw(this.transformNodes);
+    }
+
+    private _nodeWorldMatrixObserversMayDraw(nodes: TransformNode[]): boolean {
+        for (let index = 0; index < nodes.length; index++) {
+            const observable = nodes[index].onAfterWorldMatrixUpdateObservable;
+            if (observable.hasObservers() && this._mayDrawIntoCameraTarget(observable)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether the observers of the matrix changes of a camera may draw into its target: the scene's transform is updated for the
      * camera (for the cameras of its views, when it renders them at once) after its target is bound
      * @param camera the camera
@@ -5307,6 +5332,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** The values of the scene's view and projection matrices before a clear between two render targets */
     private _viewMatrixBeforeClear: Nullable<Matrix> = null;
     private _projectionMatrixBeforeClear: Nullable<Matrix> = null;
+    /** The eye position of the camera before that clear: the scene's eye position while its view is the kept one */
+    private _eyePositionBeforeClear: Nullable<Vector3> = null;
     /** The camera whose target's clear is still deferred, while a step of the camera draw render target stage runs */
     private _pendingClearCamera: Nullable<Camera> = null;
     /** Whether a render target rendered for that camera before the step */
@@ -5363,6 +5390,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             projectionUpdateFlag = projection.updateFlag;
             (this._viewMatrixBeforeClear ??= new Matrix()).copyFrom(view);
             (this._projectionMatrixBeforeClear ??= new Matrix()).copyFrom(projection);
+            (this._eyePositionBeforeClear ??= new Vector3()).copyFrom(camera.globalPosition);
         }
         if (targetsRendered) {
             this.updateTransformMatrix();
@@ -5377,10 +5405,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
         if (restoreTransform) {
             // A matrix computed again meanwhile is the camera's own, valid for its target: the scene takes the kept values instead.
+            const viewComputedAgain = view.updateFlag !== viewUpdateFlag;
             this.setTransformMatrix(
-                view.updateFlag === viewUpdateFlag ? view : this._viewMatrixBeforeClear!,
+                viewComputedAgain ? this._viewMatrixBeforeClear! : view,
                 projection.updateFlag === projectionUpdateFlag ? projection : this._projectionMatrixBeforeClear!
             );
+            // The camera's eye position moved with its view: the scene binds the kept one with the kept view, until its view changes
+            // (setTransformMatrix). An eye position forced by a render target is left as it is.
+            if (viewComputedAgain && !this._forcedViewPosition) {
+                this._forcedViewPosition = this._eyePositionBeforeClear;
+            }
         }
         if (timed) {
             this._onCameraClearInRenderTargetsObservable.notifyObservers(false);
@@ -5474,7 +5508,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
                 this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
                 this._particlesObserversMayDraw() ||
-                this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)
+                this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable) ||
+                this._worldMatrixObserversMayDraw()
             ) {
                 this._bindAndClearCameraFrameBuffer(camera, true);
             } else {
