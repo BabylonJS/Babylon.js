@@ -130,7 +130,8 @@ export const verifyInitializeHandshakeAsync = async (entryPoint, label, { cwd, t
  * Validates the Registry manifests, then packs every standalone MCP server package and verifies the
  * tarball contents, the packed `server.json`, `mcpName`, bin, and a live MCP `initialize` handshake from
  * the packed entry point. Run before npm publication so a broken package fails the release before any
- * workspace is published.
+ * workspace is published. Packs with lifecycle scripts disabled, like the release, so it checks the outputs
+ * already built by `build:es6` instead of letting `prepack` rebuild them.
  */
 export const verifyMcpServerPackagesAsync = async ({ repositoryRoot = DefaultRepositoryRoot, servers = mcpServerCatalog, log = console.log } = {}) => {
     const validatedEntries = await validateMcpRegistryMetadata(repositoryRoot);
@@ -143,7 +144,7 @@ export const verifyMcpServerPackagesAsync = async ({ repositoryRoot = DefaultRep
                 throw new Error(`${server.publicPackageName} was not found in the validated MCP Registry manifests`);
             }
 
-            const stdout = runNpm(["pack", "-w", server.publicPackageName, "--pack-destination", workDirectory, "--json"], repositoryRoot, npmCli);
+            const stdout = runNpm(["pack", "-w", server.publicPackageName, "--ignore-scripts", "--pack-destination", workDirectory, "--json"], repositoryRoot, npmCli);
             const [packResult] = JSON.parse(stdout.slice(stdout.indexOf("[")));
             const tarball = join(workDirectory, packResult.filename);
             const extractDirectory = join(workDirectory, server.id);
@@ -153,7 +154,7 @@ export const verifyMcpServerPackagesAsync = async ({ repositoryRoot = DefaultRep
 
             for (const requiredFile of [`dist/${server.outputName}`, "package.json", "server.json", "README.md"]) {
                 if (!existsSync(join(packageRoot, requiredFile))) {
-                    throw new Error(`${server.publicPackageName} tarball is missing ${requiredFile}`);
+                    throw new Error(`${server.publicPackageName} tarball is missing ${requiredFile}; run \`npm run build:es6\` (or the package build) first`);
                 }
             }
 

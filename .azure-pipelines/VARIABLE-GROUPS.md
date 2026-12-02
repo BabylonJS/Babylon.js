@@ -216,6 +216,15 @@ One-time setup:
   it on every login, so it must stay published.
 - Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
   `cd-mcp-registry` only. Never store it in the repository.
+- Before cutting the first tag that uses HTTP login, confirm that the proof URL
+  returns the proof line with HTTP 200 and no redirect. Then confirm a
+  successful `login http` with the pinned publisher. Unit tests and the dry run
+  do not exercise a real login.
+
+The pipeline runs the publisher from the exact tag, so the login method follows
+the tag. A tag that contains the standalone MCP packages but predates the switch
+to HTTP login still runs `mcp-publisher login dns`. Retrying or backfilling such
+a tag needs a DNS TXT proof for `babylonjs.com` with the same key.
 
 `npm run verify:mcp-packages` is a required check that runs in Monorepo CI
 (`ci-monorepo`, job "ES6 tools") on every PR and master commit, because the
