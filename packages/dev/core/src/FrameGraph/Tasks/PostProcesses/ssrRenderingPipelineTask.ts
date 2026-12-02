@@ -239,6 +239,8 @@ export class FrameGraphSSRRenderingPipelineTask extends FrameGraphTask {
             this._ssrBlurCombiner.sourceSamplingMode = this.sourceSamplingMode;
             this._ssrBlurCombiner.targetTexture = this.outputTexture;
             this._ssrBlurCombiner._eyesCamera = this.camera;
+            // (the source with its blurred reflections: outside the eyes, the output keeps the source)
+            this._ssrBlurCombiner._sourceIsImageOfOutput = true;
             const combinerPass = this._ssrBlurCombiner.record(true, undefined, (context) => {
                 // the eyes of a stereo or XR camera are combined with their own matrices (Fresnel)
                 const combiner = this.ssr._ssrBlurCombinerPostProcess;

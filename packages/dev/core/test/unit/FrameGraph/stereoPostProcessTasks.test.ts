@@ -11,14 +11,15 @@ import "core/Shaders/volumetricLightingRenderVolume.fragment";
 import "core/Shaders/iblShadowVoxelTracing.fragment";
 import { type Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { ComputeViewportClipToTargetClipToRef, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetRectsOutsideEyesToRef, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { FrameGraph } from "core/FrameGraph/frameGraph";
 import { FrameGraphRenderContext } from "core/FrameGraph/frameGraphRenderContext";
 import { type FrameGraphTextureCreationOptions, type FrameGraphTextureHandle } from "core/FrameGraph/frameGraphTypes";
 import { FrameGraphMotionBlurTask } from "core/FrameGraph/Tasks/PostProcesses/motionBlurTask";
-import { type FrameGraphPostProcessTask } from "core/FrameGraph/Tasks/PostProcesses/postProcessTask";
+import { FrameGraphPostProcessTask } from "core/FrameGraph/Tasks/PostProcesses/postProcessTask";
+import { FrameGraphSSRRenderingPipelineTask } from "core/FrameGraph/Tasks/PostProcesses/ssrRenderingPipelineTask";
 import { FrameGraphSSRTask } from "core/FrameGraph/Tasks/PostProcesses/ssrTask";
 import { FrameGraphTAATask } from "core/FrameGraph/Tasks/PostProcesses/taaTask";
 import { FrameGraphVolumetricLightingBlendVolumeTask } from "core/FrameGraph/Tasks/PostProcesses/volumetricLightingBlendVolumeTask";
@@ -26,6 +27,8 @@ import { FrameGraphVolumetricLightingTask } from "core/FrameGraph/Tasks/PostProc
 import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
 import { FrameGraphIblShadowsTracingTask } from "core/FrameGraph/Tasks/Rendering/iblShadows/iblShadowsTracingTask";
 import { type IViewportLike } from "core/Maths/math.like";
+import { ThinPassPostProcess } from "core/PostProcesses/thinPassPostProcess";
+import { type IStencilStateProperties } from "core/States/IStencilState";
 import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { Scene } from "core/scene";
@@ -588,34 +591,323 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         // (in whole pixels: the viewports are rounded down)
         ["overlapping, covering the texture", [new Viewport(0, 0, 0.625, 1), new Viewport(0.375, 0, 0.625, 1)], false],
         ["with a gap between the eyes", [new Viewport(0, 0, 0.45, 1), new Viewport(0.55, 0, 0.45, 1)], true],
+        ["with a gap of one pixel between the eyes (as halves of an odd width leave)", [new Viewport(0, 0, 127 / 256, 1), new Viewport(0.5, 0, 0.5, 1)], true],
         ["away from an edge", [new Viewport(0, 0, 0.5, 0.9), new Viewport(0.5, 0, 0.5, 0.9)], true],
         ["overlapping, away from an edge", [new Viewport(0, 0, 0.6, 1), new Viewport(0.3, 0, 0.6, 1)], true],
+        ["of different heights, apart", [new Viewport(0.05, 0.1, 0.4, 0.8), new Viewport(0.55, 0.3, 0.4, 0.5)], true],
     ] as const;
 
-    it.each(EyeLayouts)("keeps the source outside the eyes, with a copy only when there are pixels outside them (eyes %s)", async (_name, viewports, uncovered) => {
-        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
-        scene.activeCamera = camera;
+    const inRect = (x: number, y: number, rect: IViewportLike) => x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+    const eyeRects = (viewports: readonly Viewport[], width = Width, height = Height) =>
+        viewports.map((viewport) => GetViewportRectToRef(viewport, width, height, { x: 0, y: 0, width: 0, height: 0 }));
+
+    it.each(EyeLayouts)("lists the rectangles outside the eyes: each pixel outside them once, none inside (eyes %s)", (_name, viewports, uncovered) => {
+        const { left, right } = CreateSideBySideStereoCamera(scene);
         left.viewport = viewports[0].clone();
         right.viewport = viewports[1].clone();
-        const events: string[] = [];
-        vi.mocked(FrameGraphRenderContext.prototype._setScissor).mockImplementation((rect) => void events.push(rect ? "eye" : "whole"));
-        const copies: unknown[] = [];
-        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation((source) => {
-            copies.push(source);
-            events.push("copy");
+        // (odd sizes too: the viewports are rounded down to whole pixels)
+        for (const [width, height] of [
+            [Width, Height],
+            [257, 129],
+            [5, 3],
+        ]) {
+            const rects: IViewportLike[] = [];
+            const count = GetRectsOutsideEyesToRef([left, right], width, height, rects);
+            const eyes = eyeRects(viewports, width, height);
+            let outside = 0;
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const covering = rects.slice(0, count).filter((rect) => inRect(x, y, rect)).length;
+                    const inEye = eyes.some((rect) => inRect(x, y, rect));
+                    outside += inEye ? 0 : 1;
+                    if (covering !== (inEye ? 0 : 1)) {
+                        expect({ x, y, covering }).toEqual({ x, y, covering: inEye ? 0 : 1 });
+                    }
+                }
+            }
+            expect(count > 0).toBe(outside > 0);
+            expect(EyesCoverTarget([left, right], width, height)).toBe(outside === 0);
+            if (width === Width) {
+                expect(outside > 0).toBe(uncovered);
+            }
+            // the rectangles are reused by the next call
+            const first = rects[0];
+            expect(GetRectsOutsideEyesToRef([left, right], width, height, rects)).toBe(count);
+            expect(rects[0]).toBe(first);
+        }
+        // no eye: the whole target, and three eyes
+        const whole: IViewportLike[] = [];
+        expect(GetRectsOutsideEyesToRef([], Width, Height, whole)).toBe(1);
+        expect(whole[0]).toEqual({ x: 0, y: 0, width: Width, height: Height });
+        const third = new FreeCamera("third", Vector3.Zero(), scene);
+        third.viewport = new Viewport(0.25, 0.25, 0.5, 0.5);
+        const three: IViewportLike[] = [];
+        const threeCount = GetRectsOutsideEyesToRef([left, right, third], Width, Height, three);
+        const threeEyes = eyeRects([...viewports, third.viewport]);
+        for (let y = 0; y < Height; y += 3) {
+            for (let x = 0; x < Width; x += 3) {
+                const covering = three.slice(0, threeCount).filter((rect) => inRect(x, y, rect)).length;
+                expect(covering).toBe(threeEyes.some((rect) => inRect(x, y, rect)) ? 0 : 1);
+            }
+        }
+    });
+
+    // A model of the output of the pass of a task: what each pixel holds ("destination" before the pass). The scissor restricts the copies
+    // and the draws, as the engine does; a draw replaces the pixels, blends over them, or keeps the ones its tests reject.
+    function modelOutput(task: FrameGraphPostProcessTask) {
+        const pixels = new Array<string>(Width * Height).fill("destination");
+        let scissor: IViewportLike | null = null;
+        const stats = { copied: 0 };
+        const write = (value: (previous: string, index: number) => string) => {
+            const rect = scissor ?? { x: 0, y: 0, width: Width, height: Height };
+            for (let y = Math.max(0, rect.y); y < Math.min(Height, rect.y + rect.height); y++) {
+                for (let x = Math.max(0, rect.x); x < Math.min(Width, rect.x + rect.width); x++) {
+                    pixels[y * Width + x] = value(pixels[y * Width + x], y * Width + x);
+                }
+            }
+        };
+        vi.mocked(FrameGraphRenderContext.prototype._setScissor).mockImplementation((rect) => {
+            scissor = rect ? { ...rect } : null;
         });
-        const taaTask = createTAATasks(camera);
-        const ssrTask = createSSRTask(camera);
-        frameGraph.addTask(ssrTask);
-        const execute = await recordResolves(taaTask);
-        ssrTask.drawWrapper.effect = recordingEffect().effect as never;
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation((source) =>
+            write(() => {
+                stats.copied++;
+                return source === task.sourceTexture ? "source" : "another texture";
+            })
+        );
+        vi.mocked(FrameGraphRenderContext.prototype.applyFullScreenEffect).mockImplementation(
+            (_drawWrapper, customBindings, stencilState, disableColorWrite, _drawBackFace, depthTest) => {
+                customBindings?.();
+                const blended = task.alphaMode !== Constants.ALPHA_DISABLE;
+                // (a stencil or depth test passes for every other pixel)
+                const tested = !!stencilState?.enabled || (!!depthTest && task.depthAttachmentTexture !== undefined);
+                write((previous, index) => (disableColorWrite || (tested && index % 2 === 1) ? previous : blended ? `blended over ${previous}` : "drawn"));
+                return true;
+            }
+        );
+        return { pixels, stats };
+    }
 
-        execute();
+    type OutputTask = { task: FrameGraphPostProcessTask; execute: () => Promise<void> };
+    const executeTask = (task: FrameGraphPostProcessTask) => async () => void (await executeWithEffect(task));
+    function createPlainTask(camera: Camera, configure?: (task: FrameGraphPostProcessTask) => void): OutputTask {
+        const task = new FrameGraphPostProcessTask("plain", frameGraph, new ThinPassPostProcess("plain", engine));
+        task.sourceTexture = createTexture("source");
+        task.targetTexture = createTexture("target");
+        task._eyesCamera = camera;
+        configure?.(task);
+        return { task, execute: executeTask(task) };
+    }
+    function createTAAOutputTask(camera: Camera, configure?: (task: FrameGraphPostProcessTask) => void): OutputTask {
+        scene.activeCamera = camera;
+        const task = createTAATasks(camera);
+        configure?.(task);
+        return {
+            task,
+            execute: async () => {
+                await frameGraph.buildAsync(false);
+                task.drawWrapper.effect = recordingEffect().effect as never;
+                frameGraph.execute();
+            },
+        };
+    }
+    const stencilTest = { enabled: true } as IStencilStateProperties;
 
-        // the copy of the source into the output, before the eyes draw (TAA, then SSR)
-        const expected = uncovered ? ["copy", "eye", "eye", "whole"] : ["eye", "eye", "whole"];
-        expect(events).toEqual([...expected, ...expected]);
-        expect(copies).toEqual(uncovered ? [taaTask.sourceTexture, ssrTask.sourceTexture] : []);
+    // The tasks drawing for each eye, and whether their source may replace the pixels of their output outside the eyes: the source is an
+    // image of the output, and the pass replaces every pixel it draws. Else the output keeps what it holds there, as it does under the eyes
+    // where a blend reads it or a test rejects the draw.
+    const OutputTasks: [string, (camera: Camera) => OutputTask, boolean][] = [
+        [
+            "the screen space reflections",
+            (camera) => {
+                const task = createSSRTask(camera);
+                return { task, execute: executeTask(task) };
+            },
+            true,
+        ],
+        [
+            "the screen space reflections to blur (their output holds the reflections alone)",
+            (camera) => {
+                const task = createSSRTask(camera);
+                task.postProcess.useBlur = true;
+                return { task, execute: executeTask(task) };
+            },
+            false,
+        ],
+        [
+            "the screen space reflections, testing the stencil",
+            (camera) => {
+                const task = createSSRTask(camera);
+                task.stencilState = stencilTest;
+                return { task, execute: executeTask(task) };
+            },
+            false,
+        ],
+        [
+            "the screen based motion blur",
+            (camera) => {
+                const task = new FrameGraphMotionBlurTask("motionBlur", frameGraph);
+                task.postProcess.isObjectBased = false;
+                task.sourceTexture = createTexture("source");
+                task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+                task.camera = camera;
+                return { task, execute: executeTask(task) };
+            },
+            true,
+        ],
+        [
+            "the volumetric lighting with extinction, blended over the scene (its source is the lighting volume)",
+            (camera) => {
+                const task = new FrameGraphVolumetricLightingBlendVolumeTask("blend", frameGraph, true);
+                task.sourceTexture = createTexture("volume");
+                task.targetTexture = createTexture("target");
+                task.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+                task.camera = camera;
+                return { task, execute: executeTask(task) };
+            },
+            false,
+        ],
+        ["a task that does not say its source is an image of its output", (camera) => createPlainTask(camera), false],
+        ["a task whose source is an image of its output", (camera) => createPlainTask(camera, (task) => (task._sourceIsImageOfOutput = true)), true],
+        [
+            "such a task, blending",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.alphaMode = Constants.ALPHA_ADD;
+                }),
+            false,
+        ],
+        [
+            "such a task, without color write",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.disableColorWrite = true;
+                }),
+            false,
+        ],
+        [
+            "such a task, testing the stencil",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.stencilState = stencilTest;
+                }),
+            false,
+        ],
+        [
+            "such a task, with a stencil state that is not enabled",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.stencilState = { enabled: false } as IStencilStateProperties;
+                }),
+            true,
+        ],
+        [
+            "such a task, testing the depth",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.depthAttachmentTexture = createTexture("depthAttachment");
+                }),
+            false,
+        ],
+        [
+            "such a task, with a depth attachment it does not test",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task.depthAttachmentTexture = createTexture("depthAttachment");
+                    task.depthTest = false;
+                }),
+            true,
+        ],
+        ["the TAA", (camera) => createTAAOutputTask(camera), true],
+        ["the TAA, blending", (camera) => createTAAOutputTask(camera, (task) => (task.alphaMode = Constants.ALPHA_COMBINE)), false],
+        ["the TAA, without color write", (camera) => createTAAOutputTask(camera, (task) => (task.disableColorWrite = true)), false],
+        ["the TAA, testing the stencil", (camera) => createTAAOutputTask(camera, (task) => (task.stencilState = stencilTest)), false],
+        ["the TAA, testing the depth", (camera) => createTAAOutputTask(camera, (task) => (task.depthAttachmentTexture = createTexture("depthAttachment"))), false],
+    ];
+
+    for (const [taskName, createTask, sourceReplaces] of OutputTasks) {
+        it.each(EyeLayouts)(
+            `writes the output of ${taskName}: the eyes over what it holds, the source outside them only if it may replace it (eyes %s)`,
+            async (_name, viewports) => {
+                const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+                left.viewport = viewports[0].clone();
+                right.viewport = viewports[1].clone();
+                const { task, execute } = createTask(camera);
+                const { pixels, stats } = modelOutput(task);
+
+                await execute();
+
+                const eyes = eyeRects(viewports);
+                const inside = new Set<string>();
+                const outside = new Set<string>();
+                let outsideCount = 0;
+                for (let y = 0; y < Height; y++) {
+                    for (let x = 0; x < Width; x++) {
+                        if (eyes.some((rect) => inRect(x, y, rect))) {
+                            inside.add(pixels[y * Width + x]);
+                        } else {
+                            outside.add(pixels[y * Width + x]);
+                            outsideCount++;
+                        }
+                    }
+                }
+                // Outside the eyes: the source, or what the output held. Under the eyes, the source is never written: a blend reads what the
+                // output held (the scene, for the volumetric lighting), and a pixel a test rejects keeps it.
+                expect([...outside]).toEqual(outsideCount ? [sourceReplaces ? "source" : "destination"] : []);
+                expect([...inside].filter((value) => value.includes("source"))).toEqual([]);
+                if (sourceReplaces) {
+                    expect([...inside]).toEqual(["drawn"]);
+                } else if (task.alphaMode !== Constants.ALPHA_DISABLE) {
+                    expect([...inside].every((value) => value.endsWith("blended over destination"))).toBe(true);
+                }
+                // only the pixels outside the eyes are copied
+                expect(stats.copied).toBe(sourceReplaces ? outsideCount : 0);
+                // and the scissor is reset for the passes that follow
+                frameGraph.execute();
+                expect(stats.copied).toBe(sourceReplaces ? 2 * outsideCount : 0);
+            }
+        );
+
+        it(`writes the output of ${taskName} once, whole, without copy, for a camera without rig, as before`, async () => {
+            const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+            const { task, execute } = createTask(camera);
+            const { pixels, stats } = modelOutput(task);
+            const setScissor = vi.mocked(FrameGraphRenderContext.prototype._setScissor);
+            setScissor.mockClear();
+
+            await execute();
+
+            expect(stats.copied).toBe(0);
+            expect(setScissor).not.toHaveBeenCalled();
+            expect(pixels.some((value) => value.includes("source"))).toBe(false);
+        });
+    }
+
+    it("lets the combination of the blurred reflections replace the output outside the eyes, not the reflections to blur", async () => {
+        const { camera } = CreateSideBySideStereoCamera(scene);
+        const pipeline = new FrameGraphSSRRenderingPipelineTask("ssr", frameGraph);
+        pipeline.sourceTexture = createTexture("source");
+        pipeline.normalTexture = createTexture("normal");
+        pipeline.depthTexture = createTexture("depth", Constants.TEXTURETYPE_FLOAT);
+        pipeline.reflectivityTexture = createTexture("reflectivity");
+        pipeline.camera = camera;
+        const tasks = pipeline as unknown as { _ssr: FrameGraphPostProcessTask; _ssrBlurCombiner: FrameGraphPostProcessTask };
+        frameGraph.addTask(pipeline);
+
+        pipeline.ssr.blurDispersionStrength = 0.05;
+        await frameGraph.buildAsync(false);
+        expect(tasks._ssr._sourceIsImageOfOutput).toBe(false);
+        expect(tasks._ssrBlurCombiner._sourceIsImageOfOutput).toBe(true);
+
+        pipeline.ssr.blurDispersionStrength = 0;
+        await frameGraph.buildAsync(false);
+        expect(tasks._ssr._sourceIsImageOfOutput).toBe(true);
     });
 
     it("resolves the TAA of a camera without rig once, over the whole texture, as before", async () => {

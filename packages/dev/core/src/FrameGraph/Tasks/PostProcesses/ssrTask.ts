@@ -44,6 +44,10 @@ export class FrameGraphSSRTask extends FrameGraphPostProcessTask {
             throw new Error(`FrameGraphSSRTask "${this.name}": sourceTexture, normalTexture, depthTexture, reflectivityTexture and camera are required`);
         }
 
+        // The output is the source with its reflections, unless the reflections are blurred: the output then holds the reflections alone
+        // (the source outside the eyes of a stereo or XR camera would be blurred into them as reflections)
+        this._sourceIsImageOfOutput = !this.postProcess.useBlur;
+
         const pass = super.record(
             skipCreationOfDisabledPasses,
             (context) => {

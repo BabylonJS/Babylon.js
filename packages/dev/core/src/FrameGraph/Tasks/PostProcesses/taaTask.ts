@@ -14,7 +14,7 @@ import {
     type InternalTexture,
 } from "core/index";
 import { ThinTAAPostProcess } from "core/PostProcesses/thinTAAPostProcess";
-import { EyesCoverTarget, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 import { Constants } from "core/Engines/constants";
 
@@ -46,6 +46,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
      */
     constructor(name: string, frameGraph: FrameGraph, thinPostProcess?: ThinTAAPostProcess) {
         super(name, frameGraph, thinPostProcess || new ThinTAAPostProcess(name, frameGraph.scene));
+        // the resolved image replaces the source: outside the eyes of a stereo or XR camera, the output keeps the source
+        this._sourceIsImageOfOutput = true;
     }
 
     public override getClassName(): string {
@@ -202,10 +204,9 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
         const eyes = GetCameraEyes(this.objectRendererTask.camera);
         if (eyes) {
-            // the pixels outside the rectangles of the eyes keep the source, when the eyes do not cover the texture (no copy otherwise)
-            if (!EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)) {
-                context.copyTexture(this.sourceTexture!);
-            }
+            // the pixels outside the rectangles of the eyes take the source, when the eyes do not cover the texture and the resolve replaces
+            // what it draws (no blending, color write, no stencil or depth test: see _copySourceOutsideEyes)
+            this._copySourceOutsideEyes(context, eyes);
             // The eyes of a stereo or XR camera render side by side, each one jittered with its own projection: each eye resolves its own
             // rectangle of the shared history, with the history validity (first update, reset, a rectangle moved or resized) and the
             // movement of the eye

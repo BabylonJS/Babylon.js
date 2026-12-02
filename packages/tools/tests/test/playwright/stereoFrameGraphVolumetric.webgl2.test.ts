@@ -4,17 +4,31 @@ import { getGlobalConfig } from "@tools/test-tools";
 // The frame graph renders the eyes of a stereo or XR camera side by side in its textures, each eye in its viewport, with its own view and
 // off-axis projection (as WebXR renders to the framebuffer of a layer without multiview). The volumetric lighting reconstructs the positions
 // of the pixels from the depth: each eye must get the volumetric lighting it gets when it renders on its own into a target of its size.
-const Cases = [{ extinction: false }, { extinction: true }] as const;
+// With an odd width, the halves the eyes render in leave a column of pixels outside them: the volumetric lighting is blended over the scene
+// (its source is the lighting volume, not an image of the scene), so each eye still blends over its scene color, and the column keeps the
+// color the scene left there.
+const Cases = [
+    { extinction: false, oddWidth: false },
+    { extinction: true, oddWidth: false },
+    { extinction: false, oddWidth: true },
+    { extinction: true, oddWidth: true },
+] as const;
 
-for (const { extinction } of Cases) {
-    test(`renders the frame graph volumetric lighting of each eye as each eye alone${extinction ? ", with extinction" : ""}`, async ({ page }) => {
+for (const { extinction, oddWidth } of Cases) {
+    test(`renders the frame graph volumetric lighting of each eye as each eye alone${extinction ? ", with extinction" : ""}${oddWidth ? ", in a target of odd width" : ""}`, async ({
+        page,
+    }) => {
         await page.goto(`${getGlobalConfig().baseUrl}/empty.html`, { waitUntil: "commit" });
         await page.waitForFunction(() => window.BABYLON?.Engine !== undefined);
 
         const result = await page.evaluate(
-            async ({ extinction }) => {
+            async ({ extinction, oddWidth }) => {
                 const BABYLON = window.BABYLON;
                 const eyeSize = 64;
+                // both eyes side by side, with a column outside them when the width is odd
+                const togetherWidth = eyeSize * 2 + (oddWidth ? 1 : 0);
+                // what the frame graph clears its color to (not black with the column: it must keep this color)
+                const clearColor = oddWidth ? [0.2, 0.4, 0.1] : [0, 0, 0];
 
                 // an off-axis (asymmetric) projection, left handed: the frustum spans [left, right] x [bottom, top] at the distance 1
                 const offAxis = (left: number, right: number, bottom: number, top: number) => {
@@ -84,7 +98,7 @@ for (const { extinction } of Cases) {
                     clear.depthTexture = depth;
                     clear.clearColor = true;
                     clear.clearDepth = true;
-                    clear.color = new BABYLON.Color4(0, 0, 0, 1);
+                    clear.color = new BABYLON.Color4(clearColor[0], clearColor[1], clearColor[2], 1);
                     frameGraph.addTask(clear);
 
                     const objectRenderer = new BABYLON.FrameGraphObjectRendererTask("objects", frameGraph, scene);
@@ -160,7 +174,7 @@ for (const { extinction } of Cases) {
                 }
 
                 // both eyes side by side, as the rig of an XR camera
-                const engine = createEngine(eyeSize * 2, eyeSize);
+                const engine = createEngine(togetherWidth, eyeSize);
                 let together: Uint8Array;
                 let error = 0;
                 try {
@@ -174,13 +188,14 @@ for (const { extinction } of Cases) {
                         rigCamera.freezeProjectionMatrix(eye.projection.clone());
                         rigCamera.isRigCamera = true;
                         rigCamera.rigParent = head;
+                        // (halves, rounded down to whole pixels: 64 pixels each)
                         rigCamera.viewport = new BABYLON.Viewport(index * 0.5, 0, 0.5, 1);
                         head._rigCameras.push(rigCamera);
                     });
                     scene.activeCamera = head;
                     await buildFrameGraph(scene, head, light, objects, volume);
                     await scene.whenReadyAsync();
-                    const rendered = render(engine, scene, eyeSize * 2, eyeSize);
+                    const rendered = render(engine, scene, togetherWidth, eyeSize);
                     together = rendered.pixels;
                     error = rendered.error;
                 } finally {
@@ -190,7 +205,7 @@ for (const { extinction } of Cases) {
                 const half = (pixels: Uint8Array, index: number) => {
                     const out = new Uint8Array(eyeSize * eyeSize * 4);
                     for (let y = 0; y < eyeSize; y++) {
-                        out.set(pixels.subarray((y * eyeSize * 2 + index * eyeSize) * 4, (y * eyeSize * 2 + index * eyeSize + eyeSize) * 4), y * eyeSize * 4);
+                        out.set(pixels.subarray((y * togetherWidth + index * eyeSize) * 4, (y * togetherWidth + index * eyeSize + eyeSize) * 4), y * eyeSize * 4);
                     }
                     return out;
                 };
@@ -226,16 +241,27 @@ for (const { extinction } of Cases) {
                     aloneSideBySide.set(alone[1].subarray(y * eyeSize * 4, (y + 1) * eyeSize * 4), (y * eyeSize * 2 + eyeSize) * 4);
                 }
 
+                // the column outside the eyes: the largest difference from the color the frame graph cleared it to
+                let outsideEyes = 0;
+                if (oddWidth) {
+                    for (let y = 0; y < eyeSize; y++) {
+                        for (let channel = 0; channel < 3; channel++) {
+                            outsideEyes = Math.max(outsideEyes, Math.abs(together[(y * togetherWidth + eyeSize * 2) * 4 + channel] - clearColor[channel] * 255));
+                        }
+                    }
+                }
+
                 return {
                     error,
+                    outsideEyes,
                     // the eyes see different images (the scene tells the eyes apart)
                     leftVsRightAlone: compare(alone[0], alone[1]),
                     brightness: [sum(alone[0]), sum(alone[1])],
                     togetherVsAlone: [compare(half(together, 0), alone[0]), compare(half(together, 1), alone[1])],
-                    images: { together: toDataUrl(together, eyeSize * 2, eyeSize), alone: toDataUrl(aloneSideBySide, eyeSize * 2, eyeSize) },
+                    images: { together: toDataUrl(together, togetherWidth, eyeSize), alone: toDataUrl(aloneSideBySide, eyeSize * 2, eyeSize) },
                 };
             },
-            { extinction }
+            { extinction, oddWidth }
         );
 
         test.skip("skipped" in result, "skipped" in result ? (result as any).skipped : "");
@@ -245,10 +271,22 @@ for (const { extinction } of Cases) {
         if (process.env.STEREO_EVIDENCE_DIR) {
             const fs = await import("fs");
             for (const [name, url] of Object.entries((result as any).images as Record<string, string>)) {
-                fs.writeFileSync(`${process.env.STEREO_EVIDENCE_DIR}/volumetric${extinction ? "-extinction" : ""}-${name}.png`, Buffer.from(url.split(",")[1], "base64"));
+                fs.writeFileSync(
+                    `${process.env.STEREO_EVIDENCE_DIR}/volumetric${extinction ? "-extinction" : ""}${oddWidth ? "-odd" : ""}-${name}.png`,
+                    Buffer.from(url.split(",")[1], "base64")
+                );
             }
             // eslint-disable-next-line no-console
-            console.log(JSON.stringify({ extinction, leftVsRightAlone: result.leftVsRightAlone, brightness: result.brightness, togetherVsAlone: result.togetherVsAlone }));
+            console.log(
+                JSON.stringify({
+                    extinction,
+                    oddWidth,
+                    leftVsRightAlone: result.leftVsRightAlone,
+                    brightness: result.brightness,
+                    togetherVsAlone: result.togetherVsAlone,
+                    outsideEyes: result.outsideEyes,
+                })
+            );
         }
         expect(result.error).toBe(0);
         // the scene is lit by the volumetric lighting, and the eyes see it differently
@@ -257,5 +295,7 @@ for (const { extinction } of Cases) {
         // each eye of the side by side render is the eye rendered alone
         expect(result.togetherVsAlone![0].share).toBeLessThan(0.002);
         expect(result.togetherVsAlone![1].share).toBeLessThan(0.002);
+        // the pixels outside the eyes keep the color of the scene (within the rounding to 8 bits)
+        expect(result.outsideEyes).toBeLessThanOrEqual(2);
     });
 }

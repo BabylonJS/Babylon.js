@@ -12,7 +12,7 @@ import {
 } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { Matrix } from "core/Maths/math.vector.pure";
-import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
+import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetRectsOutsideEyesToRef, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphTask } from "../../frameGraphTask";
 
 /**
@@ -147,7 +147,17 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
      */
     public readonly _currentEyeClipToTarget = Matrix.Identity();
 
+    /**
+     * Whether the source texture is an image of the output: where the task does not draw, the output can take the source instead. When the
+     * task applies the post process for each eye (see _getEyes) and the viewports of the eyes do not cover the output, the pixels outside
+     * them are then copied from the source (see _copySourceOutsideEyes). False by default: the pixels outside the eyes are left as they are
+     * (the source of a task can be anything: the lighting volume the volumetric lighting blends over the scene, for e.g.)
+     * @internal
+     */
+    public _sourceIsImageOfOutput = false;
+
     private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
+    private readonly _rectsOutsideEyes: IViewportLike[] = [];
     // what the pass being executed binds (see record): no closure is created when the pass executes, nor for each eye
     private _executeContext: Nullable<FrameGraphRenderContext> = null;
     private _additionalBindings: ((context: FrameGraphRenderContext) => void) | undefined = undefined;
@@ -246,10 +256,7 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
             this._executeContext = context;
             const eyes = this._getEyes();
             if (eyes) {
-                // the pixels outside the viewports of the eyes keep the source, when the eyes do not cover the output (no copy otherwise)
-                if (this.sourceTexture !== undefined && !EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)) {
-                    context.copyTexture(this.sourceTexture, false, this.viewport !== undefined);
-                }
+                this._copySourceOutsideEyes(context, eyes);
                 // one draw per eye, with the matrices of the eye, restricted to its viewport: the texture coordinates still address the
                 // whole textures, and the matrices project to them (_currentEyeClipToTarget)
                 for (const eye of eyes) {
@@ -290,6 +297,35 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
         }
 
         return pass;
+    }
+
+    /**
+     * Copies the source into the pixels of the output outside the viewports of the eyes, when the eyes do not cover the output (a gap between
+     * them, an odd width) and the source can replace the output there: the task says its source is an image of its output (see
+     * _sourceIsImageOfOutput), and it replaces every pixel it draws. A task that blends with its output, does not write the color, or tests
+     * the stencil or the depth keeps what its output holds where it does not write: outside the eyes too. Only the pixels outside the eyes
+     * are written: the eyes draw over what the output holds.
+     * @param context defines the context of the pass (its scissor is left set: the caller sets or resets it for its draws)
+     * @param eyes defines the eyes the task draws for (see _getEyes)
+     */
+    protected _copySourceOutsideEyes(context: FrameGraphRenderContext, eyes: Camera[]): void {
+        if (
+            !this._sourceIsImageOfOutput ||
+            this.sourceTexture === undefined ||
+            this.alphaMode !== Constants.ALPHA_DISABLE ||
+            this.disableColorWrite ||
+            this.stencilState?.enabled ||
+            (this.depthTest && this.depthAttachmentTexture !== undefined) ||
+            EyesCoverTarget(eyes, this._outputWidth, this._outputHeight)
+        ) {
+            return;
+        }
+        const rects = this._rectsOutsideEyes;
+        const count = GetRectsOutsideEyesToRef(eyes, this._outputWidth, this._outputHeight, rects);
+        for (let index = 0; index < count; index++) {
+            context._setScissor(rects[index]);
+            context.copyTexture(this.sourceTexture, false, this.viewport !== undefined);
+        }
     }
 
     private _applyPostProcess(context: FrameGraphRenderContext): void {

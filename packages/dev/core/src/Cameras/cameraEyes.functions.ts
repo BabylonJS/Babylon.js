@@ -62,6 +62,70 @@ export function EyesCoverTarget(eyes: Camera[], width: number, height: number): 
     return covered >= width * height;
 }
 
+/**
+ * Gets the rectangles of a render target outside the viewports of the eyes of a camera: the pixels the eyes do not write when each one
+ * renders in its viewport (see EyesCoverTarget). The rectangles do not overlap, and cover every pixel outside the viewports.
+ * @param eyes defines the eyes (see GetCameraEyes)
+ * @param width defines the width of the render target
+ * @param height defines the height of the render target
+ * @param result defines the array receiving the rectangles, in pixels (its rectangles are reused, and created when it has too few)
+ * @returns the number of rectangles (0 if the viewports cover the render target)
+ * @internal
+ */
+export function GetRectsOutsideEyesToRef(eyes: Camera[], width: number, height: number, result: IViewportLike[]): number {
+    let count = 0;
+    // horizontal bands between the edges of the eyes: an eye covers the whole height of a band, or none of it
+    let bandStart = 0;
+    while (bandStart < height) {
+        let bandEnd = height;
+        for (let index = 0; index < eyes.length; index++) {
+            const rect = ClampRect(GetViewportRectToRef(eyes[index].viewport, width, height, TmpRect), width, height);
+            if (rect.y > bandStart && rect.y < bandEnd) {
+                bandEnd = rect.y;
+            }
+            const top = rect.y + rect.height;
+            if (top > bandStart && top < bandEnd) {
+                bandEnd = top;
+            }
+        }
+        // the runs of pixels of the band no eye covers, from left to right
+        let x = 0;
+        while (x < width) {
+            // skips the pixels the eyes cover from x, then finds where the next eye starts
+            let runEnd = width;
+            let covered = true;
+            while (covered) {
+                covered = false;
+                runEnd = width;
+                for (let index = 0; index < eyes.length; index++) {
+                    const rect = ClampRect(GetViewportRectToRef(eyes[index].viewport, width, height, TmpRect), width, height);
+                    if (rect.width === 0 || rect.y > bandStart || rect.y + rect.height < bandEnd) {
+                        continue;
+                    }
+                    if (rect.x <= x && rect.x + rect.width > x) {
+                        x = rect.x + rect.width;
+                        covered = true;
+                    } else if (rect.x > x && rect.x < runEnd) {
+                        runEnd = rect.x;
+                    }
+                }
+            }
+            if (x >= width) {
+                break;
+            }
+            const outside = (result[count] ??= { x: 0, y: 0, width: 0, height: 0 });
+            outside.x = x;
+            outside.y = bandStart;
+            outside.width = runEnd - x;
+            outside.height = bandEnd - bandStart;
+            count++;
+            x = runEnd;
+        }
+        bandStart = bandEnd;
+    }
+    return count;
+}
+
 // restricts a rectangle in pixels to the render target
 function ClampRect(rect: IViewportLike, width: number, height: number): IViewportLike {
     const x = Math.max(0, rect.x);

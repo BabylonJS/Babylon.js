@@ -35,6 +35,8 @@ export class FrameGraphMotionBlurTask extends FrameGraphPostProcessTask {
      */
     constructor(name: string, frameGraph: FrameGraph, thinPostProcess?: ThinMotionBlurPostProcess) {
         super(name, frameGraph, thinPostProcess || new ThinMotionBlurPostProcess(name, frameGraph.scene));
+        // the blurred image replaces the source: outside the eyes of a stereo or XR camera, the output keeps the source
+        this._sourceIsImageOfOutput = true;
     }
 
     public override getClassName(): string {
