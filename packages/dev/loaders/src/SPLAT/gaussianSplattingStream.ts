@@ -18,10 +18,11 @@ import { type LinesMesh } from "core/Meshes/linesMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { GetSogVersion, ParseSogMetaAsTextures, ValidateSogCodebooks, type SOGRootData } from "./sog.pure";
 import { GaussianSplattingWorkBuffer } from "./gaussianSplattingWorkBuffer";
+import { GetWorkBufferGpuBytesPerSplat } from "./gaussianSplattingWorkBufferFormats";
 import { GaussianSplattingDownloadManager } from "./gaussianSplattingDownloadManager";
 import { GaussianSplattingResidencyController } from "./gaussianSplattingResidencyController";
 import { type ISogTexturePack } from "./splatDefs";
-import { type GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
+import { GaussianSplattingMaterial } from "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { BuildSplatResidencyPages } from "./gaussianSplattingResidencyPages";
 
 /**
@@ -264,6 +265,15 @@ export interface IGaussianSplattingStreamOptions {
      * antialiased-trained and plain files. "plain" (default) keeps antialiasing disabled, so plain splats are never
      * opacity-compensated; "antialiased" enables it for the whole draw. Uniform draws follow their files either way.
      * Streams sharing a material should use the same value; if any of them requests "antialiased", it applies.
+     *
+     * The setting is a temporary override of the material, applied only while the draw is mixed (or uniformly
+     * antialiased) and reverted afterwards:
+     * - "plain": opacity compensation is forced off, even if the material had enabled it, and a kernel size still at the
+     *   antialiased value (0.1) is reset to `GaussianSplattingMaterial.KernelSize`. A custom kernel size is never replaced.
+     * - "antialiased": the kernel size is set to 0.1 and compensation is enabled.
+     * The previous compensation and kernel values are captured when overridden and restored when the override ends (the
+     * draw becomes uniform, or the last stream using the material is disposed). A value the user changed in the meantime
+     * is not overwritten on release.
      */
     mixedAntialiasing?: "plain" | "antialiased";
 }
@@ -272,9 +282,11 @@ export interface IGaussianSplattingStreamOptions {
 const AntialiasedKernelSize = 0.1;
 interface IAntialiasingState {
     votes: Map<object, { antialiased: boolean; plain: boolean; mixedAsAntialiased: boolean }>;
-    applied: boolean;
-    kernelSize: number;
-    compensation: boolean;
+    // Original values captured when we overrode them (null when untouched), and the value we set for compensation.
+    kernel: Nullable<number>;
+    kernelSet: number;
+    compensation: Nullable<boolean>;
+    compensationSet: boolean;
 }
 const AntialiasedMaterialStates = new WeakMap<object, IAntialiasingState>();
 
@@ -289,9 +301,10 @@ const RefTanHalfFov = Math.tan((22.5 * Math.PI) / 180);
 // Sentinel "file" ids for the residency controller's pinned (never-evicted) allocations.
 const PaddingFileId = -2;
 const EnvironmentFileId = -1;
-// Core bytes per resident splat: the four work-buffer textures cost 16+16+16+4 = 52 bytes on the GPU, plus ~32
-// bytes of CPU position/sort data. `_resolveResidentBudget` adds the SH and rotation/scale texture cost on top.
-const BytesPerResidentSplat = 84;
+// Per resident splat: ~32 bytes of CPU position/sort data plus the work-buffer textures (see `GetWorkBufferGpuBytesPerSplat`),
+// never estimated below the legacy 16+16+16+4 = 52 bytes.
+const CpuBytesPerResidentSplat = 32;
+const GpuBytesPerResidentSplatFloor = 52;
 const MaxSupportedShDegree = 4;
 const MaxSupportedShTextureCount = 5;
 const ProgressiveMetadataFileThreshold = 32;
@@ -1225,8 +1238,8 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
      * file), pooled over all streams sharing the material:
      * - only antialiased files active: enabled; only plain files active: untouched;
      * - genuinely mixed active files: decided by {@link IGaussianSplattingStreamOptions.mixedAntialiasing} (default "plain":
-     *   disabled, so plain splats never receive opacity compensation).
-     * It reverts when no longer wanted, unless the user changed the values in the meantime. A material swap releases the
+     *   compensation is forced off for the duration of the mixed draw, even if the material had enabled it, and restored afterwards).
+     * Hidden hosted parts do not vote. Values are restored when no longer wanted, unless the user changed them in the meantime. A material swap releases the
      * previous material and re-evaluates the new current one.
      */
     private _updateAntialiasing(): void {
@@ -1248,9 +1261,14 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
             this._partCountUnsub = () => compound.onPartCountChangedObservable.remove(observer);
         }
         this._staticPartState = this._scanVisibleStaticParts();
+        // A hidden hosted part is not drawn: its active files must not vote for the shared material.
+        const ownHidden = (this._staticPartState & 4) !== 0;
         let plain = (this._staticPartState & 1) !== 0;
         let antialiased = (this._staticPartState & 2) !== 0;
         for (const file of this._activeFileIds) {
+            if (ownHidden) {
+                break;
+            }
             if (this._antialiasedFiles.has(file)) {
                 antialiased = true;
             } else {
@@ -1268,7 +1286,7 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         }
         let state = AntialiasedMaterialStates.get(material);
         if (!state) {
-            state = { votes: new Map(), applied: false, kernelSize: 0, compensation: false };
+            state = { votes: new Map(), kernel: null, kernelSet: 0, compensation: null, compensationSet: false };
             AntialiasedMaterialStates.set(material, state);
         }
         state.votes.set(this, { antialiased, plain, mixedAsAntialiased: this._streamOptions.mixedAntialiasing === "antialiased" });
@@ -1305,7 +1323,8 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
     /**
      * Classifies the visible ordinary (non-stream) parts of the host compound, which share the material with the stream.
      * Runs per LOD frame, so it iterates by index and allocates nothing.
-     * @returns a bit mask: 1 when a visible plain part exists, 2 when a visible antialiased-trained part exists
+     * @returns a bit mask: 1 when a visible plain part exists, 2 when a visible antialiased-trained part exists,
+     * 4 when this stream's own hosted part is hidden
      */
     private _scanVisibleStaticParts(): number {
         const compound = this._hostCompound;
@@ -1315,6 +1334,9 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
         const hostedStreams = HostedStreams.get(compound);
         const partCount = ReservingCompound === compound ? compound.partCount - 1 : compound.partCount;
         let mask = 0;
+        if (this._host && this._host.partIndex < partCount && !(compound.getPartVisibility(this._host.partIndex) > 0)) {
+            mask |= 4;
+        }
         for (let i = 0; i < partCount; i++) {
             let streamed = false;
             if (hostedStreams) {
@@ -1386,26 +1408,44 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
             plain ||= vote.plain;
             mixedAsAntialiased ||= vote.mixedAsAntialiased;
         }
-        const wanted = antialiased && (!plain || mixedAsAntialiased);
-        if (wanted && !state.applied) {
-            // Originals are captured at application time so user edits made before it are preserved.
-            state.kernelSize = material.kernelSize;
-            state.compensation = material.compensation;
-            material.kernelSize = AntialiasedKernelSize;
-            material.compensation = true;
-            state.applied = true;
-        } else if (!wanted && state.applied) {
-            // Only revert what is still our value: a user change made in the meantime must not be overwritten.
-            if (material.kernelSize === AntialiasedKernelSize) {
-                material.kernelSize = state.kernelSize;
+        // "antialiased": kernel + compensation on. "plain": a mixed draw resolved to plain, so compensation is forced off
+        // even when the material already enabled it. Otherwise the material is left to the user.
+        const desired = antialiased && (!plain || mixedAsAntialiased) ? 1 : antialiased && plain ? 2 : 0;
+        // Plain resolution of a mixed draw uses the normal kernel, replacing only the antialiased value left on the material.
+        const targetKernel =
+            desired === 1
+                ? AntialiasedKernelSize
+                : desired === 2 && (material.kernelSize === AntialiasedKernelSize || (state.kernel !== null && state.kernelSet === GaussianSplattingMaterial.KernelSize))
+                  ? GaussianSplattingMaterial.KernelSize
+                  : null;
+        const targetCompensation = desired === 1 ? true : desired === 2 ? false : null;
+
+        // Revert what we set and no longer want, only while it still holds our value: user edits are never overwritten.
+        if (state.kernel !== null && state.kernelSet !== targetKernel) {
+            if (material.kernelSize === state.kernelSet) {
+                material.kernelSize = state.kernel;
             }
-            if (material.compensation) {
+            state.kernel = null;
+        }
+        if (state.compensation !== null && state.compensationSet !== targetCompensation) {
+            if (material.compensation === state.compensationSet) {
                 material.compensation = state.compensation;
             }
-            state.applied = false;
+            state.compensation = null;
+        }
+
+        // Originals are captured at application time so user edits made before it are preserved.
+        if (targetKernel !== null && state.kernel === null && material.kernelSize !== targetKernel) {
+            state.kernel = material.kernelSize;
+            state.kernelSet = targetKernel;
+            material.kernelSize = targetKernel;
+        }
+        if (targetCompensation !== null && state.compensation === null && material.compensation !== targetCompensation) {
+            state.compensation = material.compensation;
+            state.compensationSet = targetCompensation;
+            material.compensation = targetCompensation;
         }
     }
-
     /**
      * Disposes this stream and, when hosted, compacts the host once to reclaim its tombstoned region's reserved
      * rows. Used on a definitive load failure / empty result — a discrete, one-off reclaim, versus a bare
@@ -2135,9 +2175,11 @@ export class GaussianSplattingStream extends GaussianSplattingMesh implements IG
      * @returns estimated bytes per resident splat
      */
     private _bytesPerResidentSplat(): number {
-        // The three rotation textures use half floats (8 B each) when supported, otherwise full floats (16 B each).
-        const rotBytes = this._scene.getEngine().getCaps().textureHalfFloatRender ? 24 : 48;
-        return BytesPerResidentSplat + this._shTextureCount * 16 + (this._needsRotationScale ? rotBytes : 0);
+        // Same formats as the allocation. The legacy 52-byte floor keeps the half-float estimate conservative.
+        const caps = this._scene.getEngine().getCaps();
+        const coreGpu = GetWorkBufferGpuBytesPerSplat(caps, 0, false);
+        const gpu = Math.max(GpuBytesPerResidentSplatFloor, coreGpu) + (GetWorkBufferGpuBytesPerSplat(caps, this._shTextureCount, this._needsRotationScale) - coreGpu);
+        return CpuBytesPerResidentSplat + gpu;
     }
 
     /**

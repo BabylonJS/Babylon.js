@@ -617,7 +617,7 @@ export class GaussianPointSplattingController implements IGaussianPointSplatting
         let lut: Nullable<Float32Array> = null;
         let lutStride = 0;
         if (plugin && debugActive) {
-            const resolved = plugin.getResolvedPartData(count, this._scene.getEngine());
+            const resolved = plugin.getResolvedPartData(count, this._scene.getEngine(), this._mesh);
             lut = resolved.data;
             lutStride = resolved.maxPartCount;
         }

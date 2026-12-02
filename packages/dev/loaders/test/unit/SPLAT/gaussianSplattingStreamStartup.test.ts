@@ -109,6 +109,26 @@ describe("GaussianSplattingStream coarse-first startup", () => {
         expect(stream.residentSplatBudget).toBe(capacity);
     });
 
+    it.each([
+        [true, false, 84],
+        [false, true, 96],
+        [false, false, 84],
+    ])("sizes the resident pool from the allocated formats (half float: %s, float: %s)", (half, float, expectedBytes) => {
+        const stream = makeDormantStream(makeMetadata(), { memoryBudgetMb: 1 });
+        const caps = engine.getCaps() as any;
+        caps.textureHalfFloatRender = half;
+        caps.textureFloatRender = float;
+        stream._fileCounts.set(1, 10);
+        stream._resolveMinimumResidentSplats([1], 0);
+
+        expect(stream._bytesPerResidentSplat()).toBe(expectedBytes);
+        expect(stream._resolveResidentBudget(null, 10)).toBe(Math.floor((1024 * 1024) / expectedBytes));
+
+        stream._shTextureCount = 2;
+        stream._needsRotationScale = true;
+        expect(stream._bytesPerResidentSplat()).toBe(expectedBytes + 32 + (half ? 24 : 48));
+    });
+
     it("preserves complete known source residency when no limit is requested", () => {
         const stream = makeDormantStream(makeMetadata());
         engine.getCaps().maxTextureSize = 4096;
@@ -636,6 +656,114 @@ describe("GaussianSplattingStream coarse-first startup", () => {
 
                     expect(seen).toEqual([true]);
                     expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+                });
+
+                it("excludes a hidden hosted stream from the vote and refreshes it without any LOD change", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: false };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    const aa = await hostStream(host, 0);
+                    aa._baseLayerReady = true;
+                    // The not-yet-hosted part 1 is an ordinary plain part: mixed draw.
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                    const plain = makeDormantStream();
+                    plain._partReadySettled = true;
+                    plain._hostCompound = host;
+                    plain._host = { partIndex: 1, setActiveRanges: vi.fn() };
+                    plain._registerHostedPart();
+                    setupDecode(plain, "2dgs");
+                    await plain._decodeFileAsync(1);
+                    plain._baseLayerReady = true;
+                    // The aa stream no longer sees part 1 as an ordinary part.
+                    aa._onLodFrame();
+                    // Mixed draw: plain wins by default.
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    host.setPartVisibility(1, 0);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+                    host.setPartVisibility(1, 1);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    // Hiding the antialiased stream instead leaves a plain-only draw.
+                    host.setPartVisibility(0, 0);
+                    aa._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+                });
+
+                it("enforces the mixed policy over a material that already enables compensation, and restores it afterwards", async () => {
+                    const hostMaterial = { kernelSize: 0.3, compensation: true };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    const aa = await hostStream(host, 0);
+                    aa._baseLayerReady = true;
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                    const plain = makeDormantStream();
+                    plain._partReadySettled = true;
+                    plain._hostCompound = host;
+                    plain._host = { partIndex: 1, setActiveRanges: vi.fn() };
+                    plain._registerHostedPart();
+                    setupDecode(plain, "2dgs");
+                    await plain._decodeFileAsync(1);
+                    plain._baseLayerReady = true;
+                    // The aa stream no longer sees part 1 as an ordinary part.
+                    aa._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    // A user edit made during the mixed draw is not overwritten on exit.
+                    host.setPartVisibility(1, 0);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+                    host.setPartVisibility(1, 1);
+                    plain._onLodFrame();
+                    expect(hostMaterial.compensation).toBe(false);
+                    plain.dispose();
+                    aa.dispose();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: true });
+                });
+
+                it("resolves a mixed draw on an antialiased-looking material to the normal kernel and restores it, keeping user edits", async () => {
+                    const hostMaterial = { kernelSize: 0.1, compensation: true };
+                    const host = makeHost(hostMaterial, [1, 1]);
+                    const aa = await hostStream(host, 0);
+                    aa._baseLayerReady = true;
+                    // Ordinary plain part 1: mixed draw resolves to plain with the default kernel.
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    startupSpy = vi.spyOn(GaussianSplattingStream.prototype as any, "_streamAllAsync").mockResolvedValue(undefined);
+                    const plain = makeDormantStream();
+                    plain._partReadySettled = true;
+                    plain._hostCompound = host;
+                    plain._host = { partIndex: 1, setActiveRanges: vi.fn() };
+                    plain._registerHostedPart();
+                    setupDecode(plain, "2dgs");
+                    await plain._decodeFileAsync(1);
+                    plain._baseLayerReady = true;
+                    aa._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    host.setPartVisibility(1, 0);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+                    host.setPartVisibility(1, 1);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.3, compensation: false });
+
+                    // A user edit made during the mixed draw is not reverted over; antialiased draws re-apply their kernel and later restore the edit.
+                    hostMaterial.kernelSize = 0.5;
+                    host.setPartVisibility(1, 0);
+                    plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.1, compensation: true });
+
+                    plain.dispose();
+                    aa.dispose();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.5, compensation: true });
                 });
 
                 it("follows mixedAntialiasing for ordinary parts", async () => {

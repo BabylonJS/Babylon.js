@@ -46,6 +46,7 @@ uniform sampler2D colorsTexture;
 uniform sampler2D sogQuatsTexture;
 uniform vec3 sogMeansMin;
 uniform vec3 sogMeansMax;
+uniform float sogSplatCount;
 #ifdef USE_SOG_V2
 uniform sampler2D sogCodebookTexture; // 768x1 R32F, packed [scales|sh0|shN]
 #else
@@ -184,6 +185,12 @@ void main () {
 #define CUSTOM_VERTEX_UPDATE
 
     gl_Position = gaussianSplatting(position.xy, worldPos.xyz, scale, covA, covB, splatWorld, view, projection);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= sogSplatCount) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    }
+#endif
 
 #ifdef PREPASS
 #if defined(PREPASS_POSITION) || defined(PREPASS_LOCAL_POSITION) || defined(PREPASS_DEPTH) || defined(PREPASS_NORMALIZED_VIEW_DEPTH) || defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL) || defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)

@@ -10,6 +10,11 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
         const config = getGlobalConfig();
         const errors: string[] = [];
         page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+            if (message.type() === "error") {
+                errors.push(message.text());
+            }
+        });
         await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
         await page.goto(config.baseUrl + "/empty.html");
         await page.waitForFunction(() => window.BABYLON?.Tools);
@@ -78,13 +83,18 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
     });
 }
 
-// Compound meshes filter per part (dbgPartOpacityScale): the v1 part (A = 200/255) and the v3 part (A = 1.5625) must be separated by range.
+// Compound meshes filter per part (the opacity range is divided by each part's scale in the part data texture): the v1 part (A = 200/255) and the v3 part (A = 1.5625) must be separated by range.
 for (const engineName of ["webgl2", "webgpu"] as const) {
     test(`${engineName} debug opacity culling filters compound parts by their own opacity scale`, async ({ page }) => {
         test.setTimeout(60000);
         const config = getGlobalConfig();
         const errors: string[] = [];
         page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+            if (message.type() === "error") {
+                errors.push(message.text());
+            }
+        });
         await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
         await page.goto(config.baseUrl + "/empty.html");
         await page.waitForFunction(() => window.BABYLON?.Tools);

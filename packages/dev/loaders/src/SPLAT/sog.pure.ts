@@ -101,7 +101,11 @@ interface IWebPImage {
 const SH_C0 = 0.28209479177387814;
 const MaxSupportedSogVersion = 3;
 
-/** Largest opacity coefficient a SOG v3 byte decodes to: (255/204)^2. */
+/**
+ * Largest opacity coefficient a SOG v3 byte decodes to: (255/204)^2.
+ * The CPU splat buffer stores opacity in one byte relative to this range, so the stored value is round(b^2 / 255) for a source byte b.
+ * Source bytes 0 to 11 store 0, and 12 is the first nonzero value.
+ */
 const SogV3MaxOpacity = (255 / 204) * (255 / 204);
 
 /**
@@ -467,6 +471,7 @@ async function ParseSogDatas(data: SOGRootData, imageDataArrays: IWebPImage[], s
 
 /**
  * Parse SOG data from either a SOGRootData object (with webp files loaded from rootUrl) or from a Map of filenames to Uint8Array file data (including meta.json)
+ * For SOG v3, opacity is stored in an 8-bit channel as round(b^2 / 255) for source byte b, so source bytes 0 to 11 become fully transparent.
  * @param dataOrFiles Either the SOGRootData or a Map of filenames to Uint8Array file data (including meta.json)
  * @param rootUrl Base URL to load webp files from (if dataOrFiles is SOGRootData)
  * @param scene The Babylon.js scene

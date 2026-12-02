@@ -131,11 +131,15 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     let splatUV = getDataUV(splatIndex, dataTextureSize);
     let splatUVi32 = vec2<i32>(i32(splatUV.x), i32(splatUV.y));
 #ifdef USE_SOG
-    let mL = textureLoad(centersTexture, splatUVi32, 0);
-    let mU = textureLoad(covariancesATexture, splatUVi32, 0);
-    let sRaw = textureLoad(covariancesBTexture, splatUVi32, 0);
-    let qRaw = textureLoad(sogQuatsTexture, splatUVi32, 0);
-    let c0 = textureLoad(colorsTexture, splatUVi32, 0);
+    // Padded draw slots point past the texture: out-of-bounds loads are implementation-defined (real texels on some GPUs), so clamp and hide them.
+    let sogSize = vec2<i32>(textureDimensions(centersTexture, 0));
+    let sogOutOfBounds = splatUVi32.x >= sogSize.x || splatUVi32.y >= sogSize.y;
+    let sogUV = min(splatUVi32, sogSize - vec2<i32>(1));
+    let mL = textureLoad(centersTexture, sogUV, 0);
+    let mU = textureLoad(covariancesATexture, sogUV, 0);
+    let sRaw = textureLoad(covariancesBTexture, sogUV, 0);
+    let qRaw = textureLoad(sogQuatsTexture, sogUV, 0);
+    let c0 = textureLoad(colorsTexture, sogUV, 0);
 
     let q16 = (mU.xyz * 256.0 + mL.xyz) * (255.0 / 65535.0);
     let nPos = mix(uniforms.sogMeansMin, uniforms.sogMeansMax, q16);
@@ -205,7 +209,7 @@ fn readSplat(splatIndex: f32, dataTextureSize: vec2f) -> Splat {
     let colRgb = vec3f(0.5) + cLerp.xyz * SH_C0_SOG;
     let colA = 1.0 / (1.0 + exp(-cLerp.w));
 #endif
-    splat.color = vec4f(colRgb, colA);
+    splat.color = vec4f(colRgb, select(colA, 0.0, sogOutOfBounds));
     splat.splatIndex = splatIndex;
 #else
     splat.center = textureLoad(centersTexture, splatUVi32, 0);

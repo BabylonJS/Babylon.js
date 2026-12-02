@@ -49,6 +49,7 @@ var colorsTexture: texture_2d<f32>;
 var sogQuatsTexture: texture_2d<f32>;
 uniform sogMeansMin: vec3f;
 uniform sogMeansMax: vec3f;
+uniform sogSplatCount: f32;
 #ifdef USE_SOG_V2
 var sogCodebookTexture: texture_2d<f32>;
 #else
@@ -186,6 +187,12 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #define CUSTOM_VERTEX_UPDATE
 
     vertexOutputs.position = gaussianSplatting(vertexInputs.position.xy, worldPos.xyz, scale, covA, covB, splatWorld, scene.view, scene.projection, uniforms.focal, uniforms.invViewport, uniforms.kernelSize, uniforms.minPixelSize);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= uniforms.sogSplatCount) {
+        vertexOutputs.position = vec4f(0.0, 0.0, 2.0, 1.0);
+    }
+#endif
 
 #ifdef PREPASS
 #if defined(PREPASS_POSITION) || defined(PREPASS_LOCAL_POSITION) || defined(PREPASS_DEPTH) || defined(PREPASS_NORMALIZED_VIEW_DEPTH) || defined(PREPASS_NORMAL) || defined(PREPASS_WORLD_NORMAL) || defined(PREPASS_VELOCITY) || defined(PREPASS_VELOCITY_LINEAR)

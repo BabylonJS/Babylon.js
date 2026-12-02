@@ -151,12 +151,15 @@ export class GaussianSplattingDebugMaterialPlugin extends MaterialPluginBase {
      * Returns resolved per-part debug data in the classic `dbgPartData` layout (5 RGBA rows per part).
      * @param partCount current mesh part count
      * @param engine engine used to size the LUT if needed
+     * @param mesh the compound mesh whose per-part opacity scales the opacity ranges are converted with; omit for non-compound meshes
      * @returns the resolved LUT floats and its per-row part-count stride
      */
-    public getResolvedPartData(partCount: number, engine: AbstractEngine): { data: Float32Array; maxPartCount: number } {
+    public getResolvedPartData(partCount: number, engine: AbstractEngine, mesh?: GaussianSplattingMesh): { data: Float32Array; maxPartCount: number } {
         if (!this._maxPartCount) {
             this._maxPartCount = GetGaussianSplattingMaxPartCount(engine);
         }
+        // The classic bind may not have run recently (or ever), so the scales must be refreshed here.
+        this._syncPartOpacityRangeScales(mesh?.isCompound ? mesh : null, partCount);
         // Clip boxes and culling ranges are handed out by reference, so callers can change their values
         // without going through a setter. Comparing the values catches that, like the classic non-compound
         // path which reads them live at bind time.
@@ -566,7 +569,6 @@ uniform float dbgOpacityScale;
 #endif
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
 uniform sampler2D dbgPartData;
-uniform float dbgPartOpacityScale[MAX_PART_COUNT];
 ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
 #endif
 `,
@@ -619,7 +621,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.GLSL)}
         }
         #endif
         #if GS_DBG_CULL_OPACITY == 1
-        if (splat.color.w * dbgPartOpacityScale[splat.partIndex] < _minOp || splat.color.w * dbgPartOpacityScale[splat.partIndex] > _maxOp) {
+        if (splat.color.w < _minOp || splat.color.w > _maxOp) {
             scale = vec2(0.0);
         }
         #endif
@@ -683,7 +685,6 @@ uniform dbgOpacityScale: f32;
 #endif
 #if defined(GS_DBG_ENABLED) && IS_COMPOUND
 var dbgPartData: texture_2d<f32>;
-uniform dbgPartOpacityScale: array<f32, MAX_PART_COUNT>;
 ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
 #endif
 `,
@@ -736,7 +737,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
         }
         #endif
         #if GS_DBG_CULL_OPACITY == 1
-        if (splat.color.w * uniforms.dbgPartOpacityScale[splat.partIndex] < _minOp || splat.color.w * uniforms.dbgPartOpacityScale[splat.partIndex] > _maxOp) {
+        if (splat.color.w < _minOp || splat.color.w > _maxOp) {
             scale = vec2f(0.0);
         }
         #endif
@@ -798,18 +799,36 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
         externalUniforms?: string[];
     } {
         return {
-            externalUniforms: [
-                "dbgClipMin",
-                "dbgClipMax",
-                "dbgMinOpacity",
-                "dbgMaxOpacity",
-                "dbgMinSize",
-                "dbgMaxSize",
-                "dbgOpacityScale",
-                "dbgSplatOpacityScale",
-                "dbgPartOpacityScale",
-            ],
+            externalUniforms: ["dbgClipMin", "dbgClipMax", "dbgMinOpacity", "dbgMaxOpacity", "dbgMinSize", "dbgMaxSize", "dbgOpacityScale", "dbgSplatOpacityScale"],
         };
+    }
+
+    /**
+     * Tracks the mesh's per-part opacity scales, which the opacity ranges are divided by in the LUT.
+     * Allocation-free unless the part count changes.
+     * @param gsMesh the compound mesh, or null when scales are all 1 (non-compound)
+     * @param partCount number of parts to track
+     * @returns true when a scale changed and the LUT must be rebuilt
+     */
+    private _syncPartOpacityRangeScales(gsMesh: Nullable<GaussianSplattingMesh>, partCount: number): boolean {
+        const scales = this._partOpacityRangeScales;
+        let changed = false;
+        if (scales.length !== partCount) {
+            scales.length = partCount;
+            changed = true;
+        }
+        for (let i = 0; i < partCount; i++) {
+            const scale = gsMesh ? gsMesh.getPartOpacityScale(i) : 1;
+            if (scales[i] !== scale) {
+                scales[i] = scale;
+                changed = true;
+            }
+        }
+        if (changed) {
+            this._textureDirty = true;
+            this._resolvedPartData = null;
+        }
+        return changed;
     }
 
     private _buildTextureData(partCount: number): Float32Array {
@@ -840,8 +859,22 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
                 data[r1 + 1] = 1e9;
             }
             const opCull = i < partCount ? (this._partOpacityCullings[i] ?? this._opacityCulling) : this._opacityCulling;
-            data[r1 + 2] = opCull ? opCull.min : 0.0;
-            data[r1 + 3] = opCull ? opCull.max : 1.0;
+            // Ranges are in final opacity units; store them in raw opacity units (divided by the part's scale, e.g. 1.5625 for SOG v3).
+            const rangeScale = i < partCount ? (this._partOpacityRangeScales[i] ?? 1) : 1;
+            if (!opCull) {
+                data[r1 + 2] = 0.0;
+                data[r1 + 3] = 1.0;
+            } else if (rangeScale > 0) {
+                data[r1 + 2] = opCull.min / rangeScale;
+                data[r1 + 3] = opCull.max / rangeScale;
+            } else if (opCull.min <= 0 && opCull.max >= 0) {
+                // Zero scale: every splat has final opacity 0, so it either always or never passes.
+                data[r1 + 2] = -1e9;
+                data[r1 + 3] = 1e9;
+            } else {
+                data[r1 + 2] = 1e9;
+                data[r1 + 3] = -1e9;
+            }
 
             // Row 2: minSize, maxSize, opacityScale, opacitySaturate
             const szCull = i < partCount ? (this._partSizeCullings[i] ?? this._sizeCulling) : this._sizeCulling;
@@ -905,14 +938,8 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
             (mesh.reservedDataStore?._gaussianSplattingSourceMesh as GaussianSplattingMesh | undefined);
 
         if (this._partCount > 0 && this._isAnyFeatureActive()) {
-            if (this._opacityCulling || this._partOpacityCullings.some((c) => c !== null)) {
-                // Opacity ranges are expressed in final opacity units: apply each part's range (e.g. 1.5625 for SOG v3) before comparing.
-                const scales = this._partOpacityRangeScales;
-                scales.length = this._maxPartCount || this._partCount;
-                for (let i = 0; i < scales.length; i++) {
-                    scales[i] = gsMesh?.getPartOpacityScale(i) ?? 1;
-                }
-                effect.setArray("dbgPartOpacityScale", scales);
+            if (gsMesh && this._syncPartOpacityRangeScales(gsMesh, this._partCount)) {
+                this._textureDirty = true;
             }
             // Compound mode: pack per-part data into a texture (only when the debug path is active)
             if (this._textureDirty || !this._dbgPartDataTexture) {

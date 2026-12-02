@@ -32,17 +32,38 @@ const FILES: Record<string, any> = {
     "fine/scales.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvAwAAAAfQ3va2t/+BiOh/AAA=",
     "fine/quats.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvAwAAAAdQwAIWsP+BiOh/AAA=",
     "fine/sh0.webp": "UklGRiIAAABXRUJQVlA4TBUAAAAvAwAAEB8w//M//58xiwcAlDyi/wEA",
+    // Same 4 splats in 8x1 textures; the 4 unused texels duplicate splat 0's position with alpha byte 255, so a padded draw slot
+    // that is not culled would visibly brighten the first splat.
+    "padded/meta.json": {
+        version: 3,
+        asset: { generator: "sog v3 opacity regression (padded textures)" },
+        count: 4,
+        means: { mins: [-1.5, -0.1, -0.1], maxs: [1.5, 0.1, 0.1], files: ["means_l.webp", "means_u.webp"] },
+        scales: { codebook: ramp(-3.912, -0.5108), files: ["scales.webp"] },
+        quats: { files: ["quats.webp"] },
+        sh0: { codebook: ramp(0, 1.7725), files: ["sh0.webp"] },
+    },
+    "padded/means_l.webp": "UklGRiQAAABXRUJQVlA4TBcAAAAvBwAAAB8QAoEU05zbMf9RBu6kGtH/EAA=",
+    "padded/means_u.webp": "UklGRiYAAABXRUJQVlA4TBoAAAAvBwAAAB8wgGLB5I5pYOkP4PzHBgMY8oj+Rw==",
+    "padded/scales.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvBwAAAAfQ3va2t/+BiOh/AAA=",
+    "padded/quats.webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvBwAAAAdQwAIWsP+BiOh/AAA=",
+    "padded/sh0.webp": "UklGRiIAAABXRUJQVlA4TBYAAAAvBwAAEB8w//M//58xiwcAnPw/ov8h",
 };
 
 const FACTORS = [1, 2.25, 4, 6.25];
 
 for (const engineName of ["webgl2", "webgpu"] as const) {
-    for (const variant of ["cpu", "raw", "stream"] as const) {
+    for (const variant of ["cpu", "raw", "raw-padded", "stream"] as const) {
         test(`${engineName} ${variant} SOG v3 opacity keeps over-unity alpha through Gaussian falloff`, async ({ page }) => {
             test.setTimeout(90000);
             const config = getGlobalConfig();
             const errors: string[] = [];
             page.on("pageerror", (error) => errors.push(error.message));
+            page.on("console", (message) => {
+                if (message.type() === "error") {
+                    errors.push(message.text());
+                }
+            });
             await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
             await page.route(ROOT + "**", (route) => {
                 const entry = FILES[route.request().url().substring(ROOT.length)];
@@ -91,8 +112,8 @@ for (const engineName of ["webgl2", "webgpu"] as const) {
                         stream.rotation.x = 0;
                         await stream.whenSettledAsync();
                     } else {
-                        const result = await B.ImportMeshAsync(args.root + "fine/meta.json", scene, {
-                            pluginOptions: { splat: { useSogTextures: args.variant === "raw" } },
+                        const result = await B.ImportMeshAsync(args.root + (args.variant === "raw-padded" ? "padded" : "fine") + "/meta.json", scene, {
+                            pluginOptions: { splat: { useSogTextures: args.variant.startsWith("raw") } },
                         });
                         const mesh = result.meshes[0];
                         mesh.disableDepthSort = true;

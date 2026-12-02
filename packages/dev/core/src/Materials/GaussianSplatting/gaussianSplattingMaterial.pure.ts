@@ -290,6 +290,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         "partVisibility",
         "sogMeansMin",
         "sogMeansMax",
+        "sogSplatCount",
         "sogScalesMin",
         "sogScalesMax",
         "sogSh0Min",
@@ -681,6 +682,7 @@ export class GaussianSplattingMaterial extends PushMaterial {
         }
         effect.setFloat3("sogMeansMin", p.meansMin[0], p.meansMin[1], p.meansMin[2]);
         effect.setFloat3("sogMeansMax", p.meansMax[0], p.meansMax[1], p.meansMax[2]);
+        effect.setFloat("sogSplatCount", p.splatCount);
         if (p.scalesMin && p.scalesMax) {
             effect.setFloat3("sogScalesMin", p.scalesMin[0], p.scalesMin[1], p.scalesMin[2]);
             effect.setFloat3("sogScalesMax", p.scalesMax[0], p.scalesMax[1], p.scalesMax[2]);

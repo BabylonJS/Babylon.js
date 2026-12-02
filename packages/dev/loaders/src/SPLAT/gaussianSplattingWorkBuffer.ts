@@ -34,6 +34,7 @@ import {
     GaussianSplattingWorkBufferRotCopyFragmentShaderWGSL,
 } from "./gaussianSplattingWorkBufferShaders";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { GetWorkBufferAttachmentTypes } from "./gaussianSplattingWorkBufferFormats";
 
 /**
  * A unified, GPU-decoded Gaussian Splatting work buffer.
@@ -394,14 +395,10 @@ export class GaussianSplattingWorkBuffer {
      * @returns the created MRT
      */
     private _createMrt(name: string, disableClear: boolean, width: number = this._textureSize, height: number = this._textureSize): MultiRenderTarget {
-        const covType = this._scene.getEngine()._caps.textureHalfFloatRender ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_FLOAT;
         const caps = this._scene.getEngine()._caps;
-        // Prefer half float, then float; 8-bit is a last resort that cannot hold SOG v3 opacity above 1 (decodeAsync rejects v3 then)
-        const colorType = caps.textureHalfFloatRender
-            ? Constants.TEXTURETYPE_HALF_FLOAT
-            : caps.textureFloatRender
-              ? Constants.TEXTURETYPE_FLOAT
-              : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+        const types = GetWorkBufferAttachmentTypes(caps);
+        const covType = types.cov;
+        const colorType = types.color;
         this._colorsSupportOverUnity = colorType !== Constants.TEXTURETYPE_UNSIGNED_BYTE;
         const mrt = new MultiRenderTarget(
             name,
@@ -476,7 +473,7 @@ export class GaussianSplattingWorkBuffer {
      * @returns the created MRT
      */
     private _createRotMrt(name: string, disableClear: boolean, width: number = this._textureSize, height: number = this._textureSize): MultiRenderTarget {
-        const rotType = this._scene.getEngine()._caps.textureHalfFloatRender ? Constants.TEXTURETYPE_HALF_FLOAT : Constants.TEXTURETYPE_FLOAT;
+        const rotType = GetWorkBufferAttachmentTypes(this._scene.getEngine()._caps).rotation;
         const mrt = new MultiRenderTarget(
             name,
             { width, height },

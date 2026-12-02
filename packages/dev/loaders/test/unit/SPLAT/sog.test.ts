@@ -43,14 +43,14 @@ function CreateDataFile(shape: number[], files: string[], extra: Partial<SOGData
     return { shape, dtype: "uint8", files, ...extra };
 }
 
-function CreateMeta(version: number): SOGRootData {
+function CreateMeta(version: number, count = 2): SOGRootData {
     return {
         version,
-        count: 2,
-        means: CreateDataFile([2, 3], ["means_l.webp", "means_u.webp"], { mins: [0, 0, 0], maxs: [0, 0, 0] }),
-        scales: CreateDataFile([2, 3], ["scales.webp"], { codebook: new Array<number>(256).fill(0) }),
-        quats: CreateDataFile([2, 4], ["quats.webp"]),
-        sh0: CreateDataFile([2, 4], ["sh0.webp"], { codebook: new Array<number>(256).fill(0) }),
+        count,
+        means: CreateDataFile([count, 3], ["means_l.webp", "means_u.webp"], { mins: [0, 0, 0], maxs: [0, 0, 0] }),
+        scales: CreateDataFile([count, 3], ["scales.webp"], { codebook: new Array<number>(256).fill(0) }),
+        quats: CreateDataFile([count, 4], ["quats.webp"]),
+        sh0: CreateDataFile([count, 4], ["sh0.webp"], { codebook: new Array<number>(256).fill(0) }),
     };
 }
 describe("SOG format versions", () => {
@@ -100,6 +100,21 @@ describe("SOG format versions", () => {
         const falloff = Math.exp(-0.25);
         expect(Math.min(1, 1.5625 * falloff)).toBeCloseTo(1, 6);
         expect(Math.min(1, 1.0 * falloff)).toBeCloseTo(0.7788, 4);
+    });
+
+    it("quantizes faint version 3 opacity to the 8-bit CPU channel", async () => {
+        const source = [0, 1, 10, 11, 12, 204, 255];
+        const images = {
+            "means_l.webp": source.flatMap(() => [0, 0, 0, 255]),
+            "means_u.webp": source.flatMap(() => [0, 0, 0, 255]),
+            "scales.webp": source.flatMap(() => [0, 0, 0, 255]),
+            "quats.webp": source.flatMap(() => [128, 128, 128, 255]),
+            "sh0.webp": source.flatMap((b) => [0, 0, 0, b]),
+        };
+        const result = await ParseSogMeta(CreateMeta(3, source.length), "", CreateScene(images));
+        const bytes = new Uint8Array(result.data);
+        // stored = round(b^2 / 255): bytes 0, 1, 10 and 11 become 0, 12 is the first nonzero value
+        expect(source.map((_, i) => bytes[32 * i + 24 + 3])).toEqual([0, 0, 0, 0, 1, 163, 255]);
     });
 
     it("does not set an opacity scale for versions 1 and 2", async () => {

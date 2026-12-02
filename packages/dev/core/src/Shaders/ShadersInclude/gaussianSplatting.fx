@@ -86,6 +86,10 @@ Splat readSplat(float splatIndex)
 #ifdef USE_SOG
     // --- SOG raw-texture path. All samplers are RGBA8 normalized with nearest filtering.
     ivec2 sogUVi = ivec2(int(splatUV.x * dataTextureSize.x), int(splatUV.y * dataTextureSize.y));
+    // Padded draw slots point past the texture: out-of-bounds fetches are undefined (real texels on some GPUs), so clamp and hide them.
+    ivec2 sogSize = textureSize(centersTexture, 0);
+    bool sogOutOfBounds = sogUVi.x >= sogSize.x || sogUVi.y >= sogSize.y;
+    sogUVi = min(sogUVi, sogSize - ivec2(1));
     vec4 mL = texelFetch(centersTexture, sogUVi, 0);          // means_l
     vec4 mU = texelFetch(covariancesATexture, sogUVi, 0);     // means_u
     vec4 sRaw = texelFetch(covariancesBTexture, sogUVi, 0);   // scales (3 bytes valid)
@@ -165,7 +169,7 @@ Splat readSplat(float splatIndex)
     vec3 colRgb = vec3(0.5) + cLerp.xyz * SH_C0;
     float colA = 1.0 / (1.0 + exp(-cLerp.w));
 #endif
-    splat.color = vec4(colRgb, colA);
+    splat.color = vec4(colRgb, sogOutOfBounds ? 0.0 : colA);
     splat.splatIndex = splatIndex;
 #else
     splat.center = texture2D(centersTexture, splatUV);
