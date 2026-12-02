@@ -556,11 +556,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
 
                 // near interaction hover
                 let utilitySceneHoverPick = null;
-                if (this._options.useUtilityLayer && this._utilityLayerScene) {
+                // Picking should discover utility content, not create a scene to render every frame.
+                const utilityScene = this._options.useUtilityLayer ? this._existingUtilityLayerScene : null;
+                if (utilityScene) {
                     utilitySceneHoverPick = this._pickWithSphere(
                         controllerData,
                         this._hoverRadius * this._xrSessionManager.worldScalingFactor,
-                        this._utilityLayerScene,
+                        utilityScene,
                         (mesh: AbstractMesh) => this._nearInteractionPredicate(mesh)
                     );
                 }
@@ -583,8 +585,8 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 if (controllerData.hoverInteraction) {
                     let utilitySceneNearPick = null;
                     const radius = (handData ? this._pickRadius : this._controllerPickRadius) * this._xrSessionManager.worldScalingFactor;
-                    if (this._options.useUtilityLayer && this._utilityLayerScene) {
-                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, this._utilityLayerScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    if (utilityScene) {
+                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, utilityScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     }
                     const originalSceneNearPick = this._pickWithSphere(controllerData, radius, this._scene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     const pickInfo = accuratePickInfo(originalSceneNearPick, utilitySceneNearPick);
@@ -629,8 +631,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         }
     }
 
-    private get _utilityLayerScene() {
-        return this._options.customUtilityLayerScene || UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene;
+    /** The utility scene to pick in, if there is one: the default layer is not created for picking. */
+    private get _existingUtilityLayerScene(): Nullable<Scene> {
+        return this._options.customUtilityLayerScene || UtilityLayerRenderer._DefaultUtilityLayer?.utilityLayerScene || null;
     }
 
     private _generateVisualCue() {

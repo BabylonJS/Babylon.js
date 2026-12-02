@@ -154,6 +154,7 @@ export class UtilityLayerRenderer implements IDisposable {
     private _afterRenderObserver: Nullable<Observer<Camera>>;
     private _sceneDisposeObserver: Nullable<Observer<Scene>>;
     private _originalPointerObserver: Nullable<Observer<PointerInfoPre>>;
+    private _disposing = false;
     /**
      * Instantiates a UtilityLayerRenderer
      * @param originalScene the original scene that will be rendered on top of
@@ -399,25 +400,36 @@ export class UtilityLayerRenderer implements IDisposable {
      * If it is a default utility layer, it stops being one: the next use of the default layer creates a new one.
      */
     public dispose() {
-        // Only while it is still the default: another scene may have replaced it since
-        if (UtilityLayerRenderer._DefaultUtilityLayer === this) {
-            UtilityLayerRenderer._DefaultUtilityLayer = null;
+        if (this._disposing) {
+            // Called again from its own teardown (by an observer of the utility scene's disposal, for example)
+            return;
         }
-        if (UtilityLayerRenderer._DefaultKeepDepthUtilityLayer === this) {
-            UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
-        }
-        this.onPointerOutObservable.clear();
+        this._disposing = true;
+        try {
+            this.onPointerOutObservable.clear();
 
-        if (this._afterRenderObserver) {
-            this.originalScene.onAfterRenderCameraObservable.remove(this._afterRenderObserver);
+            if (this._afterRenderObserver) {
+                this.originalScene.onAfterRenderCameraObservable.remove(this._afterRenderObserver);
+            }
+            if (this._sceneDisposeObserver) {
+                this.originalScene.onDisposeObservable.remove(this._sceneDisposeObserver);
+            }
+            if (this._originalPointerObserver) {
+                this.originalScene.onPrePointerObservable.remove(this._originalPointerObserver);
+            }
+            this.utilityLayerScene.dispose();
+        } finally {
+            this._disposing = false;
+            // Cleared last: while it is torn down, the layer is still the shared one for code that compares against it
+            // (GizmoManager.dispose() disposes the layers it holds that are not the default ones).
+            // Only while it is still the default: another scene may have replaced it since
+            if (UtilityLayerRenderer._DefaultUtilityLayer === this) {
+                UtilityLayerRenderer._DefaultUtilityLayer = null;
+            }
+            if (UtilityLayerRenderer._DefaultKeepDepthUtilityLayer === this) {
+                UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
+            }
         }
-        if (this._sceneDisposeObserver) {
-            this.originalScene.onDisposeObservable.remove(this._sceneDisposeObserver);
-        }
-        if (this._originalPointerObserver) {
-            this.originalScene.onPrePointerObservable.remove(this._originalPointerObserver);
-        }
-        this.utilityLayerScene.dispose();
     }
 
     private _updateCamera() {

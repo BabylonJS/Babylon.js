@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines/nullEngine";
+import { GizmoManager } from "core/Gizmos/gizmoManager";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
@@ -176,6 +177,86 @@ describe("UtilityLayerRenderer default layers and scene disposal", () => {
 
                 expect(liveObservers(scene)).toBe(observers);
                 expect(kind.current()).toBeNull();
+            });
+
+            // While a default layer is torn down it is still the shared one: code that runs from its teardown and compares
+            // against the default (GizmoManager.dispose() disposes the layers it holds that are not the default ones) must
+            // not take it for its own and dispose it again.
+            describe("teardown", () => {
+                const triggers: { name: string; run: (layer: UtilityLayerRenderer, scene: Scene) => void }[] = [
+                    { name: "the layer is disposed", run: (layer) => layer.dispose() },
+                    { name: "its scene is disposed", run: (_layer, scene) => scene.dispose() },
+                ];
+                const cleanups: { name: string; prepare: (layer: UtilityLayerRenderer, scene: Scene) => () => void }[] = [
+                    {
+                        name: "disposes a GizmoManager that uses the default layers",
+                        prepare: (_layer, scene) => {
+                            const gizmoManager = new GizmoManager(scene);
+                            return () => gizmoManager.dispose();
+                        },
+                    },
+                    { name: "disposes the layer", prepare: (layer) => () => layer.dispose() },
+                ];
+                const cases = triggers.flatMap((trigger) =>
+                    cleanups.map((cleanup) => ({ trigger, cleanup, name: `${trigger.name} and an observer of its teardown ${cleanup.name}` }))
+                );
+
+                it.each(cases)("tears the layer down once when $name", ({ trigger, cleanup }) => {
+                    const scene = createScene("live");
+                    const layer = kind.create(scene);
+                    // The other default layer (GizmoManager uses both) is not involved and must stay.
+                    const other = Kinds.find((otherKind) => otherKind !== kind)!;
+                    const otherLayer = other.create(scene);
+                    const run = cleanup.prepare(layer, scene);
+                    const sceneDispose = vi.spyOn(layer.utilityLayerScene, "dispose");
+                    let defaultDuringTeardown: Nullable<UtilityLayerRenderer> = null;
+                    const onTeardown = vi.fn(() => {
+                        defaultDuringTeardown = kind.current();
+                        run();
+                    });
+                    layer.utilityLayerScene.onDisposeObservable.add(onTeardown);
+
+                    trigger.run(layer, scene);
+
+                    expect(onTeardown).toHaveBeenCalledOnce();
+                    expect(sceneDispose).toHaveBeenCalledOnce();
+                    expect(defaultDuringTeardown).toBe(layer);
+                    expect(layer.utilityLayerScene.isDisposed).toBe(true);
+                    expect(kind.current()).toBeNull();
+                    if (trigger.name === "the layer is disposed") {
+                        expect(other.current()).toBe(otherLayer);
+                        expect(otherLayer.utilityLayerScene.isDisposed).toBe(false);
+                    }
+                });
+
+                it("keeps a default layer created from the teardown of the one it replaces", () => {
+                    const scene = createScene("live");
+                    const layer = kind.create(scene);
+                    let replacement: Nullable<UtilityLayerRenderer> = null;
+                    layer.utilityLayerScene.onDisposeObservable.add(() => {
+                        replacement = kind.create(scene);
+                    });
+
+                    layer.dispose();
+
+                    expect(replacement).not.toBeNull();
+                    expect(kind.current()).toBe(replacement);
+                    expect(replacement!.utilityLayerScene.isDisposed).toBe(false);
+                });
+
+                it("clears the slot when the teardown throws, and can be disposed again", () => {
+                    const scene = createScene("live");
+                    const layer = kind.create(scene);
+                    vi.spyOn(layer.utilityLayerScene, "dispose").mockImplementationOnce(() => {
+                        throw new Error("teardown failed");
+                    });
+
+                    expect(() => layer.dispose()).toThrow("teardown failed");
+                    expect(kind.current()).toBeNull();
+
+                    layer.dispose();
+                    expect(layer.utilityLayerScene.isDisposed).toBe(true);
+                });
             });
         });
     }

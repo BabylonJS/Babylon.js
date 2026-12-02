@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { GizmoManager } from "core/Gizmos/gizmoManager";
 import { Vector3 } from "core/Maths/math.vector";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
+import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
+import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { GUI3DManager } from "gui/3D/gui3DManager";
 
 // GUI3DManager makes its utility layer the default one, and disposes it when the manager is disposed, while the scene
@@ -81,5 +84,67 @@ describe("GUI3DManager and the default utility layer", () => {
         }
 
         expect(liveObservers(scene)).toBe(observers);
+    });
+
+    // The manager's layer is the default one until its teardown is over: a GizmoManager that shares it and is disposed
+    // from that teardown must not dispose it a second time.
+    it.each(["the manager", "the scene"])("tears its layer down once when %s is disposed and an observer of the teardown disposes a GizmoManager", (disposed) => {
+        const scene = createScene("live");
+        const manager = new GUI3DManager(scene);
+        const layer = manager.utilityLayer!;
+        const gizmoManager = new GizmoManager(scene);
+        const sceneDispose = vi.spyOn(layer.utilityLayerScene, "dispose");
+        const onTeardown = vi.fn(() => gizmoManager.dispose());
+        layer.utilityLayerScene.onDisposeObservable.add(onTeardown);
+
+        if (disposed === "the manager") {
+            manager.dispose();
+        } else {
+            scene.dispose();
+        }
+
+        expect(onTeardown).toHaveBeenCalledOnce();
+        expect(sceneDispose).toHaveBeenCalledOnce();
+        expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+        UtilityLayerRenderer._DefaultKeepDepthUtilityLayer?.dispose();
+    });
+
+    // XR far picking runs every frame: once the GUI is gone, it must not bring an empty overlay (and its depth clear) back.
+    it("does not get a replacement layer from XR far picking after the manager is disposed on a live XR scene", () => {
+        const scene = createScene("xr");
+        const feature = new WebXRControllerPointerSelection(new WebXRSessionManager(scene), {
+            xrInput: { controllers: [], xrCamera: {} } as any,
+            disableScenePointerVectorUpdate: true,
+        });
+        const controller = {
+            xrController: { uniqueId: "right", inputSource: { handedness: "right", targetRayMode: "tracked-pointer" }, pointer: {}, grip: null, getWorldPointerRayToRef: vi.fn() },
+            laserPointer: { isVisible: false, material: { alpha: 0 }, scaling: {}, position: {} },
+            selectionMesh: { isVisible: false, material: {} },
+            meshUnderPointer: null,
+            pick: null,
+            tmpRay: {},
+            disabledByNearInteraction: false,
+            id: 200,
+        };
+        (feature as any)._controllers.right = controller;
+        (feature as any)._attachedController = "right";
+        const scenePick = vi.spyOn(scene, "pickWithRay").mockReturnValue(null);
+        const manager = new GUI3DManager(scene);
+        const layerPick = vi.spyOn(manager.utilityLayer!.utilityLayerScene, "pickWithRay").mockReturnValue(null);
+        (feature as any)._onXRFrame({});
+        expect(layerPick).toHaveBeenCalledOnce();
+        const observers = scene.onAfterRenderCameraObservable.observers.filter((observer) => !observer._willBeUnregistered).length;
+        const created = vi.spyOn(UtilityLayerRenderer, "_CreateDefaultUtilityLayerFromScene");
+
+        manager.dispose();
+        scenePick.mockClear();
+        for (let i = 0; i < 3; i++) {
+            (feature as any)._onXRFrame({});
+        }
+
+        expect(scenePick).toHaveBeenCalledTimes(3);
+        expect(created).not.toHaveBeenCalled();
+        expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+        expect(scene.onAfterRenderCameraObservable.observers.filter((observer) => !observer._willBeUnregistered).length).toBe(observers - 1);
     });
 });
