@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+// @vitest-environment happy-dom
 
 import { ActionManager } from "core/Actions/actionManager";
 import { ExecuteCodeAction } from "core/Actions/directActions";
