@@ -76,6 +76,9 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     const { stdout: barrelStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", barrel], { cwd: process.cwd() });
     const barrelExports = JSON.parse(barrelStdout);
     expect(barrelExports.Bar).toEqual(barrelExports.Foo);
+    expect(barrelExports.First).toEqual(barrelExports.Foo);
+    expect(barrelExports.Second).toEqual(barrelExports.Foo);
+    expect(barrelExports.Third).toEqual(barrelExports.Foo);
     expect(barrelExports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
 });
 

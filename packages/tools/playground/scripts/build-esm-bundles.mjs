@@ -300,28 +300,33 @@ async function readModuleExports(file, cache, visiting = new Map()) {
         }
     }
 
-    for (const imported of imports) {
-        if (!imported.n || !source.slice(imported.ss, imported.se).match(/^export\s+\*\s+from\b/)) {
-            continue;
-        }
-        const targetFile = await resolveModuleFile(file, imported.n);
-        if (!targetFile) {
-            continue;
-        }
-        const nested = await readModuleExports(targetFile, cache, visiting);
-        complete &&= nested.complete;
-        for (const [name, binding] of nested.exports) {
-            if (name === "default" || explicitExportNames.has(name) || ambiguousStarExports.has(name)) {
+    let recoveredStarExport;
+    do {
+        recoveredStarExport = false;
+        for (const imported of imports) {
+            if (!imported.n || !source.slice(imported.ss, imported.se).match(/^export\s+\*\s+from\b/)) {
                 continue;
             }
-            if (!result.has(name)) {
-                result.set(name, binding);
-            } else if (!bindingsAreEqual(result.get(name), binding)) {
-                result.delete(name);
-                ambiguousStarExports.add(name);
+            const targetFile = await resolveModuleFile(file, imported.n);
+            if (!targetFile) {
+                continue;
+            }
+            const nested = await readModuleExports(targetFile, cache, visiting);
+            complete &&= nested.complete;
+            for (const [name, binding] of nested.exports) {
+                if (name === "default" || explicitExportNames.has(name) || ambiguousStarExports.has(name)) {
+                    continue;
+                }
+                if (!result.has(name)) {
+                    result.set(name, binding);
+                    recoveredStarExport = true;
+                } else if (!bindingsAreEqual(result.get(name), binding)) {
+                    result.delete(name);
+                    ambiguousStarExports.add(name);
+                }
             }
         }
-    }
+    } while (recoveredStarExport);
 
     let recoveredBinding;
     do {
