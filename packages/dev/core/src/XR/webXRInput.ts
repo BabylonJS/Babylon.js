@@ -203,8 +203,20 @@ export class WebXRInput implements IDisposable {
     public dispose() {
         this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
         this._currentXRSession = null;
+        // Every controller is disposed and every subscription removed even if an observer of an earlier controller's
+        // disposal throws (e.g. an application observer of the canceled pointer up it delivers inside an XR frame). No
+        // removal is reported. The first error surfaces once all is done.
+        let failed = false;
+        let firstError: unknown;
         for (const c of this.controllers) {
-            c.dispose();
+            try {
+                c.dispose();
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
         }
         this.xrSessionManager.onXRFrameObservable.remove(this._frameObserver);
         this.xrSessionManager.onXRSessionInit.remove(this._sessionInitObserver);
@@ -215,5 +227,8 @@ export class WebXRInput implements IDisposable {
 
         // clear the controller cache
         WebXRMotionControllerManager.ClearControllerCache();
+        if (failed) {
+            throw firstError;
+        }
     }
 }

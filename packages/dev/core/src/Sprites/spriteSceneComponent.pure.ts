@@ -191,18 +191,20 @@ export class SpriteSceneComponent implements ISceneComponent {
             // A canceled press: nothing is picked up or picked, wherever the pointer is by now. The sprite the press began
             // on (the pick of its pointer down) hears that the pointer left it, unless it was disposed (or its manager) since.
             const pressedSprite = pickResult?.pickedSprite;
-            if (pressedSprite && this._isSpriteInScene(pressedSprite)) {
+            if (pressedSprite) {
+                const inScene = this._isSpriteInScene(pressedSprite);
                 if (scene._pickedDownSprite === pressedSprite) {
-                    // It stays the pressed sprite for another pointer that still holds it; otherwise it is no longer
-                    // pressed, if the canceled pointer is the one that pressed it last.
-                    const holder = scene._inputManager._getSimulatedPressOnSprite(pressedSprite);
+                    // A sprite disposed since is pressed by no pointer: another pointer's later up must not reach it. Otherwise
+                    // it stays the pressed sprite for another pointer that still holds it, and is no longer pressed if the
+                    // canceled pointer is the one that pressed it last.
+                    const holder = inScene ? scene._inputManager._getSimulatedPressOnSprite(pressedSprite) : -1;
                     if (holder !== -1) {
                         this._pickedDownSpritePointerId = holder;
-                    } else if (this._pickedDownSpritePointerId === evt.pointerId) {
+                    } else if (!inScene || this._pickedDownSpritePointerId === evt.pointerId) {
                         scene._pickedDownSprite = null;
                     }
                 }
-                if (pressedSprite.actionManager) {
+                if (inScene && pressedSprite.actionManager) {
                     pressedSprite.actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNewFromSprite(pressedSprite, scene, evt));
                 }
             }

@@ -587,6 +587,29 @@ describe("InputManager simulated presses", () => {
             expect(pressedSpritePicks().size).toBe(0);
         });
 
+        // After the cancel, a disposed sprite is no longer the scene's pressed sprite: another pointer's ordinary up, from a
+        // pointer that also pressed it or from one that did not, does not tell it the pointer left.
+        it.each(disposals.flatMap(([name, dispose]) => [[name, true, dispose] as const, [name, false, dispose] as const]))(
+            "when %s while it is pressed and its press is canceled, a later ordinary up of another pointer (that also pressed it: %s) does not reach it",
+            (_, secondPressed, dispose) => {
+                runSpriteSteps(["over", ["down", 1, "none", ["S:down"]]]);
+                if (secondPressed) {
+                    runSpriteSteps([["down", 2, "none", ["S:down"]]]);
+                }
+                runSpriteSteps(["off"]);
+                dispose();
+
+                runSpriteSteps([["cancel", 1, "none", ["up#1"]]]);
+                expect(scene._pickedDownSprite).toBeNull();
+
+                const before = log.length;
+                runSpriteSteps([["up", 2, "none"]]);
+                expect(log.slice(before)).toContain("up#2");
+                expect(log.slice(before).filter((entry) => entry.startsWith("S:"))).toEqual([]);
+                expect(pressedSpritePicks().size).toBe(0);
+            }
+        );
+
         it.each(disposals)("a sprite press is not told of its cancel when a pre-pointer observer of that cancel finds %s", (_, dispose) => {
             runSpriteSteps(["over", ["down", 1, "none", ["S:down"]], "off"]);
             scene.onPrePointerObservable.addOnce(dispose, PointerEventTypes.POINTERUP);

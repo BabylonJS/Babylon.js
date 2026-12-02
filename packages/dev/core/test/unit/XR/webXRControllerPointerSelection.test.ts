@@ -1683,7 +1683,13 @@ describe("WebXRControllerPointerSelection", () => {
              * of a touch's or a gaze's input source during the session: that is the input's own release, and completes it.
              */
             const forcedEndings: Array<[string, (setup: Setup) => Promise<void>, (path: AnyPath) => "completed" | "canceled"]> = [
-                ["the feature is detached", async (setup) => setup.feature.detach(), () => "canceled"],
+                [
+                    "the feature is detached",
+                    async (setup) => {
+                        setup.feature.detach();
+                    },
+                    () => "canceled",
+                ],
                 [
                     "the feature is detached and attached again",
                     async (setup) => {
@@ -1720,6 +1726,151 @@ describe("WebXRControllerPointerSelection", () => {
                     expectEndedOnce(hit, setup, kind);
                 }
             );
+
+            /**
+             * Removals of the input source while its press is held, as WebXRInput reports them: the removal notification, then
+             * the source's disposal. The feature's removal observer runs first; the release must not run inside it.
+             */
+            const heldRemovals: Array<[string, (setup: Setup) => void, (path: AnyPath) => "completed" | "canceled"]> = [
+                [
+                    "during the session, with a frame after it",
+                    (setup) => {
+                        setup.removeInput();
+                        setup.frame();
+                    },
+                    (path) => (touchOrGaze(path) ? "completed" : "canceled"),
+                ],
+                [
+                    "by an end observer of the session, before the feature is detached",
+                    (setup) => {
+                        sessionManager.onXRSessionEnded.addOnce(() => setup.removeInput(), undefined, true);
+                        setup.fireEnd();
+                    },
+                    () => "canceled",
+                ],
+            ];
+
+            it.each(everyPath.flatMap((path) => heldRemovals.map(([name, remove, kind]) => [path, name, kind(path), remove] as const)))(
+                "%s: when the input source of a held press is removed %s and an observer of its %s pointer up throws, a later subscriber of the removal still hears of it, before the up",
+                async (path, _, kind, remove) => {
+                    const { hit, setup } = await holdOnHit(path);
+                    const order: string[] = [];
+                    const removedSource = setup.inputSource;
+                    // An application subscriber of the removal, after the feature's own (which runs first).
+                    const xrInput = (setup.feature as any)._options.xrInput;
+                    xrInput.onControllerRemovedObservable.add((source: unknown) => order.push(source === removedSource ? "removed" : "other removed"));
+                    const error = new Error("pointer-up observer failed");
+                    scene.onPointerObservable.add((pointerInfo) => {
+                        if ((pointerInfo.event as PointerEvent).pointerId === setup.pointerId) {
+                            order.push("up");
+                            throw error;
+                        }
+                    }, PointerEventTypes.POINTERUP);
+
+                    let surfaced: unknown;
+                    try {
+                        remove(setup);
+                    } catch (caught) {
+                        surfaced = caught;
+                    }
+
+                    expect(surfaced).toBe(error);
+                    expect(order).toEqual(["removed", "up"]);
+                    // (The throwing observer stops the tap that a completed release would deliver after it.)
+                    const clicks = kind === "completed" ? 1 : 0;
+                    expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                    expect(hit.picks).toHaveBeenCalledTimes(clicks);
+                    expect(scenePressHeld(setup.pointerId)).toBe(false);
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                    // Nothing more follows, and the controller and its meshes are gone once the scene renders.
+                    setup.frame();
+                    scene.onBeforeRenderObservable.notifyObservers(scene);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect((setup.feature as any)._controllers["input-0"]).toBeUndefined();
+                }
+            );
+
+            it.each(everyPath)("%s: a removal reported without the source's disposal still releases the press once, before the meshes go", async (path) => {
+                const { hit, setup } = await holdOnHit(path);
+                const xrInput = (setup.feature as any)._options.xrInput;
+                const { laserPointer } = (setup.feature as any)._controllers["input-0"];
+                let meshAliveAtUp: boolean | undefined;
+                scene.onPointerObservable.add(() => (meshAliveAtUp ??= !laserPointer.isDisposed()), PointerEventTypes.POINTERUP);
+
+                xrInput.onControllerRemovedObservable.notifyObservers(setup.inputSource);
+                setup.frame();
+                scene.onBeforeRenderObservable.notifyObservers(scene);
+
+                expectEndedOnce(hit, setup, touchOrGaze(path) ? "completed" : "canceled");
+                expect(meshAliveAtUp).toBe(true);
+                expect(laserPointer.isDisposed()).toBe(true);
+            });
+
+            const gazeSwitches: Array<[string, (setup: Setup, padId: string, pressPad: () => void) => void]> = [
+                ["the gamepad's button is pressed (switch on click)", (_, __, pressPad) => pressPad()],
+                [
+                    "the application calls setAttachedController",
+                    (setup, padId) => {
+                        // A pointer that a real pointer down pressed is captured; a simulated one is not, so this stands in for it.
+                        vi.spyOn(scene, "isPointerCaptured").mockReturnValue(true);
+                        expect(setup.feature.setAttachedController(padId)).toBe(true);
+                    },
+                ],
+            ];
+
+            it.each(gazeSwitches)("gaze dwell: when selection switches from a held gaze to a gamepad because %s, the gaze press is canceled, not tapped", async (_, doSwitch) => {
+                const { hit, setup } = await holdOnHit("gaze dwell");
+                // A gamepad controller joins; the gaze stays the attached one.
+                const pad = createInputSource("pad", "left");
+                pad.getWorldPointerRayToRef = vi.fn();
+                const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                pad.motionController = { getComponent: () => null, getMainComponent: () => component };
+                const xrInput = (setup.feature as any)._options.xrInput;
+                xrInput.controllers.push(pad);
+                xrInput.onControllerAddedObservable.notifyObservers(pad);
+                // The pad is not the attached controller, so it has no pick: its press switches selection to it.
+                expect(setup.feature.attachedControllerId).toBe("input-0");
+                const pressPad = () => {
+                    sessionManager.inXRFrameLoop = true;
+                    try {
+                        component.changes = { pressed: { current: true, previous: false } };
+                        component.onButtonStateChangedObservable.notifyObservers(component);
+                    } finally {
+                        sessionManager.inXRFrameLoop = false;
+                    }
+                };
+
+                doSwitch(setup, "pad", pressPad);
+
+                expect(setup.feature.attachedControllerId).toBe("pad");
+                expectEndedOnce(hit, setup, "canceled");
+                // The session's end has nothing left to release for the gaze.
+                setup.fireEnd();
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+            });
+
+            it("gamepad button: when selection switches from a held gamepad to another, the press is released as before", async () => {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput("gamepad button", undefined, { aim: aimThroughOrigin });
+                setup.press();
+                const pad = createInputSource("pad", "left");
+                pad.getWorldPointerRayToRef = vi.fn();
+                const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                pad.motionController = { getComponent: () => null, getMainComponent: () => component };
+                const xrInput = (setup.feature as any)._options.xrInput;
+                xrInput.controllers.push(pad);
+                xrInput.onControllerAddedObservable.notifyObservers(pad);
+                setup.frame();
+                // A pointer that a real pointer down pressed is captured; a simulated one is not, so this stands in for it.
+                vi.spyOn(scene, "isPointerCaptured").mockReturnValue(true);
+
+                expect(setup.feature.setAttachedController("pad")).toBe(true);
+
+                // A completed release with the last pick: one OnPick action, as before.
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).toHaveBeenCalledTimes(1);
+                expect(scenePressHeld(setup.pointerId)).toBe(false);
+            });
 
             /** Releases the input made before a teardown that comes ahead of the next frame: each completes its press. */
             const releasedThenTornDown: Array<[string, AnyPath, (setup: Setup) => Promise<void>]> = [
