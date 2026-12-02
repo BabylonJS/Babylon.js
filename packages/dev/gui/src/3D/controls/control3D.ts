@@ -431,28 +431,30 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
      * @internal
      */
     public forcePointerUp(pointerId: Nullable<number> = null) {
-        this._forcePointerUp(pointerId, true);
-    }
-
-    /**
-     * Releases the control as forcePointerUp does. A release that is not a click (the press was canceled) notifies the
-     * pointer up without a click.
-     * @param pointerId the pointer to release, or null for every pointer that holds the control
-     * @param notifyClick whether the release can be a click
-     * @internal
-     */
-    public _forcePointerUp(pointerId: Nullable<number>, notifyClick: boolean) {
         if (pointerId !== null) {
-            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, notifyClick);
+            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, true);
         } else {
             for (const key in this._downPointerIds) {
-                this._onPointerUp(this, Vector3.Zero(), +key, 0, notifyClick);
+                this._onPointerUp(this, Vector3.Zero(), +key, 0, true);
             }
             if (this._downCount > 0) {
                 this._downCount = 1;
-                this._onPointerUp(this, Vector3.Zero(), 0, 0, notifyClick);
+                this._onPointerUp(this, Vector3.Zero(), 0, 0, true);
             }
         }
+    }
+
+    /**
+     * Releases the control for a pointer whose press was canceled. The release is not a click. Only that pointer lets go:
+     * the control stays down, without a pointer up, for as long as another pointer holds it.
+     * @param pointerId the pointer whose press was canceled
+     * @internal
+     */
+    public _cancelPointerDown(pointerId: number) {
+        do {
+            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
+        } while (this._downPointerIds[pointerId] > 0);
+        delete this._downPointerIds[pointerId];
     }
 
     /**

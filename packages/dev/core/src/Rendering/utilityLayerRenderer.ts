@@ -146,7 +146,8 @@ export class UtilityLayerRenderer implements IDisposable {
     public pickingEnabled = true;
 
     /**
-     * Observable raised when the pointer moves from the utility layer scene to the main scene
+     * Observable raised when the pointer moves from the utility layer scene to the main scene.
+     * The event state's userInfo is the pointer info (PointerInfoPre) of the pointer move or pointer up that moved it out.
      */
     public onPointerOutObservable = new Observable<number>();
 
@@ -296,7 +297,7 @@ export class UtilityLayerRenderer implements IDisposable {
                             } else if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
                                 if (this._lastPointerEvents[pointerEvent.pointerId]) {
                                     // We need to send a last pointerup to the utilityLayerScene to make sure animations can complete
-                                    this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId);
+                                    this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
                                     delete this._lastPointerEvents[pointerEvent.pointerId];
                                 }
                                 this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent);
@@ -319,7 +320,7 @@ export class UtilityLayerRenderer implements IDisposable {
                                 if (prePointerInfo.type === PointerEventTypes.POINTERMOVE || prePointerInfo.type === PointerEventTypes.POINTERUP) {
                                     if (this._lastPointerEvents[pointerEvent.pointerId]) {
                                         // We need to send a last pointerup to the utilityLayerScene to make sure animations can complete
-                                        this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId);
+                                        this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
                                         delete this._lastPointerEvents[pointerEvent.pointerId];
                                     }
                                 }

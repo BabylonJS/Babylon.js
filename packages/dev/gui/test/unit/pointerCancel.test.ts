@@ -11,8 +11,10 @@ import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { PointerEventTypes, PointerInfo } from "core/Events/pointerEvents";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { SceneLoader } from "core/Loading/sceneLoader";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
@@ -20,9 +22,13 @@ import { WebXRControllerPointerSelection, WebXRSessionManager } from "core/XR";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
 import { Button } from "gui/2D/controls/button";
 import { type Control } from "gui/2D/controls/control";
+import { Slider } from "gui/2D/controls/sliders/slider";
 import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
 import { type Control3D } from "gui/3D/controls/control3D";
+import { HolographicButton } from "gui/3D/controls/holographicButton";
 import { MeshButton3D } from "gui/3D/controls/meshButton3D";
+import { type TouchButton3D } from "gui/3D/controls/touchButton3D";
+import { TouchHolographicButton } from "gui/3D/controls/touchHolographicButton";
 import { TouchMeshButton3D } from "gui/3D/controls/touchMeshButton3D";
 import { GUI3DManager } from "gui/3D/gui3DManager";
 
@@ -96,6 +102,14 @@ describe("GUI controls and a canceled XR press", () => {
             disableScenePointerVectorUpdate: true,
         });
         feature.attach();
+        // An application's frame observer, added before the controller arrives: it runs after the feature picked for the
+        // frame and before the controller's pointer move.
+        let duringFrame: (() => void) | undefined;
+        sessionManager.onXRFrameObservable.add(() => {
+            const callback = duringFrame;
+            duringFrame = undefined;
+            callback?.();
+        });
 
         const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
         const pointer = new TransformNode("pointer", scene);
@@ -111,6 +125,7 @@ describe("GUI controls and a canceled XR press", () => {
             getWorldPointerRayToRef: (ray: Ray) => {
                 ray.origin.set(0, 0, -5);
                 ray.direction.set(0, 0, 1);
+                ray.length = 1000;
             },
         } as any;
         xrInput.controllers.push(controller);
@@ -147,7 +162,32 @@ describe("GUI controls and a canceled XR press", () => {
             }
         };
         const pick = (): PickingInfo => (feature as any)._controllers["controller"].pick;
-        return { frame, trigger, end, pick };
+        /**
+         * Ends the press from inside a frame, after the frame's pick and before its pointer move: the press ends with a
+         * pick that no move announced.
+         * @param ending how the press ends
+         */
+        const endDuringFrame = async (ending: Exclude<Ending, "the trigger is released">) => {
+            let pickAtTheEnd: PickingInfo | undefined;
+            duringFrame = () => {
+                pickAtTheEnd = pick();
+                switch (ending) {
+                    case "the XR session ends":
+                        sessionManager.onXRSessionEnded.add(() => feature.detach());
+                        return endListener!();
+                    case "the feature is detached during the session":
+                        return feature.detach();
+                    case "XR is disposed":
+                        sessionManager.dispose();
+                }
+            };
+            frame();
+            if (ending === "XR is disposed") {
+                await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
+            }
+            return pickAtTheEnd!;
+        };
+        return { frame, trigger, end, endDuringFrame, pick };
     }
 
     /** Counts a 3D control's pointer notifications. */
@@ -235,6 +275,280 @@ describe("GUI controls and a canceled XR press", () => {
 
             expect(counts.click).toBe(0);
             expect(counts.up).toBe(1);
+            expect(Object.keys(manager._lastControlDown)).toEqual([]);
+        });
+    });
+
+    /** Where the pointer's ray lands when the press ends; the press began on the control, and no move came in between. */
+    type Landing =
+        | "the control, now behind a mesh of the main scene"
+        | "a mesh of the main scene, the control having moved away"
+        | "nothing, the control having moved away"
+        | "another control";
+    const landings: Landing[] = [
+        "the control, now behind a mesh of the main scene",
+        "a mesh of the main scene, the control having moved away",
+        "nothing, the control having moved away",
+        "another control",
+    ];
+
+    describe("GUI3D: a press that ends away from the control it holds, with no pointer move in between", () => {
+        type Kind = "a mesh button" | "a touch mesh toggle button" | "a holographic button" | "a touch holographic toggle button";
+        const kinds: Kind[] = ["a mesh button", "a touch mesh toggle button", "a holographic button", "a touch holographic toggle button"];
+        const cases = kinds.flatMap((kind) => landings.map((landing) => [kind, landing] as [Kind, Landing]));
+        const pointerEventInit: PointerEventInit = { pointerId: 200, pointerType: "xr" };
+        let manager: GUI3DManager;
+        let utilityLayerScene: Scene;
+        let pointer: TransformNode;
+
+        beforeEach(() => {
+            // A touch holographic button loads its front plate; the test does not need it.
+            vi.spyOn(SceneLoader, "ImportMeshAsync").mockReturnValue(new Promise(() => {}));
+            manager = new GUI3DManager(scene);
+            utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            pointer = new TransformNode("pointer", scene);
+            pointer.position.z = -5;
+        });
+
+        afterEach(() => {
+            manager.dispose();
+        });
+
+        function createBox(name: string, inScene: Scene): Mesh {
+            const box = MeshBuilder.CreateBox(name, { size: 1 }, inScene);
+            // With a material, a pick hits a triangle and has a picked point.
+            box.material = new StandardMaterial(name, inScene);
+            return box;
+        }
+
+        /**
+         * Creates a control at the origin, its front to the pointer.
+         * @param kind the control
+         * @returns the control, the node that moves it, and whether it is a toggle button
+         */
+        function createControl(kind: Kind): { control: Control3D; node: TransformNode; toggle: TouchButton3D | null } {
+            switch (kind) {
+                case "a mesh button": {
+                    const mesh = createBox("button", utilityLayerScene);
+                    const control = new MeshButton3D(mesh, "button");
+                    manager.addControl(control);
+                    return { control, node: mesh, toggle: null };
+                }
+                case "a touch mesh toggle button": {
+                    const mesh = createBox("toggle", utilityLayerScene);
+                    // A touch button only takes a press from in front of it: turn its front to the pointer.
+                    mesh.rotation.y = Math.PI;
+                    mesh.computeWorldMatrix(true);
+                    const control = new TouchMeshButton3D(mesh, "toggle");
+                    manager.addControl(control);
+                    control.isToggleButton = true;
+                    return { control, node: mesh, toggle: control };
+                }
+                case "a holographic button": {
+                    const control = new HolographicButton("holographic");
+                    manager.addControl(control);
+                    return { control, node: control.node!, toggle: null };
+                }
+                case "a touch holographic toggle button": {
+                    const control = new TouchHolographicButton("touchHolographic");
+                    manager.addControl(control);
+                    control.isToggleButton = true;
+                    return { control, node: control.node!, toggle: control };
+                }
+            }
+        }
+
+        /**
+         * A press that begins on a control and ends at a landing, with no pointer move in between.
+         * @param kind the control
+         * @param landing where the pointer's ray lands when the press ends
+         * @param canceled whether the press is canceled or completed
+         * @param secondPointerHolds whether a second pointer presses the control too, and goes on holding it
+         * @returns what the control heard, what is left held, and how to release the second pointer on the control
+         */
+        function endPress(kind: Kind, landing: Landing, canceled: boolean, secondPointerHolds = false) {
+            const { control, node, toggle } = createControl(kind);
+            const counts = observe3D(control);
+            const toggles: boolean[] = [];
+            toggle?.onToggleObservable.add((state) => toggles.push(state));
+            const refresh = (moved: TransformNode) => {
+                moved.computeWorldMatrix(true);
+                for (const child of moved.getChildMeshes()) {
+                    child.computeWorldMatrix(true);
+                }
+            };
+            refresh(node);
+
+            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            // The pick of an XR pointer: the closest hit of the utility layer's scene and the main scene.
+            const pick = (): PickingInfo => {
+                const utilityPick = utilityLayerScene.pickWithRay(ray)!;
+                const mainPick = scene.pickWithRay(ray)!;
+                const closest = !utilityPick.hit ? mainPick : !mainPick.hit || utilityPick.distance < mainPick.distance ? utilityPick : mainPick;
+                closest.originMesh = pointer as unknown as AbstractMesh;
+                return closest;
+            };
+
+            // The pointer moves onto the control, then presses it.
+            scene.simulatePointerMove(pick(), pointerEventInit);
+            scene.simulatePointerDown(pick(), pointerEventInit);
+            expect(counts).toEqual({ down: 1, up: 0, click: 0 });
+            expect(manager._lastControlDown[200]).toBe(control);
+            const secondPointerEventInit: PointerEventInit = { pointerId: 201, pointerType: "xr" };
+            const secondPick = pick();
+            if (secondPointerHolds) {
+                scene.simulatePointerMove(secondPick, secondPointerEventInit);
+                scene.simulatePointerDown(secondPick, secondPointerEventInit);
+                expect(counts).toEqual({ down: 1, up: 0, click: 0 });
+                expect(manager._lastControlDown[201]).toBe(control);
+            }
+
+            switch (landing) {
+                case "the control, now behind a mesh of the main scene":
+                    createBox("mainMesh", scene).position.z = -3;
+                    break;
+                case "a mesh of the main scene, the control having moved away":
+                    createBox("mainMesh", scene).position.z = 3;
+                    node.position.x = 10;
+                    break;
+                case "nothing, the control having moved away":
+                    node.position.x = 10;
+                    break;
+                case "another control": {
+                    const other = new MeshButton3D(createBox("other", utilityLayerScene), "other");
+                    manager.addControl(other);
+                    other.position.z = -3;
+                    refresh(other.node!);
+                    break;
+                }
+            }
+            for (const mesh of scene.meshes) {
+                mesh.computeWorldMatrix(true);
+            }
+            refresh(node);
+
+            const endPick = pick();
+            if (canceled) {
+                scene._inputManager._simulatePointerCancel(endPick, pointerEventInit);
+            } else {
+                scene.simulatePointerUp(endPick, pointerEventInit);
+            }
+            return {
+                counts,
+                toggles,
+                isToggled: () => (toggle ? toggle.isToggled : false),
+                held: () => Object.keys(manager._lastControlDown),
+                // The second pointer's pick has not changed: its pointer up is for the control.
+                releaseSecondPointer: () => scene.simulatePointerUp(secondPick, secondPointerEventInit),
+            };
+        }
+
+        it.each(cases)("%s whose completed press ends on %s is released as before", (kind, landing) => {
+            const result = endPress(kind, landing, false);
+
+            // As before this change: a release on another control clicks; where the release moves the pointer out of the
+            // control first, there is no click, and a toggle button toggles on the pointer up all the same.
+            expect(result.counts).toEqual({ down: 1, up: 1, click: landing === "another control" ? 1 : 0 });
+            const isToggle = kind === "a touch mesh toggle button" || kind === "a touch holographic toggle button";
+            expect(result.toggles).toEqual(isToggle ? [true] : []);
+            expect(result.isToggled()).toBe(isToggle);
+            expect(result.held()).toEqual([]);
+        });
+
+        it.each(cases)("%s whose canceled press ends on %s is released without a click and does not toggle", (kind, landing) => {
+            const result = endPress(kind, landing, true);
+
+            expect(result.counts).toEqual({ down: 1, up: 1, click: 0 });
+            expect(result.toggles).toEqual([]);
+            expect(result.isToggled()).toBe(false);
+            expect(result.held()).toEqual([]);
+        });
+
+        const twoPointerCases = (["a mesh button", "a touch mesh toggle button"] as Kind[]).flatMap((kind) => landings.map((landing) => [kind, landing] as [Kind, Landing]));
+        it.each(twoPointerCases)("%s that a second pointer holds too stays down when the first pointer's canceled press ends on %s", (kind, landing) => {
+            const result = endPress(kind, landing, true, true);
+
+            // Only the canceled pointer let go.
+            expect(result.counts).toEqual({ down: 1, up: 0, click: 0 });
+            expect(result.toggles).toEqual([]);
+            expect(result.held()).toEqual(["201"]);
+
+            // The second pointer's release is the control's release, and completes its press.
+            result.releaseSecondPointer();
+            expect(result.counts).toEqual({ down: 1, up: 1, click: 1 });
+            const isToggle = kind === "a touch mesh toggle button";
+            expect(result.toggles).toEqual(isToggle ? [true] : []);
+            expect(result.held()).toEqual([]);
+        });
+
+        it("a pointer-out notification without a pointer info releases the held control as before", () => {
+            const { control, toggle } = createControl("a touch mesh toggle button");
+            const counts = observe3D(control);
+            control.node!.computeWorldMatrix(true);
+            const pick = manager.utilityLayer!.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            pick.originMesh = pointer as unknown as AbstractMesh;
+            scene.simulatePointerMove(pick, pointerEventInit);
+            scene.simulatePointerDown(pick, pointerEventInit);
+            expect(counts).toEqual({ down: 1, up: 0, click: 0 });
+
+            manager.utilityLayer!.onPointerOutObservable.notifyObservers(200);
+
+            expect(counts).toEqual({ down: 1, up: 1, click: 0 });
+            expect(toggle!.isToggled).toBe(true);
+            expect(Object.keys(manager._lastControlDown)).toEqual([]);
+        });
+    });
+
+    describe("GUI3D: an XR press that ends inside a frame, after the frame's pick and before its pointer move", () => {
+        const canceledEndings = endings.filter(([, expected]) => !expected.click).map(([ending]) => ending) as Array<Exclude<Ending, "the trigger is released">>;
+        const xrLandings = landings.filter((landing) => landing !== "another control");
+        const cases = canceledEndings.flatMap((ending) => xrLandings.map((landing) => [ending, landing] as [Exclude<Ending, "the trigger is released">, Landing]));
+        let manager: GUI3DManager;
+        let buttonMesh: Mesh;
+
+        beforeEach(() => {
+            manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            buttonMesh = MeshBuilder.CreateBox("toggle", { size: 1 }, utilityLayerScene);
+            buttonMesh.material = new StandardMaterial("toggleMaterial", utilityLayerScene);
+            // A touch button only takes a press from in front of it: turn its front to the controller.
+            buttonMesh.rotation.y = Math.PI;
+            buttonMesh.computeWorldMatrix(true);
+        });
+
+        afterEach(() => {
+            manager.dispose();
+        });
+
+        it.each(cases)("a held toggle button does not toggle or click when %s with the pick on %s", async (ending, landing) => {
+            const button = new TouchMeshButton3D(buttonMesh, "toggle");
+            manager.addControl(button);
+            button.isToggleButton = true;
+            const counts = observe3D(button);
+            const xr = await enterXR();
+            xr.frame();
+            xr.frame();
+            xr.trigger(true);
+            expect(counts.down).toBe(1);
+
+            let mainMesh: Mesh | undefined;
+            if (landing !== "nothing, the control having moved away") {
+                mainMesh = MeshBuilder.CreateBox("mainMesh", { size: 1 }, scene);
+                mainMesh.material = new StandardMaterial("mainMaterial", scene);
+                mainMesh.position.z = landing === "the control, now behind a mesh of the main scene" ? -3 : 3;
+                mainMesh.computeWorldMatrix(true);
+            }
+            if (landing !== "the control, now behind a mesh of the main scene") {
+                buttonMesh.position.x = 10;
+                buttonMesh.computeWorldMatrix(true);
+            }
+
+            const pickAtTheEnd = await xr.endDuringFrame(ending);
+
+            // The press ended with the frame's pick, which no pointer move had announced.
+            expect(pickAtTheEnd.pickedMesh ?? undefined).toBe(mainMesh);
+            expect(counts).toEqual({ down: 1, up: 1, click: 0 });
+            expect(button.isToggled).toBe(false);
             expect(Object.keys(manager._lastControlDown)).toEqual([]);
         });
     });
@@ -331,6 +645,38 @@ describe("GUI controls and a canceled XR press", () => {
             // A release off the mesh clicked a button the pointer had not left before this change too; a cancel never does.
             expect(counts.click - clicksBefore).toBe(ending === "the trigger is released" ? 1 : 0);
             expect(counts.up).toBe(1);
+            expect(Object.keys(texture._lastControlDown)).toEqual([]);
+        });
+
+        const sliderCases = endings.flatMap(([ending, expected]) =>
+            [false, true].map((offTheMesh) => [ending, offTheMesh ? "off the mesh" : "on the slider", expected.click, offTheMesh] as const)
+        );
+        it.each(sliderCases)("a slider that captured an XR pointer lets go of it when %s %s", async (ending, _, click, offTheMesh) => {
+            const slider = new Slider("slider");
+            texture.addControl(slider);
+            fill(slider);
+            const counts = observe2D(slider);
+            const xr = await enterXR();
+            xr.frame();
+            xr.frame();
+            xr.trigger(true);
+            expect(counts.down).toBe(1);
+            expect(Object.keys(texture._capturingControl)).toHaveLength(1);
+
+            if (offTheMesh) {
+                // The mesh moves out of the ray right before the end: no pointer move announces it.
+                plane.position.x = 10;
+                plane.computeWorldMatrix(true);
+            }
+            if (ending === "the trigger is released" || !offTheMesh) {
+                await xr.end(ending);
+            } else {
+                await xr.endDuringFrame(ending);
+            }
+
+            expect(counts.up).toBe(1);
+            expect(counts.click).toBe(click ? 1 : 0);
+            expect(Object.keys(texture._capturingControl)).toEqual([]);
             expect(Object.keys(texture._lastControlDown)).toEqual([]);
         });
 
