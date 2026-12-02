@@ -334,9 +334,11 @@ export class MultiviewPostProcessing {
                 // compiles (an effect enabled while the session runs, for e.g.) skips its draw, which would present the cleared or stale layer
                 let written: boolean;
                 if (prePassRenderer) {
-                    // the prepass of the eye, then the post-processes of the prepass, which prepare the first post-process of the eye
+                    // The prepass of the eye, then the post-processes of the prepass (its composition), with a destination of the eye: the
+                    // input of the first post-process of the eye, or the layer of the eye when it has none (the eyes can have different
+                    // chains, and the camera none). Without destination of the eye they would write the canvas.
                     engine._copyMultiviewLayer(this._sceneColors, eye, this._prePassTextures);
-                    written = prePassRenderer._afterDraw();
+                    written = prePassRenderer._afterDrawEye(eyeCamera, camera, eyeOutputs, eye);
                 } else {
                     written = manager._prepareFrame(output.texture, postProcesses);
                     if (written) {
@@ -345,7 +347,9 @@ export class MultiviewPostProcessing {
                         manager.directRender(this._layerPostProcesses, null, false, 0, 0, true);
                     }
                 }
-                written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
+                if (postProcesses.length > 0 || !prePassRenderer) {
+                    written = written && manager._finalizeFrame(eyeCamera.isIntermediate, eyeOutputs, 0, postProcesses, false, eye);
+                }
                 if (!written) {
                     // the view of the eye without its post-processes (the color the scene rendered), until they all run
                     engine.bindFramebuffer(eyeOutputs, 0, undefined, undefined, false, 0, eye);

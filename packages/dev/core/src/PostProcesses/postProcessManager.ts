@@ -163,7 +163,8 @@ export class PostProcessManager {
         forceFullscreenViewport = false,
         lodLevel = 0,
         doNotBindFrambuffer = false,
-        numPostsProcesses = postProcesses.length
+        numPostsProcesses = postProcesses.length,
+        targetLayer?: number
     ): boolean {
         const engine = this._scene.getEngine();
         let drawn = true;
@@ -176,6 +177,9 @@ export class PostProcessManager {
                     this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady());
                 } else if (output) {
                     output._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
+                } else if (targetTexture && targetLayer !== undefined) {
+                    // a layer of a texture array
+                    engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, lodLevel, targetLayer);
                 } else if (targetTexture) {
                     engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, lodLevel);
                 } else if (!doNotBindFrambuffer) {

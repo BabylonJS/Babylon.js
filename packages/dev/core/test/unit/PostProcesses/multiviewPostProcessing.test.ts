@@ -35,6 +35,9 @@ import "core/Shaders/depth.vertex";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/depthRendererSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
+import "core/Rendering/subSurfaceSceneComponent";
+import "core/Shaders/subSurfaceScattering.fragment";
+import "core/Shaders/imageProcessing.fragment";
 import { Constants } from "core/Engines/constants";
 
 // A rig rendered the way WebXR renders it with multiview layers: the parent camera renders both eyes at once into the two layers of its
@@ -601,6 +604,12 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                 prePassPostProcessing.push(scene.activeCamera!.name);
                 return afterDraw(faceIndex, layer);
             });
+            // (each eye runs them with a destination of its own)
+            const afterDrawEye = prePassRenderer._afterDrawEye.bind(prePassRenderer);
+            vi.spyOn(prePassRenderer, "_afterDrawEye").mockImplementation((...args) => {
+                prePassPostProcessing.push(scene.activeCamera!.name);
+                return afterDrawEye(...args);
+            });
             const draws: { camera: string; target: unknown }[] = [];
             scene.onBeforeDrawPhaseObservable.add(() => draws.push({ camera: scene.activeCamera!.name, target: engine._currentRenderTarget }));
 
@@ -886,6 +895,147 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             const defines = (renderPassId: number) => (scene.meshes[0].subMeshes[0]._getDrawWrapper(renderPassId)?.defines as any)?.PREPASS;
             expect(defines(mono.renderPassId)).toBe(true);
             expect(defines(head.renderPassId)).toBe(false);
+        });
+
+        // The composition of the prepass (the subsurface scattering of materials, then the image processing) runs for each eye, and writes
+        // where the eye continues from: the input of the first post-process of the eye, or the layer of the eye when it has none. The eyes
+        // can have different chains (an effect attached to one eye), and the head none: the composition never writes the output of the
+        // head's draw, nor the canvas, where another camera (a spectator view) rendered before the head.
+        const EyeEffects = [
+            ["the right eye only", { head: false, left: false, right: true }],
+            ["the left eye only", { head: false, left: true, right: false }],
+            ["each eye, its own", { head: false, left: true, right: true }],
+            ["the head (both eyes), and the right eye", { head: true, left: false, right: true }],
+        ] as const;
+        const SpectatorPositions = [
+            ["the head alone", null],
+            ["a spectator before the head", "before"],
+            ["a spectator after the head", "after"],
+        ] as const;
+
+        for (const [effectsName, effects] of EyeEffects) {
+            for (const [camerasName, spectatorPosition] of SpectatorPositions) {
+                it(`composes the prepass of each eye into the input of its chain, or into its layer, never the canvas: an effect on ${effectsName}, ${camerasName}`, async () => {
+                    const head = createHead();
+                    const prePassRenderer = scene.enablePrePassRenderer()!;
+                    // a material with subsurface scattering enables the prepass and its composition, as PBRBaseMaterial.setPrePassRenderer
+                    vi.spyOn(scene.meshes[0].material ?? scene.defaultMaterial, "setPrePassRenderer").mockImplementation(() => {
+                        scene.enableSubSurfaceForPrePass()!.enabled = true;
+                        return true;
+                    });
+                    const eyes = addEyes(head);
+                    if (effects.head) {
+                        new PassPostProcess("ofHead", 1, head);
+                    }
+                    if (effects.left) {
+                        new PassPostProcess("ofLeft", 1, eyes[0]);
+                    }
+                    if (effects.right) {
+                        new PassPostProcess("ofRight", 1, eyes[1]);
+                    }
+                    renderMultiview(head);
+                    if (spectatorPosition) {
+                        const spectator = new FreeCamera("spectator", new Vector3(0, 0, -5), scene);
+                        scene.activeCameras = spectatorPosition === "before" ? [spectator, head] : [head, spectator];
+                    }
+                    // (the post-processes of the eyes are not the head's: the scene does not wait for them)
+                    for (let frame = 0; frame < 6; frame++) {
+                        await vi.dynamicImportSettled();
+                        await scene.whenReadyAsync();
+                        scene.render();
+                    }
+                    const postProcessing = head._multiviewPostProcessing as any;
+                    expect(postProcessing.renderingPrePass).toBe(true);
+                    expect(prePassRenderer.defaultRT._beforeCompositionPostProcesses.map((postProcess) => postProcess.name)).toEqual(["subSurfaceScattering"]);
+                    // (the image processing of the prepass follows it for the first of the active cameras)
+                    const composition = spectatorPosition === "before" ? ["subSurfaceScattering"] : ["subSurfaceScattering", "prePassComposition"];
+
+                    // every post-process draw of a frame: the camera of the scene, the target bound and its layer
+                    const draws: { postProcess: string; camera: string; target: unknown; layer: number }[] = [];
+                    let boundLayer = 0;
+                    const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+                    vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
+                        boundLayer = layer ?? 0;
+                        bindFramebuffer(target, faceIndex, w, h, fullscreen, lod, layer);
+                    });
+                    const apply = PostProcess.prototype.apply;
+                    vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
+                        const effect = apply.call(this);
+                        if (effect) {
+                            draws.push({
+                                postProcess: this.name,
+                                camera: scene.activeCamera!.name,
+                                target: engine._currentRenderTarget,
+                                layer: engine._currentRenderTarget ? boundLayer : 0,
+                            });
+                        }
+                        return effect;
+                    });
+
+                    scene.render();
+
+                    // the canvas (no render target) is written by the spectator only: its pixels stay when the head renders after it
+                    const canvasDraws = draws.filter((draw) => draw.target === null);
+                    expect(canvasDraws.filter((draw) => draw.camera !== "spectator")).toEqual([]);
+                    expect(canvasDraws.length).toBe(spectatorPosition ? 1 : 0);
+                    // nor the output of the head, a multiview framebuffer a single view cannot be drawn into
+                    expect(draws.filter((draw) => draw.target === head.outputRenderTarget!.renderTarget)).toEqual([]);
+
+                    const eyeOutputs = postProcessing._eyeOutputs;
+                    for (let eye = 0; eye < 2; eye++) {
+                        const eyeDraws = draws.filter((draw) => draw.camera === `eye${eye}`);
+                        const chain = eyes[eye]._postProcesses.filter((postProcess) => !!postProcess) as PostProcess[];
+                        // the composition of the prepass of the eye, then the chain of the eye, end in the layer of the eye
+                        expect(eyeDraws.map((draw) => draw.postProcess)).toEqual([...composition, ...chain.map((postProcess) => postProcess.name)]);
+                        const last = eyeDraws[eyeDraws.length - 1];
+                        expect({ target: last.target, layer: last.layer }).toEqual({ target: eyeOutputs, layer: eye });
+                        // the composition writes the input of the first post-process of the eye, when it has one
+                        const composed = eyeDraws[composition.length - 1];
+                        expect(composed.target).toBe(chain.length ? chain[0].inputTexture : eyeOutputs);
+                        // and only the layer of the eye is written in the target of the eyes
+                        expect(eyeDraws.filter((draw) => draw.target === eyeOutputs).every((draw) => draw.layer === eye)).toBe(true);
+                    }
+                });
+            }
+        }
+
+        it("leaves what the draw of the scene reads alone when the prepass is set up for the chain of an eye, in steady frames", async () => {
+            const head = createHead();
+            createPrePassEffect(head);
+            const eyes = addEyes(head);
+            // an image processing of the right eye only: the scene is drawn for the head, whose materials apply the image processing
+            const ofRight = new PassPostProcess("ofRight", 1, eyes[1]);
+            vi.spyOn(ofRight, "getClassName").mockReturnValue("ImageProcessingPostProcess");
+            renderMultiview(head);
+            for (let frame = 0; frame < 4; frame++) {
+                await vi.dynamicImportSettled();
+                await scene.whenReadyAsync();
+                scene.render();
+            }
+            expect((head._multiviewPostProcessing as any).renderingPrePass).toBe(true);
+            const configurationUpdates = vi.fn();
+            scene.imageProcessingConfiguration.onUpdateParameters.add(configurationUpdates);
+            const autoClear = vi.fn();
+            let sceneAutoClear = scene.autoClear;
+            Object.defineProperty(scene, "autoClear", {
+                configurable: true,
+                get: () => sceneAutoClear,
+                set: (value: boolean) => {
+                    autoClear(scene.activeCamera!.name);
+                    sceneAutoClear = value;
+                },
+            });
+            const markAsDirty = vi.spyOn(scene.prePassRenderer!, "markAsDirty");
+
+            for (let frame = 0; frame < 3; frame++) {
+                scene.render();
+            }
+
+            // the materials are not told to prepare their image processing again in each frame, and the prepass is not set up again
+            expect(configurationUpdates).not.toHaveBeenCalled();
+            expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+            expect(autoClear.mock.calls.every(([camera]) => camera === "head")).toBe(true);
+            expect(markAsDirty).not.toHaveBeenCalled();
         });
 
         it("presents the view of an eye without its post-processes while one of them cannot draw, never a layer it did not write", async () => {
