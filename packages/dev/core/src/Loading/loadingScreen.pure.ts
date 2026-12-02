@@ -24,7 +24,8 @@ export interface ILoadingScreen {
      */
     loadingUIBackgroundColor: string;
     /**
-     * Gets or sets the text to display while loading
+     * Gets or sets the text to display while loading.
+     * The default loading screen renders this value as HTML. Pass only trusted content.
      */
     loadingUIText: string;
 }
@@ -54,7 +55,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
     /**
      * Creates a new default loading screen
      * @param _renderingCanvas defines the canvas used to render the scene
-     * @param _loadingText defines the default text to display
+     * @param _loadingText defines the initial content to display. The default loading screen renders it as HTML, so pass only trusted content.
      * @param _loadingDivBackgroundColor defines the default background color
      */
     constructor(
@@ -262,7 +263,8 @@ export class DefaultLoadingScreen implements ILoadingScreen {
     }
 
     /**
-     * Gets or sets the text to display while loading
+     * Gets or sets the content to display while loading.
+     * The default loading screen renders this value as HTML. Pass only trusted content.
      */
     public set loadingUIText(text: string) {
         this._loadingText = text;
