@@ -245,7 +245,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
 
     // Computes the rectangles of the history the cameras resolve in this frame (_writerRects), and drops the history of a camera that would
     // show pixels another camera wrote last: another eye that moved away from pixels they shared, or left the rig, or now resolves before
-    // it; the camera itself when its eyes resolved since, or another camera. The pixels a camera wrote last itself, or that the other
+    // it; the camera itself when its eyes resolved since, or another camera; a camera returning after a frame it did not resolve (that frame
+    // filled the pixels outside its eyes from the source). The pixels a camera wrote last itself, or that the other
     // camera draws over again after it, do not drop its history. Nothing is compared further while the layout does not change.
     private _dropExposedHistories(writers: Camera[], whole: boolean): void {
         const count = writers.length;
@@ -294,6 +295,12 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         const rect = this._writerRects[index];
         const lastWriters = this._lastWriters;
         const lastIndex = lastWriters.indexOf(camera);
+        if (lastIndex === -1) {
+            // A camera that did not resolve in the last frame did not write that frame of the history, even where no camera of that frame
+            // resolved: the pixels outside its eyes took the source (see _copySourceOutsideEyes). (A camera resolving for the first time
+            // has no history to drop.)
+            return true;
+        }
         for (let other = 0; other < lastWriters.length; other++) {
             // (a camera that resolved before this one did not write last the pixels they shared)
             if (other <= lastIndex) {
