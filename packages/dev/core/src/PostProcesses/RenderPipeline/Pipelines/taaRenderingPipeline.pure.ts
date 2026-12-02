@@ -393,9 +393,9 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
 
     /** Releases the histories of the cameras (and of their eyes) the pipeline no longer lists */
     private _disposeUnlistedHistories(): void {
-        const cameras = this._camerasToBeAttached;
+        const retained = new Set(this._camerasToBeAttached);
         for (const camera of Array.from(this._histories.keys())) {
-            if (!camera || (cameras.indexOf(camera) === -1 && (!camera.rigParent || cameras.indexOf(camera.rigParent) === -1))) {
+            if (!camera || (!retained.has(camera) && (!camera.rigParent || !retained.has(camera.rigParent)))) {
                 this._disposeHistory(camera);
             }
         }
