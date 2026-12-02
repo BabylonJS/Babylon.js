@@ -116,11 +116,10 @@ type EditorModel = {
     editingContent?: string;
 };
 
-function StripShaderComments(content: string, nestBlockComments: boolean): { source: string; hasNestedOpener: boolean } {
+function StripShaderComments(content: string, nestBlockComments: boolean): { source: string; hasUnclosedNestedBlock: boolean } {
     const comments = /\/\/[^\r\n]*|\/\*/g;
     const blockTokens = /\/\*|\*\/|[\r\n]/g;
     const source: string[] = [];
-    let hasNestedOpener = false;
     let start = 0;
     for (let comment = comments.exec(content); comment; comment = comments.exec(content)) {
         source.push(content.slice(start, comment.index), " ");
@@ -128,10 +127,11 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
             // WGSL block comments can nest. Keep newlines for line-start directives.
             blockTokens.lastIndex = comments.lastIndex;
             let depth = 1;
+            let hasNestedOpener = false;
             while (depth) {
                 const token = blockTokens.exec(content)?.[0];
                 if (!token) {
-                    return { source: source.join(""), hasNestedOpener };
+                    return { source: source.join(""), hasUnclosedNestedBlock: hasNestedOpener };
                 }
                 if (token === "/*") {
                     if (nestBlockComments) {
@@ -148,7 +148,7 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
         }
         start = comments.lastIndex;
     }
-    return { source: source.join("") + content.slice(start), hasNestedOpener };
+    return { source: source.join("") + content.slice(start), hasUnclosedNestedBlock: false };
 }
 
 const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m;
@@ -157,14 +157,14 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
     if (ExtFromPath(path) !== "fx") {
         return MonacoLanguageFor(path, fallback);
     }
-    const { source, hasNestedOpener } = StripShaderComments(content, true);
+    const { source, hasUnclosedNestedBlock } = StripShaderComments(content, true);
     // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
     if (ExplicitGlsl.test(source)) {
         return "glsl";
     }
 
-    // In GLSL an opener inside a block comment is just text. Retry only when the two interpretations differ.
-    if (hasNestedOpener && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
+    // Prefer balanced WGSL comments over GLSL markers that appear only when nesting is ignored.
+    if (hasUnclosedNestedBlock && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
         const { source: glslSource } = StripShaderComments(content, false);
         // A stray closer means the GLSL scan exposed text from a nested comment.
         if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {

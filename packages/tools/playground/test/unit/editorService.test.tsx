@@ -260,7 +260,7 @@ describe("PlaygroundEditorService", () => {
                 "shader.wgsl": "",
                 "effect.fx": "// GLSL equivalent: void main()\nfn main() {}",
                 "nested.fx": "/* outer /* nested */ void main() {} // */\nfn main() {}",
-                "nestedLibrary.fx": "/* outer /* nested */ void main() {} */\nconst Color = vec4f(0);",
+                "nestedLibrary.fx": "/* outer /* nested */ void main() {} // */\nconst Color = vec4f(0);",
                 "nonNesting.fx": "/* Example block opener: /* */\nvoid main() {}",
                 "directive.fx": "/*\nHeader\n*/\n\t# version 300 es\nuniform sampler2D textureSampler;",
             },
