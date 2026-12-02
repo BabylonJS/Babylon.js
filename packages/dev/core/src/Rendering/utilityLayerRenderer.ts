@@ -89,12 +89,16 @@ export class UtilityLayerRenderer implements IDisposable {
      * @internal
      */
     public static _CreateDefaultUtilityLayerFromScene(scene: Scene): UtilityLayerRenderer {
-        UtilityLayerRenderer._DefaultUtilityLayer = new UtilityLayerRenderer(scene);
-        UtilityLayerRenderer._DefaultUtilityLayer.originalScene.onDisposeObservable.addOnce(() => {
-            UtilityLayerRenderer._DefaultUtilityLayer = null;
+        const layer = new UtilityLayerRenderer(scene);
+        UtilityLayerRenderer._DefaultUtilityLayer = layer;
+        layer.originalScene.onDisposeObservable.addOnce(() => {
+            // Another scene may have replaced the default layer since: its layer is still live
+            if (UtilityLayerRenderer._DefaultUtilityLayer === layer) {
+                UtilityLayerRenderer._DefaultUtilityLayer = null;
+            }
         });
 
-        return UtilityLayerRenderer._DefaultUtilityLayer;
+        return layer;
     }
     /**
      * A shared utility layer that can be used to embed objects into a scene (Depth map of the previous scene is not cleared before drawing on top of it)
@@ -112,13 +116,17 @@ export class UtilityLayerRenderer implements IDisposable {
      * @internal
      */
     public static _CreateDefaultKeepUtilityLayerFromScene(scene: Scene): UtilityLayerRenderer {
-        UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = new UtilityLayerRenderer(scene);
-        UtilityLayerRenderer._DefaultKeepDepthUtilityLayer.utilityLayerScene.autoClearDepthAndStencil = false;
-        UtilityLayerRenderer._DefaultKeepDepthUtilityLayer.originalScene.onDisposeObservable.addOnce(() => {
-            UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
+        const layer = new UtilityLayerRenderer(scene);
+        UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = layer;
+        layer.utilityLayerScene.autoClearDepthAndStencil = false;
+        layer.originalScene.onDisposeObservable.addOnce(() => {
+            // Another scene may have replaced the default layer since: its layer is still live
+            if (UtilityLayerRenderer._DefaultKeepDepthUtilityLayer === layer) {
+                UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
+            }
         });
 
-        return UtilityLayerRenderer._DefaultKeepDepthUtilityLayer;
+        return layer;
     }
 
     /**
