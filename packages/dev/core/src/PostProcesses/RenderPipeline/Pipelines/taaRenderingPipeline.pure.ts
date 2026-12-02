@@ -200,9 +200,6 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     /** the cameras being detached keep their histories: they are attached again (see _detachCamerasToAttachAgain), or dispose() releases every history */
     private _detachKeepsHistories = false;
     private _beforeCameraRenderObserver: Nullable<Observer<Camera>> = null;
-    /** the multiview camera whose eyes were jittered before its draw, and the frame: the post-processes of its eyes keep that jitter */
-    private _multiviewJitteredCamera: Nullable<Camera> = null;
-    private _multiviewJitterFrameId = -1;
 
     /**
      * Returns true if TAA is supported by the running hardware
@@ -262,8 +259,6 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         ) {
             return;
         }
-        this._multiviewJitteredCamera = camera;
-        this._multiviewJitterFrameId = this._scene.getEngine().frameId;
         for (const eye of camera._rigCameras) {
             this._taaThinPostProcess.camera = eye;
             // the jitter spans the pixels of the history of the eye (the size its post-processes run at), once it has one
@@ -336,7 +331,6 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
     public override dispose(): void {
         this._scene.onBeforeCameraRenderObservable.remove(this._beforeCameraRenderObserver);
         this._beforeCameraRenderObserver = null;
-        this._multiviewJitteredCamera = null;
         this._disposePostProcesses();
 
         // every history is released below, in one sweep: the detach does not look for the ones of each camera first
@@ -580,10 +574,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
             this._taaThinPostProcess.textureWidth = width;
             this._taaThinPostProcess.textureHeight = height;
 
-            // (the eyes of a multiview camera were jittered before its draw in this frame: they keep that jitter, see _jitterEyesOfMultiviewCamera)
-            if (!camera || camera.rigParent !== this._multiviewJitteredCamera || this._multiviewJitterFrameId !== engine.frameId) {
-                this._taaThinPostProcess._updateJitter();
-            }
+            this._taaThinPostProcess._updateJitter();
 
             if (!this.reprojectHistory) {
                 this._scene.updateTransformMatrix(); // make sure the scene ubo is updated with the updated matrices

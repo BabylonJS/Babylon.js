@@ -80,11 +80,20 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
                     this.postProcess._restoreProjection(renderedCamera);
                 }
             } else if (!this.postProcess.reprojectHistory) {
-                // the camera being rendered: each eye of a stereo or XR camera jitters its own (off-axis) projection, with its own sequence
+                // the camera being rendered: each eye of a stereo or XR camera jitters its own (off-axis) projection, with the same sample
                 const renderedCamera = objectRenderer.activeCamera;
+                const head = this.objectRendererTask.camera;
+                // the object renderer task detaches the eyes from their camera while they render: the TAA takes the sample of the eyes of a rig from it
+                const isDetachedEye = !!renderedCamera && !!head && renderedCamera !== head && !renderedCamera.rigParent && head._rigCameras.indexOf(renderedCamera) !== -1;
+                if (isDetachedEye) {
+                    renderedCamera.rigParent = head;
+                }
                 this.postProcess.camera = renderedCamera;
                 this._updateJitterSize(renderedCamera);
                 this.postProcess._updateJitter();
+                if (isDetachedEye) {
+                    renderedCamera.rigParent = undefined;
+                }
 
                 // We pass false to this.camera.getProjectionMatrix() when TAA is enabled to avoid overwriting the projection matrix calculated by the call to this.postProcess.updateJitter()
                 const camera = objectRenderer.activeCamera!;

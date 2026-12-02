@@ -219,6 +219,11 @@ export class ThinTAAPostProcess extends EffectWrapper {
     // of XR headsets, tilted projection planes, or the translation of an orthographic projection), for the projections that still hold that
     // jitter (not recomputed since, or frozen): row 2 (m8, m9) of a perspective projection, row 3 (m12, m13) of an orthographic one
     private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; row: number; x: number; y: number }>();
+    // The eyes of a rig (stereo or XR camera) are rendered in turn in each frame: they take the same sample of the sequence in a frame (the
+    // sample of the first eye, in pixels, scaled to the texture of each eye), as each eye rendered alone would, and a multiview camera whose
+    // eyes are jittered before their draw keeps that sample for their post-processes
+    private readonly _rigSamples = new WeakMap<Camera, { frameId: number; x: number; y: number }>();
+    private readonly _sample = new Vector2();
     // a lost context loses the content of the history textures, which are created again empty
     private _contextRestoredObserver: Nullable<Observer<AbstractEngine>>;
 
@@ -351,10 +356,14 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     protected _nextJitterOffset(output = new Vector2()): Vector2 {
+        if (this._getRigSampleOfFrame(output)) {
+            return output;
+        }
         if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
             this._state.halton.next();
         }
         output.set(this._state.halton.x, this._state.halton.y);
+        this._setRigSampleOfFrame(output);
         return output;
     }
 
@@ -367,18 +376,63 @@ export class ThinTAAPostProcess extends EffectWrapper {
             return;
         }
 
-        const halton = this._state.halton;
+        const sample = this._sample;
+        const isRigSampleOfFrame = this._getRigSampleOfFrame(sample);
+        if (!isRigSampleOfFrame) {
+            sample.set(this._state.halton.x, this._state.halton.y);
+            this._setRigSampleOfFrame(sample);
+        }
+
         if (this.camera && !this.camera.hasMoved) {
             if (this.camera.mode === Camera.PERSPECTIVE_CAMERA) {
-                this._jitterProjection(this.camera.getProjectionMatrix(), 2, halton.x, halton.y);
+                this._jitterProjection(this.camera.getProjectionMatrix(), 2, sample.x, sample.y);
             } else {
                 // We must force the update of the projection matrix so that m[12] and m[13] are recomputed, as we modified them the previous
                 // frame (a frozen projection is not recomputed: its terms without the jitter are kept)
-                this._jitterProjection(this.camera.getProjectionMatrix(true), 3, halton.x, halton.y);
+                this._jitterProjection(this.camera.getProjectionMatrix(true), 3, sample.x, sample.y);
             }
         }
 
-        halton.next();
+        if (!isRigSampleOfFrame) {
+            this._state.halton.next();
+        }
+    }
+
+    /**
+     * Gets the sample of the sequence another eye of the rig of the camera took in this frame, if any, scaled to the texture of the camera
+     * @param output defines the vector receiving the sample
+     * @returns true if an eye of the rig of the camera took a sample in this frame
+     */
+    private _getRigSampleOfFrame(output: Vector2): boolean {
+        const rigParent = this._camera?.rigParent;
+        if (!rigParent) {
+            return false;
+        }
+        const sample = this._rigSamples.get(rigParent);
+        if (!sample || sample.frameId !== this._scene.getEngine().frameId) {
+            return false;
+        }
+        // (the sample is kept in pixels)
+        output.set(sample.x / (this._state.width / 2), sample.y / (this._state.height / 2));
+        return true;
+    }
+
+    private _setRigSampleOfFrame(value: Vector2): void {
+        const rigParent = this._camera?.rigParent;
+        if (!rigParent) {
+            return;
+        }
+        const frameId = this._scene.getEngine().frameId;
+        const x = value.x * (this._state.width / 2);
+        const y = value.y * (this._state.height / 2);
+        const sample = this._rigSamples.get(rigParent);
+        if (sample) {
+            sample.frameId = frameId;
+            sample.x = x;
+            sample.y = y;
+        } else {
+            this._rigSamples.set(rigParent, { frameId, x, y });
+        }
     }
 
     /**

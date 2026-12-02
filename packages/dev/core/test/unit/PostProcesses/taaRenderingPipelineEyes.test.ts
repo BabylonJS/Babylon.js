@@ -114,31 +114,25 @@ describe("TAA of the eyes of a stereo camera", () => {
                 [32, 16],
             ];
 
-            // the largest jitter of each eye, in normalized device coordinates
-            const largest = [
-                [0, 0],
-                [0, 0],
-            ];
+            const samples = new Set<string>();
             for (let frame = 0; frame < thin.samples; frame++) {
                 // (still eyes: the TAA jitters them in every frame)
                 (left as unknown as { _hasMoved: boolean })._hasMoved = (right as unknown as { _hasMoved: boolean })._hasMoved = false;
                 const factors = [left, right].map((eye, index) => resolveAtSize(pipeline, eye, sizes[index][0], sizes[index][1]));
-                // each eye takes the samples of its own sequence over its own pixels: at most half a pixel of its texture
-                [left, right].forEach((eye, index) => {
+                // both eyes take the same sample of the sequence in a frame: the jitter of each eye is that sample over its own pixels
+                const jitters = [left, right].map((eye, index) => {
                     const m = eye.getProjectionMatrix().m;
-                    const jitter = [m[8] - unjittered[index].m[8], m[9] - unjittered[index].m[9]];
-                    for (let axis = 0; axis < 2; axis++) {
-                        expect(Math.abs(jitter[axis])).toBeLessThanOrEqual(1 / sizes[index][axis] + 1e-6);
-                        largest[index][axis] = Math.max(largest[index][axis], Math.abs(jitter[axis]));
-                    }
+                    return [m[8] - unjittered[index].m[8], m[9] - unjittered[index].m[9]];
                 });
+                expect(jitters[1][0]).toBeCloseTo((jitters[0][0] * 64) / 32, 5);
+                expect(jitters[1][1]).toBeCloseTo((jitters[0][1] * 64) / 16, 5);
+                samples.add(jitters[0].map((value) => value.toFixed(5)).join());
                 // each eye drops its history once, when it is created, not when the other eye's size is used
                 expect(factors).toEqual(frame === 0 ? [1, 1] : [thin.factor, thin.factor]);
                 engine.endFrame();
             }
-            // both eyes went through the whole sequence, each one over its own pixels: in pixels, their largest jitters are the same
-            expect(largest[1][0] * 32).toBeCloseTo(largest[0][0] * 64, 5);
-            expect(largest[1][1] * 16).toBeCloseTo(largest[0][1] * 64, 5);
+            // (the eyes go through the whole sequence)
+            expect(samples.size).toBe(thin.samples);
 
             // the history of an eye created again at another size is dropped, the other one is kept
             expect([resolveAtSize(pipeline, left, 48, 48), resolveAtSize(pipeline, right, 32, 16)]).toEqual([1, thin.factor]);
@@ -401,7 +395,7 @@ describe("TAA of the eyes of a stereo camera", () => {
             taa.dispose();
         });
 
-        it("gives each eye its own sequence, which it goes through whole, one sample in each frame", () => {
+        it("gives both eyes the same sample of the sequence in a frame, so that each eye goes through the whole sequence", () => {
             const { left, right } = CreateOffAxisStereoCamera(scene);
             const unjittered = new Map(
                 [left, right].map((eye) => {
@@ -410,49 +404,41 @@ describe("TAA of the eyes of a stereo camera", () => {
                 })
             );
             const taa = createTAA();
-            const samples = new Map([
-                [left, new Set<string>()],
-                [right, new Set<string>()],
-            ]);
+            const samples = new Set<string>();
 
             for (let frame = 0; frame < taa.samples; frame++) {
-                for (const eye of [left, right]) {
-                    samples.get(eye)!.add(
-                        jitterIn(taa, eye, unjittered.get(eye)!)
-                            .map((value) => value.toFixed(5))
-                            .join()
-                    );
-                }
+                const leftJitter = jitterIn(taa, left, unjittered.get(left)!);
+                const rightJitter = jitterIn(taa, right, unjittered.get(right)!);
+                expect(rightJitter[0]).toBeCloseTo(leftJitter[0], 6);
+                expect(rightJitter[1]).toBeCloseTo(leftJitter[1], 6);
+                samples.add(leftJitter.map((value) => value.toFixed(5)).join());
                 engine.endFrame();
             }
 
-            // (taking turns, the eyes do not take every other sample of a shared sequence)
-            expect(samples.get(left)!.size).toBe(taa.samples);
-            expect(samples.get(right)!.size).toBe(taa.samples);
+            expect(samples.size).toBe(taa.samples);
 
             taa.dispose();
         });
 
-        it("gives each eye of a reprojecting TAA its own sequence, which it goes through whole", () => {
+        it("gives each eye of a reprojecting TAA the same sample of the sequence in a frame", () => {
             const { left, right } = CreateOffAxisStereoCamera(scene);
             const taa = createTAA();
             taa.reprojectHistory = true;
             const jitter = (taa as unknown as { _taaMaterialManager: { jitter: { x: number; y: number } } })._taaMaterialManager.jitter;
+            const samples = new Set<string>();
 
-            const samples = new Map([
-                [left, new Set<string>()],
-                [right, new Set<string>()],
-            ]);
             for (let frame = 0; frame < taa.samples; frame++) {
-                for (const eye of [left, right]) {
-                    taa.camera = eye;
-                    taa._updateJitter();
-                    samples.get(eye)!.add([jitter.x, jitter.y].map((value) => value.toFixed(5)).join());
-                }
+                taa.camera = left;
+                taa._updateJitter();
+                const leftJitter = [jitter.x, jitter.y];
+                taa.camera = right;
+                taa._updateJitter();
+                expect([jitter.x, jitter.y]).toEqual(leftJitter);
+                samples.add(leftJitter.map((value) => value.toFixed(5)).join());
                 engine.endFrame();
             }
-            expect(samples.get(left)!.size).toBe(taa.samples);
-            expect(samples.get(right)!.size).toBe(taa.samples);
+
+            expect(samples.size).toBe(taa.samples);
 
             taa.dispose();
         });

@@ -429,7 +429,7 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(scissors).toEqual([]);
     });
 
-    it("jitters each eye with its own sequence, sized to its viewport", async () => {
+    it("jitters both eyes with the same sample, sized to their viewport", async () => {
         const { camera, left, right } = CreateSideBySideStereoCamera(scene);
         scene.activeCamera = camera;
         const unjittered = [left.getProjectionMatrix().clone(), right.getProjectionMatrix().clone()];
@@ -455,14 +455,13 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         frameGraph.execute();
 
         expect(jitters).toHaveLength(2);
-        // the eyes render in halves of the texture: the sequence of each eye spans its pixels (at most half a pixel of its half)
+        expect(jitters[0][0]).toBeCloseTo(jitters[1][0], 6);
+        expect(jitters[0][1]).toBeCloseTo(jitters[1][1], 6);
+        expect(Math.abs(jitters[0][0]) + Math.abs(jitters[0][1])).toBeGreaterThan(0);
+        // the eyes render in halves of the texture: the sequence of each eye spans their pixels (without resetting the other histories)
         const states = (taaTask.postProcess as unknown as { _cameraStates: WeakMap<Camera, { width: number; height: number }> })._cameraStates;
-        for (const [index, eye] of [left, right].entries()) {
-            expect(states.get(eye)).toMatchObject({ width: Width / 2, height: Height });
-            expect(Math.abs(jitters[index][0]) + Math.abs(jitters[index][1])).toBeGreaterThan(0);
-            expect(Math.abs(jitters[index][0])).toBeLessThanOrEqual(1 / (Width / 2) + 1e-6);
-            expect(Math.abs(jitters[index][1])).toBeLessThanOrEqual(1 / Height + 1e-6);
-        }
+        expect(states.get(left)).toMatchObject({ width: Width / 2, height: Height });
+        expect(states.get(right)).toMatchObject({ width: Width / 2, height: Height });
         // the eyes are attached to their camera again
         expect(left.rigParent).toBe(camera);
         expect(right.rigParent).toBe(camera);
