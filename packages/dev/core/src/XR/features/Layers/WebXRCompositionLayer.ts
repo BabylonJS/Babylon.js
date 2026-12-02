@@ -149,13 +149,14 @@ export class WebXRCompositionLayerWrapper<
     }
 
     /**
-     * Disposes the Babylon render-target resources and destroys the native layer when this wrapper owns it.
+     * Releases the Babylon render-target resources and destroys the native layer when this wrapper owns it.
      * If releasing the render-target resources throws, the native layer is still destroyed and the error is rethrown;
      * disposing again retries only what was not released.
+     * @internal
      */
-    public override dispose(): void {
+    protected override _disposeResources(): void {
         WebXRLayerWrapper._DisposeInSteps(
-            () => super.dispose(),
+            () => super._disposeResources(),
             () => {
                 if (this._destroyLayerOnDispose && !this._keepNativeLayerOnDispose && !this._nativeLayerDestroyed) {
                     this.layer.destroy();
@@ -245,11 +246,12 @@ export class WebXRSpatialLayerWrapper<
     }
 
     /**
-     * Disposes the native layer wrapper and its Babylon transform node when the node was created by Babylon.
+     * Releases the native layer wrapper and its Babylon transform node when the node was created by Babylon.
+     * @internal
      */
-    public override dispose(): void {
+    protected override _disposeResources(): void {
         WebXRLayerWrapper._DisposeInSteps(
-            () => super.dispose(),
+            () => super._disposeResources(),
             () => {
                 if (this._ownsTransformNode && !this.transformNode.isDisposed()) {
                     this.transformNode.dispose();

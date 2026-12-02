@@ -1221,6 +1221,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
             false,
             undefined,
             (accepted) => {
+                if (accepted && !removal.dispose) {
+                    // The layer is the app's from now on, even if a later edit of it supersedes this removal: adding it
+                    // again does not make it this feature's to release, whether or not the session accepts that addition.
+                    this._ownedLayers.delete(wrappedLayer);
+                }
                 if (this._pendingRemovals.get(wrappedLayer) !== removal) {
                     // Detached, or added again (which supersedes this removal), meanwhile.
                     return;

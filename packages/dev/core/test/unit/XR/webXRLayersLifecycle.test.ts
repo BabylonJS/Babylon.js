@@ -1685,13 +1685,19 @@ describe("WebXRLayers lifecycle", () => {
             handOvers
                 // A request is only pending on a promise-returning host.
                 .filter((handOver) => host === "promise" || !handOver.includes("pending"))
-                .flatMap((handOver) => (["disable", "detach", "re-enable", "end session"] as Release[]).map((release) => ({ backend, host, handOver, release })))
+                .flatMap((handOver) =>
+                    // The re-add can follow the removal in the same turn: the session then accepts the removal before it
+                    // rejects the re-add, and the accepted removal still hands the quad to the app.
+                    (handOver.startsWith("removeLayer") ? [false, true] : [false]).flatMap((sameTurn) =>
+                        (["disable", "detach", "re-enable", "end session"] as Release[]).map((release) => ({ backend, host, handOver, sameTurn, release }))
+                    )
+                )
         )
     );
 
     it.each(handOverCases)(
-        "$backend, $host host: leaves a quad handed to the app by $handOver alone on $release after a rejected re-add",
-        async ({ backend, host, handOver, release }) => {
+        "$backend, $host host: leaves a quad handed to the app by $handOver alone on $release after a rejected re-add (same turn: $sameTurn)",
+        async ({ backend, host, handOver, sameTurn, release }) => {
             const { harness, featuresManager, feature } = await startSession(backend, host);
             if (handOver.includes("rejected")) {
                 harness.rejectNextRequest();
@@ -1707,24 +1713,27 @@ describe("WebXRLayers lifecycle", () => {
             if (handOver === "detach during a pending removeLayer(dispose: false)") {
                 feature.detach();
             }
-            for (let frame = 0; frame < 2; frame++) {
-                await flush();
-                harness.frame();
+            if (!sameTurn) {
+                for (let frame = 0; frame < 2; frame++) {
+                    await flush();
+                    harness.frame();
+                }
+                if (!feature.attached) {
+                    feature.attach();
+                    await flush();
+                    harness.frame();
+                }
             }
-            if (!feature.attached) {
-                feature.attach();
+
+            // The app adds its layer to the feature again; the session rejects it.
+            harness.rejectNextRequest();
+            feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
+            for (let frame = 0; frame < (sameTurn ? 3 : 1); frame++) {
                 await flush();
                 harness.frame();
             }
             expect(harness.renderState.layers).not.toContain(quadLayer);
             expect(disposeWrapper).not.toHaveBeenCalled();
-
-            // The app adds its layer to the feature again; the session rejects it.
-            harness.rejectNextRequest();
-            feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
-            await flush();
-            harness.frame();
-            expect(harness.renderState.layers).not.toContain(quadLayer);
 
             if (release === "disable") {
                 featuresManager.disableFeature(WebXRFeatureName.LAYERS);
@@ -2071,6 +2080,117 @@ describe("WebXRLayers lifecycle", () => {
             expect(quad.renderTargetTextureProvider).toBeNull();
             expect(quadLayer.destroy).toHaveBeenCalledTimes(nativeDestroyed);
             expect(disposeTransformNode).toHaveBeenCalledTimes(1);
+
+            if (sessionManager.inXRSession) {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+                await flush();
+            }
+            expect(harness.destroyedInUse).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+        }
+    );
+
+    // An observer of something the wrapper releases (a render target of its provider, or its transform node) can dispose
+    // the wrapper again synchronously, whoever started the disposal: the nested call does not reenter a step in progress,
+    // and the disposal in progress finishes. A step that also throws once is still retried by the next disposal.
+    type NestedSource = "render target" | "transform node";
+    const nestedCases = backends.flatMap((backend) =>
+        (["render target", "transform node"] as NestedSource[]).flatMap((source) =>
+            cleanupReleases.flatMap((release) => [false, true].map((failsOnce) => ({ backend, source, release, failsOnce })))
+        )
+    );
+
+    it.each(nestedCases)(
+        "$backend: a synchronous dispose() from an observer of its $source on $release does not reenter the disposal (provider throws once: $failsOnce)",
+        async ({ backend, source, release, failsOnce }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, "void");
+            const quad = feature.createQuadLayer()!;
+            const quadLayer = quad.layer as unknown as MockLayer;
+            harness.frame();
+            harness.frame();
+            const provider = quad.renderTargetTextureProvider!;
+            const renderTarget = (provider as any)._renderTargetTextures[0];
+            expect(renderTarget).toBeDefined();
+            let nestedCalls = 0;
+            const disposeAgain = () => {
+                nestedCalls++;
+                quad.dispose();
+            };
+            if (source === "render target") {
+                renderTarget.onDisposeObservable.add(disposeAgain);
+            } else {
+                quad.transformNode.onDisposeObservable.add(disposeAgain);
+            }
+            const failure = new Error("render target disposal failed");
+            const disposeProviderOriginal = provider.dispose.bind(provider);
+            const disposeProvider = vi.spyOn(provider, "dispose");
+            if (failsOnce) {
+                disposeProvider.mockImplementationOnce(() => {
+                    disposeProviderOriginal();
+                    throw failure;
+                });
+            }
+            const disposeRenderTarget = vi.spyOn(renderTarget, "dispose");
+            const disposeTransformNode = vi.spyOn(quad.transformNode, "dispose");
+            const exitFails = release === "session end, exit fails";
+
+            let thrown: unknown = null;
+            if (release === "app dispose") {
+                feature.removeLayer(quad, false);
+                harness.frame();
+                harness.frame();
+                try {
+                    quad.dispose();
+                } catch (error) {
+                    thrown = error;
+                }
+            } else if (release === "removeLayer") {
+                feature.removeLayer(quad);
+            } else if (release === "detach") {
+                featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+            } else {
+                if (exitFails) {
+                    harness.session.end.mockImplementation(async () => {
+                        throw new DOMException("end failed", "InvalidStateError");
+                    });
+                } else {
+                    harness.markEnded();
+                }
+                await sessionManager.exitXRAsync().catch(() => {});
+                await flush();
+            }
+            for (let frame = 0; frame < 3 && sessionManager.inXRSession; frame++) {
+                harness.frame();
+            }
+
+            const nativeDestroyed = exitFails ? 0 : 1;
+            expect({
+                nestedCalls,
+                thrown: thrown === failure,
+                providerDisposals: disposeProvider.mock.calls.length,
+                renderTargetDisposals: disposeRenderTarget.mock.calls.length,
+                destroyed: quadLayer.destroy.mock.calls.length,
+                transformNodeDisposals: disposeTransformNode.mock.calls.length,
+            }).toEqual({
+                nestedCalls: 1,
+                thrown: failsOnce && release === "app dispose",
+                providerDisposals: 1,
+                renderTargetDisposals: 1,
+                destroyed: nativeDestroyed,
+                transformNodeDisposals: 1,
+            });
+            expect(quad.renderTargetTextureProvider).toBe(failsOnce ? provider : null);
+
+            // The guard does not outlive the disposal: disposing again retries what failed, and only that.
+            quad.dispose();
+            expect({
+                providerDisposals: disposeProvider.mock.calls.length,
+                renderTargetDisposals: disposeRenderTarget.mock.calls.length,
+                destroyed: quadLayer.destroy.mock.calls.length,
+                transformNodeDisposals: disposeTransformNode.mock.calls.length,
+            }).toEqual({ providerDisposals: failsOnce ? 2 : 1, renderTargetDisposals: 1, destroyed: nativeDestroyed, transformNodeDisposals: 1 });
+            expect(quad.renderTargetTextureProvider).toBeNull();
 
             if (sessionManager.inXRSession) {
                 harness.markEnded();

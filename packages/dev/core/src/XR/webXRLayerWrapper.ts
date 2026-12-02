@@ -114,11 +114,33 @@ export class WebXRLayerWrapper<LayerTypeT extends WebXRSupportedLayerType = WebX
         second();
     }
 
+    /** Whether {@link dispose} is running: a nested call made by one of its steps returns at once. */
+    private _isDisposing = false;
+
     /**
      * Disposes the render target provider created for this layer.
      * Disposing a wrapper again releases only what a previous disposal could not (for example, because a callback threw).
+     * A call made while the wrapper is being disposed (for example, by an observer of a render target or node it
+     * releases) returns at once and leaves the disposal in progress to finish.
      */
     public dispose(): void {
+        if (this._isDisposing) {
+            return;
+        }
+        this._isDisposing = true;
+        try {
+            this._disposeResources();
+        } finally {
+            this._isDisposing = false;
+        }
+    }
+
+    /**
+     * Releases the resources of this wrapper, once per {@link dispose}. Subclasses release their own resources after
+     * calling this (see {@link _DisposeInSteps}).
+     * @internal
+     */
+    protected _disposeResources(): void {
         if (this._rttWrapper) {
             this._rttWrapper.dispose();
             this._rttWrapper = null;
