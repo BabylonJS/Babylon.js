@@ -72,4 +72,22 @@ describe("Atmosphere floating origin options", () => {
         expect(captured.y).toBeCloseTo(2.3 + atmosphere.physicalProperties.planetRadius, 6);
         expect(captured.z).toBeCloseTo(-3.4, 6);
     });
+
+    it("wires the atmosphere floating-origin option through the camera update path", () => {
+        const scene = new Scene(engine, { useFloatingOrigin: true });
+        const camera = new FreeCamera("camera", new Vector3(0, 1.7, 0), scene);
+        const light = new DirectionalLight("light", new Vector3(0, -1, 0), scene);
+        const atmosphere = new Atmosphere("atmosphere", scene, [light], { isWorldOriginAtPlanetCenterInFloatingOriginMode: false });
+
+        let cameraHeight: number | null = null;
+        const observer = atmosphere.onAfterUpdateVariablesForCameraObservable.add(() => {
+            cameraHeight = atmosphere.cameraAtmosphereVariables.cameraHeight;
+        });
+
+        (atmosphere as unknown as { _updatePerCameraVariables: (camera: FreeCamera) => void })._updatePerCameraVariables(camera);
+        atmosphere.onAfterUpdateVariablesForCameraObservable.remove(observer);
+
+        expect(cameraHeight).not.toBeNull();
+        expect(cameraHeight!).toBeCloseTo(0.0017, 4);
+    });
 });

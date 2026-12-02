@@ -89,6 +89,7 @@ export class AtmospherePerCameraVariables {
      *
      * The behavior of this value depends on whether floating origin mode is enabled:
      * - If floating origin mode is enabled and world origin is the planet center, this is the camera's global position scaled to kilometers, then offset along its geocentric normal by origin height.
+     * - If floating origin mode is enabled and world origin is on the planet surface, this follows the non-floating path and offsets +Y by `planetRadius + originHeight`.
      * - If floating origin mode is disabled, the camera's y position is offset by the planet radius plus any origin height.
      */
     public get cameraPositionGlobal(): IVector3Like {
