@@ -122,8 +122,21 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return this._epsilon;
     }
 
+    private _isEffectOrthographic = false;
+
     public override updateEffect() {
+        this._isEffectOrthographic = this._isCameraOrthographic();
         super.updateEffect(this._getDefinesForSSAO());
+    }
+
+    /**
+     * Rebuilds the effect if the camera's projection mode differs from the one the current effect was built for.
+     * Does nothing without a camera.
+     */
+    public updateEffectForCameraMode() {
+        if (this.camera && this._isEffectOrthographic !== this._isCameraOrthographic()) {
+            this.updateEffect();
+        }
     }
 
     private _scene: Scene;
@@ -288,13 +301,17 @@ export class ThinSSAO2PostProcess extends EffectWrapper {
         return result;
     }
 
+    private _isCameraOrthographic() {
+        return this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA;
+    }
+
     private _getDefinesForSSAO() {
         const epsilon = this._epsilon ?? 0.02;
         const samples = this._samples ?? 8;
 
         let defines = `#define SSAO\n#define SAMPLES ${samples}\n#define EPSILON ${epsilon.toFixed(4)}`;
 
-        if (this.camera?.mode === Camera.ORTHOGRAPHIC_CAMERA) {
+        if (this._isCameraOrthographic()) {
             defines += `\n#define ORTHOGRAPHIC_CAMERA`;
         }
         if (this._normalsInWorldSpace) {

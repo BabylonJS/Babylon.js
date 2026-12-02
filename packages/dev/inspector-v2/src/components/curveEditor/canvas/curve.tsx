@@ -1,6 +1,6 @@
 import { type FunctionComponent, useCallback } from "react";
 
-import * as React from "react";
+import type * as React from "react";
 import { type CurveData } from "./curveData";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
