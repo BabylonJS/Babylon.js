@@ -177,7 +177,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     private _encodedSpecularColorTextures = new Map<string, ProceduralTexture>();
 
     /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
-    private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture> }>();
+    private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture>; hasTextures: boolean }>();
 
     /** Aborted when the extension is disposed, which happens before the bakes and waits in flight finish when an export fails */
     private readonly _disposal = new AbortController();
@@ -285,6 +285,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             this._openPBRSpecularTextures.set(babylonMaterial, {
                 colorTexture: color.bound ? colorTexture : null,
                 specularTexture: weightSelection.bound ? specularTexture : null,
+                hasTextures: !!(babylonMaterial.specularColorTexture || weight),
             });
             if (colorTexture) {
                 additionalTextures.push(colorTexture);
@@ -641,7 +642,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 const specularWeight = babylonMaterial.specularWeight == 1.0 ? undefined : babylonMaterial.specularWeight;
                 const specularColor = babylonMaterial.specularColor.equalsFloats(1.0, 1.0, 1.0) ? undefined : babylonMaterial.specularColor.asArray();
 
-                if (!specularColorTexture && !specularWeightTexture && specularWeight === undefined && specularColor === undefined) {
+                // A material with specular textures keeps the specular model (EXT_materials_specular_edge_color) when they
+                // are left out or not bound, as the glTF material of a primitive that cannot sample them does.
+                if (!exportedTextures?.hasTextures && !specularColorTexture && !specularWeightTexture && specularWeight === undefined && specularColor === undefined) {
                     return resolve(node);
                 }
                 this._wasUsed = true;

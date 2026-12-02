@@ -577,6 +577,27 @@ describe("glTF exporter", () => {
             expect(resolved).toEqual([0, 0]);
         });
 
+        // With the default specular factors, so that only the maps make the material use KHR_materials_specular.
+        for (const graph of ["without", "with"] as const) {
+            it(`keeps the specular model of a material whose map is left out or not bound (${graph} a graph)`, async () => {
+                material.specularWeight = 1;
+                createBox("withoutUV2", false);
+                if (graph === "with") {
+                    createBox("withUV2", true);
+                }
+
+                const gltf = await ExportGltfAsync(testScene.scene, graph === "with" ? graphOptions([material], []) : undefined);
+
+                // Without a graph the map is left out, as no primitive can sample it; with one, it is not bound to the
+                // material the graph references, which some primitives cannot sample it on.
+                expect(gltf.materials).toHaveLength(1);
+                expect((gltf.materials as IMaterial[])[0].extensions!.KHR_materials_specular).toEqual({
+                    extensions: { EXT_materials_specular_edge_color: { specularEdgeColorEnabled: true } },
+                });
+                expect(gltf.extensionsUsed).toEqual(expect.arrayContaining(["KHR_materials_specular", "EXT_materials_specular_edge_color"]));
+            });
+        }
+
         it("does not ask the provider for the materials it references when every primitive can sample the map", async () => {
             createBox("first", true);
             createBox("second", true);
