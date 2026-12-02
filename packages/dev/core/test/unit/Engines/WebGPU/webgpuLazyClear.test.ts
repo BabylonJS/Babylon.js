@@ -184,6 +184,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     // The swap chain and its depth texture, as _initializeMainAttachments sets them up
     const swapChain = { name: "canvas", format: "bgra8unorm", createView: () => ({ name: "canvas" }) };
     internals._context = { getCurrentTexture: () => swapChain };
+    // the main attachments are created for the size the canvas has when the engine is resized (initAsync is not run)
+    internals._mainTextureExtends = { width: canvas.width, height: canvas.height, depthOrArrayLayers: 1 };
     internals._mainRenderPassWrapper.colorAttachmentGPUTextures = [{ set: () => {}, format: "bgra8unorm", underlyingResource: swapChain }];
     internals._mainRenderPassWrapper.depthTextureFormat = "depth24plus-stencil8";
     internals._mainRenderPassWrapper.renderPassDescriptor = {
