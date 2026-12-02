@@ -661,9 +661,9 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(passes.map((pass) => pass.target)).toEqual([defaultRT, defaultRT]);
     });
 
-    // Some consumers keep, across the cameras that share them, state sized from the prepass of the camera they process (a history, a
-    // back depth): the cameras they process keep the single target of the size of the canvas, as before, until they have such state
-    // per camera. The other cameras and consumers are unaffected.
+    // Some consumers keep, across the cameras that share them, state sized from the prepass of the camera they process (a back depth):
+    // the cameras they process keep the single target of the size of the canvas, as before. TAA keeps a history per camera: each camera
+    // renders at the size of its output, with its own history. The other cameras and consumers are unaffected.
     const statefulConsumers: [name: string, pipeline: (cameras: Camera[]) => PostProcessRenderPipeline, targetSize: Size, state: { history: boolean; backDepth: boolean }][] = [
         [
             "TAA with reprojection",
@@ -672,7 +672,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 taa.reprojectHistory = true;
                 return taa;
             },
-            CanvasSize,
+            [64, 32],
             { history: true, backDepth: false },
         ],
         [
@@ -681,7 +681,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 new TAARenderingPipeline("taa", scene, cameras);
                 return new SSAO2RenderingPipeline("ssao", scene, 1, cameras);
             },
-            CanvasSize,
+            [64, 32],
             { history: true, backDepth: false },
         ],
         [
@@ -709,6 +709,15 @@ describe("PrePassRenderer targets of the scene", () => {
                 }
                 bindTexture.call(this, name, texture);
             });
+            // the weight of the new frame in the resolve of each camera (1 ignores the history)
+            const factors: { camera: string; factor: number }[] = [];
+            const setFloat = Effect.prototype.setFloat;
+            vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
+                if (name === "factor") {
+                    factors.push({ camera: scene.activeCamera!.name, factor: value });
+                }
+                return setFloat.call(this, name, value);
+            });
             const backDepth = built instanceof SSRRenderingPipeline ? built.backfaceDepthRenderer?.getDepthMap() : undefined;
             expect(!!backDepth).toBe(state.backDepth);
             const resizeBackDepth = vi.spyOn(backDepth ?? new RenderTargetTexture("none", 1, scene), "resize");
@@ -726,12 +735,125 @@ describe("PrePassRenderer targets of the scene", () => {
             expect(take(disposed)).toEqual([]);
             expect(createRenderTargetTexture).not.toHaveBeenCalled();
             expect(resizeBackDepth).not.toHaveBeenCalled();
-            // the history accumulates on both cameras: each frame of each camera samples the other of the two history textures
+            // the history accumulates on both cameras: each frame of each camera samples the other of its two history textures, and
+            // blends it with the configured factor (the static cameras do not drop their history)
             const historyFrames = state.history ? 12 : 0;
             expect(histories.map((history) => history.camera)).toEqual(Array.from({ length: historyFrames }, (_, i) => (i % 2 ? "target" : "canvas")));
-            expect(new Set(histories.map((history) => history.texture)).size).toBe(state.history ? 2 : 0);
-            expect(histories.filter((history, i) => i > 0 && history.texture === histories[i - 1].texture)).toEqual([]);
+            expect(new Set(histories.map((history) => history.texture)).size).toBe(state.history ? 4 : 0);
+            for (const name of ["canvas", "target"]) {
+                const own = histories.filter((history) => history.camera === name).map((history) => history.texture);
+                expect(new Set(own).size).toBe(state.history ? 2 : 0);
+                expect(own.filter((texture, i) => i > 0 && texture === own[i - 1])).toEqual([]);
+            }
+            const taa = scene.postProcessRenderPipelineManager.supportedPipelines.find((supported) => supported instanceof TAARenderingPipeline);
+            const factor = (taa as TAARenderingPipeline | undefined)?.factor;
+            expect(factors).toEqual(histories.map((history) => ({ camera: history.camera, factor })));
         });
+    });
+
+    // The cameras drawing to the same output overlay their images there (the output is not cleared between them): they render through
+    // the same target, the one the previous cameras drew into, at the size of the canvas if one of them needs it.
+    const overlays: [name: string, consumers: [first: string, second: string], size: Size][] = [
+        ["neither keeps shared state", ["ssao", "ssao"], [64, 32]],
+        ["only the second keeps shared state (a back depth)", ["ssao", "ssr"], CanvasSize],
+        ["only the first keeps shared state (a back depth)", ["ssr", "ssao"], CanvasSize],
+        ["both keep shared state (a back depth)", ["ssr", "ssr"], CanvasSize],
+        ["only the second keeps state per camera (a TAA history)", ["ssao", "taa"], [64, 32]],
+    ];
+    describe.each(overlays)("two cameras drawing to the same smaller output, when %s", (_name, consumers, size) => {
+        it("renders both cameras through one target", async () => {
+            const output = new RenderTargetTexture("shared output", { width: 64, height: 32 }, scene);
+            const cameras = [camera("first"), camera("second")];
+            cameras.forEach((overlay) => (overlay.outputRenderTarget = output));
+            scene.activeCameras = cameras;
+            cameras.forEach((overlay, i) => {
+                switch (consumers[i]) {
+                    case "ssao":
+                        new SSAO2RenderingPipeline("ssao" + i, scene, 1, [overlay]);
+                        break;
+                    case "ssr": {
+                        const ssr = new SSRRenderingPipeline("ssr" + i, scene, [overlay]);
+                        ssr.enableAutomaticThicknessComputation = true;
+                        break;
+                    }
+                    case "taa":
+                        new TAARenderingPipeline("taa" + i, scene, [overlay]);
+                        break;
+                }
+            });
+            await settle();
+            take(created);
+            take(disposed);
+
+            frames(3);
+            expect(passes.map((pass) => [pass.camera, pass.bound.width, pass.bound.height])).toEqual([
+                ["first", ...size],
+                ["second", ...size],
+            ]);
+            expect(passes[1].target).toBe(passes[0].target);
+            expect(take(created)).toEqual([]);
+            expect(take(disposed)).toEqual([]);
+        });
+    });
+
+    it("keeps the target of each of three cameras of different sizes rendered in turn, one per frame, from a cold start", async () => {
+        const cameras = [camera("wide", [64, 32]), camera("square", [48, 48]), camera("small", [32, 16])];
+        new SSAO2RenderingPipeline("ssao", scene, 1, cameras);
+        let next = 0;
+        const roundRobin = () => {
+            scene.activeCameras = [cameras[next]];
+            next = (next + 1) % cameras.length;
+            frame();
+        };
+        // (the effects compile while the cameras are rendered in turn)
+        await vi.waitFor(
+            () => {
+                roundRobin();
+                expect(cameras.every((rendered) => rendered._postProcesses.every((postProcess) => !postProcess || postProcess.isReady()))).toBe(true);
+                expect(scene.isReady()).toBe(true);
+            },
+            { timeout: 5000, interval: 5 }
+        );
+        for (let i = 0; i < cameras.length; i++) {
+            roundRobin();
+        }
+        take(created);
+        take(disposed);
+        const targets = new Map<string, PrePassRenderTarget>();
+
+        for (let i = 0; i < 4 * cameras.length; i++) {
+            roundRobin();
+            const [pass] = passes;
+            const output = cameras.find((rendered) => rendered.name === pass.camera)!.outputRenderTarget!.renderTarget!;
+            expect([pass.camera, pass.bound.width, pass.bound.height]).toEqual([pass.camera, output.width, output.height]);
+            // each camera finds its target again
+            if (targets.has(pass.camera)) {
+                expect(pass.target).toBe(targets.get(pass.camera));
+            }
+            targets.set(pass.camera, pass.target);
+        }
+        expect(take(created)).toEqual([]);
+        expect(take(disposed)).toEqual([]);
+        expect(new Set(targets.values()).size).toBe(3);
+    });
+
+    it("forgets the outputs disposed while the other outputs of their target keep rendering through it", async () => {
+        const spectator = camera("spectator");
+        const transient = [camera("kept", [64, 32]), camera("transient1", [64, 32]), camera("transient2", [64, 32])];
+        const { prePass } = await setup([spectator, ...transient]);
+        const target = passes.find((pass) => pass.camera === "kept")!.target;
+        expect(target._outputs).toEqual(transient.map((rendered) => rendered.outputRenderTarget));
+
+        // the transient outputs go, without an output replacing them: the cameras still rendered find their targets again
+        scene.activeCameras = [spectator, transient[0]];
+        transient[1].outputRenderTarget!.dispose();
+        transient[2].outputRenderTarget!.dispose();
+        take(created);
+        frame();
+
+        expect(passes.map((pass) => pass.target)).toEqual([prePass.defaultRT, target]);
+        expect(target._outputs).toEqual([transient[0].outputRenderTarget]);
+        expect(take(created)).toEqual([]);
     });
 
     it("keeps the prepass of a render target texture sharing the TAA of its camera at the size of the canvas", async () => {

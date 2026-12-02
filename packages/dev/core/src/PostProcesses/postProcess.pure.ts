@@ -333,6 +333,13 @@ export class PostProcess {
     public _requiresCanvasSizedPrePass = false;
 
     /**
+     * True if the state of this post process sized from its input is kept per camera (see _requiresCanvasSizedPrePass): the cameras rendering
+     * the scene at different sizes do not share it, but a render target texture rendering the post-processes of its camera does.
+     * @internal
+     */
+    public _keepsSizedStatePerCamera = false;
+
+    /**
      * Returns the fragment url or shader name used in the post process.
      * @returns the fragment url or name in the shader store.
      */

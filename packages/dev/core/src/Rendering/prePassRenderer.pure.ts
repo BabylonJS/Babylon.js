@@ -275,7 +275,11 @@ export class PrePassRenderer {
             }
         } else {
             this._sceneRenderId++;
+            this._forgetDisposedOutputs(this.defaultRT);
             if (this._sceneTargets.length) {
+                for (let i = 0; i < this._sceneTargets.length; i++) {
+                    this._forgetDisposedOutputs(this._sceneTargets[i]);
+                }
                 this._releaseUnusedSceneTargets();
             }
             this._currentTarget = this.defaultRT;
@@ -312,7 +316,7 @@ export class PrePassRenderer {
      * @returns true if that prepass is rendered at the size of the canvas, as before, rather than at the size of the texture
      */
     public _keepsCanvasSizeFor(target: PrePassRenderTarget): boolean {
-        return this._keepsCanvasSize || this._requiresCanvasSize(this._getPostProcessesSource(target));
+        return this._keepsCanvasSize || this._requiresCanvasSize(this._getPostProcessesSource(target), false);
     }
 
     private _geometryBuffer: Nullable<GeometryBufferRenderer>;
@@ -467,10 +471,10 @@ export class PrePassRenderer {
             wrapper &&
             (camera._multiviewTexture ||
                 output!.getViewCount() !== 1 ||
-                ((wrapper.width !== canvasWidth || wrapper.height !== canvasHeight) && this._requiresCanvasSize(camera._postProcesses)))
+                ((wrapper.width !== canvasWidth || wrapper.height !== canvasHeight) && this._outputRequiresCanvasSize(output!, camera)))
         ) {
             // Both eyes at once (not a draw that a target of the scene, single view, receives), or post-processes keeping state sized from
-            // their input across cameras: a target of the size of the canvas, as before
+            // their input across cameras, on a camera drawing to this output: a target of the size of the canvas, as before
             output = null;
             wrapper = null;
         }
@@ -483,11 +487,48 @@ export class PrePassRenderer {
         return this._findSceneTarget(output, width, height);
     }
 
-    private _requiresCanvasSize(postProcesses: Nullable<PostProcess>[]): boolean {
+    /**
+     * @param postProcesses the post-processes of a camera
+     * @param sceneCamera true for the post-processes of a camera rendering the scene, false for those a render target texture renders
+     * @returns true if one of them keeps state sized from its input that the cameras it processes share. A post-process keeping that state
+     * per camera (a TAA history) does not share it between the cameras rendering the scene, but does with a render target texture
+     * rendering the post-processes of its camera (the same camera, at another size)
+     */
+    private _requiresCanvasSize(postProcesses: Nullable<PostProcess>[], sceneCamera: boolean): boolean {
         for (let i = 0; i < postProcesses.length; i++) {
             const postProcess = postProcesses[i];
-            if (postProcess && postProcess._requiresCanvasSizedPrePass) {
+            if (postProcess && postProcess._requiresCanvasSizedPrePass && !(sceneCamera && postProcess._keepsSizedStatePerCamera)) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The cameras drawing to the same output overlay their images there: the scene does not clear the output between them, so each one
+     * must render through the target the previous ones drew into. If one of them needs the size of the canvas, they all render at it.
+     * @param output the output of the camera
+     * @param camera the camera about to render the scene
+     * @returns true if a camera drawing to this output has post-processes that need a target of the size of the canvas
+     */
+    private _outputRequiresCanvasSize(output: RenderTargetTexture, camera: Camera): boolean {
+        if (this._requiresCanvasSize(camera._postProcesses, true)) {
+            return true;
+        }
+        const cameras = this._scene.activeCameras;
+        if (!cameras) {
+            return false;
+        }
+        for (let i = 0; i < cameras.length; i++) {
+            const other = cameras[i];
+            if (other !== camera && other.outputRenderTarget === output && this._requiresCanvasSize(other._postProcesses, true)) {
+                return true;
+            }
+            const eyes = other._rigCameras;
+            for (let j = 0; j < eyes.length; j++) {
+                if (eyes[j] !== camera && eyes[j].outputRenderTarget === output && this._requiresCanvasSize(eyes[j]._postProcesses, true)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -504,25 +545,24 @@ export class PrePassRenderer {
             }
         }
 
-        // No target has this size. A target that this output rendered through follows it once its outputs were all resized away from
-        // its size (like the eyes of an XR camera, resized together), as the default target follows the canvas: _checkSize resizes it
-        // when it is bound. The default target takes the size of the first output of the scene.
-        if (this._outputsLeft(defaultRT, output) || defaultRT._sceneRenderId < 0) {
+        // No target has this size. A target whose outputs were all resized away from its size or disposed follows them: the one this output
+        // rendered through first (like the eyes of an XR camera, resized together, as the default target follows the canvas: _checkSize
+        // resizes it when it is bound), then any other (an XR session creates its outputs again). The default target takes the size of the
+        // first output of the scene. A target that an output still has the size of is kept, even when no camera rendered through it lately
+        // (cameras rendered in turn, one per frame): _releaseUnusedSceneTargets releases it once no camera renders through it anymore.
+        if (defaultRT._sceneRenderId < 0 || this._outputsLeft(defaultRT, output, true)) {
             target = defaultRT;
         }
         for (let i = 0; !target && i < targets.length; i++) {
-            if (this._outputsLeft(targets[i], output)) {
+            if (this._outputsLeft(targets[i], output, true)) {
                 target = targets[i];
             }
         }
-        // Otherwise a target that no camera rendered through in this render of the scene nor in the previous one takes this size, rather
-        // than being kept unused alongside a new one
-        const idle = this._sceneRenderId - 1;
-        if (!target && defaultRT._sceneRenderId < idle) {
+        if (!target && this._outputsLeft(defaultRT, output, false)) {
             target = defaultRT;
         }
         for (let i = 0; !target && i < targets.length; i++) {
-            if (targets[i]._sceneRenderId < idle) {
+            if (this._outputsLeft(targets[i], output, false)) {
                 target = targets[i];
             }
         }
@@ -533,13 +573,14 @@ export class PrePassRenderer {
     }
 
     /**
-     * @returns true if the target was rendered through for this output, and its outputs (the canvas included) all have another size now
+     * @returns true if the outputs of the target (the canvas included) all have another size now, or were disposed
      * @param target a target of the scene
      * @param output the output (null: the canvas)
+     * @param own true to only take a target that was rendered through for this output
      */
-    private _outputsLeft(target: PrePassRenderTarget, output: Nullable<RenderTargetTexture>): boolean {
+    private _outputsLeft(target: PrePassRenderTarget, output: Nullable<RenderTargetTexture>, own: boolean): boolean {
         const outputs = target._outputs;
-        if (outputs.indexOf(output) === -1) {
+        if (own && outputs.indexOf(output) === -1) {
             return false;
         }
         const width = target.getRenderWidth();
@@ -571,16 +612,27 @@ export class PrePassRenderer {
         }
         const outputs = target._outputs;
         if (outputs.indexOf(output) === -1) {
-            // forget the disposed outputs (an XR session creates new ones), rather than holding them
-            for (let i = outputs.length - 1; i >= 0; i--) {
-                if (outputs[i] && !outputs[i]!.renderTarget) {
-                    outputs.splice(i, 1);
-                }
-            }
             outputs.push(output);
         }
         target._output = output;
         target._sceneRenderId = this._sceneRenderId;
+    }
+
+    /**
+     * Forgets the disposed outputs of a target (an XR session creates new ones), rather than holding them and scanning them for every
+     * camera: once per render of the scene, whether or not cameras keep rendering through the target
+     * @param target a target of the scene
+     */
+    private _forgetDisposedOutputs(target: PrePassRenderTarget): void {
+        const outputs = target._outputs;
+        for (let i = outputs.length - 1; i >= 0; i--) {
+            if (outputs[i] && !outputs[i]!.renderTarget) {
+                outputs.splice(i, 1);
+            }
+        }
+        if (target._output && !target._output.renderTarget) {
+            target._output = null;
+        }
     }
 
     private _createSceneTarget(width: number, height: number): PrePassRenderTarget {
