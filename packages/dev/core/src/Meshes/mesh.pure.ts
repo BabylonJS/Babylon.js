@@ -210,9 +210,6 @@ class _InternalMeshDataInfo {
     public _LODLevels = new Array<MeshLODLevel>();
     /** Alternative definition of LOD level, using screen coverage instead of distance */
     public _useLODScreenCoverage: boolean = false;
-    public _onLODLevelSelection: ((distance: number, mesh: Mesh, selectedLevel: Nullable<Mesh>) => void) | undefined = undefined;
-    /** Whether the mesh counts in its scene's _lodLevelSelectionCallbackCount */
-    public _countsLODLevelSelectionCallback = false;
     public _checkReadinessObserver: Nullable<Observer<Scene>>;
 
     public _onMeshReadyObserverAdded: (observer: Observer<Mesh>) => void;
@@ -517,27 +514,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * User defined function used to change how LOD level selection is done
      * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/LOD
      */
-    public get onLODLevelSelection(): (distance: number, mesh: Mesh, selectedLevel: Nullable<Mesh>) => void {
-        return this._internalMeshDataInfo._onLODLevelSelection!;
-    }
-
-    public set onLODLevelSelection(value: (distance: number, mesh: Mesh, selectedLevel: Nullable<Mesh>) => void) {
-        this._internalMeshDataInfo._onLODLevelSelection = value;
-        this._updateLODLevelSelectionCallbackCount();
-    }
-
-    /**
-     * Counts the mesh in its scene's LOD level selection callbacks while it has LOD levels and the callback, and is not disposed:
-     * deciding whether to defer the clear of a camera's target then checks a count
-     */
-    private _updateLODLevelSelectionCallbackCount(): void {
-        const internalDataInfo = this._internalMeshDataInfo;
-        const counts = !!internalDataInfo._onLODLevelSelection && internalDataInfo._LODLevels.length > 0 && !this.isDisposed();
-        if (counts !== internalDataInfo._countsLODLevelSelectionCallback) {
-            internalDataInfo._countsLODLevelSelectionCallback = counts;
-            this._scene._lodLevelSelectionCallbackCount += counts ? 1 : -1;
-        }
-    }
+    public onLODLevelSelection: (distance: number, mesh: Mesh, selectedLevel: Nullable<Mesh>) => void;
 
     // Private
     /** @internal */
@@ -1193,7 +1170,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         const level = new MeshLODLevel(distanceOrScreenCoverage, mesh);
         this._internalMeshDataInfo._LODLevels.push(level);
-        this._updateLODLevelSelectionCallbackCount();
 
         if (mesh) {
             mesh._masterMesh = this;
@@ -1238,7 +1214,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 }
             }
         }
-        this._updateLODLevelSelectionCallbackCount();
 
         this._sortLODLevels();
         return this;
@@ -1273,6 +1248,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (compareSign * internalDataInfo._LODLevels[internalDataInfo._LODLevels.length - 1].distanceOrScreenCoverage > compareSign * compareValue) {
             if (this.onLODLevelSelection) {
+                // the callback may draw into the camera's target: a clear still deferred comes first
+                this._scene._clearCameraFrameBufferBeforeCallback();
                 this.onLODLevelSelection(compareValue, this, this);
             }
             return this;
@@ -1297,6 +1274,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 }
 
                 if (this.onLODLevelSelection) {
+                    this._scene._clearCameraFrameBufferBeforeCallback();
                     this.onLODLevelSelection(compareValue, this, level.mesh);
                 }
 
@@ -1305,6 +1283,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         if (this.onLODLevelSelection) {
+            this._scene._clearCameraFrameBufferBeforeCallback();
             this.onLODLevelSelection(compareValue, this, this);
         }
         return this;
@@ -3838,8 +3817,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         }
 
         super.dispose(doNotRecurse, disposeMaterialAndTextures);
-
-        this._updateLODLevelSelectionCallbackCount();
     }
 
     /** @internal */

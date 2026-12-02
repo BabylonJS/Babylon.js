@@ -785,8 +785,13 @@ export class Skeleton implements IAnimatable {
         // Remove from scene
         this.getScene().removeSkeleton(this);
 
-        // its observers no longer run (and its scene forgets them)
-        this.onBeforeComputeObservable.clear();
+        // its scene forgets its observers for good: one added from now on does not register it again
+        const beforeComputeObservable = this.onBeforeComputeObservable;
+        if (beforeComputeObservable instanceof _RegisteredObservable) {
+            beforeComputeObservable._detach();
+        } else {
+            beforeComputeObservable.clear();
+        }
 
         if (this._parentContainer) {
             const index = this._parentContainer.skeletons.indexOf(this);

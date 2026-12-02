@@ -1525,7 +1525,13 @@ export class TransformNode extends Node {
             this._parentContainer = null;
         }
 
-        this.onAfterWorldMatrixUpdateObservable.clear();
+        // its scene forgets its observers for good: one added from now on (from a dispose callback) does not register it again
+        const worldMatrixObservable = this.onAfterWorldMatrixUpdateObservable;
+        if (worldMatrixObservable instanceof _RegisteredObservable) {
+            worldMatrixObservable._detach();
+        } else {
+            worldMatrixObservable.clear();
+        }
 
         if (doNotRecurse) {
             const transformNodes = this.getChildTransformNodes(true);

@@ -23,6 +23,7 @@ import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceV
 import { PrecisionDate } from "core/Misc/precisionDate";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Mesh as MeshClass, type Mesh } from "core/Meshes/mesh";
+import { MeshLODLevel } from "core/Meshes/meshLODLevel";
 import { Observable } from "core/Misc/observable";
 import { Bone } from "core/Bones/bone";
 import { Skeleton } from "core/Bones/skeleton";
@@ -476,6 +477,26 @@ describe("Clear of a camera's target", () => {
             expect(sorts).toContain(canvasCamera.uniqueId);
         });
 
+        // The ways to add an observer to an observable and leave it with none
+        const ObserverRemovals: ((observable: Observable<any>) => void)[] = [
+            (observable) => observable.remove(observable.add(() => {})),
+            (observable) => observable.add(() => {}).remove(),
+            (observable) => observable.add(() => {}).remove(true),
+            (observable) => {
+                const callback = () => {};
+                observable.add(callback);
+                observable.removeCallback(callback);
+            },
+            (observable) => {
+                observable.addOnce(() => {});
+                observable.notifyObservers(null as any);
+            },
+            (observable) => {
+                observable.add(() => {});
+                observable.clear();
+            },
+        ];
+
         // Deciding whether to defer the clear checks the world matrix observers of the nodes that have some, not each node of the
         // scene, nor those whose observers were removed (however they were)
         it("checks the world matrix observers of the nodes that have some only", () => {
@@ -489,25 +510,7 @@ describe("Clear of a camera's target", () => {
                 () => false
             );
             // nodes that had an observer and have none left
-            const removals: ((observable: Observable<TransformNode>) => void)[] = [
-                (observable) => observable.remove(observable.add(() => {})),
-                (observable) => observable.add(() => {}).remove(),
-                (observable) => observable.add(() => {}).remove(true),
-                (observable) => {
-                    const callback = () => {};
-                    observable.add(callback);
-                    observable.removeCallback(callback);
-                },
-                (observable) => {
-                    observable.addOnce(() => {});
-                    observable.notifyObservers(null as any);
-                },
-                (observable) => {
-                    observable.add(() => {});
-                    observable.clear();
-                },
-            ];
-            removals.forEach((remove, index) => remove(nodes[7 + index].onAfterWorldMatrixUpdateObservable));
+            ObserverRemovals.forEach((remove, index) => remove(nodes[7 + index].onAfterWorldMatrixUpdateObservable));
             const observables = new Set<unknown>(nodes.map((node) => node.onAfterWorldMatrixUpdateObservable));
             scene.render();
             engine.endFrame();
@@ -532,33 +535,66 @@ describe("Clear of a camera's target", () => {
             expect(visits).toBe(2);
         });
 
-        // Deciding whether to defer the clear checks a count of the LOD level selection callbacks, not each mesh with LOD levels
-        it("checks the LOD level selection callbacks of the meshes that have some only", () => {
+        // A LOD level selection callback is not predicted: the clear comes right before a callback that runs. Deciding whether to
+        // defer the clear reads no mesh, and a callback that does not run (its mesh is not evaluated) leaves the clear deferred.
+        it("clears the camera's target before the LOD level selection callbacks that run only", () => {
             const meshes: Mesh[] = [];
             for (let index = 0; index < 1000; index++) {
                 const mesh = CreateBox(`mesh ${index}`, { size: 1 }, scene);
                 mesh.addLODLevel(1000, null);
                 meshes.push(mesh);
             }
-            let reads = 0;
-            const hasLODLevels = Object.getOwnPropertyDescriptor(MeshClass.prototype, "hasLODLevels")!.get!;
-            vi.spyOn(MeshClass.prototype, "hasLODLevels", "get").mockImplementation(function (this: Mesh) {
-                reads++;
-                return hasLODLevels.call(this);
-            });
+            const levelReads = vi.spyOn(MeshClass.prototype, "getLODLevels");
+            const clears = vi.spyOn(scene, "_clearCameraFrameBufferBeforeCallback");
+            const deferred = ["clear canvas", "draw canvas camera into canvas", "render background for texture camera", "clear output", "draw texture camera into output"];
 
-            expect((scene as any)._nodeObserversMayDraw()).toBe(false);
-            expect(reads).toBe(0);
+            // 1,000 meshes with LOD levels and no callback: nothing is asked of the scene
+            expect(RenderFrame()).toEqual(deferred);
+            expect(clears).toHaveBeenCalledTimes(0);
+
+            // a callback on a mesh that is not evaluated does not run
+            meshes[500].onLODLevelSelection = () => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    events.push(`paint into ${Bound()}`);
+                }
+            };
+            meshes[500].setEnabled(false);
+            expect(RenderFrame()).toEqual(deferred);
+            expect(clears).toHaveBeenCalledTimes(0);
+
+            meshes[500].setEnabled(true);
+            expect(RenderFrame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "clear output",
+                "paint into output",
+                "render background for texture camera",
+                "draw texture camera into output",
+            ]);
+            // once for each selection of that mesh's LOD: by each of the two cameras, in each of the two frames
+            expect(clears).toHaveBeenCalledTimes(4);
+            // the LOD levels of the meshes are not read to decide
+            expect(levelReads).toHaveBeenCalledTimes(0);
+        });
+
+        // While a render target renders, a LOD level selection callback is one of its draw-time hooks, as the observers of its meshes
+        // and materials are: it draws into the render target, and the clear of the camera's target stays deferred
+        it("leaves the clear deferred past a LOD level selection callback that runs while a render target renders", () => {
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(1000, null);
+            // the cameras do not evaluate it: the render target selects its LOD
+            scene.removeMesh(mesh);
+            background.renderList!.push(mesh);
+            mesh.onLODLevelSelection = () => events.push(`paint into ${Bound()}`);
+
             expect(RenderFrame()).toEqual([
                 "clear canvas",
                 "draw canvas camera into canvas",
                 "render background for texture camera",
+                "paint into background",
                 "clear output",
                 "draw texture camera into output",
             ]);
-            meshes[500].onLODLevelSelection = () => {};
-            expect((scene as any)._nodeObserversMayDraw()).toBe(true);
-            expect(reads).toBe(0);
         });
 
         // The scene forgets the observables, skeletons and meshes whose observers or callbacks no longer run (their owner disposed, its
@@ -688,6 +724,101 @@ describe("Clear of a camera's target", () => {
                     expected: deferred,
                 },
                 {
+                    lifecycle: "a mesh subclass that initialises the LOD level selection callback as a field",
+                    act: () => {
+                        class PaintingMesh extends MeshClass {
+                            public override onLODLevelSelection = Paint;
+                        }
+                        const mesh = new PaintingMesh("lod", scene);
+                        scene.getMeshByName("box")!.geometry!.applyToMesh(mesh);
+                        mesh.addLODLevel(1000, null);
+                    },
+                    expected: painted,
+                },
+                {
+                    lifecycle: "a mesh whose LOD level selection callback is an own property, as a JavaScript class field defines it",
+                    act: () => {
+                        const mesh = CreateBox("lod", { size: 1 }, scene);
+                        mesh.addLODLevel(1000, null);
+                        Object.defineProperty(mesh, "onLODLevelSelection", { value: Paint, writable: true, enumerable: true, configurable: true });
+                    },
+                    expected: painted,
+                },
+                {
+                    lifecycle: "a mesh with an LOD level selection callback whose LOD levels are emptied through getLODLevels()",
+                    act: () => {
+                        const mesh = LODMesh("lod");
+                        RenderFrame();
+                        mesh.getLODLevels().length = 0;
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a mesh whose LOD level selection callback is set with no LOD level, then a level pushed through getLODLevels()",
+                    act: () => {
+                        const mesh = CreateBox("lod", { size: 1 }, scene);
+                        mesh.onLODLevelSelection = Paint;
+                        RenderFrame();
+                        mesh.getLODLevels().push(new MeshLODLevel(1000, null));
+                    },
+                    expected: painted,
+                },
+                {
+                    lifecycle: "a mesh with an LOD level selection callback that is not evaluated (the active meshes are frozen without it)",
+                    act: () => {
+                        const mesh = LODMesh("lod");
+                        mesh.setEnabled(false);
+                        RenderFrame();
+                        scene.freezeActiveMeshes();
+                        RenderFrame();
+                        mesh.setEnabled(true);
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a node disposed, whose dispose callback adds a drawing observer",
+                    act: () => {
+                        const node = new TransformNode("node", scene);
+                        node.onAfterWorldMatrixUpdateObservable.add(() => {});
+                        node.onDisposeObservable.add(() => node.onAfterWorldMatrixUpdateObservable.add(Paint));
+                        node.dispose();
+                        expect(node.onAfterWorldMatrixUpdateObservable.hasObservers()).toBe(true);
+                        expect(HeldByScene(node.onAfterWorldMatrixUpdateObservable)).toBe(false);
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a mesh disposed, whose dispose callback adds a drawing observer",
+                    act: () => {
+                        const mesh = CreateBox("disposed", { size: 1 }, scene);
+                        mesh.onDisposeObservable.add(() => mesh.onAfterWorldMatrixUpdateObservable.add(Paint));
+                        mesh.dispose();
+                        expect(mesh.onAfterWorldMatrixUpdateObservable.hasObservers()).toBe(true);
+                        expect(HeldByScene(mesh.onAfterWorldMatrixUpdateObservable)).toBe(false);
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a skeleton disposed, then a drawing observer added",
+                    act: () => {
+                        const skeleton = DirtySkeleton();
+                        skeleton.onBeforeComputeObservable.add(() => {});
+                        scene.getMeshByName("box")!.skeleton = null;
+                        skeleton.dispose();
+                        skeleton.onBeforeComputeObservable.add(Paint);
+                        expect(HeldByScene(skeleton.onBeforeComputeObservable)).toBe(false);
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a moving node's only world matrix observer, which draws, moved to the top of the list",
+                    act: () => {
+                        const observable = MovingBox().onAfterWorldMatrixUpdateObservable;
+                        observable.makeObserverTopPriority(observable.add(Paint));
+                    },
+                    expected: painted,
+                },
+                {
                     lifecycle: "a mesh with an LOD level selection callback removed from the scene, whose instance still renders",
                     act: () => {
                         const mesh = LODMesh("lod");
@@ -712,6 +843,34 @@ describe("Clear of a camera's target", () => {
                 act();
 
                 expect(RenderFrame()).toEqual(expected);
+            });
+
+            // The scene forgets an observable when its last observer is removed, whether or not the registered observables are checked
+            // again: a callback or a state that keeps the clear first, checked before them, does not keep the nodes reachable
+            it.each([
+                { state: "a persistent LOD level selection callback", setup: () => void LODMesh("lod") },
+                { state: "a custom LOD selector", setup: () => void (scene.customLODSelector = (mesh) => mesh) },
+                { state: "a before-camera observer that may draw", setup: () => void scene.onBeforeCameraRenderObservable.add(() => {}) },
+                { state: "render targets disabled", setup: () => void (scene.renderTargetsEnabled = false) },
+                { state: "no frame rendered since", setup: null },
+            ])("forgets the nodes whose observers were removed and that left the scene, with $state", async ({ setup }) => {
+                setup?.();
+                RenderFrame();
+                const nodes = ObserverRemovals.map((remove, index) => {
+                    const node = new TransformNode(`node ${index}`, scene);
+                    remove(node.onAfterWorldMatrixUpdateObservable);
+                    scene.removeTransformNode(node);
+                    return node;
+                });
+                // the removals that were deferred are done
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                if (setup) {
+                    RenderFrame();
+                }
+
+                for (const node of nodes) {
+                    expect(HeldByScene(node.onAfterWorldMatrixUpdateObservable)).toBe(false);
+                }
             });
         });
 

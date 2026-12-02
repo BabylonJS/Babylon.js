@@ -359,7 +359,13 @@ export class Observable<T> implements IReadonlyObservable<T> {
 
     // This should only be called when not iterating over _observers to avoid callback skipping.
     // Removes an observer from the _observer Array.
-    private _remove(observer: Nullable<Observer<T>>, updateCounter = true): boolean {
+    /**
+     * @internal
+     * @param observer the observer to remove
+     * @param updateCounter whether the observer was marked for removal (false when it is moved in the list)
+     * @returns true if the observer was in the list
+     */
+    protected _remove(observer: Nullable<Observer<T>>, updateCounter = true): boolean {
         if (!observer) {
             return false;
         }
@@ -542,7 +548,7 @@ export interface _IObservableRegistry {
      */
     _addRegisteredObservable(observable: _RegisteredObservable<any>): void;
     /**
-     * Unregisters an observable that was cleared
+     * Unregisters an observable that was cleared, or whose last observer was removed
      * @param observable the observable, registered
      */
     _removeRegisteredObservable(observable: _RegisteredObservable<any>): void;
@@ -551,11 +557,15 @@ export interface _IObservableRegistry {
 /**
  * @internal
  * An observable that registers itself with its owner's registry when an observer is added to it, after a clear as well, and
- * unregisters itself when it is cleared. The registry forgets by itself an observable whose observers were all removed.
+ * unregisters itself when its last observer is removed or when it is cleared. Once its owner is disposed (see _detach) it no longer
+ * registers: the registry does not hold a disposed owner.
  */
 export class _RegisteredObservable<T> extends Observable<T> {
     /** The index of the observable in its registry's list, or -1 when it is not registered */
     public _registryIndex = -1;
+
+    /** Whether the owner was disposed */
+    private _detached = false;
 
     /**
      * Creates a new observable
@@ -591,17 +601,70 @@ export class _RegisteredObservable<T> extends Observable<T> {
         unregisterOnFirstCall?: boolean
     ): Nullable<Observer<T>> {
         const observer = super.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
-        if (observer && this._registryIndex === -1) {
-            this._owner.getScene()._addRegisteredObservable(this);
+        if (observer) {
+            this._register();
         }
         return observer;
     }
 
     /**
-     * Clear the list of observers, and unregisters the observable
+     * Clear the list of observers, and unregisters the observable: an observer added later registers it again
      */
     public override clear(): void {
         super.clear();
+        this._unregister();
+    }
+
+    /**
+     * Clears the list of observers and unregisters the observable for good: its owner is disposed. An observer added later (from a
+     * dispose callback of the owner, for instance) does not register it again.
+     */
+    public _detach(): void {
+        this._detached = true;
+        this.clear();
+    }
+
+    /**
+     * Moves the observer to the top of the observer list
+     * @param observer the observer to move
+     */
+    public override makeObserverTopPriority(observer: Observer<T>): void {
+        super.makeObserverTopPriority(observer);
+        this._register();
+    }
+
+    /**
+     * Moves the observer to the bottom of the observer list
+     * @param observer the observer to move
+     */
+    public override makeObserverBottomPriority(observer: Observer<T>): void {
+        super.makeObserverBottomPriority(observer);
+        this._register();
+    }
+
+    /**
+     * @internal
+     * Removes an observer from the list, and unregisters the observable when it was the last one: the registry forgets the
+     * observable whether or not it is checked again
+     * @param observer the observer to remove
+     * @param updateCounter whether the observer was marked for removal (false when it is moved in the list)
+     * @returns true if the observer was in the list
+     */
+    protected override _remove(observer: Nullable<Observer<T>>, updateCounter = true): boolean {
+        const removed = super._remove(observer, updateCounter);
+        if (removed && this.observers.length === 0) {
+            this._unregister();
+        }
+        return removed;
+    }
+
+    private _register(): void {
+        if (this._registryIndex === -1 && !this._detached) {
+            this._owner.getScene()._addRegisteredObservable(this);
+        }
+    }
+
+    private _unregister(): void {
         if (this._registryIndex !== -1) {
             this._owner.getScene()._removeRegisteredObservable(this);
         }

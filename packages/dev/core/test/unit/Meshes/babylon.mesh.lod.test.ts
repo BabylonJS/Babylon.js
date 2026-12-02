@@ -8,7 +8,6 @@ import { Vector3 } from "core/Maths/math.vector";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
-import { type Nullable } from "core/types";
 
 describe("Babylon Mesh Levels of Details", () => {
     let subject: Engine;
@@ -180,14 +179,14 @@ describe("Babylon Mesh Levels of Details", () => {
                     meshName?: string;
                     selectedLevel?: string | null;
                 } = {};
-                // onLODLevelSelection is an accessor: vi.spyOn would call its getter without the mesh
-                const registerSpy = vi.fn((_distance: number, _mesh: Mesh, _selectedLevel: Nullable<Mesh>) => {
+                knot0.onLODLevelSelection = (_distance, _mesh, _selectedLevel) => {
                     onLODLevelSelectionArgs.distance = _distance;
                     onLODLevelSelectionArgs.meshName = _mesh.name;
                     onLODLevelSelectionArgs.selectedLevel = _selectedLevel?.name;
                     return null;
-                });
-                knot0.onLODLevelSelection = registerSpy;
+                };
+
+                const registerSpy = vi.spyOn(knot0, "onLODLevelSelection");
 
                 expect(registerSpy).toHaveBeenCalledTimes(0);
 

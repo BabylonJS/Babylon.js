@@ -5263,17 +5263,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * The registered observables whose observers may run before a camera's target is cleared: the world matrix observables of the
-     * nodes and the before-compute observables of the skeletons that had an observer added, were not cleared since, and still had
-     * observers when last checked
+     * nodes and the before-compute observables of the skeletons, not disposed, that have observers (an observable unregisters when
+     * its last observer is removed or when it is cleared)
      */
     private _registeredObservables: _RegisteredObservable<any>[] = [];
-
-    /**
-     * @internal
-     * The number of meshes with LOD levels, not disposed, whose LOD level selection callback is set (it runs when their LOD is
-     * selected, in the evaluation of the active meshes or while the render targets render, before a camera's target is cleared)
-     */
-    public _lodLevelSelectionCallbackCount = 0;
 
     /**
      * @internal
@@ -5290,7 +5283,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * @internal
-     * Unregisters an observable: it was cleared (its node or skeleton disposed), or none of its observers is left
+     * Unregisters an observable: it was cleared, its node or skeleton was disposed, or none of its observers is left
      * @param observable the observable, registered
      */
     public _removeRegisteredObservable(observable: _RegisteredObservable<any>): void {
@@ -5307,13 +5300,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /**
      * Whether the observers and callbacks of the scene's nodes and skeletons may draw into the bound target: the world matrix
      * observers of a node that moved, which run when it computes its world matrix, the before-compute observers of a dirty skeleton,
-     * the scene's custom LOD selector and the LOD level selection callbacks of meshes with LOD levels. It checks the registered
-     * observables only, and forgets those with no observer left (however their observers were removed): its cost follows the
-     * observables with observers, not the scene's size or past subscriptions.
+     * and the scene's custom LOD selector. It checks the registered observables only: its cost follows the observables with
+     * observers, not the scene's size or past subscriptions. An observable unregisters by itself when its last observer is removed,
+     * whether this check runs or not; one whose observers are all about to be removed is forgotten here already. A mesh's LOD level
+     * selection callback is not predicted: the clear comes right before the callback when it runs in the evaluation of the active
+     * meshes (see _clearCameraFrameBufferBeforeCallback).
      * @returns true if an observer or a callback may draw
      */
     private _nodeObserversMayDraw(): boolean {
-        if (this._lodLevelSelectionCallbackCount > 0 || (this.customLODSelector !== undefined && this.customLODSelector !== null)) {
+        if (this.customLODSelector !== undefined && this.customLODSelector !== null) {
             return true;
         }
         const observables = this._registeredObservables;
@@ -5398,10 +5393,31 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _projectionMatrixBeforeClear: Nullable<Matrix> = null;
     /** The eye position of the camera before that clear: the scene's eye position while its view is the kept one */
     private _eyePositionBeforeClear: Nullable<Vector3> = null;
-    /** The camera whose target's clear is still deferred, while a step of the camera draw render target stage runs */
+    /**
+     * The camera whose target's clear is still deferred, while the active meshes are evaluated or a step of the camera draw render
+     * target stage runs: a callback or a step can then have it cleared, which sets this to null
+     */
     private _pendingClearCamera: Nullable<Camera> = null;
-    /** Whether a render target rendered for that camera before the step */
+    /**
+     * For a step, whether a render target rendered for that camera before the step. After a clear in the evaluation of the active
+     * meshes, whether the camera's target must be bound again before the camera draws.
+     */
     private _pendingClearTargetsRendered = false;
+
+    /**
+     * @internal
+     * Clears the camera's target, if its clear is still deferred, right before a callback that runs in the evaluation of the active
+     * meshes and may draw into it (a mesh's LOD level selection callback): the clear follows the callbacks that run, with no list or
+     * count of them to maintain. While a render target renders, a callback is one of that target's draw-time hooks, as its material
+     * and mesh observers are, and the clear stays deferred.
+     */
+    public _clearCameraFrameBufferBeforeCallback(): void {
+        const camera = this._pendingClearCamera;
+        if (camera && !this._intermediateRendering) {
+            this._pendingClearCamera = null;
+            this._pendingClearTargetsRendered = this._clearPendingCameraFrameBuffer(camera, false, false);
+        }
+    }
 
     /**
      * @internal
@@ -5608,7 +5624,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         // Meshes
-        this._evaluateActiveMeshes();
+        if (clearPending) {
+            // A LOD level selection callback that runs has the target cleared first: see _clearCameraFrameBufferBeforeCallback
+            const pendingClearCamera = this._pendingClearCamera;
+            const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
+            this._pendingClearCamera = camera;
+            this._evaluateActiveMeshes();
+            if (this._pendingClearCamera !== camera) {
+                clearPending = false;
+                needRebind = this._pendingClearTargetsRendered;
+            }
+            this._pendingClearCamera = pendingClearCamera;
+            this._pendingClearTargetsRendered = pendingClearTargetsRendered;
+        } else {
+            this._evaluateActiveMeshes();
+        }
 
         // Software skinning
         for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
