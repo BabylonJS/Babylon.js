@@ -509,8 +509,7 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
             return;
         }
 
-        // Do not block in blend mode.
-        if (!this._canRenderMesh(renderingMesh, material)) {
+        if (!this._canRenderMesh(renderingMesh, material) || !this._shouldRenderMesh(renderingMesh)) {
             return;
         }
 
@@ -527,11 +526,6 @@ export class ThinSelectionOutlineLayer extends ThinEffectLayer {
         // Managing instances
         const batch = renderingMesh._getInstancesRenderList(subMesh._id, !!replacementMesh);
         if (batch.mustReturn) {
-            return;
-        }
-
-        // Early Exit per mesh
-        if (!this._shouldRenderMesh(renderingMesh)) {
             return;
         }
 
