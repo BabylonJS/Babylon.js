@@ -136,7 +136,7 @@ variable group) because they contain credentials:
 | ----------------- | ----------------------------------------- | -------------------------------------------------------------------------------- |
 | `GitHubPAT`       | cd-publish (retired)                      | GitHub Personal Access Token for git push and version scripts                    |
 | `GitHubReadToken` | cd-cdn-deploy, cd-mcp-registry (optional) | Read-only GitHub token for polling the release API without anonymous rate limits |
-| `MCP_PRIVATE_KEY` | cd-mcp-registry                           | Hex Ed25519 private key for MCP Registry DNS authentication of `babylonjs.com`   |
+| `MCP_PRIVATE_KEY` | cd-mcp-registry                           | Hex Ed25519 private key for MCP Registry HTTP authentication of `babylonjs.com`  |
 | `SEARCH_KEY`      | ci-documentation                          | Search API key for documentation builds                                          |
 
 ### Manual YAML Configuration
@@ -194,7 +194,7 @@ each stable tag `X` it:
    versions are available on npm.
 5. Re-checks the checkout and runs the publisher directly with Node. Only this
    step receives `MCP_PRIVATE_KEY`, and the publisher passes it only to its
-   `mcp-publisher login dns --domain babylonjs.com` process.
+   `mcp-publisher login http --domain babylonjs.com` process.
 
 The publisher validates all seven `server.json` manifests, skips versions
 already published with identical metadata, and publishes the rest. A version
@@ -210,8 +210,10 @@ which entries are pending.
 
 One-time setup:
 
-- Generate an Ed25519 key pair with OpenSSL 3 and add the TXT record
-  `v=MCPv1; k=ed25519; p=<public key>` at the `babylonjs.com` apex.
+- Generate an Ed25519 key pair with OpenSSL 3 and serve the proof line
+  `v=MCPv1; k=ed25519; p=<public key>` as plain text at
+  `https://babylonjs.com/.well-known/mcp-registry-auth`. The registry fetches
+  it on every login, so it must stay published.
 - Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
   `cd-mcp-registry` only. Never store it in the repository.
 
