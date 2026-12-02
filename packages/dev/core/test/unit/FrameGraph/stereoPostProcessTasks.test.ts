@@ -1154,6 +1154,30 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         expect(jittered()).toBe(false);
     });
 
+    it("keeps dropping the histories of the TAA task after a context loss when the graph is rebuilt, until the task is disposed: the engine no longer holds it", async () => {
+        const restoreObservers = () => engine.onContextRestoredObservable.observers.filter((observer) => !observer._willBeUnregistered).length;
+        const { camera } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        const invalidateHistories = vi.spyOn(taaTask.postProcess, "_invalidateHistories");
+        await frameGraph.buildAsync(false);
+        const observers = restoreObservers();
+        await frameGraph.buildAsync(false);
+        invalidateHistories.mockClear();
+
+        // the task is recorded again around the same post-process, which still listens, once
+        expect(restoreObservers()).toBe(observers);
+        engine.onContextRestoredObservable.notifyObservers(engine);
+        expect(invalidateHistories).toHaveBeenCalledTimes(1);
+
+        taaTask.dispose();
+
+        // (the other tasks of the graph still listen)
+        expect(restoreObservers()).toBe(observers - 1);
+        engine.onContextRestoredObservable.notifyObservers(engine);
+        expect(invalidateHistories).toHaveBeenCalledTimes(1);
+    });
+
     // the binding callbacks the passes give applyFullScreenEffect over two frames
     function recordBindingCallbacks(): Set<unknown> {
         const callbacks = new Set<unknown>();
