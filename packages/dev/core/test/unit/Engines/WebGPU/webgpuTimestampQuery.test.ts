@@ -1,6 +1,7 @@
 import { WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
 import { WebGPUDurationMeasure, WebGPUTimestampQuery } from "core/Engines/WebGPU/webgpuTimestampQuery";
 import { WebGPUEngine } from "core/Engines/webgpuEngine";
+import { RegisterEnginesWebGPUExtensionsEngineQuery } from "core/Engines/WebGPU/Extensions/engine.query.pure";
 import { Observable } from "core/Misc/observable";
 import { describe, expect, it, vi } from "vitest";
 
@@ -314,5 +315,200 @@ describe("WebGPU query set readback on device loss", () => {
         const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as GPUQueryType, t.device as any, t.bufferManager as any);
 
         await expect(querySet.readValue(0)).rejects.toBe(error);
+    });
+});
+
+// A frame engine with the real timestamp helper. Its encoders record what they carry, and its queue records what each submission carries:
+// a submission that references a destroyed query set is dropped, as WebGPU validation drops it.
+function timedEngine() {
+    RegisterEnginesWebGPUExtensionsEngineQuery();
+    const t = setup();
+    const querySets: { destroyed: boolean; destroy: () => void }[] = [];
+    t.device.createQuerySet = vi.fn(() => {
+        const querySet = { destroyed: false, destroy: () => (querySet.destroyed = true) };
+        querySets.push(querySet);
+        return querySet;
+    }) as any;
+    const instrumented = () => {
+        const e = encoder();
+        e.finish = vi.fn(() => ({ encoder: e }) as any);
+        return e;
+    };
+    const submits: { stamps: string[]; dropped: boolean }[] = [];
+    const submit = (commandBuffers: { encoder: ReturnType<typeof encoder> }[]) => {
+        const stamps: string[] = [];
+        const referenced: { destroyed: boolean }[] = [];
+        for (const { encoder: e } of commandBuffers) {
+            for (const pass of e.passes) {
+                stamps.push(pass.timestampWrites!.beginningOfPassWriteIndex === 0 ? "start" : "end");
+                referenced.push(pass.timestampWrites!.querySet as any);
+            }
+            for (const call of e.resolveQuerySet.mock.calls as unknown as [{ destroyed: boolean }][]) {
+                stamps.push("resolve");
+                referenced.push(call[0]);
+            }
+        }
+        submits.push({ stamps, dropped: referenced.some((querySet) => querySet.destroyed) });
+    };
+    const noop = () => {};
+    const engine = Object.assign(frameEngine(), {
+        _caps: { timerQuery: {} },
+        _uploadEncoder: instrumented(),
+        _renderEncoder: instrumented(),
+        _device: { queue: { submit }, createCommandEncoder: instrumented, createTexture: () => ({ createView: () => ({}), format: "depth32float" }) },
+        onEndFrameObservable: new Observable(),
+        _snapshotRecordAgain: false,
+        _snapshotHeldBack: false,
+        _snapshotRendering: { endFrame: noop },
+        maxFramesInFlight: 0,
+        _textureHelper: { setCommandEncoder: noop, destroyDeferredTextures: noop, releaseTexture: noop },
+        _bufferManager: { setSubData: noop, destroyDeferredBuffers: noop },
+        countersLastFrame: {},
+        _counters: {},
+        _cacheRenderPipeline: { endFrame: noop },
+        _cacheBindGroups: { endFrame: noop },
+        _options: { antialias: false },
+        _mainRenderPassWrapper: {},
+        _setDepthTextureFormat: noop,
+        _setColorFormat: noop,
+        _startMainRenderPass: noop,
+        getRenderWidth: () => 4,
+        getRenderHeight: () => 4,
+    }) as any as WebGPUEngine;
+    const query = new WebGPUTimestampQuery(engine, t.device as any, t.bufferManager as any);
+    (engine as any)._timestampQuery = query;
+    engine.captureGPUFrameTime(true);
+    const counter = query.gpuFrameTimeCounter;
+    const frame = async () => {
+        engine.beginFrame();
+        engine.endFrame();
+        await tick();
+    };
+    return { t, engine, query, counter, querySets, submits, frame };
+}
+
+describe("WebGPU frame timestamps across the submissions of a frame", () => {
+    it("starts the sample in the first submission of a frame flushed by a begin-frame observer, and counts it once after the last", async () => {
+        const f = timedEngine();
+        f.engine.onBeginFrameObservable.addOnce(() => f.engine.flushFramebuffer());
+
+        f.engine.beginFrame();
+        await tick();
+        expect(f.submits).toEqual([{ stamps: ["start"], dropped: false }]);
+        expect(f.counter.count).toBe(0);
+
+        f.engine.endFrame();
+        expect(f.submits).toEqual([
+            { stamps: ["start"], dropped: false },
+            { stamps: ["end", "resolve"], dropped: false },
+        ]);
+        expect(f.counter.count).toBe(0);
+        await tick();
+        expect(f.counter.count).toBe(1);
+        expect(f.counter.current).toBe(2500);
+    });
+
+    // A resize in the middle of a frame (registered views of different sizes) clears the new depth texture in a frame of its own.
+    it.each([
+        { flushes: 0, label: "right after the frame begins" },
+        { flushes: 1, label: "after a flush of the frame" },
+    ])("keeps measuring a frame resized $label until the frame ends", async ({ flushes }) => {
+        const f = timedEngine();
+        f.engine.beginFrame();
+        for (let i = 0; i < flushes; ++i) {
+            f.engine.flushFramebuffer();
+        }
+        (f.engine as any)._initializeMainAttachments();
+        await tick();
+        expect(f.counter.count).toBe(0);
+        f.engine.endFrame();
+        await tick();
+
+        const stamps = f.submits.flatMap((s) => s.stamps);
+        expect(stamps).toEqual(["start", "end", "resolve"]);
+        expect(f.submits[f.submits.length - 1].stamps).toEqual(["end", "resolve"]);
+        expect(f.counter.count).toBe(1);
+    });
+
+    it("does not measure the depth clear of a resize between frames, and measures the next frame", async () => {
+        const f = timedEngine();
+        (f.engine as any)._initializeMainAttachments();
+        await tick();
+        expect(f.submits.flatMap((s) => s.stamps)).toEqual([]);
+        expect(f.counter.count).toBe(0);
+
+        await f.frame();
+        expect(f.submits.flatMap((s) => s.stamps)).toEqual(["start", "end", "resolve"]);
+        expect(f.counter.count).toBe(1);
+    });
+});
+
+describe("WebGPU frame time capture disabled during a frame", () => {
+    const Disablers = [
+        { when: "by a begin-frame observer", observe: (e: WebGPUEngine) => e.captureGPUFrameTime(false), enabledAgain: false },
+        {
+            when: "by a begin-frame observer after a flush",
+            observe: (e: WebGPUEngine) => {
+                e.flushFramebuffer();
+                e.captureGPUFrameTime(false);
+            },
+            enabledAgain: false,
+        },
+        {
+            when: "and enabled again by a begin-frame observer",
+            observe: (e: WebGPUEngine) => {
+                e.captureGPUFrameTime(false);
+                e.captureGPUFrameTime(true);
+            },
+            enabledAgain: true,
+        },
+    ];
+
+    it.each(Disablers)("still submits the frame when disabled $when, then releases the query set", async ({ observe, enabledAgain }) => {
+        const f = timedEngine();
+        await f.frame();
+        expect(f.counter.count).toBe(1);
+
+        f.engine.onBeginFrameObservable.addOnce(() => observe(f.engine));
+        await f.frame();
+
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
+        expect(f.querySets[0].destroyed).toBe(true);
+        expect(f.counter.count).toBe(1);
+
+        await f.frame();
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
+        expect(f.counter.count).toBe(enabledAgain ? 2 : 1);
+        expect(f.querySets).toHaveLength(enabledAgain ? 2 : 1);
+    });
+
+    it.each([false, true])("adds no sample from a readback that completes after the capture is disabled (enabled again: %s)", async (enabledAgain) => {
+        const f = timedEngine();
+        let finishReadback!: () => void;
+        f.t.mapAsync.mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    finishReadback = resolve;
+                })
+        );
+        f.engine.beginFrame();
+        f.engine.endFrame();
+        await tick();
+
+        // As an end-frame observer would, while the readback of the frame is pending.
+        f.engine.captureGPUFrameTime(false);
+        f.engine.captureGPUFrameTime(enabledAgain);
+        f.engine.beginFrame();
+        finishReadback();
+        await tick();
+        expect(f.counter.count).toBe(0);
+
+        // A frame begun by a new capture is measured on its own.
+        f.engine.endFrame();
+        await tick();
+        expect(f.counter.count).toBe(enabledAgain ? 1 : 0);
+        const measured = ["start", "end", "resolve"];
+        expect(f.submits.flatMap((s) => s.stamps)).toEqual(enabledAgain ? [...measured, ...measured] : measured);
+        expect(f.submits.every((s) => !s.dropped)).toBe(true);
     });
 });

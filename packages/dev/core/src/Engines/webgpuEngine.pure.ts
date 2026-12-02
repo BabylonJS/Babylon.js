@@ -1333,11 +1333,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthStencilAttachment: mainDepthAttachment,
         };
 
-        this.beginFrame();
-        this._startMainRenderPass(true, null, true, false);
-        this._endCurrentRenderPass();
-        this._frameId--; // We don't want to count the frame as a real frame, because it was only used to initialize the depth texture
-        this.endFrame();
+        // A resize can come in the middle of a frame (registered views of different sizes): the depth clear frame must not end its timestamp sample
+        this._timestampQuery.framesSuspended = true;
+        try {
+            this.beginFrame();
+            this._startMainRenderPass(true, null, true, false);
+            this._endCurrentRenderPass();
+            this._frameId--; // We don't want to count the frame as a real frame, because it was only used to initialize the depth texture
+            this.endFrame();
+        } finally {
+            this._timestampQuery.framesSuspended = false;
+        }
     }
 
     /**

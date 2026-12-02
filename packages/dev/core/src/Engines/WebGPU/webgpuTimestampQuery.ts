@@ -20,6 +20,12 @@ export class WebGPUTimestampQuery {
     private _measureDuration: WebGPUDurationMeasure;
     private _measureDurationState = 0;
 
+    /**
+     * Set while the engine records a frame of its own, as the depth clear of a resize does: that frame is not measured,
+     * and it neither starts nor ends the sample of a frame it is recorded in.
+     */
+    public framesSuspended = false;
+
     public get gpuFrameTimeCounter() {
         return this._gpuFrameTimeCounter;
     }
@@ -50,22 +56,31 @@ export class WebGPUTimestampQuery {
                 return;
             }
         } else {
-            this._measureDuration.dispose();
+            // Capture stops now, but commands recorded and not submitted yet can reference the query set (the start stamp of the frame,
+            // pass stamps, a resolve): destroying it before they are submitted would invalidate the whole submission
+            const measureDuration = this._measureDuration;
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+            this._engine._whenSubmittedAsync().then(() => measureDuration.dispose());
         }
     }
 
     public startFrame(commandEncoder: GPUCommandEncoder): void {
-        if (this._enabled && this._measureDurationState === 0) {
+        if (this._enabled && this._measureDurationState === 0 && !this.framesSuspended) {
             this._measureDuration.start(commandEncoder);
             this._measureDurationState = 1;
         }
     }
 
     public endFrame(commandEncoder: GPUCommandEncoder): void {
-        if (this._measureDurationState === 1) {
+        if (this._measureDurationState === 1 && !this.framesSuspended) {
             this._measureDurationState = 2;
+            const measureDuration = this._measureDuration;
             // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-            this._measureDuration.stop(commandEncoder).then((duration) => {
+            measureDuration.stop(commandEncoder).then((duration) => {
+                // A readback of a capture disabled since then: no sample, and the state belongs to the capture enabled after it, if any
+                if (measureDuration !== this._measureDuration || !this._enabled) {
+                    return;
+                }
                 if (duration !== null && duration >= 0) {
                     this._gpuFrameTimeCounter.fetchNewFrame();
                     this._gpuFrameTimeCounter.addCount(duration, true);
@@ -99,7 +114,10 @@ export class WebGPUTimestampQuery {
     }
 
     public dispose() {
-        this._measureDuration?.dispose();
+        // A disabled capture has already given its query set to the next submission, which the engine disposal releases
+        if (this._enabled) {
+            this._measureDuration.dispose();
+        }
     }
 }
 
