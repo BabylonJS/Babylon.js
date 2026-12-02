@@ -261,11 +261,11 @@ export class Effect implements IDisposable {
     private _isReady = false;
     private _compilationError = "";
     private _allFallbacksProcessed = false;
-    // The requester that created the effect, whose callbacks are the callbacks of the effect (see _getFromCache)
-    private _requester?: DrawWrapper;
+    // The requester that created the effect, held weakly: the effect must not keep the draw state of its creator (see _getFromCache)
+    private _creator?: WeakSet<DrawWrapper>;
     // The waiting requests of the callers that got the effect from the engine cache while it was compiling, by requester (see _getFromCache)
     private _cacheHits?: Map<object, CacheHitCallbacks>;
-    // The requesters already given the result of the current compilation
+    // The requesters whose callback was already called with the result of the current compilation
     private _calledCacheHits?: Nullable<WeakSet<object>>;
     private _attributesNames: string[];
     private _attributes: number[];
@@ -374,7 +374,7 @@ export class Effect implements IDisposable {
             this.defines = options.defines;
             this.onError = options.onError;
             this.onCompiled = options.onCompiled;
-            this._requester = options.requester;
+            this._creator = options.requester && new WeakSet([options.requester]);
             this._fallbacks = options.fallbacks;
             this._indexParameters = options.indexParameters;
             this._transformFeedbackVaryings = options.transformFeedbackVaryings || null;
@@ -678,10 +678,11 @@ export class Effect implements IDisposable {
      * Gets this effect for a caller that found it in the engine cache, and calls the callbacks of the caller with the result of the
      * compilation: right away if the compilation (fallbacks included) is complete, else when it completes.
      * The lookups with the same requester are retries of one request (like a material that looks the effect up again in every frame until
-     * it is compiled), which gets the result of a compilation once. Each lookup without requester is a request of its own. The effect calls
-     * the callbacks of its creator itself, so the lookups of its creator are not requests.
+     * it is compiled), which gets the result of a compilation once, with the callbacks of its last lookup. Each lookup without requester is
+     * a request of its own. The effect calls the callbacks it was created with itself, so they are not requested again by its creator.
      * Like for any synchronous callback, if reading the callbacks from the options or a callback called right away throws, the lookup is
-     * undone (the reference of the caller is given back and a retry calls the callback again) and the exception is thrown to the caller.
+     * undone (the reference of the caller is given back, its requester waits again for the effect it waited for before, and a retry calls
+     * the callback again) and the exception is thrown to the caller.
      * The callbacks of the waiting requests are called by the compilation once its result is set (see _notifyCacheHitWaiters).
      * @param options defines the creation options of the caller, if the caller gave options
      * @param onCompiled defines the function to call when the effect is compiled, if the caller did not give options
@@ -697,29 +698,38 @@ export class Effect implements IDisposable {
         // Taken first: a callback (also one called while checking the readiness) can release the other references
         this._refCount++;
         let requester: DrawWrapper | undefined;
+        let previousPendingEffect: Nullable<Effect> | undefined;
         try {
             if (options) {
                 // Like the constructor, the callbacks come from the options when the caller gave options
                 ({ onCompiled, onError, requester } = options);
             }
-            if ((onCompiled || onError) && (!requester || requester !== this._requester)) {
+            if (requester) {
+                if (this._creator?.has(requester)) {
+                    // Only the callbacks the effect calls itself are not requested
+                    onCompiled = onCompiled === this.onCompiled ? null : onCompiled;
+                    onError = onError === this.onError ? null : onError;
+                }
+                // A retry uses the record of the waiting request
+                const request = this._cacheHits?.get(requester);
+                if (request && (request[0] !== onCompiled || request[1] !== onError)) {
+                    request[0] = onCompiled;
+                    request[1] = onError;
+                }
+            }
+            if (onCompiled || onError) {
                 if (requester) {
                     // The handle of the request: a requester waits for one effect at a time, and changes it to cancel the request (see DrawWrapper._pendingEffect)
+                    previousPendingEffect = requester._pendingEffect;
                     requester._pendingEffect = this;
                 }
                 // isReady() can complete a parallel compilation (WebGL): it returns false if a callback of the effect then throws, but the result is set
                 const compiled = this.isReady() || this._isReady;
                 if (compiled || (this._allFallbacksProcessed && this._compilationError)) {
-                    if (this._markCacheHitAsCalled(requester)) {
-                        if (compiled) {
-                            onCompiled?.(this);
-                        } else {
-                            onError?.(this, this._compilationError);
-                        }
-                    }
-                } else {
-                    const callbacks: CacheHitCallbacks = [onCompiled, onError];
-                    (this._cacheHits ??= new Map()).set(requester ?? callbacks, callbacks);
+                    this._callCacheHit(compiled, requester, onCompiled, onError);
+                } else if (!requester || !this._cacheHits?.has(requester)) {
+                    const request: CacheHitCallbacks = [onCompiled, onError];
+                    (this._cacheHits ??= new Map()).set(requester ?? request, request);
                 }
             }
         } catch (e) {
@@ -728,6 +738,10 @@ export class Effect implements IDisposable {
             // reference is given back without disposing the effect
             if (requester) {
                 this._calledCacheHits?.delete(requester);
+                if (requester._pendingEffect === this) {
+                    // The handle is still the one of this lookup: the request it replaced waits again
+                    requester._pendingEffect = previousPendingEffect;
+                }
             }
             if (Effect.PersistentMode) {
                 this._refCount--;
@@ -744,41 +758,42 @@ export class Effect implements IDisposable {
         if (!requests) {
             return;
         }
-        for (const [requester, callbacks] of requests) {
+        for (const [requester, request] of requests) {
             requests.delete(requester);
-            const [onCompiled, onError] = callbacks;
-            // A request is cancelled when its requester no longer waits for this effect (like a disposed material), also by a callback called before
-            if ((requester === callbacks || (<DrawWrapper>requester)._pendingEffect === this) && this._markCacheHitAsCalled(requester)) {
+            try {
+                this._callCacheHit(compiled, requester === request ? undefined : <DrawWrapper>requester, request[0], request[1]);
+            } catch (e) {
+                // Reported on its own: it must not stop the other requests, nor be taken for an error of the compilation running the callback.
+                // Neither must the report, which can throw (like a hook of the logger): the thrown value is given as is, not formatted
                 try {
-                    if (compiled) {
-                        onCompiled?.(this);
-                    } else {
-                        onError?.(this, this._compilationError);
-                    }
-                } catch (e) {
-                    // Reported on its own: it must not stop the other requests, nor be taken for an error of the compilation running the callback.
-                    // Neither must the report, which can throw (like a hook of the logger): the thrown value is given as is, not formatted
-                    try {
-                        Logger.Error(["A callback of a caller of the cached effect failed:", e]);
-                    } catch {
-                        // Nothing else can report it
-                    }
+                    Logger.Error(["A callback of a caller of the cached effect failed:", e]);
+                } catch {
+                    // Nothing else can report it
                 }
             }
         }
     }
 
-    private _markCacheHitAsCalled(requester: object | undefined): boolean {
+    // Calls the callback of a request that matches the result of the compilation
+    private _callCacheHit(compiled: boolean, requester: DrawWrapper | undefined, onCompiled: CacheHitCallbacks[0], onError: CacheHitCallbacks[1]) {
+        if (!(compiled ? onCompiled : onError)) {
+            // Not a delivery: a later lookup can give the callback
+            return;
+        }
         // Each lookup without requester is a request of its own
-        if (!requester) {
-            return true;
+        if (requester) {
+            const called = (this._calledCacheHits ??= new WeakSet());
+            // A request is cancelled when its requester no longer waits for this effect (like a disposed material), also by a callback called before
+            if (requester._pendingEffect !== this || called.has(requester)) {
+                return;
+            }
+            called.add(requester);
         }
-        const called = (this._calledCacheHits ??= new WeakSet());
-        if (called.has(requester)) {
-            return false;
+        if (compiled) {
+            onCompiled!(this);
+        } else {
+            onError!(this, this._compilationError);
         }
-        called.add(requester);
-        return true;
     }
 
     private _checkIsReady(previousPipelineContext: Nullable<IPipelineContext>) {

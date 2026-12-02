@@ -3,6 +3,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
 import { ThinEngine } from "core/Engines/thinEngine.pure";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { type WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 import { Vector3 } from "core/Maths/math.vector";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { Effect, type IEffectCreationOptions } from "core/Materials/effect";
@@ -53,6 +54,46 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
             expect(call).toHaveLength(1);
             expect(call[0]).toBe(effect);
         }
+    };
+
+    const getContext = (effect: Effect) => effect.getPipelineContext() as WebGLPipelineContext | null;
+
+    // Makes the engine compile like a WebGL engine with KHR_parallel_shader_compile: once completed is set, the compilation completes in the next
+    // readiness check (WebGLPipelineContext.isReady), like in a browser
+    const useParallelCompilation = () => {
+        const parallelShaderCompile = { COMPLETION_STATUS_KHR: 0x91b1 };
+        const compilation = {
+            completed: false,
+            getProgramParameter: vi.fn((_program: unknown, name: number) => name !== parallelShaderCompile.COMPLETION_STATUS_KHR || compilation.completed),
+            expectCompletedByReadinessCheck: () => expect(compilation.getProgramParameter).toHaveBeenCalledWith(expect.anything(), parallelShaderCompile.COMPLETION_STATUS_KHR),
+            // The null engine has no WebGL context to release
+            restore: () => Object.assign(engine, { _gl: undefined }),
+        };
+        const gl = { LINK_STATUS: 0x8b82, getExtension: () => parallelShaderCompile, getProgramParameter: compilation.getProgramParameter, deleteShader: () => {} };
+        engine.getCaps().parallelShaderCompile = parallelShaderCompile;
+        Object.assign(engine, { _gl: gl });
+        return compilation;
+    };
+
+    // Whether an object holds another one by strong references, other than through the engine
+    const holds = (holder: object, target: object) => {
+        const visited = new Set<unknown>([engine]);
+        const pending: unknown[] = [holder];
+        while (pending.length) {
+            const value = pending.pop();
+            if (value === target) {
+                return true;
+            }
+            if (typeof value !== "object" || value === null || visited.has(value)) {
+                continue;
+            }
+            visited.add(value);
+            pending.push(...Object.values(Object.getOwnPropertyDescriptors(value)).map((property) => property.value));
+            if (value instanceof Map || value instanceof Set) {
+                pending.push(...value);
+            }
+        }
+        return false;
     };
 
     beforeEach(() => {
@@ -399,6 +440,354 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
 
         expect(thirdOnCompiled).not.toHaveBeenCalled();
         expect(fourthOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("does not call a request that an earlier one cancels while the readiness check of its lookup completes the compilation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const cancelledOnCompiled = vi.fn();
+            const liveOnCompiled = vi.fn();
+            const cancelledRequester = new DrawWrapper(engine);
+            const liveRequester = new DrawWrapper(engine);
+
+            const first = createWithOptions();
+            createWithOptions({ onCompiled: () => cancelledRequester.dispose(), requester: new DrawWrapper(engine) });
+            createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelledRequester });
+            createWithOptions({ onCompiled: liveOnCompiled, requester: liveRequester });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+            createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelledRequester });
+            expect(first["_isReady"]).toBe(false);
+
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelledRequester });
+
+            // The lookup of the cancelled request completed the compilation
+            compilation.expectCompletedByReadinessCheck();
+            expect(getContext(first)?.onCompiled).toBeUndefined();
+            expect(first["_isReady"]).toBe(true);
+            expect(cancelledOnCompiled).not.toHaveBeenCalled();
+            expect(liveOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+            createWithOptions({ onCompiled: liveOnCompiled, requester: liveRequester });
+            expect(liveOnCompiled).toHaveBeenCalledOnce();
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it("does not call a new request that a waiting one cancels while the readiness check of its lookup completes the compilation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const cancelledOnCompiled = vi.fn();
+            const liveOnCompiled = vi.fn();
+            const cancelledRequester = new DrawWrapper(engine);
+
+            const first = createWithOptions();
+            createWithOptions({ onCompiled: () => cancelledRequester.dispose(), requester: new DrawWrapper(engine) });
+            createWithOptions({ onCompiled: liveOnCompiled });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            createWithOptions({ onCompiled: cancelledOnCompiled, requester: cancelledRequester });
+
+            compilation.expectCompletedByReadinessCheck();
+            expect(first["_isReady"]).toBe(true);
+            expect(cancelledOnCompiled).not.toHaveBeenCalled();
+            expect(liveOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it("calls a request once when the readiness check of its lookup completes the compilation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const onCompiled = vi.fn();
+            const requester = new DrawWrapper(engine);
+
+            const first = createWithOptions();
+            createWithOptions({ onCompiled, requester });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            createWithOptions({ onCompiled, requester });
+
+            compilation.expectCompletedByReadinessCheck();
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it("calls the onCompiled a requester gives after it hit the cache of a ready effect with only onError", async () => {
+        const first = createWithOptions();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        createWithOptions({ onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("calls the onCompiled a requester gives after it waited for the compilation with only onError", async () => {
+        const first = createWithOptions();
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        createWithOptions({ onError, requester });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("calls the onCompiled the creator of a ready effect gives after it created the effect with only onError", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onError, requester });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        createWithOptions({ onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("calls the onCompiled the creator of an effect gives while it is compiling after it created the effect with only onError", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("calls another onCompiled the creator of an effect gives than the one it created the effect with", async () => {
+        const firstOnCompiled = vi.fn();
+        const secondOnCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onCompiled: firstOnCompiled, requester });
+        createWithOptions({ onCompiled: secondOnCompiled, requester });
+        createWithOptions({ onCompiled: secondOnCompiled, requester });
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        createWithOptions({ onCompiled: secondOnCompiled, requester });
+
+        // The effect calls the callbacks it was created with itself
+        expect(firstOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(secondOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+    });
+
+    it("reports the compilation error to the onError a requester or the creator gives after the effect failed without it", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const creatorOnCompiled = vi.fn();
+        const creatorOnError = vi.fn();
+        const secondOnCompiled = vi.fn();
+        const secondOnError = vi.fn();
+        const creator = new DrawWrapper(engine);
+        const secondRequester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onCompiled: creatorOnCompiled, requester: creator });
+        await vi.waitFor(() => expect(first.allFallbacksProcessed()).toBe(true));
+        createWithOptions({ onCompiled: creatorOnCompiled, requester: creator });
+        createWithOptions({ onCompiled: secondOnCompiled, requester: secondRequester });
+        for (let i = 0; i < 2; i++) {
+            createWithOptions({ onCompiled: creatorOnCompiled, onError: creatorOnError, requester: creator });
+            createWithOptions({ onCompiled: secondOnCompiled, onError: secondOnError, requester: secondRequester });
+        }
+
+        expect(creatorOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expect(secondOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expect(creatorOnCompiled).not.toHaveBeenCalled();
+        expect(secondOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("does not call the callbacks of its creator a second time without keeping the draw wrapper of its creator", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+        expect(first.isReady()).toBe(false);
+        expect(holds(first, requester)).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+        expect(holds(first, requester)).toBe(false);
+    });
+
+    it("keeps the pending request of a requester whose lookup of another effect throws", async () => {
+        const failure = new Error("Callback failure");
+        const onCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const ready = createWithOptions({ defines: "#define READY" });
+        await vi.waitFor(() => expect(ready.isReady()).toBe(true));
+
+        const compiling = createWithOptions({ defines: "#define COMPILING" });
+        createWithOptions({ defines: "#define COMPILING", onCompiled, requester });
+        const lookUpReady = () =>
+            createWithOptions({
+                defines: "#define READY",
+                onCompiled: () => {
+                    throw failure;
+                },
+                requester,
+            });
+        expect(lookUpReady).toThrow(failure);
+        expect(lookUpReady).toThrow(failure);
+        expect(compiling.isReady()).toBe(false);
+        await vi.waitFor(() => expect(compiling.isReady()).toBe(true));
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(compiling);
+        expect(ready._refCount).toBe(1);
+    });
+
+    it("does not keep the pending request of a requester that is disposed or waits for another effect when its lookup throws", async () => {
+        const failure = new Error("Callback failure");
+        const disposedOnCompiled = vi.fn();
+        const movedOnCompiled = vi.fn();
+        const lastOnCompiled = vi.fn();
+        const disposedRequester = new DrawWrapper(engine);
+        const movedRequester = new DrawWrapper(engine);
+        const ready = createWithOptions({ defines: "#define READY" });
+        await vi.waitFor(() => expect(ready.isReady()).toBe(true));
+
+        const compiling = createWithOptions({ defines: "#define COMPILING" });
+        const last = createWithOptions({ defines: "#define LAST" });
+        createWithOptions({ defines: "#define COMPILING", onCompiled: disposedOnCompiled, requester: disposedRequester });
+        createWithOptions({ defines: "#define COMPILING", onCompiled: movedOnCompiled, requester: movedRequester });
+        expect(() =>
+            createWithOptions({
+                defines: "#define READY",
+                onCompiled: () => {
+                    disposedRequester.dispose();
+                    throw failure;
+                },
+                requester: disposedRequester,
+            })
+        ).toThrow(failure);
+        expect(() =>
+            createWithOptions({
+                defines: "#define READY",
+                onCompiled: () => {
+                    createWithOptions({ defines: "#define LAST", onCompiled: lastOnCompiled, requester: movedRequester });
+                    throw failure;
+                },
+                requester: movedRequester,
+            })
+        ).toThrow(failure);
+        await vi.waitFor(() => expect(compiling.isReady() && last.isReady()).toBe(true));
+
+        expect(disposedOnCompiled).not.toHaveBeenCalled();
+        expect(movedOnCompiled).not.toHaveBeenCalled();
+        expect(lastOnCompiled).toHaveBeenCalledExactlyOnceWith(last);
+    });
+
+    it("reuses the record of a waiting request when its requester looks the effect up again", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions();
+        createWithOptions({ onCompiled, onError, requester });
+        const record = first["_cacheHits"]!.get(requester);
+        expect(record).toBeDefined();
+        createWithOptions({ onCompiled, onError, requester });
+        createWithOptions({ onCompiled, onError, requester });
+
+        expect(first["_cacheHits"]!.get(requester)).toBe(record);
+        expect(first["_cacheHits"]!.size).toBe(1);
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("updates the record of a waiting request when its requester looks the effect up again with other callbacks", async () => {
+        const replacedOnCompiled = vi.fn();
+        const onCompiled = vi.fn();
+        const removedOnCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const removedRequester = new DrawWrapper(engine);
+
+        const first = createWithOptions();
+        createWithOptions({ onCompiled: replacedOnCompiled, requester });
+        createWithOptions({ onCompiled: removedOnCompiled, requester: removedRequester });
+        const record = first["_cacheHits"]!.get(requester);
+        createWithOptions({ onCompiled, requester });
+        createWithOptions({ requester: removedRequester });
+
+        expect(first["_cacheHits"]!.get(requester)).toBe(record);
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        expect(replacedOnCompiled).not.toHaveBeenCalled();
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(removedOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("calls the callbacks a requester gives in the lookup whose readiness check completes the compilation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const replacedOnCompiled = vi.fn();
+            const onCompiled = vi.fn();
+            const requester = new DrawWrapper(engine);
+
+            const first = createWithOptions();
+            createWithOptions({ onCompiled: replacedOnCompiled, requester });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            createWithOptions({ onCompiled, requester });
+
+            compilation.expectCompletedByReadinessCheck();
+            expect(replacedOnCompiled).not.toHaveBeenCalled();
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it("keeps a record for each waiting lookup without requester", async () => {
+        const onCompiled = vi.fn();
+
+        const first = createWithOptions();
+        createWithOptions({ onCompiled });
+        createWithOptions({ onCompiled });
+        createWithArguments(onCompiled, vi.fn());
+
+        expect(first["_cacheHits"]!.size).toBe(3);
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        expectCalledWith(onCompiled, 3, first);
     });
 
     it("waits for the rebuild of an effect that failed before calling a caller that hits the cache", async () => {
@@ -771,6 +1160,39 @@ describe("Material.onCompiled with an effect from the engine cache", () => {
         expect(sharedOnCompiled).toHaveBeenCalledTimes(2);
         expect(sharedOnCompiled.mock.calls[0][0]).toBe(effect);
         expect(sharedOnCompiled.mock.calls[1][0]).toBe(effect);
+    });
+
+    it("is called for a material that assigned it before going back to a variant it compiled with only onError", async () => {
+        new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        const mesh = CreateBox("mesh", {}, scene);
+        const otherMesh = CreateBox("otherMesh", {}, scene);
+        const material = new StandardMaterial("material", scene);
+        const other = new StandardMaterial("other", scene);
+        mesh.material = material;
+        otherMesh.material = other;
+        const isReadyInFrame = (box: typeof mesh, boxMaterial: StandardMaterial) => {
+            scene.incrementRenderId();
+            return boxMaterial.isReadyForSubMesh(box, box.subMeshes[0], false);
+        };
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        material.onError = onError;
+        await vi.waitFor(() => expect(isReadyInFrame(mesh, material)).toBe(true));
+        const effect = mesh.subMeshes[0].effect!;
+        // Keeps the variant in the cache of the engine
+        await vi.waitFor(() => expect(isReadyInFrame(otherMesh, other)).toBe(true));
+        expect(otherMesh.subMeshes[0].effect).toBe(effect);
+
+        material.pointsCloud = true;
+        await vi.waitFor(() => expect(isReadyInFrame(mesh, material)).toBe(true));
+        expect(mesh.subMeshes[0].effect).not.toBe(effect);
+        material.onCompiled = onCompiled;
+        material.pointsCloud = false;
+        await vi.waitFor(() => expect(isReadyInFrame(mesh, material)).toBe(true));
+
+        expect(mesh.subMeshes[0].effect).toBe(effect);
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+        expect(onError).not.toHaveBeenCalled();
     });
 
     describe("with shader hot swapping", () => {
