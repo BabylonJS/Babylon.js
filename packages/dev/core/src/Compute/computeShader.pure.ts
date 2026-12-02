@@ -121,7 +121,10 @@ export class ComputeShader {
     public readonly gpuTimeInFrame?: WebGPUPerfCounter;
 
     /**
-     * If set to true, the compute context will be rebuilt at the next dispatch even if in fast mode
+     * If set to true, the next dispatch checks the compute context even if in fast mode: it calls isReady and compares the bindings with the ones the context was built for, as a dispatch does when fast mode is off.
+     * This is a request to check, not a way to force the recreation of GPU resources: the context is rebuilt only if that check finds a changed binding (a different object passed to a setXXX method, changed sampling parameters, a uniform buffer that switched to another GPU buffer, or any external texture).
+     * A change the check does not detect, such as a bound object that replaced its own GPU resource, is not refreshed by this flag.
+     * The flag is reset to false by the dispatch that runs the check.
      */
     public triggerContextRebuild = false;
 
