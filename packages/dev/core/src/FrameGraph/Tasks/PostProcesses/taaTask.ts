@@ -164,7 +164,6 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
     private _renderTextureWidth = 0;
     private _renderTextureHeight = 0;
     private readonly _viewportRect = { x: 0, y: 0, width: 0, height: 0 };
-    private readonly _resolveRect = { x: 0, y: 0, width: 0, height: 0 };
     private _historyHandle: FrameGraphTextureHandle;
     // the textures (ping and pong) holding the history last resolved: every history is dropped when they are created again (a graph rebuild)
     private _historyTexture0: Nullable<InternalTexture> = null;
@@ -172,6 +171,14 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
     // the rectangle of the history each eye resolved last, in pixels: the history of an eye is dropped when its rectangle changes (the eyes
     // of several cameras rendered in turn each keep theirs)
     private readonly _eyeHistoryRects = new WeakMap<Camera, IViewportLike>();
+    // The cameras that resolved in the last frame the task ran, in order, with their rectangles of the history: a camera reads a history
+    // of its own where it wrote last. When the layout changes (a viewport, the eyes, their order, a single view), a camera can show pixels
+    // another camera wrote last: its history is dropped (see _dropExposedHistories). The rectangles are reused.
+    private readonly _lastWriters: Camera[] = [];
+    private readonly _lastWriterRects: IViewportLike[] = [];
+    // the rectangles of the cameras resolving in this frame
+    private readonly _writerRects: IViewportLike[] = [];
+    private readonly _singleWriter: Camera[] = [];
     // the context of the pass being executed, for the bindings of the effect (no closure is created in each frame)
     private _resolveContext: Nullable<FrameGraphRenderContext> = null;
 
@@ -210,21 +217,108 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
             // The eyes of a stereo or XR camera render side by side, each one jittered with its own projection: each eye resolves its own
             // rectangle of the shared history, with the history validity (first update, reset, a rectangle moved or resized) and the
             // movement of the eye
-            for (const eye of eyes) {
+            this._dropExposedHistories(eyes, false);
+            for (let index = 0; index < eyes.length; index++) {
+                const eye = eyes[index];
                 this.postProcess.camera = eye;
-                const rect = GetViewportRectToRef(eye.viewport, this._outputWidth, this._outputHeight, this._resolveRect);
+                const rect = this._writerRects[index];
                 this._checkEyeHistoryRect(eye, rect);
                 context._setScissor(rect);
                 this._applyTAA(context);
             }
             context._setScissor(null);
         } else {
-            this.postProcess.camera = objectRenderer.activeCamera;
+            const camera = objectRenderer.activeCamera;
+            this.postProcess.camera = camera;
+            if (camera) {
+                // (the camera resolves the whole history: its eyes may have written it last)
+                this._singleWriter[0] = camera;
+                this._dropExposedHistories(this._singleWriter, true);
+            } else {
+                this._lastWriters.length = 0;
+            }
             this._applyTAA(context);
         }
         this.postProcess.camera = objectRenderer.activeCamera;
         this._resolveContext = null;
     };
+
+    // Computes the rectangles of the history the cameras resolve in this frame (_writerRects), and drops the history of a camera that would
+    // show pixels another camera wrote last: another eye that moved away from pixels they shared, or left the rig, or now resolves before
+    // it; the camera itself when its eyes resolved since, or another camera. The pixels a camera wrote last itself, or that the other
+    // camera draws over again after it, do not drop its history. Nothing is compared further while the layout does not change.
+    private _dropExposedHistories(writers: Camera[], whole: boolean): void {
+        const count = writers.length;
+        const rects = this._writerRects;
+        const lastWriters = this._lastWriters;
+        const lastRects = this._lastWriterRects;
+        let same = count === lastWriters.length;
+        for (let index = 0; index < count; index++) {
+            const rect = (rects[index] ??= { x: 0, y: 0, width: 0, height: 0 });
+            if (whole) {
+                rect.x = rect.y = 0;
+                rect.width = this._outputWidth;
+                rect.height = this._outputHeight;
+            } else {
+                GetViewportRectToRef(writers[index].viewport, this._outputWidth, this._outputHeight, rect);
+            }
+            if (same) {
+                const last = lastRects[index];
+                same = lastWriters[index] === writers[index] && last.x === rect.x && last.y === rect.y && last.width === rect.width && last.height === rect.height;
+            }
+        }
+        if (same) {
+            return;
+        }
+
+        for (let index = 0; index < count; index++) {
+            if (this._showsPixelsOfAnotherWriter(writers, index)) {
+                this.postProcess._invalidateHistory(writers[index]);
+            }
+        }
+        for (let index = 0; index < count; index++) {
+            lastWriters[index] = writers[index];
+            const rect = rects[index];
+            const last = (lastRects[index] ??= { x: 0, y: 0, width: 0, height: 0 });
+            last.x = rect.x;
+            last.y = rect.y;
+            last.width = rect.width;
+            last.height = rect.height;
+        }
+        lastWriters.length = count;
+    }
+
+    // whether a camera resolving in this frame shows pixels another camera wrote in the last frame the task ran
+    private _showsPixelsOfAnotherWriter(writers: Camera[], index: number): boolean {
+        const camera = writers[index];
+        const rect = this._writerRects[index];
+        const lastWriters = this._lastWriters;
+        const lastIndex = lastWriters.indexOf(camera);
+        for (let other = 0; other < lastWriters.length; other++) {
+            // (a camera that resolved before this one did not write last the pixels they shared)
+            if (other <= lastIndex) {
+                continue;
+            }
+            const otherRect = this._lastWriterRects[other];
+            const left = Math.max(rect.x, otherRect.x);
+            const bottom = Math.max(rect.y, otherRect.y);
+            const right = Math.min(rect.x + rect.width, otherRect.x + otherRect.width);
+            const top = Math.min(rect.y + rect.height, otherRect.y + otherRect.height);
+            if (right <= left || top <= bottom) {
+                continue;
+            }
+            // the other camera wrote these pixels of this camera last: they show unless it draws over all of them again, after this camera
+            const otherIndex = writers.indexOf(lastWriters[other]);
+            if (otherIndex > index) {
+                const drawn = this._writerRects[otherIndex];
+                if (drawn.x <= left && drawn.y <= bottom && drawn.x + drawn.width >= right && drawn.y + drawn.height >= top) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
 
     // drops the history of an eye whose rectangle of the history changed (its viewport, or the size of the textures)
     private _checkEyeHistoryRect(eye: Camera, rect: IViewportLike): void {
@@ -284,6 +378,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         }
         this.objectRendererTask?.objectRenderer.onInitRenderingObservable.remove(this._initRenderingObserver);
         this._frameGraph.scene.onBeforeRenderObservable.remove(this._onBeforeRenderSceneObserver);
+        this._lastWriters.length = 0;
+        this._singleWriter.length = 0;
         super.dispose();
     }
 }

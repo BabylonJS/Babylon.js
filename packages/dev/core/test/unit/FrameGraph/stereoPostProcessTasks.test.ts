@@ -9,7 +9,7 @@ import "core/Shaders/volumetricLightingBlendVolume.fragment";
 import "core/Shaders/volumetricLightingRenderVolume.vertex";
 import "core/Shaders/volumetricLightingRenderVolume.fragment";
 import "core/Shaders/iblShadowVoxelTracing.fragment";
-import { type Camera } from "core/Cameras/camera";
+import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { ComputeViewportClipToTargetClipToRef, EyesCoverTarget, GetCameraEyes, GetRectsOutsideEyesToRef, GetViewportRectToRef } from "core/Cameras/cameraEyes.functions";
 import { Constants } from "core/Engines/constants";
@@ -582,6 +582,209 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         right.viewport = new Viewport(0.6, 0, 0.4, 1);
         expect(execute().factors).toEqual([1, 1]);
         expect(execute().factors).toEqual([factor, factor]);
+    });
+
+    // A model of the history the eyes share: the camera that wrote each pixel in the previous frame (a resolve reads the history of the
+    // previous frame, and writes the history of this one). A resolve that blends with the history (a weight under 1) where another camera
+    // wrote it blends a history that is not its own; it shows unless a later resolve of the frame draws over it.
+    async function modelHistory(taaTask: FrameGraphTAATask) {
+        await frameGraph.buildAsync(false);
+        const recording = recordingEffect();
+        taaTask.drawWrapper.effect = recording.effect as never;
+        const setFloat = (recording.effect as unknown as { setFloat: ReturnType<typeof vi.fn> }).setFloat;
+        let previousWriter = new Array<Camera | undefined>(Width * Height);
+        let writer = new Array<Camera | undefined>(Width * Height);
+        const foreign = new Array<boolean>(Width * Height).fill(false);
+        let scissor: IViewportLike | null = null;
+        let factors: number[] = [];
+        vi.mocked(FrameGraphRenderContext.prototype._setScissor).mockImplementation((rect) => {
+            scissor = rect ? { ...rect } : null;
+        });
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation(() => {});
+        vi.mocked(FrameGraphRenderContext.prototype.applyFullScreenEffect).mockImplementation((_drawWrapper, customBindings) => {
+            setFloat.mockClear();
+            customBindings?.();
+            const factor = setFloat.mock.calls.filter((call) => call[0] === "factor").pop()![1] as number;
+            const camera = taaTask.postProcess.camera!;
+            factors.push(factor);
+            const rect = scissor ?? { x: 0, y: 0, width: Width, height: Height };
+            for (let y = rect.y; y < rect.y + rect.height; y++) {
+                for (let x = rect.x; x < rect.x + rect.width; x++) {
+                    foreign[y * Width + x] = factor !== 1 && previousWriter[y * Width + x] !== camera;
+                    writer[y * Width + x] = camera;
+                }
+            }
+            return true;
+        });
+        // a frame: the weight of the history of each resolve, and the columns where a history that is not the resolving camera's shows
+        return () => {
+            factors = [];
+            foreign.fill(false);
+            frameGraph.execute();
+            // (the pixels no resolve wrote keep their writer)
+            previousWriter = writer;
+            writer = writer.slice();
+            const columns = new Set<number>();
+            foreign.forEach((value, index) => value && columns.add(index % Width));
+            const sorted = [...columns].sort((a, b) => a - b);
+            return { factors, foreignHistory: sorted.length ? [sorted[0], sorted[sorted.length - 1] + 1] : null };
+        };
+    }
+
+    // Changes of the layout of the eyes in the shared history, from eyes resolving [0, 153) and [102, 255) (an overlap the right eye, drawn
+    // last, wrote) or [0, 128) and [128, 256): the weights of the histories in the frame of the change (1 drops a history; "kept" is the
+    // weight of an accumulated history)
+    type Layout = { camera: Camera; left: Camera; right: Camera };
+    const HistoryLayoutChanges: { name: string; overlap: boolean; change: (layout: Layout) => void; factors: (1 | "kept")[] }[] = [
+        {
+            name: "the right eye moves away from the pixels it shared with the left eye, which the left eye now shows",
+            overlap: true,
+            change: ({ right }) => (right.viewport = new Viewport(0.6, 0, 0.4, 1)),
+            factors: [1, 1],
+        },
+        {
+            name: "the right eye uncovers a part of the pixels it shared with the left eye",
+            overlap: true,
+            change: ({ right }) => (right.viewport = new Viewport(0.5, 0, 0.5, 1)),
+            factors: [1, 1],
+        },
+        {
+            name: "the right eye covers more of the left eye (nothing of it is uncovered)",
+            overlap: true,
+            change: ({ right }) => (right.viewport = new Viewport(0.3, 0, 0.7, 1)),
+            factors: ["kept", 1],
+        },
+        {
+            name: "the right eye is resized away from the left eye, which it never shared pixels with",
+            overlap: false,
+            change: ({ right }) => (right.viewport = new Viewport(0.6, 0, 0.4, 1)),
+            factors: ["kept", 1],
+        },
+        {
+            name: "the right eye leaves the rig, uncovering the pixels it shared with the left eye",
+            overlap: true,
+            change: ({ camera }) => void camera._rigCameras.pop(),
+            factors: [1],
+        },
+        {
+            name: "the right eye leaves the rig, which it shared no pixel with the left eye in",
+            overlap: false,
+            change: ({ camera }) => void camera._rigCameras.pop(),
+            factors: ["kept"],
+        },
+        {
+            name: "the eyes resolve in the other order (the left eye now draws last over the pixels they share)",
+            overlap: true,
+            change: ({ camera }) => void camera._rigCameras.reverse(),
+            // (the right eye first: it wrote the pixels it shows)
+            factors: ["kept", 1],
+        },
+        {
+            name: "the eyes resolve in the other order, sharing no pixel",
+            overlap: false,
+            change: ({ camera }) => void camera._rigCameras.reverse(),
+            factors: ["kept", "kept"],
+        },
+    ];
+
+    it.each(HistoryLayoutChanges)("drops the history of an eye showing pixels another eye wrote last, and only then: $name", async ({ overlap, change, factors }) => {
+        const layout = CreateSideBySideStereoCamera(scene);
+        const { camera, left, right } = layout;
+        if (overlap) {
+            left.viewport = new Viewport(0, 0, 0.6, 1);
+            right.viewport = new Viewport(0.4, 0, 0.6, 1);
+        }
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const frame = await modelHistory(taaTask);
+        const kept = taaTask.postProcess.factor;
+        frame();
+        // warm: the eyes accumulate, and no history of another eye shows (the right eye draws over the pixels they share)
+        expect(frame()).toEqual({ factors: [kept, kept], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept, kept], foreignHistory: null });
+
+        change(layout);
+
+        expect(frame()).toEqual({ factors: factors.map((factor) => (factor === "kept" ? kept : 1)), foreignHistory: null });
+        // then every history accumulates again, in every frame
+        const steady = { factors: factors.map(() => kept), foreignHistory: null };
+        expect(frame()).toEqual(steady);
+        expect(frame()).toEqual(steady);
+    });
+
+    it("drops the histories when the camera renders a single view after its eyes, or its eyes after a single view (the whole history was written by others)", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const frame = await modelHistory(taaTask);
+        const kept = taaTask.postProcess.factor;
+        const rigMode = camera.cameraRigMode;
+        const single = () => {
+            camera.cameraRigMode = Camera.RIG_MODE_NONE;
+            (camera as unknown as { _hasMoved: boolean })._hasMoved = false;
+        };
+        const stereo = () => (camera.cameraRigMode = rigMode);
+        frame();
+        expect(frame()).toEqual({ factors: [kept, kept], foreignHistory: null });
+
+        // 2 -> 1: the camera resolves the whole texture for the first time
+        single();
+        expect(frame()).toEqual({ factors: [1], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept], foreignHistory: null });
+        // 1 -> 2: the eyes resolved these rectangles before, but the camera wrote them since
+        stereo();
+        expect(frame()).toEqual({ factors: [1, 1], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept, kept], foreignHistory: null });
+        // 2 -> 1 again: the camera resolved the whole texture before, but its eyes wrote it since
+        single();
+        expect(frame()).toEqual({ factors: [1], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept], foreignHistory: null });
+        expect(left.rigParent).toBe(camera);
+        expect(right.rigParent).toBe(camera);
+    });
+
+    it("drops the histories of the eyes of a camera resolving again after the eyes of another camera wrote the history", async () => {
+        const first = CreateSideBySideStereoCamera(scene);
+        const second = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = first.camera;
+        const taaTask = createTAATasks(first.camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const frame = await modelHistory(taaTask);
+        const kept = taaTask.postProcess.factor;
+        const render = (camera: Camera) => {
+            scene.activeCamera = camera;
+            taaTask.objectRendererTask.camera = camera;
+            return frame();
+        };
+        render(first.camera);
+        expect(render(first.camera)).toEqual({ factors: [kept, kept], foreignHistory: null });
+
+        expect(render(second.camera)).toEqual({ factors: [1, 1], foreignHistory: null });
+        expect(render(second.camera)).toEqual({ factors: [kept, kept], foreignHistory: null });
+        // the eyes of the first camera resolved these rectangles before: the eyes of the second camera wrote them since
+        expect(render(first.camera)).toEqual({ factors: [1, 1], foreignHistory: null });
+        expect(render(first.camera)).toEqual({ factors: [kept, kept], foreignHistory: null });
+    });
+
+    it("compares the layout of the eyes without allocating, and holds no camera once disposed", async () => {
+        const { camera } = CreateSideBySideStereoCamera(scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        const frame = await modelHistory(taaTask);
+        frame();
+        const internals = taaTask as unknown as { _lastWriters: Camera[]; _lastWriterRects: IViewportLike[]; _writerRects: IViewportLike[] };
+        const rects = [...internals._lastWriterRects, ...internals._writerRects];
+        expect(internals._lastWriters).toEqual(camera._rigCameras);
+
+        frame();
+        frame();
+
+        // the same rectangles, reused
+        expect([...internals._lastWriterRects, ...internals._writerRects].every((rect, index) => rect === rects[index])).toBe(true);
+        taaTask.dispose();
+        expect(internals._lastWriters).toEqual([]);
     });
 
     // viewports of the eyes in the textures, and whether pixels are outside them
