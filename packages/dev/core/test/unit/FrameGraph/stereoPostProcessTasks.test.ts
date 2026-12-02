@@ -814,6 +814,12 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
             },
             factors: [1, 1],
         },
+        {
+            name: "the task is disabled for a frame (its disabled pass copies the source into the whole history)",
+            away: (first) => (taaTaskOf(first).disabled = true),
+            back: (first) => (taaTaskOf(first).disabled = false),
+            factors: [1, 1],
+        },
     ];
     const taaTasks = new WeakMap<Camera, FrameGraphTAATask>();
     const taaTaskOf = (layout: Layout) => taaTasks.get(layout.camera)!;
@@ -836,6 +842,25 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
 
         expect(frame()).toEqual({ factors: factors.map((factor) => (factor === "kept" ? kept : 1)), foreignHistory: null });
         expect(frame()).toEqual({ factors: [kept, kept], foreignHistory: null });
+    });
+
+    it("drops the history of a camera without rig resolving after a frame the task was disabled in (the history then holds the source), and only then", async () => {
+        const camera = new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        scene.activeCamera = camera;
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        const frame = await modelHistory(taaTask);
+        const kept = taaTask.postProcess.factor;
+        frame();
+        expect(frame()).toEqual({ factors: [kept], foreignHistory: null });
+
+        taaTask.disabled = true;
+        frame();
+        taaTask.disabled = false;
+
+        expect(frame()).toEqual({ factors: [1], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept], foreignHistory: null });
+        expect(frame()).toEqual({ factors: [kept], foreignHistory: null });
     });
 
     it("compares the layout of the eyes without allocating, and holds no camera once disposed", async () => {

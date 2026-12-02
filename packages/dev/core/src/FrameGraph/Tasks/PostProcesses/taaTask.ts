@@ -156,6 +156,8 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         passDisabled.setRenderTargetDepth(this.depthAttachmentTexture);
         passDisabled.setExecuteFunc((context) => {
             context.copyTexture(this.sourceTexture!);
+            // no camera wrote this frame of the history (the source did): the next camera to resolve drops its history
+            this._lastWriters.length = 0;
         });
 
         return pass;
