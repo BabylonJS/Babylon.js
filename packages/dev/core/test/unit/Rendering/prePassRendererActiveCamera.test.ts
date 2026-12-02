@@ -1,12 +1,18 @@
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Camera } from "core/Cameras/camera";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "core/Rendering/prePassRendererSceneComponent";
+import "core/Engines/Extensions/engine.multiRender";
+import "core/Shaders/pass.fragment";
 
 // The prepass renders what the post-processes of the active camera read (PrePassRenderer._update). A pipeline can be attached to a camera
 // that is not active yet, as one attached to the camera of an XR experience before the session starts: the session makes that camera
@@ -23,6 +29,7 @@ describe("PrePassRenderer and the active camera", () => {
     });
 
     afterEach(() => {
+        vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
     });
@@ -151,6 +158,116 @@ describe("PrePassRenderer and the active camera", () => {
             scene.render();
         }
 
+        expect(markAsDirty).not.toHaveBeenCalled();
+    });
+
+    // The scene leaves the last camera it rendered active. The list of the active cameras can then change without the active camera
+    // changing (no onActiveCameraChanged): the camera the prepass is set up from is compared once in each frame, before the prepass of the
+    // scene is updated.
+    // multi render targets, which NullEngine does not create
+    const stubMultiRenderTargets = () => {
+        engine.getCaps().maxDrawBuffers = 8;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from({ length: options.textureCount! + (options.generateDepthTexture ? 1 : 0) }, () => {
+                    const texture = new InternalTexture(engine, InternalTextureSource.MultiRenderTarget);
+                    texture.width = target.width;
+                    texture.height = target.height;
+                    return texture;
+                })
+            );
+            return target;
+        });
+        vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation((target, isCube, onBeforeUnbind) => engine.unBindFramebuffer(target, isCube, onBeforeUnbind));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+    };
+
+    const listChanges: { name: string; change: (b: Camera) => void }[] = [
+        { name: "[A, B] is replaced by [B]", change: (b) => (scene.activeCameras = [b]) },
+        { name: "[A, B] is shortened in place to [B]", change: () => void scene.activeCameras!.shift() },
+        { name: "[A, B] is replaced by no list, B being the active camera", change: () => (scene.activeCameras = null) },
+        { name: "[A, B] is emptied in place, B being the active camera", change: () => void (scene.activeCameras!.length = 0) },
+        { name: "[A, B] is reversed in place", change: () => void scene.activeCameras!.reverse() },
+    ];
+    // which of the cameras has a post-process reading a texture of the prepass: the depth for A, the normals for B
+    const requirements = [
+        { name: "A and B read different textures of the prepass", a: true, b: true },
+        { name: "only A reads the prepass", a: true, b: false },
+        { name: "only B reads the prepass", a: false, b: true },
+    ];
+
+    for (const { name, change } of listChanges) {
+        for (const requirement of requirements) {
+            it(`is set up from the new first camera when ${name} after a frame (${requirement.name}), once`, () => {
+                stubMultiRenderTargets();
+                const a = new FreeCamera("a", new Vector3(0, 0, -5), scene);
+                const b = new FreeCamera("b", new Vector3(0, 0, -5), scene);
+                const readPrePass = (camera: Camera, texture: number) => {
+                    const postProcess = new PassPostProcess(`pass ${camera.name}`, 1, camera);
+                    postProcess._prePassEffectConfiguration = { name: `reads ${texture}`, texturesRequired: [texture], enabled: true };
+                };
+                if (requirement.a) {
+                    readPrePass(a, Constants.PREPASS_DEPTH_TEXTURE_TYPE);
+                }
+                if (requirement.b) {
+                    readPrePass(b, Constants.PREPASS_NORMAL_TEXTURE_TYPE);
+                }
+                scene.activeCameras = [a, b];
+                const prePassRenderer = scene.enablePrePassRenderer()!;
+                const layout = () => ({
+                    enabled: prePassRenderer.defaultRT.enabled,
+                    depth: prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1,
+                    normal: prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE) !== -1,
+                });
+                scene.render();
+                scene.render();
+                // set up from A, the first of the active cameras; B rendered last and is the active camera
+                expect(layout()).toEqual({ enabled: requirement.a, depth: requirement.a, normal: false });
+                expect(scene.activeCamera).toBe(b);
+                const activeCameraChanged = vi.fn();
+                scene.onActiveCameraChanged.add(activeCameraChanged);
+                const markAsDirty = vi.spyOn(prePassRenderer, "markAsDirty");
+
+                change(b);
+                scene.render();
+
+                // (the active camera did not change: nothing told the prepass)
+                expect(activeCameraChanged).not.toHaveBeenCalled();
+                expect(layout()).toEqual({ enabled: requirement.b, depth: false, normal: requirement.b });
+                expect(markAsDirty).toHaveBeenCalledTimes(1);
+
+                // and the new list is steady
+                for (let frame = 0; frame < 4; frame++) {
+                    scene.render();
+                }
+                expect(markAsDirty).toHaveBeenCalledTimes(1);
+                expect(layout()).toEqual({ enabled: requirement.b, depth: false, normal: requirement.b });
+            });
+        }
+    }
+
+    it("is not set up again by an update of the prepass while a camera renders (an eye of a rig is then the active camera)", () => {
+        const head = new FreeCamera("head", new Vector3(0, 0, -5), scene);
+        head.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.06 });
+        scene.activeCamera = head;
+        const prePassRenderer = scene.enablePrePassRenderer()!;
+        scene.render();
+        const markAsDirty = vi.spyOn(prePassRenderer, "markAsDirty");
+        // (as the post-processing of the eyes of a camera rendering both eyes at once updates it, in the frame)
+        const activeCameras: string[] = [];
+        scene.onBeforeCameraRenderObservable.add(() => {
+            activeCameras.push(scene.activeCamera!.name);
+            prePassRenderer.update();
+        });
+
+        for (let frame = 0; frame < 4; frame++) {
+            scene.render();
+        }
+
+        expect(activeCameras.slice(0, 3)).toEqual(["head", head.rigCameras[0].name, head.rigCameras[1].name]);
         expect(markAsDirty).not.toHaveBeenCalled();
     });
 });

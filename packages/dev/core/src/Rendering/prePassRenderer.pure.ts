@@ -1019,6 +1019,23 @@ export class PrePassRenderer {
         }
     }
 
+    /**
+     * @internal
+     * Updates the prepass of the scene for the frame, once, before the scene clears and renders its cameras. The camera the prepass is set up
+     * from is compared here too: the list of the active cameras can change without the active camera changing ([A, B] replaced by [B], or
+     * changed in place, B being the last camera rendered), which onActiveCameraChanged does not tell. It is not compared when the prepass is
+     * updated while a camera renders (see update): the active camera of the scene is then the camera being rendered (an eye of a rig, the
+     * camera of a render target), and a steady list of cameras would set the prepass up again in every frame.
+     */
+    public _updateForFrame(): void {
+        const camera = this._getSetupCamera();
+        if (camera !== this._setupCamera) {
+            this._setupCamera = camera;
+            this.markAsDirty();
+        }
+        this.update();
+    }
+
     private _update() {
         this._disable();
         let enablePrePass = false;
