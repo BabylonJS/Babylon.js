@@ -66,6 +66,9 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     expect(exports.Bar.sourceName).toBe("Foo");
     expect(exports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
     expect(exports.Baz).toEqual(exports.Bar);
+    expect(exports.First).toEqual(exports.Bar);
+    expect(exports.Second).toEqual(exports.Bar);
+    expect(exports.Third).toEqual(exports.Bar);
     expect(exports.Entry.sourceName).toBe("Entry");
     expect(exports.Entry.origin).toMatch(/fixtures\/esm-export-cycle\/entry\.js$/);
 

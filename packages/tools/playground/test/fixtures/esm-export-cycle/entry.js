@@ -1,5 +1,5 @@
-import { Foo as Bar } from "./barrel.js";
+import { Second as First, Third as Second, Foo as Third, Foo as Bar } from "./barrel.js";
 
-export { Bar, Bar as Baz };
+export { First, Second, Third, Bar, Bar as Baz };
 export * from "./other.js";
 export class Entry {}

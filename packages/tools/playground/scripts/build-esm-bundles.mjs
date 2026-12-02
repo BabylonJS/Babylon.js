@@ -323,18 +323,23 @@ async function readModuleExports(file, cache, visiting = new Map()) {
         }
     }
 
-    for (const [localName, pending] of unresolvedImportedBindings) {
-        const target = await readModuleExports(pending.targetFile, cache, visiting);
-        const binding = target.exports.get(pending.importedName);
-        if (binding) {
-            for (const exported of exports) {
-                if (exported.ln === localName) {
-                    result.set(exported.n, binding);
+    let recoveredBinding;
+    do {
+        recoveredBinding = false;
+        for (const [localName, pending] of unresolvedImportedBindings) {
+            const target = await readModuleExports(pending.targetFile, cache, visiting);
+            const binding = target.exports.get(pending.importedName);
+            if (binding) {
+                for (const exported of exports) {
+                    if (exported.ln === localName) {
+                        result.set(exported.n, binding);
+                    }
                 }
+                unresolvedImportedBindings.delete(localName);
+                recoveredBinding = true;
             }
-            unresolvedImportedBindings.delete(localName);
         }
-    }
+    } while (recoveredBinding && unresolvedImportedBindings.size);
     for (const pending of pendingReexports) {
         const target = await readModuleExports(pending.targetFile, cache, visiting);
         const binding = target.exports.get(pending.importedName);
