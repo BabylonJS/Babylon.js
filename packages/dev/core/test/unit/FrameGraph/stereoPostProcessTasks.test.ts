@@ -856,11 +856,11 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
     });
 
     // A model of the output of the pass of a task: what each pixel holds ("destination" before the pass). The scissor restricts the copies
-    // and the draws, as the engine does; a draw replaces the pixels, blends over them, or keeps the ones its tests reject.
+    // and the draws, and the clears, as the engine does; a draw replaces the pixels, blends over them, or keeps the ones its tests reject.
     function modelOutput(task: FrameGraphPostProcessTask) {
         const pixels = new Array<string>(Width * Height).fill("destination");
         let scissor: IViewportLike | null = null;
-        const stats = { copied: 0 };
+        const stats = { copied: 0, cleared: 0 };
         const write = (value: (previous: string, index: number) => string) => {
             const rect = scissor ?? { x: 0, y: 0, width: Width, height: Height };
             for (let y = Math.max(0, rect.y); y < Math.min(Height, rect.y + rect.height); y++) {
@@ -876,6 +876,12 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
             write(() => {
                 stats.copied++;
                 return source === task.sourceTexture ? "source" : "another texture";
+            })
+        );
+        vi.spyOn(FrameGraphRenderContext.prototype, "clear").mockImplementation(() =>
+            write(() => {
+                stats.cleared++;
+                return "cleared";
             })
         );
         vi.mocked(FrameGraphRenderContext.prototype.applyFullScreenEffect).mockImplementation(
@@ -919,7 +925,9 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
     // The tasks drawing for each eye, and whether their source may replace the pixels of their output outside the eyes: the source is an
     // image of the output, and the pass replaces every pixel it draws. Else the output keeps what it holds there, as it does under the eyes
     // where a blend reads it or a test rejects the draw.
-    const OutputTasks: [string, (camera: Camera) => OutputTask, boolean][] = [
+    // A task whose source is not an image of its output can clear its output there instead (the fourth value): what reads the output then
+    // finds no older pixels outside the eyes.
+    const OutputTasks: [string, (camera: Camera) => OutputTask, boolean, "cleared"?][] = [
         [
             "the screen space reflections",
             (camera) => {
@@ -933,6 +941,17 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
             (camera) => {
                 const task = createSSRTask(camera);
                 task.postProcess.useBlur = true;
+                return { task, execute: executeTask(task) };
+            },
+            false,
+            "cleared",
+        ],
+        [
+            "the screen space reflections to blur, testing the stencil",
+            (camera) => {
+                const task = createSSRTask(camera);
+                task.postProcess.useBlur = true;
+                task.stencilState = stencilTest;
                 return { task, execute: executeTask(task) };
             },
             false,
@@ -971,6 +990,30 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
             false,
         ],
         ["a task that does not say its source is an image of its output", (camera) => createPlainTask(camera), false],
+        [
+            "a task clearing its output outside the eyes",
+            (camera) => createPlainTask(camera, (task) => (task._clearColorOutsideEyes = { r: 0, g: 0, b: 0, a: 0 })),
+            false,
+            "cleared",
+        ],
+        [
+            "such a task, blending",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._clearColorOutsideEyes = { r: 0, g: 0, b: 0, a: 0 };
+                    task.alphaMode = Constants.ALPHA_ADD;
+                }),
+            false,
+        ],
+        [
+            "a task whose source is an image of its output, with a clear color (the source wins)",
+            (camera) =>
+                createPlainTask(camera, (task) => {
+                    task._sourceIsImageOfOutput = true;
+                    task._clearColorOutsideEyes = { r: 0, g: 0, b: 0, a: 0 };
+                }),
+            true,
+        ],
         ["a task whose source is an image of its output", (camera) => createPlainTask(camera, (task) => (task._sourceIsImageOfOutput = true)), true],
         [
             "such a task, blending",
@@ -1034,9 +1077,9 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         ["the TAA, testing the depth", (camera) => createTAAOutputTask(camera, (task) => (task.depthAttachmentTexture = createTexture("depthAttachment"))), false],
     ];
 
-    for (const [taskName, createTask, sourceReplaces] of OutputTasks) {
+    for (const [taskName, createTask, sourceReplaces, cleared] of OutputTasks) {
         it.each(EyeLayouts)(
-            `writes the output of ${taskName}: the eyes over what it holds, the source outside them only if it may replace it (eyes %s)`,
+            `writes the output of ${taskName}: the eyes over what it holds, the source (or the clear color) outside them only if it may replace it (eyes %s)`,
             async (_name, viewports) => {
                 const { camera, left, right } = CreateSideBySideStereoCamera(scene);
                 left.viewport = viewports[0].clone();
@@ -1060,20 +1103,22 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
                         }
                     }
                 }
-                // Outside the eyes: the source, or what the output held. Under the eyes, the source is never written: a blend reads what the
+                // Outside the eyes: the source, the clear color, or what the output held. Under the eyes, the source is never written: a blend reads what the
                 // output held (the scene, for the volumetric lighting), and a pixel a test rejects keeps it.
-                expect([...outside]).toEqual(outsideCount ? [sourceReplaces ? "source" : "destination"] : []);
+                expect([...outside]).toEqual(outsideCount ? [cleared ? "cleared" : sourceReplaces ? "source" : "destination"] : []);
                 expect([...inside].filter((value) => value.includes("source"))).toEqual([]);
-                if (sourceReplaces) {
+                if (sourceReplaces || cleared) {
                     expect([...inside]).toEqual(["drawn"]);
                 } else if (task.alphaMode !== Constants.ALPHA_DISABLE) {
                     expect([...inside].every((value) => value.endsWith("blended over destination"))).toBe(true);
                 }
-                // only the pixels outside the eyes are copied
+                // only the pixels outside the eyes are copied or cleared
                 expect(stats.copied).toBe(sourceReplaces ? outsideCount : 0);
+                expect(stats.cleared).toBe(cleared ? outsideCount : 0);
                 // and the scissor is reset for the passes that follow
                 frameGraph.execute();
                 expect(stats.copied).toBe(sourceReplaces ? 2 * outsideCount : 0);
+                expect(stats.cleared).toBe(cleared ? 2 * outsideCount : 0);
             }
         );
 
@@ -1087,10 +1132,58 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
             await execute();
 
             expect(stats.copied).toBe(0);
+            expect(stats.cleared).toBe(0);
             expect(setScissor).not.toHaveBeenCalled();
             expect(pixels.some((value) => value.includes("source"))).toBe(false);
         });
     }
+
+    // The reflections to blur keep their texture from frame to frame. When the gap between the eyes changes (a viewport shrinks), the texels
+    // the eyes no longer cover still hold the reflections they drew in a previous frame, and the blur of a reflecting surface at the edge of
+    // an eye reads around it: it must find no reflection there, not an older one.
+    it("leaves no previous frame's reflection in a changing gap for the blur of a reflecting surface at the edge of an eye", async () => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        const task = createSSRTask(camera);
+        task.postProcess.useBlur = true;
+        const { pixels } = modelOutput(task);
+        frameGraph.addTask(task);
+        await frameGraph.buildAsync(false);
+        task.drawWrapper.effect = recordingEffect().effect as never;
+        // the texels the blur of a pixel reads along a row (the radius is larger than any gap below)
+        const blurRadius = 24;
+        const readByBlur = (x: number, y: number) => pixels.slice(y * Width + Math.max(0, x - blurRadius), y * Width + Math.min(Width, x + blurRadius + 1));
+        const layouts = [
+            [new Viewport(0, 0, 0.5, 1), new Viewport(0.5, 0, 0.5, 1)],
+            [new Viewport(0, 0, 0.45, 1), new Viewport(0.55, 0, 0.45, 1)],
+            [new Viewport(0, 0, 0.4, 1), new Viewport(0.6, 0, 0.4, 1)],
+            [new Viewport(0, 0, 0.48, 1), new Viewport(0.52, 0, 0.48, 1)],
+            [new Viewport(0, 0, 0.5, 1), new Viewport(0.5, 0, 0.5, 1)],
+            [new Viewport(0, 0, 0.42, 1), new Viewport(0.58, 0, 0.42, 1)],
+        ];
+
+        for (const [frame, viewports] of layouts.entries()) {
+            left.viewport = viewports[0].clone();
+            right.viewport = viewports[1].clone();
+            frameGraph.execute();
+
+            const [leftRect, rightRect] = eyeRects(viewports);
+            const y = Height >> 1;
+            // the reflecting surfaces at the edges of the eyes, on both sides of the gap
+            for (const x of [leftRect.x + leftRect.width - 1, rightRect.x]) {
+                expect({ frame, x, read: [...new Set(readByBlur(x, y))].sort() }).toEqual({
+                    frame,
+                    x,
+                    read: rightRect.x > leftRect.x + leftRect.width ? ["cleared", "drawn"] : ["drawn"],
+                });
+            }
+            // what this frame drew is a previous frame's reflection in the next one
+            for (let index = 0; index < pixels.length; index++) {
+                if (pixels[index] === "drawn") {
+                    pixels[index] = "a previous frame's reflection";
+                }
+            }
+        }
+    });
 
     it("lets the combination of the blurred reflections replace the output outside the eyes, not the reflections to blur", async () => {
         const { camera } = CreateSideBySideStereoCamera(scene);

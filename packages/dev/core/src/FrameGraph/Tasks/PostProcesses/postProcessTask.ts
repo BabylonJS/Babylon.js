@@ -9,6 +9,7 @@ import {
     type Nullable,
     type IStencilStateProperties,
     type Camera,
+    type IColor4Like,
 } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { Matrix } from "core/Maths/math.vector.pure";
@@ -155,6 +156,14 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
      * @internal
      */
     public _sourceIsImageOfOutput = false;
+
+    /**
+     * The value the pixels of the output outside the viewports of the eyes are cleared to, when the source is not an image of the output (see
+     * _sourceIsImageOfOutput) but what reads the output must not find older pixels there: the reflections to blur, for e.g., whose blur would
+     * otherwise pull a previous frame's reflection out of a gap between the eyes. Null by default: the pixels outside the eyes are left as they are
+     * @internal
+     */
+    public _clearColorOutsideEyes: Nullable<IColor4Like> = null;
 
     private readonly _eyeRect: IViewportLike = { x: 0, y: 0, width: 0, height: 0 };
     private readonly _rectsOutsideEyes: IViewportLike[] = [];
@@ -304,14 +313,15 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
      * them, an odd width) and the source can replace the output there: the task says its source is an image of its output (see
      * _sourceIsImageOfOutput), and it replaces every pixel it draws. A task that blends with its output, does not write the color, or tests
      * the stencil or the depth keeps what its output holds where it does not write: outside the eyes too. Only the pixels outside the eyes
-     * are written: the eyes draw over what the output holds.
+     * are written: the eyes draw over what the output holds. A task whose source is not an image of its output can clear these pixels instead
+     * (see _clearColorOutsideEyes), under the same conditions.
      * @param context defines the context of the pass (its scissor is left set: the caller sets or resets it for its draws)
      * @param eyes defines the eyes the task draws for (see _getEyes)
      */
     protected _copySourceOutsideEyes(context: FrameGraphRenderContext, eyes: Camera[]): void {
+        const clearColor = this._sourceIsImageOfOutput ? null : this._clearColorOutsideEyes;
         if (
-            !this._sourceIsImageOfOutput ||
-            this.sourceTexture === undefined ||
+            (!clearColor && (!this._sourceIsImageOfOutput || this.sourceTexture === undefined)) ||
             this.alphaMode !== Constants.ALPHA_DISABLE ||
             this.disableColorWrite ||
             this.stencilState?.enabled ||
@@ -324,7 +334,11 @@ export class FrameGraphPostProcessTask extends FrameGraphTask {
         const count = GetRectsOutsideEyesToRef(eyes, this._outputWidth, this._outputHeight, rects);
         for (let index = 0; index < count; index++) {
             context._setScissor(rects[index]);
-            context.copyTexture(this.sourceTexture, false, this.viewport !== undefined);
+            if (clearColor) {
+                context.clear(clearColor, true, false, false);
+            } else {
+                context.copyTexture(this.sourceTexture!, false, this.viewport !== undefined);
+            }
         }
     }
 

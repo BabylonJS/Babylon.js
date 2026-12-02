@@ -1,8 +1,11 @@
-import { type FrameGraph, type FrameGraphRenderPass, type Camera, type FrameGraphTextureHandle, type Nullable } from "core/index";
+import { type FrameGraph, type FrameGraphRenderPass, type Camera, type FrameGraphTextureHandle, type Nullable, type IColor4Like } from "core/index";
 import { Constants } from "core/Engines/constants";
 import { GetCameraEyes } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 import { ThinSSRPostProcess } from "core/PostProcesses/thinSSRPostProcess";
+
+// what the reflections to blur hold where nothing reflects (see screenSpaceReflection2.fragment, SSR_USE_BLUR)
+const NoReflection: Readonly<IColor4Like> = { r: 0, g: 0, b: 0, a: 0 };
 
 /**
  * @internal
@@ -47,6 +50,9 @@ export class FrameGraphSSRTask extends FrameGraphPostProcessTask {
         // The output is the source with its reflections, unless the reflections are blurred: the output then holds the reflections alone
         // (the source outside the eyes of a stereo or XR camera would be blurred into them as reflections)
         this._sourceIsImageOfOutput = !this.postProcess.useBlur;
+        // Outside the eyes, the reflections to blur are cleared to no reflection (what the shader writes where nothing reflects): the blur
+        // reads around each pixel, and a gap between the eyes would hold a previous frame's reflections (a viewport that shrinks)
+        this._clearColorOutsideEyes = this.postProcess.useBlur ? NoReflection : null;
 
         const pass = super.record(
             skipCreationOfDisabledPasses,
