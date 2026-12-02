@@ -52,6 +52,9 @@ const FeatureCases: IFeatureCase[] = [
     { name: "plane detection", featureName: "plane-detection", create: (sessionManager) => new WebXRPlaneDetector(sessionManager) },
 ];
 
+const GrantWarning = (featureName: string) => `The feature ${featureName} needs to be enabled before starting the XR session`;
+const NoListWarning = "session.enabledFeatures is not available";
+
 describe("WebXR session feature grants", () => {
     let engine: NullEngine;
     let scene: Scene;
@@ -87,9 +90,6 @@ describe("WebXR session feature grants", () => {
     function WarningCount(fragment: string): number {
         return warn.mock.calls.filter(([message]) => String(message).includes(fragment)).length;
     }
-
-    const GrantWarning = (featureName: string) => `The feature ${featureName} needs to be enabled before starting the XR session`;
-    const NoListWarning = "session.enabledFeatures is not available";
 
     beforeEach(() => {
         engine = new NullEngine({
@@ -145,16 +145,54 @@ describe("WebXR session feature grants", () => {
             });
         });
 
-        it("body tracking still attaches without a body-tracking grant", () => {
-            UseRuntime(runtime);
-            const feature = Track(new WebXRBodyTracking(sessionManager));
-            StartSession(runtime, []);
+        // Some UAs deliver body data without listing "body-tracking", so the feature bypasses the grant check.
+        // The bypass must not trip the "enabled too late" diagnostic: only constructing the feature mid-session may.
+        describe.each([true, false])("body tracking, listed: %s", (listed) => {
+            const lateWarnings = runtime.reportsEnabledFeatures && !listed ? 1 : 0;
 
-            expect(feature.attach()).toBe(true);
-            expect(feature.attached).toBe(true);
-            expect(feature.xrNativeFeatureName).toBe("body-tracking");
-            // Restoring the name in session warns exactly like the browser does when the list lacks body-tracking.
-            expect(WarningCount(GrantWarning("body-tracking"))).toBe(runtime.reportsEnabledFeatures ? 1 : 0);
+            it("enabled before the session: attaches, keeps its descriptor, no grant warning", () => {
+                UseRuntime(runtime);
+                const feature = Track(new WebXRBodyTracking(sessionManager));
+                StartSession(runtime, listed ? ["body-tracking"] : []);
+
+                expect(feature.attach()).toBe(true);
+                expect(feature.attached).toBe(true);
+                expect(feature.xrNativeFeatureName).toBe("body-tracking");
+                expect(WarningCount(GrantWarning("body-tracking"))).toBe(0);
+
+                // nor when it is attached again in the same session
+                expect(feature.detach()).toBe(true);
+                expect(feature.attach()).toBe(true);
+                expect(feature.xrNativeFeatureName).toBe("body-tracking");
+                expect(WarningCount(GrantWarning("body-tracking"))).toBe(0);
+            });
+
+            it(`enabled mid-session: attaches, ${lateWarnings} grant warning(s), all from the constructor`, () => {
+                UseRuntime(runtime);
+                StartSession(runtime, listed ? ["body-tracking"] : []);
+                const feature = Track(new WebXRBodyTracking(sessionManager));
+                expect(WarningCount(GrantWarning("body-tracking"))).toBe(lateWarnings);
+
+                expect(feature.attach()).toBe(true);
+                expect(feature.detach()).toBe(true);
+                expect(feature.attach()).toBe(true);
+                expect(feature.xrNativeFeatureName).toBe("body-tracking");
+                expect(WarningCount(GrantWarning("body-tracking"))).toBe(lateWarnings);
+            });
+
+            it("keeps its descriptor when an attach observer throws", () => {
+                UseRuntime(runtime);
+                const feature = Track(new WebXRBodyTracking(sessionManager));
+                StartSession(runtime, listed ? ["body-tracking"] : []);
+                feature.onFeatureAttachObservable.addOnce(() => {
+                    throw new Error("attach observer");
+                });
+
+                expect(() => feature.attach()).toThrow("attach observer");
+                // the features manager requests this name for the next session
+                expect(feature.xrNativeFeatureName).toBe("body-tracking");
+                expect(WarningCount(GrantWarning("body-tracking"))).toBe(0);
+            });
         });
     });
 });
