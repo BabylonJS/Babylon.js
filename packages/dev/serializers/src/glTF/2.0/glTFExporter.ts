@@ -276,8 +276,11 @@ export class GLTFExporter {
     private readonly _skinMap = new Map<Skeleton, ISkin>();
     private readonly _nodesSkinMap = new Map<ISkin, INode[]>();
 
-    // Babylon material -> the UV sets (vertex buffer kinds) that some, and every, primitive using it has
-    private readonly _materialUVKinds = new Map<Material, { some: Set<string>; every: Set<string> }>();
+    // The root nodes the scene is exported from
+    private _exportedRootNodes: Node[] = [];
+
+    // Babylon material -> the UV sets (vertex buffer kinds) that some, and every, primitive using it has, once collected
+    private _materialUVKinds?: Map<Material, { some: Set<string>; every: Set<string> }>;
 
     // The materials the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
     private _khrInteractivityMaterials?: Nullable<Set<Material>>;
@@ -953,10 +956,7 @@ export class GLTFExporter {
 
         this._listAvailableCameras();
         this._listAvailableSkeletons();
-        const collectedMeshes = new Set<Mesh>();
-        for (const rootNode of [...rootNodesLH, ...rootNodesRH, ...rootNoopNodesRH]) {
-            this._collectMaterialUVKinds(rootNode, collectedMeshes);
-        }
+        this._exportedRootNodes = [...rootNodesLH, ...rootNodesRH, ...rootNoopNodesRH];
 
         const stateLH = new ExporterState(true, false);
         scene.nodes.push(...(await this._exportNodesAsync(rootNodesLH, stateLH)));
@@ -1076,12 +1076,13 @@ export class GLTFExporter {
 
     /**
      * Collects the UV sets of the primitives that use each material, for the meshes of a node and its descendants that
-     * are exported, before any is exported. A line mesh is exported with a material of its own, so it uses none. An
-     * instance is exported with the primitives of its source mesh, which are collected once.
+     * are exported, whether or not they have been exported yet. A line mesh is exported with a material of its own, so
+     * it uses none. An instance is exported with the primitives of its source mesh, which are collected once.
      * @param babylonNode The node
      * @param collectedMeshes The meshes collected so far
+     * @param materialUVKinds The UV sets collected so far, by material
      */
-    private _collectMaterialUVKinds(babylonNode: Node, collectedMeshes: Set<Mesh>): void {
+    private _collectMaterialUVKinds(babylonNode: Node, collectedMeshes: Set<Mesh>, materialUVKinds: Map<Material, { some: Set<string>; every: Set<string> }>): void {
         if (this._shouldExportNode(babylonNode) && babylonNode instanceof AbstractMesh) {
             const babylonMesh = babylonNode instanceof InstancedMesh ? babylonNode.sourceMesh : (babylonNode as Mesh);
             const vertexBuffers = babylonMesh.geometry?.getVertexBuffers();
@@ -1092,9 +1093,9 @@ export class GLTFExporter {
                     let material = subMesh.getMaterial() || this._babylonScene.defaultMaterial;
                     material = material instanceof MultiMaterial ? material.subMaterials[subMesh.materialIndex]! : material;
                     const kinds = UVKinds.filter((kind) => vertexBuffers[kind]);
-                    const collected = this._materialUVKinds.get(material);
+                    const collected = materialUVKinds.get(material);
                     if (!collected) {
-                        this._materialUVKinds.set(material, { some: new Set(kinds), every: new Set(kinds) });
+                        materialUVKinds.set(material, { some: new Set(kinds), every: new Set(kinds) });
                     } else {
                         for (const kind of kinds) {
                             collected.some.add(kind);
@@ -1109,7 +1110,7 @@ export class GLTFExporter {
             }
         }
         for (const babylonChildNode of babylonNode.getChildren()) {
-            this._collectMaterialUVKinds(babylonChildNode, collectedMeshes);
+            this._collectMaterialUVKinds(babylonChildNode, collectedMeshes, materialUVKinds);
         }
     }
 
@@ -1122,6 +1123,14 @@ export class GLTFExporter {
      * @internal
      */
     public _getPrimitivesWithUVSet(material: Material, texCoord: number): "all" | "some" | "none" {
+        if (!this._materialUVKinds) {
+            // Collect the UV sets once, the first time they are needed.
+            this._materialUVKinds = new Map();
+            const collectedMeshes = new Set<Mesh>();
+            for (const rootNode of this._exportedRootNodes) {
+                this._collectMaterialUVKinds(rootNode, collectedMeshes, this._materialUVKinds);
+            }
+        }
         const kinds = this._materialUVKinds.get(material);
         const kind = UVKinds[texCoord];
         return !kinds || kinds.every.has(kind) ? "all" : kinds.some.has(kind) ? "some" : "none";

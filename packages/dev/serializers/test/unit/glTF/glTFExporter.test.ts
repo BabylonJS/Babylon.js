@@ -9,6 +9,7 @@ import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { Logger } from "core/Misc/logger";
 import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
@@ -597,6 +598,15 @@ describe("glTF exporter", () => {
                 expect(gltf.extensionsUsed).toEqual(expect.arrayContaining(["KHR_materials_specular", "EXT_materials_specular_edge_color"]));
             });
         }
+
+        it("does not collect UV sets for an export without OpenPBR specular maps", async () => {
+            const collect = vi.spyOn(GLTFExporter.prototype as unknown as { _collectMaterialUVKinds: () => void }, "_collectMaterialUVKinds");
+            CreateBox("box", {}, testScene.scene).material = new StandardMaterial("standard", testScene.scene);
+
+            await ExportGltfAsync(testScene.scene);
+
+            expect(collect).not.toHaveBeenCalled();
+        });
 
         it("does not ask the provider for the materials it references when every primitive can sample the map", async () => {
             createBox("first", true);
