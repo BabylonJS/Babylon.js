@@ -259,16 +259,19 @@ describe("PlaygroundEditorService", () => {
                 "helper.js": "",
                 "shader.wgsl": "",
                 "effect.fx": "// GLSL equivalent: void main()\nfn main() {}",
-                "nested.fx": "/* outer /* nested */ void main() {} */\nfn main() {}",
+                "nested.fx": "/* outer /* nested */ void main() {} // */\nfn main() {}",
+                "nestedLibrary.fx": "/* outer /* nested */ void main() {} */\nconst Color = vec4f(0);",
+                "nonNesting.fx": "/* Example block opener: /* */\nvoid main() {}",
+                "directive.fx": "/*\nHeader\n*/\n\t# version 300 es\nuniform sampler2D textureSampler;",
             },
         });
         const service = new PlaygroundEditorService(documentService);
-        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl", "wgsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl", "wgsl", "wgsl", "glsl", "glsl"]);
 
         documentService.updateDocument({ ...documentService.document, language: "JS" });
         models[3].setValue("uniform sampler2D textureSampler;\nvoid /* caveat */ main() { gl_FragColor = texture2D(textureSampler, vec2(0.0)); }");
 
-        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl", "wgsl", "glsl", "glsl"]);
         expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
         service.dispose();
     });

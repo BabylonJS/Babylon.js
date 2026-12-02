@@ -116,10 +116,11 @@ type EditorModel = {
     editingContent?: string;
 };
 
-function StripShaderComments(content: string): string {
+function StripShaderComments(content: string, nestBlockComments: boolean): { source: string; hasNestedOpener: boolean } {
     const comments = /\/\/[^\r\n]*|\/\*/g;
     const blockTokens = /\/\*|\*\/|[\r\n]/g;
     const source: string[] = [];
+    let hasNestedOpener = false;
     let start = 0;
     for (let comment = comments.exec(content); comment; comment = comments.exec(content)) {
         source.push(content.slice(start, comment.index), " ");
@@ -130,10 +131,13 @@ function StripShaderComments(content: string): string {
             while (depth) {
                 const token = blockTokens.exec(content)?.[0];
                 if (!token) {
-                    return source.join("");
+                    return { source: source.join(""), hasNestedOpener };
                 }
                 if (token === "/*") {
-                    depth++;
+                    if (nestBlockComments) {
+                        hasNestedOpener = true;
+                        depth++;
+                    }
                 } else if (token === "*/") {
                     depth--;
                 } else {
@@ -144,16 +148,30 @@ function StripShaderComments(content: string): string {
         }
         start = comments.lastIndex;
     }
-    return source.join("") + content.slice(start);
+    return { source: source.join("") + content.slice(start), hasNestedOpener };
 }
+
+const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m;
 
 function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string) {
     if (ExtFromPath(path) !== "fx") {
         return MonacoLanguageFor(path, fallback);
     }
-    const source = StripShaderComments(content);
+    const { source, hasNestedOpener } = StripShaderComments(content, true);
     // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
-    return /(?:^\s*#\s*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m.test(source) ? "glsl" : MonacoLanguageFor(path, fallback, source);
+    if (ExplicitGlsl.test(source)) {
+        return "glsl";
+    }
+
+    // In GLSL an opener inside a block comment is just text. Retry only when the two interpretations differ.
+    if (hasNestedOpener && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
+        const { source: glslSource } = StripShaderComments(content, false);
+        // A stray closer means the GLSL scan exposed text from a nested comment.
+        if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {
+            return "glsl";
+        }
+    }
+    return MonacoLanguageFor(path, fallback, source);
 }
 
 export class PlaygroundEditorService implements IEditorService, IDisposable {
