@@ -27,6 +27,7 @@ class FileFaceOrientation {
  * from a cube map.
  */
 export class CubeMapToSphericalPolynomialTools {
+    private static _GammaByteToLinear: Nullable<Float64Array> = null;
     private static _FileFaces: FileFaceOrientation[] = [
         new FileFaceOrientation("right", new Vector3(1, 0, 0), new Vector3(0, 0, -1), new Vector3(0, -1, 0)), // +X east
         new FileFaceOrientation("left", new Vector3(-1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, -1, 0)), // -X west
@@ -141,6 +142,10 @@ export class CubeMapToSphericalPolynomialTools {
         const stride = cubeInfo.format === Constants.TEXTUREFORMAT_RGBA ? 4 : 3;
         const src = data as Uint8Array | Float32Array;
         const scale = cubeInfo.type === Constants.TEXTURETYPE_UNSIGNED_BYTE ? 1 / 255 : 1;
+        const byteToLinear =
+            gammaSpace && cubeInfo.type === Constants.TEXTURETYPE_UNSIGNED_BYTE
+                ? (this._GammaByteToLinear ??= Float64Array.from({ length: 256 }, (_, byte) => Math.pow(byte * (1 / 255), ToLinearSpace)))
+                : null;
         const dst = new Float32Array(dstSize * dstSize * stride);
         const blockSize = srcSize / dstSize;
         const invArea = 1 / (blockSize * blockSize);
@@ -152,13 +157,18 @@ export class CubeMapToSphericalPolynomialTools {
                 const left = dx * blockSize;
                 const right = (dx + 1) * blockSize;
                 for (let c = 0; c < stride; c++) {
+                    const decodeGamma = gammaSpace && c < 3;
                     let sum = 0;
                     for (let sy = Math.floor(top); sy < bottom; sy++) {
                         const height = Math.min(bottom, sy + 1) - Math.max(top, sy);
                         for (let sx = Math.floor(left); sx < right; sx++) {
                             const width = Math.min(right, sx + 1) - Math.max(left, sx);
-                            const value = src[(sy * srcSize + sx) * stride + c] * scale;
-                            sum += (gammaSpace && c < 3 ? Math.pow(Clamp(value), ToLinearSpace) : value) * width * height;
+                            const sample = src[(sy * srcSize + sx) * stride + c];
+                            let value = sample * scale;
+                            if (decodeGamma) {
+                                value = byteToLinear ? byteToLinear[sample] : Math.pow(Clamp(value), ToLinearSpace);
+                            }
+                            sum += value * width * height;
                         }
                     }
                     dst[(dy * dstSize + dx) * stride + c] = sum * invArea;
