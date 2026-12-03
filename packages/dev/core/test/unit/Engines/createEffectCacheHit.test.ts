@@ -791,6 +791,23 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(onCompiled).toHaveBeenCalledExactlyOnceWith(compiling);
     });
 
+    it("does not retain the effect of a callback-free cache hit after switching to a new variant and releasing the previous one", async () => {
+        const requester = new DrawWrapper(engine);
+        const first = createWithOptions();
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        // Callback-free hit: the handle does not retain the effect
+        createWithOptions({ requester });
+
+        // Switch to a new uncached variant and release the reference the cache hit took
+        const variant = createWithOptions({ defines: "#define VARIANT" });
+        requester.effect = variant;
+        first.dispose();
+
+        // The wrapper does not hold the old effect through the handle
+        expect(holds(requester, first)).toBe(false);
+    });
+
     it("reuses the record of a waiting request when its requester looks the effect up again", async () => {
         const onCompiled = vi.fn();
         const onError = vi.fn();
@@ -915,6 +932,67 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(thrown).toBe(failure);
         expect(replacementOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
         expect(originalOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+    });
+
+    it("does not call the waiting request of a requester when an earlier waiter removes its callback by looking the effect up for the requester", async () => {
+        const originalOnCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions();
+        // Called before the request of the requester, which still waits when the earlier waiter looks the effect up
+        createWithOptions({
+            onCompiled: () => {
+                // Looks up the same effect for the requester with no callback (removal)
+                createWithOptions({ requester });
+            },
+        });
+        createWithOptions({ onCompiled: originalOnCompiled, requester });
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        expect(originalOnCompiled).not.toHaveBeenCalled();
+    });
+
+    it("does not report the compilation error to the waiting request of a requester when an earlier waiter removes its callback by looking the effect up for the requester", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const originalOnError = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions();
+        createWithOptions({
+            onError: () => {
+                createWithOptions({ requester });
+            },
+        });
+        createWithOptions({ onError: originalOnError, requester });
+        await vi.waitFor(() => expect(first.allFallbacksProcessed()).toBe(true));
+
+        expect(originalOnError).not.toHaveBeenCalled();
+    });
+
+    it("does not call the old error handler when an earlier waiter updates the requester to onCompiled only on the error path", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const originalOnError = vi.fn();
+        const replacementOnCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+
+        const first = createWithOptions();
+        createWithOptions({
+            onError: () => {
+                // Update the requester's callbacks to onCompiled only (no onError): not a delivery for a failure,
+                // but the queued record must reflect it so that the dispatcher does not call the old onError
+                createWithOptions({ onCompiled: replacementOnCompiled, requester });
+            },
+        });
+        createWithOptions({ onError: originalOnError, requester });
+        await vi.waitFor(() => expect(first.allFallbacksProcessed()).toBe(true));
+
+        expect(originalOnError).not.toHaveBeenCalled();
+        expect(replacementOnCompiled).not.toHaveBeenCalled();
     });
 
     it("keeps a record for each waiting lookup without requester", async () => {

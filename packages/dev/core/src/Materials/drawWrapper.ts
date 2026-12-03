@@ -51,7 +51,8 @@ export class DrawWrapper {
      * @internal
      * The effect the material (or material and submesh) of the wrapper last looked up in the engine cache: the handle of the request,
      * whose callbacks are not called by the compilation of the effect once this changes (like when the wrapper or its material is disposed,
-     * also while the material uses shader hot swapping and the wrapper holds the previous effect). See Effect._getFromCache
+     * also while the material uses shader hot swapping and the wrapper holds the previous effect). A callback-free lookup clears it, so
+     * the wrapper does not retain the effect once it switches to a new variant. See Effect._getFromCache
      */
     public _pendingEffect?: Nullable<Effect>;
 

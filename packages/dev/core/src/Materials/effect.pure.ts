@@ -741,6 +741,20 @@ export class Effect implements IDisposable {
                     (this._cacheHits ??= new Map()).set(requester ?? request, request);
                 }
             }
+            // A successful lookup that still owns the request clears or updates the queued handler, so a lookup with no callback
+            // does not leave the old handler for the dispatcher (see _notifyCacheHitWaiters). A throwing lookup preserves it
+            if (requester && requester._pendingLookup === lookup) {
+                const queued = this._cacheHits?.get(requester);
+                if (queued && (queued[0] !== onCompiled || queued[1] !== onError)) {
+                    queued[0] = onCompiled;
+                    queued[1] = onError;
+                }
+                // A callback-free lookup does not retain the effect: the wrapper does not hold the old effect once it switches to a
+                // new variant (the lookup number preserves the ownership, see DrawWrapper._pendingLookup)
+                if (!(onCompiled || onError)) {
+                    requester._pendingEffect = null;
+                }
+            }
         } catch (e) {
             // The lookup is undone: a retry calls the callback again, and the reference of the caller is released like an owner releases it (the
             // callback can have released the other references). In persistent mode, where dispose() does not count the references, the
