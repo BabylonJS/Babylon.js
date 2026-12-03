@@ -152,12 +152,20 @@ export class RenderingManager {
         }
     }
 
+    /** @internal The bit this manager sets in SubMesh._queuedMask, and the index of its count in Scene._releasedSubMeshCounts */
+    public readonly _releaseBit: number;
+    private readonly _releaseMask: number;
+    private static _QueueStamp = 0;
+
     /**
      * Instantiates a new rendering group for a particular scene
      * @param scene Defines the scene the groups belongs to
      */
     constructor(scene: Scene) {
         this._scene = scene;
+        this._releaseBit = scene._nextReleaseBit;
+        this._releaseMask = 1 << this._releaseBit;
+        scene._nextReleaseBit = (scene._nextReleaseBit + 1) % 31;
 
         for (let i = RenderingManager.MIN_RENDERINGGROUPS; i < RenderingManager.MAX_RENDERINGGROUPS; i++) {
             this._autoClearDepthStencil[i] = { autoClear: true, depth: true, stencil: true };
@@ -362,6 +370,7 @@ export class RenderingManager {
                 this._customTransparentSortCompareFn[renderingGroupId]
             );
             this._renderingGroups[renderingGroupId].disableDepthPrePass = this._disableDepthPrePass;
+            this._renderingGroups[renderingGroupId]._setReleaseBit(this._releaseBit);
         }
     }
 
@@ -403,7 +412,22 @@ export class RenderingManager {
             return;
         }
         subMesh._wasDispatched = true;
+        subMesh._queuedMask |= this._releaseMask;
         this.getRenderingGroup(mesh.renderingGroupId).dispatch(subMesh, mesh, material);
+    }
+
+    /**
+     * @internal
+     * For an owner of frozen queues that adds to them the submeshes replacing released ones: removes the released entries from the queues and
+     * stamps the others (SubMesh._queueStamp). Runs only after a submesh this manager dispatched was released, never on steady frames.
+     * @returns the stamp
+     */
+    public _stampQueues(): number {
+        const stamp = ++RenderingManager._QueueStamp;
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            this._renderingGroups[index]?._stampQueues(stamp);
+        }
+        return stamp;
     }
 
     /**

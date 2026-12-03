@@ -11,7 +11,9 @@ import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Mesh } from "core/Meshes/mesh";
+import "core/Meshes/instancedMesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { SmartArray } from "core/Misc/smartArray";
 import { DepthRenderer } from "core/Rendering/depthRenderer";
@@ -110,19 +112,22 @@ async function AddFrameGraphAsync(recorded: ReturnType<typeof CreateRecordedScen
 
 it.each(
     Replacements.flatMap((replacement) =>
-        [false, true].flatMap((freezeMeshes) => [
-            { ...replacement, freezeMeshes, when: "between two frames", duringRender: false },
-            { ...replacement, freezeMeshes, when: "after the queues are filled, in the frame", duringRender: true },
-        ])
+        [false, true].flatMap((freezeMeshes) =>
+            [false, true].flatMap((flagsReset) => [
+                { ...replacement, freezeMeshes, flagsReset, when: "between two frames", duringRender: false },
+                { ...replacement, freezeMeshes, flagsReset, when: "after the queues are filled, in the frame", duringRender: true },
+            ])
+        )
     )
 )(
-    "fills the frozen queues of a frame graph object renderer again when a mesh receives $change $when (freezeMeshes: $freezeMeshes)",
-    async ({ replace, expected, freezeMeshes, duringRender }) => {
+    "adds the replacement to the frozen queues of a frame graph object renderer when a mesh receives $change $when (freezeMeshes: $freezeMeshes, dispatch flags reset first: $flagsReset)",
+    async ({ replace, expected, freezeMeshes, flagsReset, duringRender }) => {
         const recorded = CreateRecordedScene();
         const { scene, changed, rendered, render } = recorded;
         try {
             const { frameGraph, renderer } = await AddFrameGraphAsync(recorded);
             const fills = vi.spyOn(renderer.renderingManager, "reset");
+            const refreshes = vi.spyOn(renderer as any, "_dispatchReplacementSubMeshes");
             const lookups = vi.spyOn(SubMesh.prototype, "_isRetired");
             render();
             await scene.whenReadyAsync();
@@ -139,6 +144,12 @@ it.each(
             expect(fills).not.toHaveBeenCalled();
 
             const retired = [...changed.subMeshes];
+            if (flagsReset) {
+                // Another rendering manager turns maintainStateBetweenFrames off: that clears the dispatch flag of every submesh of the scene.
+                scene.renderingManager.maintainStateBetweenFrames = true;
+                scene.renderingManager.maintainStateBetweenFrames = false;
+                expect(retired.some((sub) => sub._wasDispatched)).toBe(false);
+            }
             if (duringRender) {
                 // The frozen queues hold the released entry for this frame: it is not drawn, and the others are.
                 scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
@@ -148,8 +159,9 @@ it.each(
                 replace(changed);
             }
 
-            // The replacement draws on the first frame that follows and on the next ones, without an unfreeze: the queues were filled once.
-            lookups.mockClear();
+            // The replacement draws on the first frame that follows and on the next ones, without an unfreeze: it was added to the queues
+            // once, and the entries of the other meshes were kept (the queues are not emptied).
+            refreshes.mockClear();
             for (let frame = 0; frame < 4; frame++) {
                 expect(render()).toEqual([...expected, ...Others].sort());
                 for (const sub of retired) {
@@ -158,8 +170,13 @@ it.each(
                 for (const sub of changed.subMeshes) {
                     expect(rendered).toContain(sub);
                 }
+                if (frame === 0) {
+                    // the frame that added the replacement removed the released entry from the queues, if no draw had met it yet
+                    lookups.mockClear();
+                }
             }
-            expect(fills).toHaveBeenCalledTimes(1);
+            expect(refreshes).toHaveBeenCalledTimes(1);
+            expect(fills).not.toHaveBeenCalled();
             expect(lookups).not.toHaveBeenCalled();
             expect(scene._activeMeshesFrozen).toBe(true);
             expect(renderer._isFrozen).toBe(true);
@@ -178,7 +195,7 @@ it.each([
     { path: "a frame graph object renderer", frameGraph: true, freezeMeshes: true },
     { path: "a frame graph object renderer", frameGraph: true, freezeMeshes: false },
 ])(
-    "fills frozen queues once per frame, and keeps them frozen, when an application replaces several submeshes on every frame, through $path (freezeMeshes: $freezeMeshes)",
+    "adds the replacements to frozen queues once per frame, and keeps them frozen, when an application replaces several submeshes on every frame, through $path (freezeMeshes: $freezeMeshes)",
     async ({ frameGraph: useFrameGraph, freezeMeshes }) => {
         const recorded = CreateRecordedScene();
         const { scene, boxes, render } = recorded;
@@ -186,7 +203,9 @@ it.each([
             const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
             let evaluations = 0;
             scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
-            const fills = vi.spyOn((graph ? graph.renderer.renderingManager : scene.renderingManager) as RenderingManager, "reset");
+            const manager = (graph ? graph.renderer.renderingManager : scene.renderingManager) as RenderingManager;
+            const fills = vi.spyOn(manager, "reset");
+            const refreshes = vi.spyOn((graph ? graph.renderer : scene) as any, "_dispatchReplacementSubMeshes");
             render();
             await scene.whenReadyAsync();
             render();
@@ -194,9 +213,15 @@ it.each([
             expect(scene._activeMeshesFrozen).toBe(true);
             expect(render()).toEqual(All);
 
-            const count = () => (graph ? fills.mock.calls.length : evaluations);
+            // The frozen queues are never emptied, nor the active meshes evaluated again: the replacements are added to the queues.
+            const count = () => {
+                expect(fills).not.toHaveBeenCalled();
+                expect(evaluations).toBe(0);
+                return refreshes.mock.calls.length;
+            };
             const clear = () => {
                 fills.mockClear();
+                refreshes.mockClear();
                 evaluations = 0;
             };
             // Steady frames first: nothing is evaluated or filled.
@@ -205,13 +230,12 @@ it.each([
                 expect(render()).toEqual(All);
             }
             expect(count()).toBe(0);
-            expect(fills).not.toHaveBeenCalled();
 
             // Each frame: the three boxes get new indices, one of them twice, and one is cut in two and merged back. Ten submeshes are released,
             const lengths = [36, 30, 24, 18, 12];
             for (const length of lengths) {
                 clear();
-                const released = scene._releasedSubMeshCount;
+                const released = scene._releasedSubMeshCounts[manager._releaseBit];
                 for (const box of boxes) {
                     box.setIndices(box.getIndices()!.slice(0, length));
                 }
@@ -219,7 +243,7 @@ it.each([
                 boxes[1].subdivide(2);
                 boxes[1].subdivide(1);
                 // only the three that were dispatched count: the others were never queued
-                expect(scene._releasedSubMeshCount - released).toBe(3);
+                expect(scene._releasedSubMeshCounts[manager._releaseBit] - released).toBe(3);
                 expect(render()).toEqual([`changed 0+${length}`, `far 0+${length}`, `near 0+${length}`]);
                 expect(count()).toBe(1);
                 expect(scene._activeMeshesFrozen).toBe(true);
@@ -234,7 +258,6 @@ it.each([
                 expect(render()).toEqual(["changed 0+12", "far 0+12", "near 0+12"]);
             }
             expect(count()).toBe(0);
-            expect(fills).not.toHaveBeenCalled();
             expect(scene._activeMeshesFrozen).toBe(true);
 
             if (graph) {
@@ -267,9 +290,9 @@ const ComparedQueues = [
 ];
 const Releases = [...Replacements, { change: "a dispose", replace: (mesh: Mesh) => mesh.dispose(), expected: [] as string[] }];
 
-it.each(ComparedQueues.flatMap((queue) => Releases.map((release) => ({ ...queue, ...release }))))(
-    "gives a custom comparer of the $queue queue no submesh released after the queues were filled, when a mesh receives $change",
-    async ({ mode, replace, expected }) => {
+it.each(ComparedQueues.flatMap((queue) => Releases.flatMap((release) => [false, true].map((flagsReset) => ({ ...queue, ...release, flagsReset })))))(
+    "gives a custom comparer of the $queue queue no submesh released after the queues were filled, when a mesh receives $change (dispatch flags reset first: $flagsReset)",
+    async ({ mode, replace, expected, flagsReset }) => {
         const recorded = CreateRecordedScene(mode);
         const { scene, changed, rendered, render } = recorded;
         try {
@@ -300,7 +323,13 @@ it.each(ComparedQueues.flatMap((queue) => Releases.map((release) => ({ ...queue,
             given.clear();
             // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
             scene.blockfreeActiveMeshesAndRenderingGroups = true;
-            scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
+            scene.onBeforeRenderingGroupObservable.addOnce(() => {
+                if (flagsReset) {
+                    // what turning maintainStateBetweenFrames off on any rendering manager does to every submesh of the scene
+                    scene.renderingManager.restoreDispachedFlags();
+                }
+                replace(changed);
+            });
             expect(render()).toEqual(Others);
             scene.blockfreeActiveMeshesAndRenderingGroups = false;
             for (const sub of retired) {
@@ -392,102 +421,116 @@ it.each(Releases)("gives a custom comparer no submesh released by a world matrix
 
 // With maintainStateBetweenFrames the queues of the target are never filled again. The disposal of a mesh empties them (freeRenderingGroups),
 // so only the replacements are run on them.
-it.each([
-    ...Releases.map((release) => ({ ...release, queues: "queues emptied each frame", maintained: false, when: "after the queues are filled", duringRender: true })),
-    ...Replacements.flatMap((release) => [
-        { ...release, queues: "queues kept between frames", maintained: true, when: "after the queues are filled", duringRender: true },
-        { ...release, queues: "queues kept between frames", maintained: true, when: "between two frames", duringRender: false },
-    ]),
-])("hands a custom render function no submesh released $when, when a mesh receives $change ($queues)", async ({ replace, expected, maintained, duringRender }) => {
-    const recorded = CreateRecordedScene();
-    const { scene, camera, boxes, changed } = recorded;
-    try {
-        // A second material so that two queues of the group are filled.
-        const blended = new StandardMaterial("blended", scene);
-        blended.transparencyMode = Material.MATERIAL_ALPHABLEND;
-        boxes[2].material = blended;
-        const target = new RenderTargetTexture("target", 16, scene);
-        target.activeCamera = camera;
-        target.renderList = boxes;
-        scene.customRenderTargets.push(target);
-        // The function of the application: it reads every entry of the four queues and draws them itself.
-        const handed: SubMesh[] = [];
-        const drawn: string[] = [];
-        target.customRenderFunction = (...queues: SmartArray<SubMesh>[]) => {
-            for (const queue of queues) {
-                for (let index = 0; index < queue.length; index++) {
-                    const sub = queue.data[index];
-                    handed.push(sub);
-                    if (sub._isDisposed) {
-                        throw new Error("the render function was handed a disposed submesh");
+it.each(
+    [
+        ...Releases.map((release) => ({ ...release, queues: "queues emptied each frame", maintained: false, when: "after the queues are filled", duringRender: true })),
+        ...Replacements.flatMap((release) => [
+            { ...release, queues: "queues kept between frames", maintained: true, when: "after the queues are filled", duringRender: true },
+            { ...release, queues: "queues kept between frames", maintained: true, when: "between two frames", duringRender: false },
+        ]),
+    ]
+        // (Between two frames, a reset of the flags makes a rendering manager that keeps its queues dispatch every submesh again.)
+        .flatMap((variant) => (variant.maintained && !variant.duringRender ? [false] : [false, true]).map((flagsReset) => ({ ...variant, flagsReset })))
+)(
+    "hands a custom render function no submesh released $when, when a mesh receives $change ($queues, dispatch flags reset first: $flagsReset)",
+    async ({ replace, expected, maintained, duringRender, flagsReset }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, camera, boxes, changed } = recorded;
+        try {
+            // A second material so that two queues of the group are filled.
+            const blended = new StandardMaterial("blended", scene);
+            blended.transparencyMode = Material.MATERIAL_ALPHABLEND;
+            boxes[2].material = blended;
+            const target = new RenderTargetTexture("target", 16, scene);
+            target.activeCamera = camera;
+            target.renderList = boxes;
+            scene.customRenderTargets.push(target);
+            // The function of the application: it reads every entry of the four queues and draws them itself.
+            const handed: SubMesh[] = [];
+            const drawn: string[] = [];
+            target.customRenderFunction = (opaque: SmartArray<SubMesh>, alphaTest: SmartArray<SubMesh>, transparent: SmartArray<SubMesh>, depthOnly: SmartArray<SubMesh>) => {
+                for (const queue of [opaque, alphaTest, transparent, depthOnly]) {
+                    for (let index = 0; index < queue.length; index++) {
+                        const sub = queue.data[index];
+                        handed.push(sub);
+                        if (sub._isDisposed) {
+                            throw new Error("the render function was handed a disposed submesh");
+                        }
+                        sub.getBoundingInfo().boundingSphere.centerWorld.length();
+                        sub.getMaterial()!.needAlphaBlendingForMesh(sub.getMesh());
+                        expect(sub.indexStart + sub.indexCount).toBeLessThanOrEqual(sub.getMesh().getTotalIndices());
+                        drawn.push(`${sub.getMesh().name} ${sub.indexStart}+${sub.indexCount}`);
                     }
-                    sub.getBoundingInfo().boundingSphere.centerWorld.length();
-                    sub.getMaterial()!.needAlphaBlendingForMesh(sub.getMesh());
-                    expect(sub.indexStart + sub.indexCount).toBeLessThanOrEqual(sub.getMesh().getTotalIndices());
-                    drawn.push(`${sub.getMesh().name} ${sub.indexStart}+${sub.indexCount}`);
                 }
-            }
-        };
-        const passes = vi.spyOn(RenderingGroup as any, "_RemoveRetired");
-        const render = () => {
-            handed.length = 0;
-            drawn.length = 0;
-            scene.render();
-            return drawn.slice().sort();
-        };
-        render();
-        await scene.whenReadyAsync();
-        expect(render()).toEqual(All);
-        (target as any)._objectRenderer.renderingManager.maintainStateBetweenFrames = maintained;
-        expect(render()).toEqual(All);
-
-        // Steady frames, and the disposal of a submesh no queue ever held: no queue is read before the function.
-        passes.mockClear();
-        for (let frame = 0; frame < 5; frame++) {
-            if (frame === 2) {
-                const unrelated = CreateBox("unrelated", {}, scene);
-                unrelated.setEnabled(false);
-                unrelated.setIndices([0, 1, 2]);
-            }
+            };
+            const passes = vi.spyOn(RenderingGroup as any, "_RemoveRetired");
+            const render = () => {
+                handed.length = 0;
+                drawn.length = 0;
+                scene.render();
+                return drawn.slice().sort();
+            };
+            render();
+            await scene.whenReadyAsync();
             expect(render()).toEqual(All);
-        }
-        expect(passes).not.toHaveBeenCalled();
+            (target as any)._objectRenderer.renderingManager.maintainStateBetweenFrames = maintained;
+            expect(render()).toEqual(All);
 
-        const retired = [...changed.subMeshes];
-        // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
-        scene.blockfreeActiveMeshesAndRenderingGroups = !maintained;
-        if (duringRender) {
-            // the first rendering group of the frame is the one of the target
-            scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
-        } else {
-            replace(changed);
-        }
-        // Kept queues take a submesh no rendering manager dispatched yet: the target, rendered first, takes the replacement made between
-        // two frames, while the one made in the frame is dispatched by the scene first and never enters the kept queues of the target.
-        const replaced = [...expected, ...Others].sort();
-        expect(render()).toEqual(maintained && !duringRender ? replaced : Others);
-        scene.blockfreeActiveMeshesAndRenderingGroups = false;
-        for (const sub of retired) {
-            expect(sub._isDisposed).toBe(true);
-            expect(handed).not.toContain(sub);
-        }
-        // The four queues of the group of the target are read once for this release; the groups of the scene, which draw their queues
-        // themselves, read theirs only where they meet the entry.
-        const targetPasses = passes.mock.calls.length;
-        expect(targetPasses).toBeGreaterThanOrEqual(4);
-        expect(targetPasses).toBeLessThanOrEqual(5);
+            // Steady frames, and the disposal of a submesh no queue ever held: no queue is read before the function.
+            passes.mockClear();
+            for (let frame = 0; frame < 5; frame++) {
+                if (frame === 2) {
+                    const unrelated = CreateBox("unrelated", {}, scene);
+                    unrelated.setEnabled(false);
+                    unrelated.setIndices([0, 1, 2]);
+                }
+                expect(render()).toEqual(All);
+            }
+            expect(passes).not.toHaveBeenCalled();
 
-        // The next frames: no queue is read before the function.
-        passes.mockClear();
-        for (let frame = 0; frame < 3; frame++) {
-            expect(render()).toEqual(maintained && duringRender ? Others : replaced);
+            const retired = [...changed.subMeshes];
+            // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
+            scene.blockfreeActiveMeshesAndRenderingGroups = !maintained;
+            const release = () => {
+                if (flagsReset) {
+                    // what turning maintainStateBetweenFrames off on any rendering manager does to every submesh of the scene
+                    scene.renderingManager.restoreDispachedFlags();
+                }
+                replace(changed);
+            };
+            if (duringRender) {
+                // the first rendering group of the frame is the one of the target
+                scene.onBeforeRenderingGroupObservable.addOnce(release);
+            } else {
+                release();
+            }
+            // Kept queues take a submesh no rendering manager dispatched yet: the target, rendered first, takes the replacement made between
+            // two frames, while the one made in the frame is dispatched by the scene first and never enters the kept queues of the target.
+            const replaced = [...expected, ...Others].sort();
+            expect(render()).toEqual(maintained && !duringRender ? replaced : Others);
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            for (const sub of retired) {
+                expect(sub._isDisposed).toBe(true);
+                expect(handed).not.toContain(sub);
+            }
+            // The four queues of the group of the target are read once for this release; the groups of the scene, which draw their queues
+            // themselves, read theirs only where they meet the entry.
+            const targetPasses = passes.mock.calls.length;
+            expect(targetPasses).toBeGreaterThanOrEqual(4);
+            expect(targetPasses).toBeLessThanOrEqual(5);
+
+            // The next frames: no queue is read before the function.
+            passes.mockClear();
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(maintained && duringRender ? Others : replaced);
+            }
+            expect(passes).not.toHaveBeenCalled();
+        } finally {
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            recorded.dispose();
         }
-        expect(passes).not.toHaveBeenCalled();
-    } finally {
-        scene.blockfreeActiveMeshesAndRenderingGroups = false;
-        recorded.dispose();
     }
-});
+);
 
 it.each(Replacements.flatMap((replacement) => [false, true].map((freezeMeshes) => ({ ...replacement, freezeMeshes }))))(
     "completes the frame and draws the replacement when a world matrix observer of a frozen active mesh gives another one $change (freezeMeshes: $freezeMeshes)",
@@ -497,6 +540,7 @@ it.each(Replacements.flatMap((replacement) => [false, true].map((freezeMeshes) =
         try {
             let evaluations = 0;
             scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
+            const refreshes = vi.spyOn(scene as any, "_dispatchReplacementSubMeshes");
             render();
             await scene.whenReadyAsync();
             scene.freezeActiveMeshes(false, undefined, undefined, freezeMeshes);
@@ -527,7 +571,9 @@ it.each(Replacements.flatMap((replacement) => [false, true].map((freezeMeshes) =
                     expect(rendered).not.toContain(sub);
                 }
             }
-            expect(evaluations).toBe(1);
+            // added to the frozen queues once, without an evaluation of the active meshes
+            expect(refreshes).toHaveBeenCalledTimes(1);
+            expect(evaluations).toBe(0);
             expect(scene._activeMeshesFrozen).toBe(true);
         } finally {
             recorded.dispose();
@@ -647,6 +693,356 @@ it("finds the submeshes optimizeIndices restores without a search of the submesh
         expect(render()).toEqual(all);
         expect(searches).toHaveBeenCalled();
         expect(subMeshes.every((sub) => !sub._isRetired())).toBe(true);
+    } finally {
+        recorded.dispose();
+    }
+});
+
+// The order independent transparency of a frame graph object renderer task hands the transparent queue alone to its own function.
+it.each(
+    [
+        ...Releases.map((release) => ({ ...release, queues: "queue emptied each frame", maintained: false })),
+        ...Replacements.map((release) => ({ ...release, queues: "queue kept between frames", maintained: true })),
+    ].flatMap((variant) => [false, true].map((flagsReset) => ({ ...variant, flagsReset })))
+)(
+    "hands a transparent-only render function no submesh released after its queue was filled, and reads no queue for a release in another renderer, when a mesh receives $change ($queues, dispatch flags reset first: $flagsReset)",
+    async ({ replace, expected, maintained, flagsReset }) => {
+        const recorded = CreateRecordedScene(Material.MATERIAL_ALPHABLEND);
+        const { scene, camera, boxes, changed } = recorded;
+        try {
+            const target = new RenderTargetTexture("target", 16, scene);
+            target.activeCamera = camera;
+            target.renderList = boxes;
+            scene.customRenderTargets.push(target);
+            const renderer = (target as any)._objectRenderer;
+            // The function of the application: it reads every entry of the transparent queue and draws them itself.
+            const handed: SubMesh[] = [];
+            const drawn: string[] = [];
+            renderer.customRenderTransparentSubMeshes = (queue: SmartArray<SubMesh>) => {
+                for (let index = 0; index < queue.length; index++) {
+                    const sub = queue.data[index];
+                    handed.push(sub);
+                    if (sub._isDisposed) {
+                        throw new Error("the render function was handed a disposed submesh");
+                    }
+                    sub.getBoundingInfo().boundingSphere.centerWorld.length();
+                    expect(sub.indexStart + sub.indexCount).toBeLessThanOrEqual(sub.getMesh().getTotalIndices());
+                    drawn.push(`${sub.getMesh().name} ${sub.indexStart}+${sub.indexCount}`);
+                }
+            };
+            // Another renderer, which draws a mesh the camera of the scene and the target do not see.
+            const other = CreateBox("other", {}, scene);
+            other.material = recorded.material;
+            other.layerMask = 0x10000000;
+            const otherTarget = new RenderTargetTexture("other target", 16, scene);
+            otherTarget.activeCamera = camera;
+            otherTarget.renderList = [other];
+            scene.customRenderTargets.push(otherTarget);
+            let otherDraws: string[] = [];
+            let otherStart = 0;
+            otherTarget.onBeforeRenderObservable.add(() => (otherStart = recorded.draws.length));
+            otherTarget.onAfterRenderObservable.add(() => (otherDraws = recorded.draws.slice(otherStart)));
+
+            const transparentQueue = () => renderer.renderingManager._renderingGroups[0]._transparentSubMeshes as SmartArray<SubMesh>;
+            const removeRetired = (RenderingGroup as any)._RemoveRetired;
+            let targetPasses = 0;
+            vi.spyOn(RenderingGroup as any, "_RemoveRetired").mockImplementation((queue: unknown) => {
+                if (queue === transparentQueue()) {
+                    targetPasses++;
+                }
+                removeRetired(queue);
+            });
+            const render = () => {
+                handed.length = 0;
+                drawn.length = 0;
+                recorded.draws.length = 0;
+                scene.render();
+                return drawn.slice().sort();
+            };
+            render();
+            await scene.whenReadyAsync();
+            expect(render()).toEqual(All);
+            renderer.renderingManager.maintainStateBetweenFrames = maintained;
+            expect(render()).toEqual(All);
+
+            // Steady frames, and a release in the other renderer: no queue of the target is read before the function.
+            targetPasses = 0;
+            for (let frame = 0; frame < 5; frame++) {
+                if (frame === 2) {
+                    other.setIndices([0, 1, 2]);
+                }
+                expect(render()).toEqual(All);
+            }
+            expect(otherDraws).toEqual(["other 0+3"]);
+            expect(targetPasses).toBe(0);
+
+            const retired = [...changed.subMeshes];
+            // Keeps the queues filled when a mesh is disposed (setting it empties them: not for a queue kept between frames).
+            scene.blockfreeActiveMeshesAndRenderingGroups = !maintained;
+            // the first rendering group of the frame is the one of the target
+            scene.onBeforeRenderingGroupObservable.addOnce(() => {
+                if (flagsReset) {
+                    // what turning maintainStateBetweenFrames off on any rendering manager does to every submesh of the scene
+                    scene.renderingManager.restoreDispachedFlags();
+                }
+                replace(changed);
+            });
+            expect(render()).toEqual(Others);
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            for (const sub of retired) {
+                expect(sub._isDisposed).toBe(true);
+                expect(handed).not.toContain(sub);
+            }
+            // one pass over the queue for this release
+            expect(targetPasses).toBe(1);
+
+            // The next frames: a queue kept between frames does not take the replacement the scene dispatched first (see above), and no queue
+            // is read before the function.
+            targetPasses = 0;
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(maintained ? Others : [...expected, ...Others].sort());
+            }
+            expect(targetPasses).toBe(0);
+        } finally {
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            recorded.dispose();
+        }
+    }
+);
+
+const FrozenPaths = [
+    { path: "the scene", frameGraph: false },
+    { path: "a frame graph object renderer", frameGraph: true },
+];
+
+it.each(FrozenPaths.flatMap((path) => [false, true].map((freezeMeshes) => ({ ...path, freezeMeshes }))))(
+    "keeps drawing a frozen mesh that is not ready when another mesh's submesh is released, through $path (freezeMeshes: $freezeMeshes)",
+    async ({ frameGraph: useFrameGraph, freezeMeshes }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, boxes, changed, render } = recorded;
+        try {
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes(false, undefined, undefined, freezeMeshes);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            expect(render()).toEqual(All);
+
+            // "near" is not ready for the frame that takes the replacement: what the readiness check of its renderer would skip.
+            const near = boxes[2];
+            const notReady = vi.spyOn(near, "isReady").mockReturnValue(false);
+            const isReadyFunction = graph?.renderer.customIsReadyFunction;
+            if (graph) {
+                graph.renderer.customIsReadyFunction = (mesh: unknown) => mesh !== near;
+            }
+            changed.setIndices([0, 1, 2]);
+            expect(render()).toEqual(["changed 0+3", "far 0+36", "near 0+36"]);
+            notReady.mockRestore();
+            if (graph) {
+                graph.renderer.customIsReadyFunction = isReadyFunction!;
+            }
+            // It keeps drawing, without another release or an unfreeze.
+            for (let frame = 0; frame < 4; frame++) {
+                expect(render()).toEqual(["changed 0+3", "far 0+36", "near 0+36"]);
+            }
+            expect(scene._activeMeshesFrozen).toBe(true);
+            if (graph) {
+                expect(graph.renderer._isFrozen).toBe(true);
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths.flatMap((path) => [false, true].map((freezeMeshes) => ({ ...path, freezeMeshes }))))(
+    "draws the replacement once its shaders are ready, through $path (freezeMeshes: $freezeMeshes)",
+    async ({ frameGraph: useFrameGraph, freezeMeshes }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, material, changed, render } = recorded;
+        try {
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes(false, undefined, undefined, freezeMeshes);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            expect(render()).toEqual(All);
+
+            // The shaders of the submeshes that replace the released one compile asynchronously: they are not ready for two frames.
+            const compiled = new Set(scene.meshes.flatMap((mesh) => mesh.subMeshes ?? []));
+            let compiling = true;
+            const isReadyForSubMesh = material.isReadyForSubMesh.bind(material);
+            vi.spyOn(material, "isReadyForSubMesh").mockImplementation((mesh, sub, instanced) =>
+                compiling && !compiled.has(sub) ? false : isReadyForSubMesh(mesh, sub, instanced)
+            );
+            vi.spyOn(changed, "isReady").mockImplementation(() => !compiling);
+            changed.setIndices([0, 1, 2]);
+            for (let frame = 0; frame < 2; frame++) {
+                expect(render()).toEqual(Others);
+            }
+            compiling = false;
+            for (let frame = 0; frame < 4; frame++) {
+                expect(render()).toEqual(["changed 0+3", ...Others]);
+            }
+            expect(scene._activeMeshesFrozen).toBe(true);
+            if (graph) {
+                expect(graph.renderer._isFrozen).toBe(true);
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths)(
+    "unfreezes a mesh it froze that is hidden when another mesh's submesh is released, so that its instances move again after the unfreeze, through $path",
+    async ({ frameGraph: useFrameGraph }) => {
+        const recorded = CreateRecordedScene();
+        const { engine, scene, boxes, changed, material, render } = recorded;
+        try {
+            // hardware instancing: the matrices of the instances are written to a buffer, which a frozen mesh does not update
+            engine.getCaps().instancedArrays = true;
+            const instanced = CreateBox("instanced", {}, scene);
+            instanced.material = material;
+            instanced.position.z = 3;
+            const instance = instanced.createInstance("instance");
+            instance.position.z = -3;
+            (boxes as AbstractMesh[]).push(instanced, instance);
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes(false, undefined, undefined, true);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            render();
+            expect(instanced._instanceDataStorage.isFrozen).toBe(true);
+
+            // Hidden while the active meshes are frozen, when another mesh gets new indices.
+            instanced.isVisible = false;
+            instance.isVisible = false;
+            changed.setIndices([0, 1, 2]);
+            render();
+            render();
+
+            scene.unfreezeActiveMeshes();
+            expect(instanced._instanceDataStorage.isFrozen).toBe(false);
+            instanced.isVisible = true;
+            instance.isVisible = true;
+            render();
+            // The instance moves: the matrices of the instances follow.
+            instance.position.y = 5;
+            render();
+            const storage = instanced._instanceDataStorage;
+            const passes = [storage.dataStorageRenderPass, ...Object.values(storage.renderPasses)].filter((pass) => pass && pass.instancesData);
+            expect(passes.length).toBeGreaterThan(0);
+            expect(passes.some((pass) => Array.from(pass.instancesData).some((value) => value === 5))).toBe(true);
+            if (graph) {
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths)(
+    "adds only the replacement to frozen queues: the frozen meshes are not selected again (render list, visibility, rendering group), through $path",
+    async ({ frameGraph: useFrameGraph }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, boxes, changed, render } = recorded;
+        try {
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes(false, undefined, undefined, false);
+            expect(render()).toEqual(All);
+            const active = graph ? graph.renderer.getActiveMeshes() : scene.getActiveMeshes();
+            const frozen = active.data.slice(0, active.length);
+
+            // While frozen: "far" is hidden (a frozen mesh is drawn only while visible, as before), "near" leaves the render list or the
+            // frustum (it is still drawn: the selection is frozen), and "changed" moves to another rendering group and gets new indices.
+            const [far, , near] = boxes;
+            far.isVisible = false;
+            if (graph) {
+                graph.task.objectList = { meshes: [far, changed], particleSystems: [] };
+            } else {
+                near.position.x = -100;
+            }
+            changed.renderingGroupId = 1;
+            changed.setIndices([0, 1, 2]);
+            for (let frame = 0; frame < 4; frame++) {
+                expect(render()).toEqual(["changed 0+3", "near 0+36"]);
+            }
+            expect(active.data.slice(0, active.length)).toEqual(frozen);
+
+            // After the unfreeze, the meshes are selected again.
+            scene.unfreezeActiveMeshes();
+            expect(render()).toEqual(["changed 0+3"]);
+            if (graph) {
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths)("disposes the scene, or its renderers, while a replacement waits for frozen queues, through $path", async ({ frameGraph: useFrameGraph }) => {
+    for (const disposed of ["scene", "renderer"]) {
+        const recorded = CreateRecordedScene();
+        const { scene, changed, render } = recorded;
+        try {
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes();
+            expect(render()).toEqual(All);
+            changed.setIndices([0, 1, 2]);
+            if (disposed === "scene") {
+                expect(() => scene.dispose()).not.toThrow();
+                continue;
+            }
+            if (graph) {
+                scene.frameGraph = null;
+                expect(() => graph.frameGraph.dispose()).not.toThrow();
+                expect(() => scene.unfreezeActiveMeshes()).not.toThrow();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+});
+
+it("drops a mesh disposed while the active meshes are frozen from the frozen list of a frame graph object renderer, and keeps drawing the others", async () => {
+    const recorded = CreateRecordedScene();
+    const { scene, changed, render } = recorded;
+    try {
+        const { frameGraph, renderer } = await AddFrameGraphAsync(recorded);
+        render();
+        await scene.whenReadyAsync();
+        render();
+        scene.freezeActiveMeshes();
+        expect(render()).toEqual(All);
+        changed.dispose();
+        for (let frame = 0; frame < 3; frame++) {
+            expect(render()).toEqual(Others);
+        }
+        const active = renderer.getActiveMeshes();
+        expect(active.data.slice(0, active.length).map((mesh) => mesh.name)).toEqual(["far", "near"]);
+        expect(active.data).not.toContain(changed);
+        expect(renderer._isFrozen).toBe(true);
+        scene.frameGraph = null;
+        frameGraph.dispose();
     } finally {
         recorded.dispose();
     }

@@ -33,9 +33,11 @@ export class RenderingGroup {
     private _alphaTestSortCompareFn: Nullable<(a: SubMesh, b: SubMesh) => number>;
     private _transparentSortCompareFn: (a: SubMesh, b: SubMesh) => number;
 
-    // scene._releasedSubMeshCount when each queue (opaque, alpha test, transparent, depth only) was emptied, or last checked before code
-    // of the application read it, and when the four were checked for a custom render function
+    // The count of released submeshes of the bit of the rendering manager (scene._releasedSubMeshCounts[_releaseBit]) when each queue (opaque,
+    // alpha test, transparent, depth only) was emptied, or last checked before code of the application read it, and when the four were
+    // checked for a custom render function. A release of a submesh no manager with this bit dispatched does not move it.
     private _releasedSubMeshCounts: number[];
+    private _releaseBit = 0;
 
     private _renderOpaque: (subMeshes: SmartArray<SubMesh>) => void;
     private _renderAlphaTest: (subMeshes: SmartArray<SubMesh>) => void;
@@ -107,7 +109,7 @@ export class RenderingGroup {
         transparentSortCompareFn: Nullable<(a: SubMesh, b: SubMesh) => number> = null
     ) {
         this._scene = scene;
-        const released = scene._releasedSubMeshCount;
+        const released = scene._releasedSubMeshCounts[0];
         this._releasedSubMeshCounts = [released, released, released, released, released];
 
         this.opaqueSortCompareFn = opaqueSortCompareFn;
@@ -148,7 +150,7 @@ export class RenderingGroup {
         if (customRenderFunction) {
             // The function reads the queues itself: the entries released by their mesh since the queues were last checked leave them first.
             // Nothing is read from a queue unless a dispatched submesh of the scene was released since.
-            const released = this._scene._releasedSubMeshCount;
+            const released = this._scene._releasedSubMeshCounts[this._releaseBit];
             const counts = this._releasedSubMeshCounts;
             if (counts[4] !== released) {
                 counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = released;
@@ -203,6 +205,8 @@ export class RenderingGroup {
         if (renderTransparentMeshes && (customRenderTransparentSubMeshes || this._transparentSubMeshes.length !== 0 || this._scene.useOrderIndependentTransparency)) {
             engine.setStencilBuffer(stencilState);
             if (customRenderTransparentSubMeshes) {
+                // as before a comparer of the application: the function is given live submeshes only
+                this._removeReleased(this._transparentSubMeshes);
                 customRenderTransparentSubMeshes(this._transparentSubMeshes, this);
             } else {
                 if (this._scene.useOrderIndependentTransparency) {
@@ -384,12 +388,45 @@ export class RenderingGroup {
                     : subMeshes === this._depthOnlySubMeshes
                       ? 3
                       : -1;
-        const released = this._scene._releasedSubMeshCount;
+        const released = this._scene._releasedSubMeshCounts[this._releaseBit];
         if (queue === -1) {
             RenderingGroup._RemoveRetired(subMeshes);
         } else if (this._releasedSubMeshCounts[queue] !== released) {
             this._releasedSubMeshCounts[queue] = released;
             RenderingGroup._RemoveRetired(subMeshes);
+        }
+    }
+
+    /**
+     * @internal
+     * Sets the bit of the rendering manager of the group (RenderingManager._releaseBit)
+     * @param bit the bit
+     */
+    public _setReleaseBit(bit: number): void {
+        this._releaseBit = bit;
+        const counts = this._releasedSubMeshCounts;
+        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[bit];
+    }
+
+    /**
+     * @internal
+     * Removes the released entries of the four queues and writes the stamp to the others (see RenderingManager._stampQueues)
+     * @param stamp the stamp
+     */
+    public _stampQueues(stamp: number): void {
+        RenderingGroup._StampQueue(this._opaqueSubMeshes, stamp);
+        RenderingGroup._StampQueue(this._alphaTestSubMeshes, stamp);
+        RenderingGroup._StampQueue(this._transparentSubMeshes, stamp);
+        RenderingGroup._StampQueue(this._depthOnlySubMeshes, stamp);
+        // the queues hold no released entry now
+        const counts = this._releasedSubMeshCounts;
+        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[this._releaseBit];
+    }
+
+    private static _StampQueue(subMeshes: SmartArray<SubMesh>, stamp: number): void {
+        RenderingGroup._RemoveRetired(subMeshes);
+        for (let index = 0; index < subMeshes.length; index++) {
+            subMeshes.data[index]._queueStamp = stamp;
         }
     }
 
@@ -507,7 +544,7 @@ export class RenderingGroup {
         this._empty = true;
         // the queues are empty: only a submesh released from now on can be a retired entry of them
         const counts = this._releasedSubMeshCounts;
-        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCount;
+        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[this._releaseBit];
     }
 
     /**

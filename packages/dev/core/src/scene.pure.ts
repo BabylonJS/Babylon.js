@@ -4768,9 +4768,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /** @internal */
     public _activeMeshesFrozen = false;
-    /** @internal Count of the submeshes released by their mesh after a rendering manager dispatched them (see SubMesh.dispose) */
-    public _releasedSubMeshCount = 0;
-    // its value at the last evaluation of the active meshes: frozen active meshes are evaluated again when it moved
+    /** @internal For each bit of rendering manager (RenderingManager._releaseBit), the count of the submeshes it dispatched that their mesh released since (see SubMesh.dispose) */
+    public _releasedSubMeshCounts: number[] = new Array<number>(31).fill(0);
+    /** @internal The bit of the next rendering manager: the bits are taken in turn, a bit shared by two managers only costs extra checks */
+    public _nextReleaseBit = 0;
+    // the count of the bit of the rendering manager of the scene when its queues were last filled or completed
     private _evaluatedReleasedSubMeshCount = 0;
     /** @internal */
     public _activeMeshesFrozenButKeepClipping = false;
@@ -4950,7 +4952,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        if (this._activeMeshesFrozen && this._activeMeshes.length && this._evaluatedReleasedSubMeshCount === this._releasedSubMeshCount) {
+        if (this._activeMeshesFrozen && this._activeMeshes.length) {
+            const released = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
+            if (this._evaluatedReleasedSubMeshCount !== released) {
+                this._evaluatedReleasedSubMeshCount = released;
+                this._dispatchReplacementSubMeshes();
+            }
+
             if (!this._skipEvaluateActiveMeshesCompletely) {
                 const len = this._activeMeshes.length;
                 for (let i = 0; i < len; i++) {
@@ -4977,7 +4985,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);
 
-        this._evaluatedReleasedSubMeshCount = this._releasedSubMeshCount;
+        this._evaluatedReleasedSubMeshCount = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
         this.activeCamera._activeMeshes.reset();
         this._activeMeshes.reset();
         this._renderingManager.reset();
@@ -5123,6 +5131,40 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
                 this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush);
+            }
+        }
+    }
+
+    // A submesh the frozen queues may hold was released by its mesh (SubMesh.dispose): the submeshes of the frozen active meshes that the
+    // queues do not hold (those that replace it) are evaluated as _activeMesh does, and the queues keep their other entries. The active
+    // meshes are not selected again: their list, readiness and visibility stay as they were frozen, so unfreezeActiveMeshes finds them all.
+    private _dispatchReplacementSubMeshes(): void {
+        const stamp = this._renderingManager._stampQueues();
+        const camera = this.activeCamera;
+        for (let i = 0; i < this._activeMeshes.length; i++) {
+            const sourceMesh = this._activeMeshes.data[i];
+            let mesh = (camera && sourceMesh._internalAbstractMeshDataInfo._currentLOD.get(camera)?.[0]) || sourceMesh;
+            if (sourceMesh.isAnInstance && sourceMesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                mesh = sourceMesh;
+            }
+            const subMeshes = mesh.subMeshes;
+            if (!subMeshes || sourceMesh.isDisposed()) {
+                continue;
+            }
+            const forcePush =
+                sourceMesh.hasInstances ||
+                sourceMesh.isAnInstance ||
+                this.dispatchAllSubMeshesOfActiveMeshes ||
+                this._skipFrustumClipping ||
+                mesh.alwaysSelectAsActiveMesh ||
+                subMeshes.length === 1;
+            for (let s = 0; s < subMeshes.length; s++) {
+                const subMesh = subMeshes[s];
+                if (subMesh._queueStamp !== stamp) {
+                    // stamped once: the instances of a mesh share its submeshes
+                    subMesh._queueStamp = stamp;
+                    this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush);
+                }
             }
         }
     }

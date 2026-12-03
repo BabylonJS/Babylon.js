@@ -208,6 +208,10 @@ export class SubMesh implements ICullable {
     public _wasDispatched = false;
     /** @internal Set by dispose. The rendering queues read it for each entry they draw, and call _isRetired only when it is set. */
     public _isDisposed = false;
+    /** @internal The bits of the rendering managers that dispatched it (RenderingManager._releaseBit). Unlike _wasDispatched, nothing resets them. */
+    public _queuedMask = 0;
+    /** @internal Written by RenderingManager._stampQueues: the submeshes a frozen rendering manager holds carry its last stamp. */
+    public _queueStamp = 0;
 
     /** @internal */
     public _renderId = 0;
@@ -818,14 +822,20 @@ export class SubMesh implements ICullable {
      */
     public dispose(immediate = false): void {
         this._isDisposed = true;
-        if (this._wasDispatched) {
-            // It may be an entry of the rendering queues. Those of frozen active meshes are not filled again, so the count tells their
-            // owners to fill them once more, each at its own next start: the scene evaluates its active meshes (Scene._evaluateActiveMeshes),
-            // a frozen frame graph object renderer dispatches its list (ObjectRenderer._prepareRenderingManager), and both stay frozen.
+        let queuedMask = this._queuedMask;
+        if (queuedMask !== 0) {
+            // It may be an entry of the queues of the rendering managers that dispatched it: the count of each of their bits moves. The queues
+            // of frozen active meshes are not filled again: at its next start, the owner of such a manager adds the submeshes that replace this
+            // one to them (Scene._dispatchReplacementSubMeshes, ObjectRenderer._dispatchReplacementSubMeshes), and both stay frozen.
             // Nothing is cleared here: this can run while a list is read (an observer of a world matrix, of a draw). The rendering groups
             // that hand their queues to code of the application before they draw them compare the count too (RenderingGroup).
             const scene = this._mesh.getScene();
-            scene._releasedSubMeshCount++;
+            const counts = scene._releasedSubMeshCounts;
+            for (let bit = 0; queuedMask !== 0; bit++, queuedMask >>>= 1) {
+                if (queuedMask & 1) {
+                    counts[bit]++;
+                }
+            }
             if (scene._activeMeshesFrozen) {
                 // A mesh frozen with the active meshes (freezeMeshes) draws only the submeshes that were ready when it was frozen: it
                 // would draw none of those that replace this one. It checks its submeshes at each draw again, as an unfrozen mesh does.

@@ -731,9 +731,9 @@ it("builds the wireframe index buffer of a kept submesh from the indices remappe
     try {
         const lineBuffers: number[][] = [];
         const originalCreateIndexBuffer = engine.createIndexBuffer;
-        vi.spyOn(engine, "createIndexBuffer").mockImplementation(function (this: NullEngine, indices, updatable, label) {
-            lineBuffers.push(Array.from(indices as ArrayLike<number>));
-            return originalCreateIndexBuffer.call(this, indices, updatable, label);
+        vi.spyOn(engine, "createIndexBuffer").mockImplementation(function (this: NullEngine, ...args: Parameters<NullEngine["createIndexBuffer"]>) {
+            lineBuffers.push(Array.from(args[0] as ArrayLike<number>));
+            return originalCreateIndexBuffer.apply(this, args);
         });
         const lines = (indices: ArrayLike<number>) => {
             const result: number[] = [];
@@ -1171,6 +1171,7 @@ it.each(
             });
             let evaluations = 0;
             scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
+            const refreshes = vi.spyOn(scene as any, "_dispatchReplacementSubMeshes");
             const lookups = vi.spyOn(SubMesh.prototype, "_isRetired");
             const [, changed] = [3, 0, -3].map((x) => {
                 const mesh = CreateBox(x === 0 ? "changed" : x < 0 ? "near" : "far", {}, scene);
@@ -1208,6 +1209,7 @@ it.each(
 
             // The replacement draws on the first frame that follows, and on the next ones, from frozen queues again.
             lookups.mockClear();
+            refreshes.mockClear();
             evaluations = 0;
             for (let frame = 0; frame < 4; frame++) {
                 expect(render()).toEqual([...expected, ...others].sort());
@@ -1215,9 +1217,15 @@ it.each(
                 for (const sub of changed.subMeshes) {
                     expect(rendered).toContain(sub);
                 }
+                if (frame === 0) {
+                    // the frame that added the replacement removed the released entry from the queues, if no draw had met it yet
+                    lookups.mockClear();
+                }
             }
-            // One evaluation queued the replacement; the active meshes stay frozen and the frames after it look up no entry.
-            expect(evaluations).toBe(1);
+            // The replacement was added to the frozen queues once, without an evaluation of the active meshes; they stay frozen and the
+            // frames after it look up no entry.
+            expect(refreshes).toHaveBeenCalledTimes(1);
+            expect(evaluations).toBe(0);
             expect(scene._activeMeshesFrozen).toBe(true);
             expect(lookups).not.toHaveBeenCalled();
         } finally {
