@@ -6,6 +6,11 @@ import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
+import { SubMesh } from "core/Meshes/subMesh";
+// The sphere pick projects the fingertip onto the triangles of each mesh: SubMesh.projectToRef, which needs the mesh to have a material
+import "core/Meshes/subMesh.project";
+import "core/Materials/standardMaterial";
+import { Observable } from "core/Misc/observable";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
 import { WebXRNearControllerMode, WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
@@ -80,6 +85,9 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             }
         };
         frame.controllerData = controllerData;
+        frame.feature = feature;
+        // The number of picks made so far in the frame that is running
+        frame.picks = () => pickWithSphere.mock.calls.length;
         return frame;
     }
 
@@ -196,6 +204,19 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             return run;
         }
 
+        it("picks with triangle projection: distances are those of the surfaces to the fingertip", () => {
+            expect((SubMesh.prototype.projectToRef as any).__isSideEffectStub).toBeUndefined();
+            const near = touching("near", scene);
+            hoverOnly("far", scene);
+            expect(near.subMeshes[0].getMaterial()).toBeTruthy();
+
+            const controllerData = prepareRealFrame()();
+
+            expect(controllerData.pick.pickedMesh === near).toBe(true);
+            expect(controllerData.pick.distance).toBeCloseTo(0.02, 5);
+            expect(controllerData.pick.pickedPoint.x).toBeCloseTo(0.02, 5);
+        });
+
         it("touches a mesh of the layer that replaced the default one during the hover pass, in the same frame", () => {
             const oldLayer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
             const hovered = moved(hoverOnly("hovered", scene));
@@ -213,6 +234,10 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             expect(controllerData.hoverInteraction).toBe(true);
             expect(controllerData.nearInteraction).toBe(true);
             expect(controllerData.pick.pickedMesh === replacementMesh).toBe(true);
+            // The fingertip projected onto the near face of the replacement mesh, not coordinates left over from another pick
+            expect(controllerData.pick.pickedPoint.x).toBeCloseTo(0.02, 5);
+            expect(controllerData.pick.pickedPoint.y).toBeCloseTo(1, 5);
+            expect(controllerData.pick.distance).toBeCloseTo(0.02, 5);
             expect(frame.scenes).toEqual([oldLayer.utilityLayerScene, scene, replacementMesh!.getScene(), scene]);
         });
 
@@ -260,7 +285,9 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             expect(controllerData.nearInteraction).toBe(false);
         });
 
-        it("keeps the scene's hover pick when the utility layer is disposed during the touch pass", () => {
+        // The utility hits are closer to the fingertip (0.02) than the scene's hover hit (0.07): the hover and touch picks select them,
+        // then the touch pass disposes them. The scene's hover hit, found before, is what is left under the fingertip.
+        it("keeps the scene's hover pick when the closer utility hit is disposed during the touch pass", () => {
             const oldLayer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
             // Picked in this order: the hover pick of `trigger` moves `late`, whose world matrix is then computed by its touch pick,
             // after the touch pick of `first` has hit
@@ -272,13 +299,62 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 late.onAfterWorldMatrixUpdateObservable.addOnce(() => oldLayer.dispose());
             });
             const hovered = hoverOnly("hovered", scene);
+            const frame = prepareRealFrame();
 
-            const controllerData = prepareRealFrame()();
+            const controllerData = frame();
 
             expect(first.isDisposed()).toBe(true);
             expect(controllerData.pick.pickedMesh === hovered).toBe(true);
+            expect(controllerData.pick.distance).toBeGreaterThan(0.06);
+            expect(controllerData.meshUnderPointer === hovered).toBe(true);
             expect(controllerData.hoverInteraction).toBe(true);
             expect(controllerData.nearInteraction).toBe(false);
+            // The hits already found are used: nothing is picked a second time
+            expect(frame.scenes).toEqual([oldLayer.utilityLayerScene, scene, oldLayer.utilityLayerScene, scene]);
+        });
+
+        it("keeps the scene's hover pick when the closer utility hit is disposed by the scene's hover pick", () => {
+            const oldLayer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
+            const utilityMesh = touching("utility", oldLayer.utilityLayerScene);
+            const hovered = moved(hoverOnly("hovered", scene));
+            hovered.onAfterWorldMatrixUpdateObservable.addOnce(() => oldLayer.dispose());
+            const frame = prepareRealFrame();
+
+            const controllerData = frame();
+
+            expect(utilityMesh.isDisposed()).toBe(true);
+            expect(controllerData.pick.pickedMesh === hovered).toBe(true);
+            expect(controllerData.hoverInteraction).toBe(true);
+            expect(controllerData.nearInteraction).toBe(false);
+        });
+
+        it("keeps the scene's touch pick when the closer touch hit is a mesh disposed during the touch pass", () => {
+            const customScene = new Scene(engine);
+            try {
+                // A custom utility scene that stays alive: one of its meshes is disposed by the scene's touch pick, after it was hit
+                const closer = box("closer", customScene, 0.01, 0.05);
+                const touched = moved(touching("touched", scene));
+                const frame = prepareFrame(true, customScene, true);
+                // The scene's touch pick is the fourth pick of the frame: its world matrix update disposes `closer`, hit by the third
+                touched.onAfterWorldMatrixUpdateObservable.add(() => {
+                    if (frame.picks() === 4) {
+                        closer.dispose();
+                    } else {
+                        moved(touched);
+                    }
+                });
+
+                const scenes = frame();
+                const controllerData = frame.controllerData;
+
+                expect(closer.isDisposed()).toBe(true);
+                expect(controllerData.pick.pickedMesh === touched).toBe(true);
+                expect(controllerData.hoverInteraction).toBe(true);
+                expect(controllerData.nearInteraction).toBe(true);
+                expect(scenes).toEqual([customScene, scene, customScene, scene]);
+            } finally {
+                customScene.dispose();
+            }
         });
 
         it("reports nothing when the only hover and touch picks were in the utility layer disposed during the touch pass", () => {
@@ -296,6 +372,86 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             expect(controllerData.pick).toBeNull();
             expect(controllerData.hoverInteraction).toBe(false);
             expect(controllerData.nearInteraction).toBe(false);
+        });
+
+        // The pointer events of the controller, as its frame observer sends them after each frame's picks
+        function preparePointerEvents(useUtilityLayer = true) {
+            const frame = prepareFrame(useUtilityLayer, undefined, true);
+            const controllerData = frame.controllerData;
+            controllerData.xrController.onMotionControllerInitObservable = new Observable();
+            controllerData.nearInteractionTargetMesh = null;
+            controllerData.downTriggered = false;
+            (frame.feature as any)._attachNearInteractionMode(controllerData.xrController);
+            const events: string[] = [];
+            const record = (type: string) => (pick: any) => {
+                events.push(type + " " + (pick?.pickedMesh?.name ?? "nothing"));
+                return scene;
+            };
+            vi.spyOn(scene, "simulatePointerMove").mockImplementation(record("move"));
+            vi.spyOn(scene, "simulatePointerDown").mockImplementation(record("down"));
+            vi.spyOn(scene, "simulatePointerUp").mockImplementation(record("up"));
+            // Runs a frame and returns the events it sent
+            return () => {
+                events.length = 0;
+                frame();
+                sessionManager.onXRFrameObservable.notifyObservers({} as any);
+                return events.slice();
+            };
+        }
+
+        // A pointer that is down gets its pointer up before another pointer down: the mesh that was touched is told the touch is over,
+        // and what is under the fingertip now is pressed without the user having to pull away first.
+        it("ends the touch of a mesh disposed with its layer before the replacement layer's mesh under the fingertip gets its pointer down", () => {
+            const oldLayer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
+            touching("A", oldLayer.utilityLayerScene);
+            const hovered = hoverOnly("hovered", scene);
+            const frame = preparePointerEvents();
+
+            expect(frame()).toEqual(["move A", "down A"]);
+            expect(frame()).toEqual(["move A"]);
+
+            let b: AbstractMesh | undefined;
+            moved(hovered).onAfterWorldMatrixUpdateObservable.addOnce(() => {
+                oldLayer.dispose();
+                b = touching("B", UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene).utilityLayerScene);
+            });
+            expect(frame()).toEqual(["up A", "move B", "down B"]);
+            expect(frame()).toEqual(["move B"]);
+
+            // Pulling away from B ends its touch, once
+            b!.isNearPickable = false;
+            expect(frame()).toEqual(["move hovered", "up B"]);
+            expect(frame()).toEqual(["move hovered"]);
+        });
+
+        it.each([
+            { name: "another mesh of the scene", other: true, expected: ["up A", "move B", "down B"] },
+            { name: "nothing", other: false, expected: ["up A"] },
+        ])("ends the touch of a mesh disposed between frames, once, with $name under the fingertip", ({ other, expected }) => {
+            const a = touching("A", scene);
+            const frame = preparePointerEvents(false);
+            expect(frame()).toEqual(["move A", "down A"]);
+
+            a.dispose();
+            if (other) {
+                touching("B", scene);
+            }
+            expect(frame().filter((event) => event !== "move nothing")).toEqual(expected);
+            expect(frame().filter((event) => event !== "move nothing")).toEqual(other ? ["move B"] : []);
+        });
+
+        it("sends one pointer down and no pointer up while the same mesh stays touched", () => {
+            const layer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
+            const a = touching("A", layer.utilityLayerScene);
+            const isDisposed = vi.spyOn(a, "isDisposed");
+            const frame = preparePointerEvents();
+            expect(frame()).toEqual(["move A", "down A"]);
+            isDisposed.mockClear();
+            for (let i = 0; i < 5; i++) {
+                expect(frame()).toEqual(["move A"]);
+            }
+            // Per frame: the check of the frame's pick and the check of the touched mesh, nothing else
+            expect(isDisposed).toHaveBeenCalledTimes(10);
         });
 
         it("touches a mesh of a layer that is left alone on every frame (no change without the scenario)", () => {

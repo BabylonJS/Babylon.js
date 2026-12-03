@@ -582,15 +582,16 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 }
 
                 // near interaction pick
+                let utilitySceneNearPick = null;
+                let originalSceneNearPick = null;
                 if (controllerData.hoverInteraction) {
-                    let utilitySceneNearPick = null;
                     const radius = (handData ? this._pickRadius : this._controllerPickRadius) * this._xrSessionManager.worldScalingFactor;
                     // Read again: the hover picks can compute world matrices, whose observers can dispose or replace the utility layer
                     const touchUtilityScene = this._options.useUtilityLayer ? this._existingUtilityLayerScene : null;
                     if (touchUtilityScene) {
                         utilitySceneNearPick = this._pickWithSphere(controllerData, radius, touchUtilityScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     }
-                    const originalSceneNearPick = this._pickWithSphere(controllerData, radius, this._scene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    originalSceneNearPick = this._pickWithSphere(controllerData, radius, this._scene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     if (touchUtilityScene && touchUtilityScene.isDisposed) {
                         // Disposed during the picks above: only the scene's pick counts
                         utilitySceneNearPick = null;
@@ -605,10 +606,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 }
 
                 if (pick && pick.pickedMesh && pick.pickedMesh.isDisposed()) {
-                    // Disposed by a later pick of this frame (with its utility layer, for example)
-                    pick = null;
-                    controllerData.hoverInteraction = false;
-                    controllerData.nearInteraction = false;
+                    // Disposed by a later pick of this frame (with its utility layer, for example):
+                    // fall back to the hits this frame already found on meshes that are still alive, without picking again
+                    const liveNearPick = populateNearInteractionInfo(accuratePickInfo(this._livePick(originalSceneNearPick), this._livePick(utilitySceneNearPick)));
+                    const liveHoverPick = populateNearInteractionInfo(accuratePickInfo(this._livePick(originalSceneHoverPick), this._livePick(utilitySceneHoverPick)));
+                    controllerData.nearInteraction = liveNearPick.hit;
+                    controllerData.hoverInteraction = liveNearPick.hit || liveHoverPick.hit;
+                    pick = liveNearPick.hit ? liveNearPick : liveHoverPick.hit ? liveHoverPick : null;
                 }
 
                 controllerData.stalePick = controllerData.pick;
@@ -642,6 +646,15 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
             this._handleTransitionAnimation(controllerData, state);
         }
+    }
+
+    /**
+     * A pick of this frame, unless its mesh was disposed since it was made.
+     * @param pick the pick to check
+     * @returns the pick, or null if its mesh is disposed
+     */
+    private _livePick(pick: Nullable<PickingInfo>): Nullable<PickingInfo> {
+        return pick && pick.pickedMesh && pick.pickedMesh.isDisposed() ? null : pick;
     }
 
     /** The utility scene to pick in, if there is one: the default layer is not created for picking. */
@@ -692,6 +705,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 (!controllerData.xrController.inputSource.hand && (!this._options.nearInteractionControllerMode || !controllerData.xrController.inputSource.gamepad))
             ) {
                 return;
+            }
+            if (controllerData.nearInteractionTargetMesh && controllerData.stalePick && controllerData.nearInteractionTargetMesh.isDisposed()) {
+                // The touched mesh was disposed (with its utility layer, for example): end its touch before anything else is sent,
+                // so that a mesh under the fingertip now gets its own pointer down instead of staying behind the old touch
+                this._scene.simulatePointerUp(controllerData.stalePick, pointerEventInit);
+                controllerData.downTriggered = false;
+                controllerData.nearInteractionTargetMesh = null;
             }
             if (controllerData.pick) {
                 controllerData.pick.ray = controllerData.grabRay;
