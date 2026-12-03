@@ -72,10 +72,16 @@ export class PrePassRenderTarget extends MultiRenderTarget {
 
     /**
      * The last render of the scene (counted by the prepass renderer) this target is used in (-1: none yet): a camera rendered the scene
-     * through it, or the scene schedules its `renderTargetTexture` (Infinity: rendered by hand, see prePassTexturePlan)
+     * through it, or the scene or a camera schedules its `renderTargetTexture` (see prePassTexturePlan)
      * @internal
      */
     public _renderId = -1;
+
+    /**
+     * The first entry of the plan of the prepass renderer for the `renderTargetTexture` of this target (-1: none, see prePassTexturePlan)
+     * @internal
+     */
+    public _planIndex = -1;
 
     public constructor(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, size: any, count: number, scene?: Scene, options?: IMultiRenderTargetOptions) {
         super(name, size, count, scene, options);

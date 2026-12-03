@@ -316,6 +316,13 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     }
 
     /**
+     * True while a render of this texture leaves the preparation of the post-processes of its camera to its prepass, which prepares them
+     * before the texture draws, once its prepass target is their input (see PrePassRenderer._beforeDraw)
+     * @internal
+     */
+    public _prePassPreparesFrame = false;
+
+    /**
      * An event triggered before the texture is bound to the output.
      */
     public onBeforeBindObservable = new Observable<RenderTargetTexture>();
@@ -691,6 +698,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 for (const step of scene._beforeRenderTargetClearStage) {
                     step.action(this, this._currentFaceIndex, this._currentLayer);
                 }
+            }
+
+            // (the prepass does not render this draw after all: no enabled prepass target, or opted out since: prepared as without a prepass)
+            if (this._prePassPreparesFrame && (!this._prePassEnabled || this.noPrePassRenderer)) {
+                this._prePassPreparesFrame = false;
+                this._prepareFrame(scene, this._currentFaceIndex, this._currentLayer, true);
             }
 
             // Clear
@@ -1371,9 +1384,23 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._currentUseCameraPostProcess = useCameraPostProcess;
         this._currentDumpForDebug = dumpForDebug;
 
-        // With a prepass, the prepass renderer prepares the frame of the post-processes of the camera once the texture is drawn: preparing
-        // it here too would activate them twice per render, the first time with whatever framebuffer is bound (like its own post-processes)
-        if (!useCameraPostProcess || this._postProcessManager || !this._prePassEnabled) {
+        // With a prepass that renders this draw, the prepass renderer prepares the post-processes of the camera before the texture draws, with
+        // its prepass target as their input: preparing them here too would activate them twice per render, the first time with whatever input
+        // they last had. A texture without a prepass target yet gets one before it draws if the scene renders a prepass (see the clear stage).
+        const prePassTarget = this._prePassRenderTarget;
+        this._prePassPreparesFrame =
+            !!this.useCameraPostProcesses &&
+            !this._postProcessManager &&
+            !this._disableEngineStages &&
+            !this.noPrePassRenderer &&
+            (prePassTarget ? prePassTarget.enabled : !!scene.prePassRenderer?.enabled);
+        if (prePassTarget?._outputPostProcess && this.noPrePassRenderer) {
+            // (opted out after rendering with its prepass: the post-process its prepass target was the input of gets its own input back)
+            prePassTarget._outputPostProcess.autoClear = true;
+            prePassTarget._outputPostProcess.restoreDefaultInputTexture();
+            prePassTarget._outputPostProcess = null;
+        }
+        if (!this._prePassPreparesFrame) {
             this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
         }
 
