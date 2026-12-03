@@ -43,7 +43,11 @@ export interface IWebXRControllerOptions {
 export class WebXRInputSource {
     private _tmpVector = new Vector3();
     private _uniqueId: string;
-    private _disposed = false;
+    /**
+     * Set as soon as the disposal starts, before any of its observers runs.
+     * @internal
+     */
+    public _disposed = false;
 
     /**
      * Represents the part of the controller that is held. This may not exist if the controller is the head mounted display itself, if that's the case only the pointer from the head will be available

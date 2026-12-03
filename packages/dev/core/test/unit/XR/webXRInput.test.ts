@@ -635,6 +635,44 @@ describe("WebXRInput", () => {
             }
         );
 
+        it("when the application disposes a held source inside an XR frame and an observer of the canceled pointer up detaches and attaches pointer selection again, the source that is being disposed gets no new pointer", async () => {
+            const held = await holdTouchWithPointerSelection();
+            let downs = 0;
+            scene.onPointerObservable.add(() => downs++, PointerEventTypes.POINTERDOWN);
+            const upObserver = scene.onPointerObservable.add(() => {
+                scene.onPointerObservable.remove(upObserver);
+                // The input still lists the source: its disposal is in progress.
+                expect(xrInput.controllers).toEqual([held.source]);
+                held.pointerSelection.detach();
+                held.pointerSelection.attach();
+            }, PointerEventTypes.POINTERUP);
+            const records = () => Object.values((held.pointerSelection as any)._controllers as Record<string, { detached?: boolean }>);
+
+            sessionManager.inXRFrameLoop = true;
+            try {
+                held.source.dispose();
+            } finally {
+                sessionManager.inXRFrameLoop = false;
+            }
+
+            // The touch was canceled once, and the feature, attached again, made no record for the disposed source.
+            expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+            expect(held.pointerSelection.attached).toBe(true);
+            expect(records().filter((record) => !record.detached)).toEqual([]);
+            expect(held.source._onDisposedObservable.hasObservers()).toBe(false);
+            // The source stays listed until the input removes it. No frame presses it again, and no meshes are left.
+            held.frame();
+            held.frame();
+            expect(downs).toBe(0);
+            expect(records()).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+            expect(held.pressed.has(held.pointerId)).toBe(false);
+            held.fireEnd();
+            expect(held.delivered.ups).toBe(1);
+            expect(downs).toBe(0);
+            held.featuresManager.dispose();
+        });
+
         it("when the session ends with a touch held and no observer throws, the touch is canceled once, as before", async () => {
             const held = await holdTouchWithPointerSelection();
 

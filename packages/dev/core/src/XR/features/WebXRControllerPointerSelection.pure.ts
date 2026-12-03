@@ -149,6 +149,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // removes the record it was scheduled for.
             return;
         }
+        if (xrController._disposed) {
+            // The input still lists a source that is being disposed, or was (an observer of that disposal, e.g. of the
+            // pointer up it cancels, attached this feature). Its disposal no longer notifies anyone who subscribes now, so a
+            // record for it would never be detached.
+            return;
+        }
 
         const { laserPointer, selectionMesh } = this._generateNewMeshPair(this._options.forceGripIfAvailable && xrController.grip ? xrController.grip : xrController.pointer);
 
@@ -529,7 +535,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // A pointer that the scene captured is released, as before. The presses this feature delivers are simulated and
             // capture nothing: those got no pointer up here and stayed held. They are canceled, so that nothing is picked
             // or tapped, as before, and nothing stays held. A press the input already released (see releasedByInput) is
-            // completed instead.
+            // left to the frame that release waits for.
             this._endPressOnSwitch(prevControllerData, prevControllerData.pick || new PickingInfo(), pointerEventInit, true);
         }
 
@@ -929,48 +935,73 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // A press is released by the input once a selectend follows the selectstart that began it, even if that selectend
             // is still waiting for a frame (a teardown drops it): its release then completes the press. A teardown that finds
             // no such selectend (the trigger is still held) cancels the press.
-            let selectEndCount = 0;
+            // Only a primary action that completed releases the press: the input source then sends select before selectend.
+            // A selectend without it ends an action that was aborted (e.g. the source went away mid-press), and cancels.
+            let completedSelectCount = 0;
+            let selectReceived = false;
             const selectStartListener = (event: XRInputSourceEvent) => {
                 if (event.inputSource !== xrController.inputSource) {
                     return;
                 }
-                const selectEndsBefore = selectEndCount;
+                selectReceived = false;
+                const completedBefore = completedSelectCount;
                 onNextFrame(() => {
                     if (controllerData.pick) {
                         this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                        controllerData.releasedByInput = selectEndCount > selectEndsBefore;
+                        controllerData.releasedByInput = completedSelectCount > completedBefore;
                         this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
                         this._setSelectionColors(controllerData, true);
                     }
                 });
             };
 
+            const selectListener = (event: XRInputSourceEvent) => {
+                if (event.inputSource === xrController.inputSource) {
+                    selectReceived = true;
+                }
+            };
+
             const selectEndListener = (event: XRInputSourceEvent) => {
                 if (event.inputSource !== xrController.inputSource) {
                     return;
                 }
-                selectEndCount++;
-                controllerData.releasedByInput = true;
+                const completed = selectReceived;
+                selectReceived = false;
+                if (completed) {
+                    completedSelectCount++;
+                    controllerData.releasedByInput = true;
+                }
                 onNextFrame(() => {
                     // As for the gamepad's button: a press that a switch of selection ended is not released again.
                     const endedBySwitch = !!controllerData.pressEndedBySwitch;
                     controllerData.pressEndedBySwitch = false;
-                    if (controllerData.pick) {
-                        if (!endedBySwitch) {
+                    // The pick of this frame. A controller that selection has switched away from has none: its held press
+                    // is still released, on nothing.
+                    const pick = controllerData.pick;
+                    if (!endedBySwitch) {
+                        if (completed && (pick || controllerData.pointerDownTriggered)) {
                             this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                            this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
+                            this._pointerUp(controllerData, pick || new PickingInfo(), pointerEventInit);
+                        } else if (!completed && controllerData.pointerDownTriggered) {
+                            this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                            controllerData.pointerDownTriggered = false;
+                            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick || new PickingInfo(), pointerEventInit, true);
                         }
+                    }
+                    if (pick) {
                         this._setSelectionColors(controllerData, false);
                     }
                 });
             };
 
             controllerData.eventListeners = {
+                select: selectListener,
                 selectend: selectEndListener,
                 selectstart: selectStartListener,
             };
 
             this._xrSessionManager.session.addEventListener("selectstart", selectStartListener);
+            this._xrSessionManager.session.addEventListener("select", selectListener);
             this._xrSessionManager.session.addEventListener("selectend", selectEndListener);
         }
     }
@@ -1281,8 +1312,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * Ends the press of the controller that selection switches away from. A tracked pointer's is released, as before. A
      * gaze's dwell press was never released on a switch, so nothing was picked or tapped: it is canceled, so that it is not
      * left held and still picks nothing.
-     * A press the input itself already released (a selectend received and waiting for its frame) is completed: the input
-     * reported the action as done, and the pointer up that selectend would have delivered is not delivered again.
+     * A press the input itself already released (a completed select whose selectend is waiting for its frame) is left to
+     * that frame, which releases it with the pick of that frame, as it would have without the switch; a teardown before
+     * that frame completes it with the last pick. A detached controller's press is left to its teardown's release.
      * During a pointer event this feature is delivering (an observer of it switched selection), the pointer up waits for
      * that event to finish, like any other release: the press may be the one whose pointer down is being delivered.
      * @param controllerData the controller selection switches away from
@@ -1291,6 +1323,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param cancelUncaptured cancels a tracked pointer's press too, unless the scene captured the pointer
      */
     private _endPressOnSwitch(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit, cancelUncaptured = false): void {
+        if (controllerData.releasedByInput || controllerData.detached) {
+            return;
+        }
         controllerData.pressEndedBySwitch = true;
         if (this._pointerDispatchDepth > 0) {
             controllerData.switchEndPending = cancelUncaptured ? 2 : 1;
@@ -1302,9 +1337,6 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     private _switchCancelsPress(controllerData: (typeof this._controllers)[string], cancelUncaptured: boolean): boolean {
-        if (cancelUncaptured && controllerData.releasedByInput) {
-            return false;
-        }
         return !!controllerData.releaseAtOnce || (cancelUncaptured && !this._scene.isPointerCaptured(controllerData.id));
     }
 

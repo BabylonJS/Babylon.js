@@ -580,6 +580,7 @@ describe("WebXRControllerPointerSelection", () => {
             expect(pointerDown).toHaveBeenCalledTimes(1);
 
             // A select queued just before the controller is detached and the session ends...
+            sessionListeners.get("select")!({ inputSource: inputSource.inputSource });
             sessionListeners.get("selectend")!({ inputSource: inputSource.inputSource });
             sessionListeners.get("selectstart")!({ inputSource: inputSource.inputSource });
             feature.detach();
@@ -812,7 +813,17 @@ describe("WebXRControllerPointerSelection", () => {
                         inputComponent.changes = { pressed: { current: pressed, previous: !pressed } };
                         inputComponent.onButtonStateChangedObservable.notifyObservers(inputComponent);
                     });
-                const select = (type: string, index = 0) => dispatchSessionEvent(type, { inputSource: inputs[index].inputSource.inputSource });
+                /**
+                 * A select event of the input source. A selectend is that of a completed primary action, which the runtime
+                 * reports with select first; with `aborted`, of one that did not complete: selectend alone.
+                 */
+                const select = (type: string, index = 0, aborted = false) => {
+                    const event = { inputSource: inputs[index].inputSource.inputSource };
+                    if (type === "selectend" && !aborted) {
+                        dispatchSessionEvent("select", event);
+                    }
+                    dispatchSessionEvent(type, event);
+                };
                 /**
                  * Removes the input source the way WebXRInput does: it announces the removal, notifies it, disposes the
                  * source and tells of the removal's end, each step whatever the one before threw; the first error surfaces.
@@ -2074,28 +2085,126 @@ describe("WebXRControllerPointerSelection", () => {
                 }
             );
 
-            it.each([
-                ["and back before the next frame", true],
-                ["and selection stays there", false],
-            ])("select events: a selectend already reported when setAttachedController switches away %s completes the press: one pointer up and one click", async (_, back) => {
-                const { hit, setup } = await holdGamepadWithSecondPad("select events");
-                expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
+            it.each(["gamepad button", "select events"] as const)(
+                "%s: when a subscriber of a held controller's removal calls setAttachedController, the switch delivers nothing inside the removal: the press is canceled once, after the later subscribers",
+                async (path) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad(path);
+                    const xrInput = (setup.feature as any)._options.xrInput;
+                    const order: string[] = [];
+                    xrInput.onControllerRemovedObservable.add(() => {
+                        order.push("subscriber switches selection");
+                        expect(setup.feature.setAttachedController("pad")).toBe(true);
+                    });
+                    xrInput.onControllerRemovedObservable.add(() => order.push("later subscriber"));
+                    const error = new Error("pointer-up observer failed");
+                    scene.onPointerObservable.add(() => {
+                        order.push("up");
+                        throw error;
+                    }, PointerEventTypes.POINTERUP);
 
-                // The input releases; its selectend waits for the next frame.
-                setup.select("selectend");
-                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
-                expect(setup.feature.setAttachedController("pad")).toBe(true);
-                if (back) {
-                    setup.feature.setAttachedController("input-0");
+                    // The removal completes; the release follows on the next frame, as for any removal during the session.
+                    setup.removeInput();
+                    expect(order).toEqual(["subscriber switches selection", "later subscriber"]);
+                    expect(() => setup.frame()).toThrow(error);
+
+                    expect(order).toEqual(["subscriber switches selection", "later subscriber", "up"]);
+                    expect(hit.onPick).not.toHaveBeenCalled();
+                    expect(scenePressHeld(setup.pointerId)).toBe(false);
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
                 }
-                expect(setup.feature.attachedControllerId).toBe(back ? "input-0" : "pad");
-                setup.frame();
+            );
 
-                expectEndedOnce(hit, setup, "completed");
-                setup.fireEnd();
-                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
-                expect(hit.onPick).toHaveBeenCalledTimes(1);
-            });
+            /**
+             * A completed select (select, then selectend) whose release waits for the next frame when selection is switched.
+             * The release stays that frame's: it is delivered once, with the pick of that frame, as without the switch.
+             */
+            const queuedReleases: Array<[string, boolean, boolean, "completed" | "released on nothing"]> = [
+                ["and back before the next frame, the pointer still on the pressed mesh", true, false, "completed"],
+                ["and back before the next frame, after the pressed mesh moved off the ray", true, true, "released on nothing"],
+                // A controller that is not selected has no pick: its release clicks nothing.
+                ["and selection stays there", false, false, "released on nothing"],
+            ];
+
+            it.each(queuedReleases)(
+                "select events: when a completed select's release is waiting for its frame and setAttachedController switches away %s, the press is released once in that frame with that frame's pick",
+                async (_, back, moveTarget, kind) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad("select events");
+                    expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
+
+                    // The input completes the action (select, then selectend); the release waits for the next frame.
+                    setup.select("selectend");
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                    expect(setup.feature.setAttachedController("pad")).toBe(true);
+                    if (back) {
+                        setup.feature.setAttachedController("input-0");
+                    }
+                    expect(setup.feature.attachedControllerId).toBe(back ? "input-0" : "pad");
+                    // The switch delivered nothing: not a click on the last frame's hit, and no cancel.
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                    if (moveTarget) {
+                        hit.target.position.x = 10;
+                        hit.target.computeWorldMatrix(true);
+                    }
+                    setup.frame();
+
+                    const clicks = kind === "completed" ? 1 : 0;
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                    expect(hit.picks).toHaveBeenCalledTimes(clicks);
+                    expect(scenePressHeld(setup.pointerId)).toBe(false);
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                    setup.frame();
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                }
+            );
+
+            /** A selectend without select: the primary action was aborted (e.g. the source went away mid-press), not completed. */
+            const abortedSelects: Array<[string, (setup: Setup) => void]> = [
+                [
+                    "setAttachedController switches away",
+                    (setup) => {
+                        expect(setup.feature.setAttachedController("pad")).toBe(true);
+                        // Canceled by the switch, as a press still held is.
+                        expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                        setup.frame();
+                    },
+                ],
+                [
+                    "setAttachedController switches away and back before the next frame",
+                    (setup) => {
+                        expect(setup.feature.setAttachedController("pad")).toBe(true);
+                        expect(setup.feature.setAttachedController("input-0")).toBe(true);
+                        setup.frame();
+                    },
+                ],
+                ["its frame comes", (setup) => setup.frame()],
+                [
+                    "the feature is detached before its frame",
+                    (setup) => {
+                        setup.feature.detach();
+                        setup.frame();
+                    },
+                ],
+                ["the session ends before its frame", (setup) => setup.fireEnd()],
+            ];
+
+            it.each(abortedSelects)(
+                "select events: a selectend without select does not complete the press: when %s, it is canceled once and nothing is clicked",
+                async (_, finish) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad("select events");
+
+                    setup.select("selectend", 0, true);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                    finish(setup);
+
+                    expectEndedOnce(hit, setup, "canceled");
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                }
+            );
 
             it("select events: after a reported selectend completed the press on a switch away and back, the next press of the same trigger is an ordinary one", async () => {
                 const { hit, setup } = await holdGamepadWithSecondPad("select events");
