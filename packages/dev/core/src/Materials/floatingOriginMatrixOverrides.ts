@@ -139,6 +139,91 @@ function OffsetWorldViewProjectionToRef(
     return ref;
 }
 
+// UniformBuffer._cacheMatrix skips a matrix whose update flag it has already stored, but the Offset*ToRef functions give TempFinalMat a new
+// flag on every call, so every offset matrix would be written to the uniform buffers on every frame, even when nothing moved. To keep that
+// cache working, the flag an offset matrix was given is used again while its source matrix, the floating origin offset and (for the matrices
+// that depend on the view) the scene's view and projection matrices stay the same. Each map goes from a source matrix flag to that flag
+const MaxCachedFlags = 4096;
+const WorldFlags = new Map<number, number>();
+const ViewFlags = new Map<number, number>();
+const WorldViewFlags = new Map<number, number>();
+const ViewProjectionFlags = new Map<number, number>();
+const WorldViewProjectionFlags = new Map<number, number>();
+const CachedOffset = { x: NaN, y: NaN, z: NaN, eyeAtCamera: true };
+const CachedCameraFlags = { view: NaN, projection: NaN, transform: NaN };
+
+function CheckCachedOffset(offset: IVector3Like) {
+    const eyeAtCamera = FloatingOriginCurrentScene.eyeAtCamera;
+    if (offset.x !== CachedOffset.x || offset.y !== CachedOffset.y || offset.z !== CachedOffset.z || eyeAtCamera !== CachedOffset.eyeAtCamera) {
+        CachedOffset.x = offset.x;
+        CachedOffset.y = offset.y;
+        CachedOffset.z = offset.z;
+        CachedOffset.eyeAtCamera = eyeAtCamera;
+        WorldFlags.clear();
+        ViewFlags.clear();
+        WorldViewFlags.clear();
+        ViewProjectionFlags.clear();
+        WorldViewProjectionFlags.clear();
+    }
+}
+
+function CheckCachedCamera(scene: Scene) {
+    const view = scene.getViewMatrix().updateFlag;
+    const projection = scene.getProjectionMatrix().updateFlag;
+    const transform = scene.getTransformMatrix().updateFlag;
+    if (view !== CachedCameraFlags.view || projection !== CachedCameraFlags.projection || transform !== CachedCameraFlags.transform) {
+        CachedCameraFlags.view = view;
+        CachedCameraFlags.projection = projection;
+        CachedCameraFlags.transform = transform;
+        WorldViewFlags.clear();
+        ViewProjectionFlags.clear();
+        WorldViewProjectionFlags.clear();
+    }
+}
+
+// Called right after TempFinalMat was computed, when it holds the new flag it was just given
+function ReuseFlag(flags: Map<number, number>, sourceFlag: number): DeepImmutable<IMatrixLike> {
+    const flag = flags.get(sourceFlag);
+    if (flag !== undefined) {
+        TempFinalMat.updateFlag = flag;
+    } else {
+        if (flags.size >= MaxCachedFlags) {
+            flags.clear();
+        }
+        flags.set(sourceFlag, TempFinalMat.updateFlag);
+    }
+    return TempFinalMat;
+}
+
+function GetOffsetWorld(offset: IVector3Like, world: IMatrixLike) {
+    OffsetWorldToRef(offset, world, TempFinalMat);
+    return ReuseFlag(WorldFlags, world.updateFlag);
+}
+
+function GetOffsetView(offset: IVector3Like, view: IMatrixLike) {
+    OffsetViewToRef(offset, view, TempFinalMat);
+    return ReuseFlag(ViewFlags, view.updateFlag);
+}
+
+function GetOffsetWorldView(scene: Scene, offset: IVector3Like, worldView: IMatrixLike) {
+    CheckCachedCamera(scene);
+    OffsetWorldViewToRef(offset, worldView, scene.getViewMatrix(), TempFinalMat);
+    return ReuseFlag(WorldViewFlags, worldView.updateFlag);
+}
+
+function GetOffsetViewProjection(scene: Scene, offset: IVector3Like) {
+    CheckCachedCamera(scene);
+    OffsetViewProjectionToRef(offset, scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+    // Only the scene's view and projection matrices are used here, and CheckCachedCamera tracks them
+    return ReuseFlag(ViewProjectionFlags, 0);
+}
+
+function GetOffsetWorldViewProjection(scene: Scene, offset: IVector3Like, worldViewProjection: IMatrixLike) {
+    CheckCachedCamera(scene);
+    OffsetWorldViewProjectionToRef(offset, worldViewProjection, scene.getTransformMatrix(), scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+    return ReuseFlag(WorldViewProjectionFlags, worldViewProjection.updateFlag);
+}
+
 function GetOffsetMatrix(uniformName: string, mat: IMatrixLike): IMatrixLike {
     const scene = FloatingOriginCurrentScene.getScene();
     // Early out for scenes that don't have floatingOriginMode enabled
@@ -146,38 +231,38 @@ function GetOffsetMatrix(uniformName: string, mat: IMatrixLike): IMatrixLike {
     if (!scene || TempFinalMat === mat) {
         return mat;
     }
-    TempFinalMat.updateFlag = mat.updateFlag;
     const offset = scene.floatingOriginOffset;
+    CheckCachedOffset(offset);
     switch (uniformName) {
         case "world":
-            return OffsetWorldToRef(offset, mat, TempFinalMat);
+            return GetOffsetWorld(offset, mat);
         case "view":
-            return OffsetViewToRef(offset, mat, TempFinalMat);
+            return GetOffsetView(offset, mat);
         case "worldView":
-            return OffsetWorldViewToRef(offset, mat, scene.getViewMatrix(), TempFinalMat);
+            return GetOffsetWorldView(scene, offset, mat);
         case "viewProjection":
-            return OffsetViewProjectionToRef(offset, scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+            return GetOffsetViewProjection(scene, offset);
         case "worldViewProjection":
-            return OffsetWorldViewProjectionToRef(offset, mat, scene.getTransformMatrix(), scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+            return GetOffsetWorldViewProjection(scene, offset, mat);
         default:
             // Node material blocks uniforms are formatted u_BlockName, with trailing numbers if there are multiple blocks of the same name
             // Check u_ first so that we can early out for non-node material uniforms
             if (uniformName.startsWith("u_")) {
                 const lowercaseUniformName = uniformName.toLowerCase();
                 if (lowercaseUniformName.startsWith("u_worldviewprojection")) {
-                    return OffsetWorldViewProjectionToRef(offset, mat, scene.getTransformMatrix(), scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+                    return GetOffsetWorldViewProjection(scene, offset, mat);
                 }
                 if (lowercaseUniformName.startsWith("u_viewprojection")) {
-                    return OffsetViewProjectionToRef(offset, scene.getViewMatrix(), scene.getProjectionMatrix(), TempFinalMat);
+                    return GetOffsetViewProjection(scene, offset);
                 }
                 if (lowercaseUniformName.startsWith("u_worldview")) {
-                    return OffsetWorldViewToRef(offset, mat, scene.getViewMatrix(), TempFinalMat);
+                    return GetOffsetWorldView(scene, offset, mat);
                 }
                 if (lowercaseUniformName.startsWith("u_world")) {
-                    return OffsetWorldToRef(offset, mat, TempFinalMat);
+                    return GetOffsetWorld(offset, mat);
                 }
                 if (lowercaseUniformName.startsWith("u_view")) {
-                    return OffsetViewToRef(offset, mat, TempFinalMat);
+                    return GetOffsetView(offset, mat);
                 }
             }
             return mat;
