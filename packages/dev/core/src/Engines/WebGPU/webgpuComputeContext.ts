@@ -12,6 +12,20 @@ import { type WebGPUHardwareTexture } from "./webgpuHardwareTexture";
 import { type ExternalTexture } from "core/Materials/Textures/externalTexture";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 
+interface ICachedComputeGroup {
+    group: GPUBindGroup;
+    resources: GPUBindingResource[];
+}
+
+// Bind group descriptors contain both opaque GPU objects and mutable buffer ranges.
+class ComputeBufferBinding implements GPUBufferBinding {
+    public readonly offset = 0;
+    constructor(
+        public buffer: GPUBuffer,
+        public size: number
+    ) {}
+}
+
 /** @internal */
 export class WebGPUComputeContext implements IComputeContext {
     private static _Counter = 0;
@@ -20,14 +34,40 @@ export class WebGPUComputeContext implements IComputeContext {
 
     private _device: GPUDevice;
     private _cacheSampler: WebGPUCacheSampler;
-    private _bindGroups: GPUBindGroup[];
+    private _bindGroups: GPUBindGroup[] = [];
+    private _bindGroupsValid = false;
+    private _bindGroupsExposed = false;
     private _bindGroupEntries: GPUBindGroupEntry[][];
+    // Groups with an external texture, marked while their entries are refreshed. The imported handle expires, so their bind groups are never retained.
+    private _volatileGroups: boolean[] = [];
+    private _pipeline?: GPUComputePipeline;
+    private _recentGroups?: ICachedComputeGroup[][];
 
     public getBindGroups(bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): GPUBindGroup[] {
+        this._prepareBindGroups(bindings, computePipeline, bindingsMapping);
+        this._bindGroupsExposed = true;
+        return this._bindGroups;
+    }
+
+    public bindGroupsToPass(pass: GPUComputePassEncoder, bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): void {
+        this._prepareBindGroups(bindings, computePipeline, bindingsMapping);
+        for (let i = 0; i < this._bindGroups.length; ++i) {
+            const group = this._bindGroups[i];
+            if (group) {
+                pass.setBindGroup(i, group);
+            }
+        }
+    }
+
+    private _prepareBindGroups(bindings: ComputeBindingList, computePipeline: GPUComputePipeline, bindingsMapping?: ComputeBindingMapping): void {
         if (!bindingsMapping) {
             throw new Error("WebGPUComputeContext.getBindGroups: bindingsMapping is required until browsers support reflection for wgsl shaders!");
         }
-        if (this._bindGroups.length === 0) {
+        if (this._pipeline !== computePipeline) {
+            this.clear();
+            this._pipeline = computePipeline;
+        }
+        if (!this._bindGroupsValid) {
             const bindGroupEntriesExist = this._bindGroupEntries.length > 0;
             for (const key in bindings) {
                 const binding = bindings[key],
@@ -117,6 +157,7 @@ export class WebGPUComputeContext implements IComputeContext {
                     }
 
                     case ComputeBindingType.ExternalTexture: {
+                        this._volatileGroups[group] = true;
                         const texture = object as ExternalTexture;
                         const externalTexture = texture.underlyingResource;
                         if (indexInGroupEntries !== undefined && bindGroupEntriesExist) {
@@ -148,11 +189,7 @@ export class WebGPUComputeContext implements IComputeContext {
                             binding.indexInGroupEntries = entries.length;
                             entries.push({
                                 binding: index,
-                                resource: {
-                                    buffer: webgpuBuffer,
-                                    offset: 0,
-                                    size: dataBuffer.capacity,
-                                },
+                                resource: new ComputeBufferBinding(webgpuBuffer, dataBuffer.capacity),
                             });
                         }
                         break;
@@ -166,16 +203,13 @@ export class WebGPUComputeContext implements IComputeContext {
                     this._bindGroups[i] = undefined as any;
                     continue;
                 }
-                this._bindGroups[i] = this._device.createBindGroup({
-                    layout: computePipeline.getBindGroupLayout(i),
-                    entries,
-                });
+                this._bindGroups[i] = this._getBindGroup(computePipeline, i, entries, this._volatileGroups[i] === true);
+                this._volatileGroups[i] = false;
             }
 
             this._bindGroups.length = this._bindGroupEntries.length;
+            this._bindGroupsValid = true;
         }
-
-        return this._bindGroups;
     }
 
     constructor(device: GPUDevice, cacheSampler: WebGPUCacheSampler) {
@@ -186,8 +220,78 @@ export class WebGPUComputeContext implements IComputeContext {
         this.clear();
     }
 
-    public clear(): void {
-        this._bindGroups = [];
+    private _getBindGroup(pipeline: GPUComputePipeline, index: number, entries: GPUBindGroupEntry[], isVolatile: boolean): GPUBindGroup {
+        if (!this._recentGroups || isVolatile) {
+            if (this._recentGroups?.[index]) {
+                this._recentGroups[index].length = 0;
+            }
+            return this._device.createBindGroup({ layout: pipeline.getBindGroupLayout(index), entries });
+        }
+        // Two signatures cover alternating storage buffers. Keep them on the dispatch context,
+        // not on the pipeline: unrelated systems can share a compiled effect.
+        // The last slot holds the most recently used signature, so a third signature replaces the least recently used one.
+        const recent = (this._recentGroups[index] ??= []);
+        for (let slot = 0; slot < recent.length; ++slot) {
+            const cached = recent[slot];
+            if (cached.resources.length !== entries.length) {
+                continue;
+            }
+            let i = 0;
+            for (; i < entries.length; ++i) {
+                // Binding numbers are fixed when the context appends an entry.
+                const a = entries[i].resource;
+                const b = cached.resources[i];
+                if (a === b) {
+                    continue;
+                }
+                if (!(a instanceof ComputeBufferBinding && b instanceof ComputeBufferBinding && a.buffer === b.buffer && a.size === b.size)) {
+                    break;
+                }
+            }
+            if (i === entries.length) {
+                if (slot === 0 && recent.length === 2) {
+                    recent[0] = recent[1];
+                    recent[1] = cached;
+                }
+                return cached.group;
+            }
+        }
+        const group = this._device.createBindGroup({ layout: pipeline.getBindGroupLayout(index), entries });
+        let record: ICachedComputeGroup;
+        if (recent.length === 2) {
+            record = recent[0];
+            recent[0] = recent[1];
+            recent[1] = record;
+            record.group = group;
+        } else {
+            record = { group, resources: [] };
+            recent.push(record);
+        }
+        for (let i = 0; i < entries.length; ++i) {
+            const r = entries[i].resource;
+            const old = record.resources[i];
+            if (r instanceof ComputeBufferBinding && old instanceof ComputeBufferBinding) {
+                old.buffer = r.buffer;
+                old.size = r.size;
+            } else {
+                record.resources[i] = r instanceof ComputeBufferBinding ? new ComputeBufferBinding(r.buffer, r.size) : r;
+            }
+        }
+        record.resources.length = entries.length;
+        return group;
+    }
+
+    public clear(reuseMatchingGroups = false): void {
+        this._recentGroups = reuseMatchingGroups ? (this._recentGroups ?? []) : undefined;
+        this._bindGroupsValid = false;
+        // Dispatch consumes the list immediately. Only detach storage returned to a caller.
+        if (this._bindGroupsExposed) {
+            this._bindGroups = [];
+            this._bindGroupsExposed = false;
+        } else if (!reuseMatchingGroups) {
+            this._bindGroups.length = 0;
+        }
+        // A retaining clear keeps the list as is: the next dispatch overwrites every slot, and truncating the list would only make it allocate its storage again.
         // Don't reset _bindGroupEntries if they have already been created, they are still ok even if we have to clear _bindGroups (the layout of the compute shader can't change once created)
     }
 }
