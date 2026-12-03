@@ -143,7 +143,8 @@ export const MaterialVariants: IMaterialVariant[] = [
         name: "OpenPBRMaterial",
         create: ({ scene }) => {
             const material = new OpenPBRMaterial("material", scene);
-            material.reflectionTexture = CreateCubeTexture(scene);
+            // OpenPBR has no public reflection texture: its environment is the radiance texture
+            material._radianceTexture = CreateCubeTexture(scene);
             return material;
         },
     },
