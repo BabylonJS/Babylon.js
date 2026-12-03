@@ -203,6 +203,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
      */
     private _pendingAdditions = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, object>();
     /**
+     * The latest addition of each layer while the session has not settled it, whether or not a removal requested since
+     * supersedes it: only that addition arms the layer's entry in {@link _additionsNotInEffect}.
+     */
+    private _latestAdditions = new Map<WebXRLayerWrapper<WebXRSupportedLayerType>, object>();
+    /**
      * Composition layers tracked (and counted) whose addition is not in effect yet, with the XR frame (and its timestamp) in
      * which the session accepted it, or null while the request is queued or pending. The runtime rejects sub-image requests
      * for a layer that the render state in effect does not hold, so frames leave these alone until it does.
@@ -336,6 +341,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         this._detachCount++;
         this._pendingRemovals.clear();
         this._pendingAdditions.clear();
+        this._latestAdditions.clear();
         this._additionsNotInEffect.clear();
         for (const layer of this._fallbackLayers) {
             layer.dispose();
@@ -1114,6 +1120,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const addition = {};
         const detachCount = this._detachCount;
         this._pendingAdditions.set(wrappedLayer, addition);
+        this._latestAdditions.set(wrappedLayer, addition);
         if (this._existingLayers.indexOf(wrappedLayer) === -1) {
             this._existingLayers.push(wrappedLayer);
         }
@@ -1156,6 +1163,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 if (latest) {
                     this._pendingAdditions.delete(wrappedLayer);
                 }
+                const latestAddition = this._latestAdditions.get(wrappedLayer) === addition;
+                if (latestAddition) {
+                    this._latestAdditions.delete(wrappedLayer);
+                }
                 if (!accepted) {
                     // A later addition of the layer settles after this one and decides; a later removal has nothing left to
                     // take out (see _untrackRejectedLayer).
@@ -1166,11 +1177,20 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 }
                 // The session holds the layer through this feature again: the feature releases it like any layer it tracks.
                 this._keptByApp.delete(wrappedLayer);
-                if (this._additionsNotInEffect.has(wrappedLayer)) {
-                    // The render state with it takes effect when a later frame starts.
+                if (latestAddition && this._additionsNotInEffect.has(wrappedLayer)) {
+                    // The render state with it takes effect when a later frame starts (WebXR Device API, updateRenderState():
+                    // the pending render state is applied when the next animation frame starts). Only the latest addition of
+                    // the layer arms the entry: while a later one is pending, a removal requested in between can replace the
+                    // render state of this one, and the runtime rejects a sub-image request for a layer that the render
+                    // state in effect does not hold (WebXR Layers, getSubImage() and getViewSubImage(): InvalidStateError).
                     this._additionsNotInEffect.set(wrappedLayer, { frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
                 }
-            }
+            },
+            // A composition layer whose addition is still queued when the feature is detached is not added: the detach
+            // released it (and took this feature's composition layers out of the render state), and the session manager
+            // may have disposed it since. A projection layer is added still, as a detach leaves projection layers in the
+            // render state; the session manager keeps it until then (see WebXRSessionManager._isLayerInUse).
+            isProjection ? undefined : () => detachCount === this._detachCount
         );
     }
 
@@ -1281,6 +1301,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
      */
     private _releaseLayer(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, dispose: boolean): void {
         this._additionsNotInEffect.delete(wrappedLayer);
+        this._latestAdditions.delete(wrappedLayer);
         this._releaseLayerBindings(wrappedLayer);
         this._ownedLayers.delete(wrappedLayer);
         if (dispose) {
@@ -1351,8 +1372,15 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * @param replacesProjection whether `add` is a projection layer, which goes first and replaces a retired one
      * @param add a layer to add, if any
      * @param onSettled called once the session accepted or rejected the edit, see WebXRSessionManager._editRenderStateLayers
+     * @param stillAdds whether `add` is still to be added when the edit runs (it may wait for earlier requests to settle)
      */
-    private _editRenderStateLayers(remove: (layer: XRLayer) => boolean, replacesProjection = false, add?: XRLayer, onSettled?: (accepted: boolean) => void): void {
+    private _editRenderStateLayers(
+        remove: (layer: XRLayer) => boolean,
+        replacesProjection = false,
+        add?: XRLayer,
+        onSettled?: (accepted: boolean) => void,
+        stillAdds?: () => boolean
+    ): void {
         const sessionManager = this._xrSessionManager;
         sessionManager._editRenderStateLayers((layers) => {
             let changed = false;
@@ -1365,7 +1393,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
                     kept.push(layer);
                 }
             }
-            if (add) {
+            if (add && (!stillAdds || stillAdds())) {
                 const added = replacesProjection ? [add, ...kept] : [...kept, add];
                 // Checked again against the render state the edit actually applies to: a request before it that would
                 // have freed a slot can be rejected. Throwing rejects the edit.

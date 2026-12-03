@@ -76,6 +76,9 @@ describe("WebXRLayers lifecycle", () => {
     // always holds them.
     function createHarness(backend: Backend, host: Host, reportsLayers = true) {
         const destroyedInUse: string[] = [];
+        // Requests that hold a layer destroyed before they were made: the runtime would compose a destroyed layer.
+        const submittedDestroyed: string[] = [];
+        const destroyed = new Set<MockLayer>();
         // Sub-images requested for a layer that the render state in effect does not hold: a runtime rejects them.
         const rejectedSubImages: string[] = [];
         const requests: Request[] = [];
@@ -83,6 +86,9 @@ describe("WebXRLayers lifecycle", () => {
         let rejectNext = false;
         // The next request on a promise host stays pending until the test settles it.
         let holdNext: Nullable<{ resolve: () => void; reject: () => void }> = null;
+        // Every request on a promise host stays pending until the test settles it, oldest first.
+        let holdAll = false;
+        const heldRequests: Array<{ resolve: () => void; reject: () => void }> = [];
         let delayedFrames = 0;
         let applied = -1;
         let layerCount = 0;
@@ -107,6 +113,7 @@ describe("WebXRLayers lifecycle", () => {
                     if (!ended && inUse(layer)) {
                         destroyedInUse.push(layer.name);
                     }
+                    destroyed.add(layer);
                 }),
                 ...extra,
             };
@@ -120,6 +127,11 @@ describe("WebXRLayers lifecycle", () => {
             updateRenderState: vi.fn((state: XRRenderStateInit) => {
                 const request: Request = { layers: state.layers?.map(toMockLayer), baseLayer: state.baseLayer, state: "pending" };
                 requests.push(request);
+                for (const layer of request.layers ?? []) {
+                    if (destroyed.has(layer)) {
+                        submittedDestroyed.push(layer.name);
+                    }
+                }
                 if (rejectNext) {
                     rejectNext = false;
                     request.state = "rejected";
@@ -133,9 +145,12 @@ describe("WebXRLayers lifecycle", () => {
                     request.state = "accepted";
                     return undefined;
                 }
-                if (holdNext) {
-                    const held = holdNext;
+                if (holdNext || holdAll) {
+                    const held = holdNext ?? { resolve: () => {}, reject: () => {} };
                     holdNext = null;
+                    if (holdAll) {
+                        heldRequests.push(held);
+                    }
                     return new Promise<void>((resolve, reject) => {
                         held.resolve = () => {
                             request.state = "accepted";
@@ -211,12 +226,19 @@ describe("WebXRLayers lifecycle", () => {
             session,
             requests,
             destroyedInUse,
+            submittedDestroyed,
             rejectedSubImages,
             binding,
             createLayer,
             renderState,
             rejectNextRequest: () => {
                 rejectNext = true;
+            },
+            // Holds every request from now on (promise host only) pending until the test settles it: the returned list holds
+            // the requests not settled yet, oldest first, as the session settles them.
+            holdEveryRequest: () => {
+                holdAll = true;
+                return heldRequests;
             },
             // Holds the next request (promise host only) pending until the returned callbacks settle it.
             holdNextRequest: () => {
@@ -2052,6 +2074,155 @@ describe("WebXRLayers lifecycle", () => {
         }
     );
 
+    // The edits of a quad, settled by the session either in the same turn or one request per XR frame: a frame between two
+    // settlements applies the render state of the first (WebXR Device API, updateRenderState(): the pending render state is
+    // applied when the next animation frame starts), so the feature must not render into a layer that the render state in
+    // effect does not hold (WebXR Layers, getSubImage(): InvalidStateError), nor destroy one that a request it makes later
+    // still holds. "behind an earlier request": a request of the app is pending, so the quad's addition is queued.
+    type EditSequence =
+        | "removed without disposal and added again while its addition is pending"
+        | "removed without disposal, added again, then removed with disposal, while its addition is pending"
+        | "removed without disposal, added again, removed and added again, while its addition is pending"
+        | "removed without disposal while its addition is pending"
+        | "removed with disposal while its addition is pending"
+        | "removed without disposal and added again once in effect"
+        | "added behind an earlier request, then the feature is detached"
+        | "added behind an earlier request, then the feature is disabled"
+        | "added behind an earlier request, then removed without disposal and added again";
+    // The quad's state once every request settled, when the session accepts them all: tracked (and composed, and rendered
+    // into), and how many times it is destroyed before the session ends.
+    const editSequences: Record<EditSequence, { tracked: boolean; destroyed: number }> = {
+        "removed without disposal and added again while its addition is pending": { tracked: true, destroyed: 0 },
+        "removed without disposal, added again, then removed with disposal, while its addition is pending": { tracked: false, destroyed: 1 },
+        "removed without disposal, added again, removed and added again, while its addition is pending": { tracked: true, destroyed: 0 },
+        "removed without disposal while its addition is pending": { tracked: false, destroyed: 0 },
+        "removed with disposal while its addition is pending": { tracked: false, destroyed: 1 },
+        "removed without disposal and added again once in effect": { tracked: true, destroyed: 0 },
+        "added behind an earlier request, then the feature is detached": { tracked: false, destroyed: 1 },
+        "added behind an earlier request, then the feature is disabled": { tracked: false, destroyed: 1 },
+        "added behind an earlier request, then removed without disposal and added again": { tracked: true, destroyed: 0 },
+    };
+    type Settling = "in the same turn" | "one request per frame";
+    // Which request the session rejects, counted from the first one the sequence makes.
+    type Rejection = "none" | "the first" | "the second";
+    const settleCases = backends.flatMap((backend) =>
+        (Object.keys(editSequences) as EditSequence[]).flatMap((sequence) =>
+            (["in the same turn", "one request per frame"] as Settling[]).flatMap((settling) =>
+                (["none", "the first", "the second"] as Rejection[]).flatMap((rejection) =>
+                    [true, false].map((reportsLayers) => ({ backend, sequence, settling, rejection, reportsLayers }))
+                )
+            )
+        )
+    );
+
+    it.each(settleCases)(
+        "$backend, promise host: a quad $sequence, the requests settled $settling, $rejection rejected (reports layers: $reportsLayers)",
+        async ({ backend, sequence, settling, rejection, reportsLayers }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, "promise", reportsLayers);
+            const held = harness.holdEveryRequest();
+            const firstRequest = harness.requests.length;
+            const quadLayers: MockLayer[] = [];
+            let quad: Nullable<ReturnType<WebXRLayers["createQuadLayer"]>> = null;
+            const createQuad = () => {
+                quad = feature.createQuadLayer()!;
+                quadLayers.push(quad.layer as unknown as MockLayer);
+            };
+            const wrapper = () => quad as unknown as WebXRLayerWrapper<WebXRSupportedLayerType>;
+            const settleOne = async (frameAfter: boolean) => {
+                const index = harness.requests.length - held.length;
+                const next = held.shift()!;
+                const rejectedIndex = rejection === "the first" ? 0 : rejection === "the second" ? 1 : -1;
+                if (index - firstRequest === rejectedIndex) {
+                    next.reject();
+                } else {
+                    next.resolve();
+                }
+                await flush();
+                if (frameAfter) {
+                    harness.frame();
+                    // In every frame: no sub-image of a layer that is not in effect, no layer destroyed while in use.
+                    expect(harness.rejectedSubImages).toEqual([]);
+                    expect(harness.destroyedInUse).toEqual([]);
+                    await flush();
+                }
+            };
+
+            if (sequence.startsWith("added behind an earlier request")) {
+                sessionManager.updateRenderStateAsync({ layers: [...harness.renderState.layers, harness.createLayer("app")] } as unknown as XRRenderState).catch(() => {});
+                createQuad();
+                if (sequence.endsWith("detached")) {
+                    featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+                } else if (sequence.endsWith("disabled")) {
+                    featuresManager.disableFeature(WebXRFeatureName.LAYERS);
+                } else {
+                    feature.removeLayer(quad!, false);
+                    feature.addXRSessionLayer(wrapper());
+                }
+            } else {
+                createQuad();
+                if (sequence.endsWith("once in effect")) {
+                    await settleOne(true);
+                    harness.frame();
+                }
+                feature.removeLayer(quad!, sequence.startsWith("removed with disposal"));
+                if (sequence.includes("added again")) {
+                    feature.addXRSessionLayer(wrapper());
+                }
+                if (sequence.includes("then removed with disposal")) {
+                    feature.removeLayer(quad!, true);
+                } else if (sequence.includes("removed and added again")) {
+                    feature.removeLayer(quad!, false);
+                    feature.addXRSessionLayer(wrapper());
+                }
+            }
+            // A frame before the first settlement as well: nothing is in effect yet.
+            harness.frame();
+            expect(harness.rejectedSubImages).toEqual([]);
+            const frameBetween = settling === "one request per frame";
+            for (let guard = 0; held.length && guard < 10; guard++) {
+                await settleOne(frameBetween);
+            }
+            expect(held).toHaveLength(0);
+            const quadLayer = quadLayers[0];
+            const subImages = () => harness.binding.getSubImage.mock.calls.filter((call) => call[0] === quadLayer).length;
+            for (let frame = 0; frame < 2; frame++) {
+                harness.frame();
+                await flush();
+            }
+            const rendered = subImages();
+            harness.frame();
+
+            // Whatever was rejected: the feature tracks the quad if and only if the render state holds it, and renders into
+            // it if and only if it tracks it.
+            const tracked = ((feature as any)._existingLayers as unknown[]).includes(quad);
+            const composed = harness.renderState.layers.includes(quadLayer);
+            expect({ composed, renderedInto: subImages() > rendered }).toEqual({ composed: tracked, renderedInto: tracked });
+            const expected = editSequences[sequence];
+            if (rejection === "none") {
+                // A runtime that does not report its layers may compose a layer that no accepted request held: such a layer
+                // is destroyed when the session ends.
+                expect({ tracked, destroyed: quadLayer.destroy.mock.calls.length }).toEqual({
+                    tracked: expected.tracked,
+                    destroyed: reportsLayers ? expected.destroyed : Math.min(expected.destroyed, quadLayer.destroy.mock.calls.length),
+                });
+            }
+            expect(harness.rejectedSubImages).toEqual([]);
+            expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.submittedDestroyed).toEqual([]);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            // Babylon created the quad: it is released once, unless the app took it over (removed without disposal last).
+            if (rejection === "none") {
+                expect(quadLayer.destroy).toHaveBeenCalledTimes(expected.tracked || expected.destroyed ? 1 : 0);
+            }
+            expect(quadLayer.destroy.mock.calls.length).toBeLessThanOrEqual(1);
+            expect(harness.submittedDestroyed).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+        }
+    );
+
     // A runtime that does not report `renderState.layers` gives no way to see a layer the app put in the render state on the
     // XRSession directly: a layer that no request accepted through the session manager held must not be destroyed before
     // the session ends.
@@ -2320,8 +2491,12 @@ describe("WebXRLayers lifecycle", () => {
                 (["disable", "detach"] as const).flatMap((release) =>
                     [true, false].flatMap((reportsLayers) =>
                         (["accepted", "rejected", "accepted, then re-enabled", "accepted after re-enabling", "accepted after the session ended"] as Settlement[]).flatMap(
-                            // queued: the projection's request is only made after the release, once an earlier request settles.
-                            (settlement) => [false, true].map((queued) => ({ backend, before, release, reportsLayers, settlement, queued }))
+                            // queued: the projection's request is only made after the release, once an earlier request settles,
+                            // in the same turn or after an XR frame.
+                            (settlement) =>
+                                (["not queued", "queued", "queued, a frame before the earlier request settles"] as const)
+                                    .filter((queuing) => queuing !== "queued, a frame before the earlier request settles" || before !== "no XR frame yet")
+                                    .map((queuing) => ({ backend, before, release, reportsLayers, settlement, queuing }))
                         )
                     )
                 )
@@ -2329,8 +2504,9 @@ describe("WebXRLayers lifecycle", () => {
     );
 
     it.each(firstProjectionCases)(
-        "$backend, promise host: $release while the first projection request is pending after $before, then $settlement (reports layers: $reportsLayers, queued behind an earlier request: $queued)",
-        async ({ backend, before, release, reportsLayers, settlement, queued }) => {
+        "$backend, promise host: $release while the first projection request is pending after $before, then $settlement (reports layers: $reportsLayers, $queuing behind an earlier request)",
+        async ({ backend, before, release, reportsLayers, settlement, queuing }) => {
+            const queued = queuing !== "not queued";
             const harness = createHarness(backend, "promise", reportsLayers);
             await sessionManager.initializeSessionAsync("immersive-vr");
             sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
@@ -2371,6 +2547,13 @@ describe("WebXRLayers lifecycle", () => {
                     harness.frame();
                 }
                 releaseFeature();
+                if (queuing === "queued, a frame before the earlier request settles") {
+                    // The released projection's wrapper and provider stay alive while the queued edit can still install it.
+                    const queuedProjection = harness.binding.createProjectionLayer.mock.results.at(-1)!.value as MockLayer;
+                    harness.frame();
+                    await flush();
+                    expect(isRetained(queuedProjection)).toBe(true);
+                }
                 first = harness.holdNextRequest();
                 earlier.reject();
                 await flush();
@@ -2385,6 +2568,7 @@ describe("WebXRLayers lifecycle", () => {
             }
             const firstRequest = harness.requests.at(-1)!;
             const projection = firstRequest.layers![0];
+            expect(harness.submittedDestroyed).toEqual([]);
             expect(firstRequest.layers).toEqual([projection]);
             expect(firstRequest.state).toBe("pending");
             expect(baseLayer()).toBe(previous);
@@ -2481,6 +2665,7 @@ describe("WebXRLayers lifecycle", () => {
             await flush();
             expect(sessionManager._getBaseLayerWrapper()).toBeNull();
             expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.submittedDestroyed).toEqual([]);
             expect((sessionManager as any)._retiredLayers).toHaveLength(0);
             expect((sessionManager as any)._pendingBaseLayer).toBeNull();
             expect((sessionManager as any)._removeRetirementObservers).toBeNull();
