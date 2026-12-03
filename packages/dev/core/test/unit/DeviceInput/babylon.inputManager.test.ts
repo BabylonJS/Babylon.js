@@ -509,6 +509,28 @@ describe("InputManager", () => {
             expect(pick).toHaveBeenCalledOnce();
         });
 
+        it("picks camera-relative meshes using the release camera after the pointer camera changes", () => {
+            const releaseCamera = camera!;
+            const otherCamera = new FreeCamera("other", new Vector3(10, 0, -10), scene);
+            scene!.activeCameras = [releaseCamera, otherCamera];
+            scene!.cameraToUseForPointers = releaseCamera;
+            scene!.lazyPointerUpPicking = true;
+            const box = MeshBuilder.CreateBox("camera-relative box", {}, scene);
+            box.position.z = 10;
+            box.infiniteDistance = true;
+
+            const observer = vi.fn<(info: PointerInfo) => void>();
+            scene!.onPointerObservable.add(observer, PointerEventTypes.POINTERUP);
+            const pick = vi.spyOn(scene!, "pick");
+            releaseMouse(true, () => pick.mockClear());
+            expect(pick).not.toHaveBeenCalled();
+
+            scene!.cameraToUseForPointers = otherCamera;
+            box.computeWorldMatrix(true, otherCamera);
+            expect(observer.mock.calls[0][0].pickInfo?.pickedMesh).toBe(box);
+            expect(pick).toHaveBeenCalledOnce();
+        });
+
         it("processes OnPickUpTrigger before notifying observers of the drag release", () => {
             const box = MeshBuilder.CreateBox("box", {}, scene);
             box.actionManager = new ActionManager(scene);
@@ -525,6 +547,30 @@ describe("InputManager", () => {
             releaseMouse(true, () => pick.mockClear());
 
             expect(observer).toHaveBeenCalledOnce();
+        });
+
+        it("defers drag-release picking again after the last action manager is disposed", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            const firstManager = new ActionManager(scene);
+            firstManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, vi.fn()));
+            firstManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, vi.fn()));
+            const lastManager = new ActionManager(scene);
+            lastManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, vi.fn()));
+            box.actionManager = lastManager;
+
+            scene!.lazyPointerUpPicking = true;
+            const observer = vi.fn();
+            scene!.onPointerObservable.add(observer, PointerEventTypes.POINTERUP);
+            const pick = vi.spyOn(scene!, "pick");
+
+            firstManager.dispose();
+            releaseMouse(true, () => pick.mockClear());
+            expect(pick).toHaveBeenCalledOnce();
+
+            lastManager.dispose();
+            releaseMouse(true, () => pick.mockClear());
+            expect(observer).toHaveBeenCalledTimes(2);
+            expect(pick).not.toHaveBeenCalled();
         });
 
         it("provides an eager hit to the legacy callback even when the pointer-up observer ignores it", () => {
