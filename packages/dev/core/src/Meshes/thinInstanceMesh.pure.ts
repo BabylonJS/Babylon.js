@@ -316,6 +316,7 @@ export function RegisterThinInstanceMesh(): void {
             this._thinInstanceDataStorage.matrixBuffer = null;
             this._thinInstanceDataStorage.matrixBufferSize = buffer ? buffer.length : 32 * stride;
             this._thinInstanceDataStorage.matrixData = buffer;
+            this._thinInstanceDataStorage.matrixDataVersion++;
             this._thinInstanceDataStorage.worldMatrices = null;
 
             if (buffer !== null) {
@@ -387,6 +388,7 @@ export function RegisterThinInstanceMesh(): void {
                 this._thinInstanceRecreateBuffer(kind);
             }
             this._thinInstanceDataStorage.matrixBuffer?.updateDirectly(this._thinInstanceDataStorage.matrixData!, 0, instancesCount);
+            this._thinInstanceDataStorage.matrixDataVersion++;
         } else if (kind === "previousMatrix") {
             if (
                 this.thinInstanceAllowAutomaticStaticBufferRecreation &&
@@ -415,6 +417,7 @@ export function RegisterThinInstanceMesh(): void {
 
     Mesh.prototype.thinInstancePartialBufferUpdate = function (kind: string, dataOrLength: Float32Array | number, offset: number): void {
         if (kind === "matrix") {
+            this._thinInstanceDataStorage.matrixDataVersion++;
             if (this._thinInstanceDataStorage.matrixBuffer) {
                 if (typeof dataOrLength === "number") {
                     this._thinInstanceDataStorage.matrixBuffer.updateDirectly(
@@ -592,6 +595,7 @@ export function RegisterThinInstanceMesh(): void {
                 this._thinInstanceDataStorage.matrixBuffer?.dispose();
                 this._thinInstanceDataStorage.matrixBuffer = this._thinInstanceCreateMatrixBuffer("world", data, false);
                 this._thinInstanceDataStorage.matrixData = data;
+                this._thinInstanceDataStorage.matrixDataVersion++;
                 this._thinInstanceDataStorage.matrixBufferSize = newSize;
                 if (this._scene.needsPreviousWorldMatrices && !this._thinInstanceDataStorage.previousMatrixData) {
                     this._thinInstanceDataStorage.previousMatrixBuffer?.dispose();
@@ -628,6 +632,10 @@ export function RegisterThinInstanceMesh(): void {
         if (this._thinInstanceDataStorage?.previousMatrixBuffer) {
             this._thinInstanceDataStorage.previousMatrixBuffer.dispose();
             this._thinInstanceDataStorage.previousMatrixBuffer = null;
+        }
+        if (this._thinInstanceDataStorage) {
+            this._thinInstanceDataStorage.previousMatrixSnapshot = null;
+            this._thinInstanceDataStorage.previousMatrixHistoryBuffer = null;
         }
     };
 }

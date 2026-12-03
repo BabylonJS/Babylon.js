@@ -38,19 +38,6 @@ export function GetEyeIndex(camera: Nullable<Camera> | undefined): number {
 }
 
 /**
- * Tells whether a camera renders the last view of a frame for what is kept from frame to frame for all the views at once (the previous world
- * matrices of thin instances, for e.g.): a camera that is not an eye, or the last eye of its rig. The eyes before it then read what the
- * previous frame kept, as the last eye does.
- * @param camera defines the camera rendering the view
- * @returns true if the camera is not an eye or is the last eye of its rig
- * @internal
- */
-export function IsLastEyeOrView(camera: Nullable<Camera> | undefined): boolean {
-    const rigCameras = camera?.rigParent?._rigCameras;
-    return !rigCameras || rigCameras.length === 0 || rigCameras[rigCameras.length - 1] === camera;
-}
-
-/**
  * Computes the rectangle in pixels of a viewport of a render target, rounded as the engines round viewports
  * @param viewport defines the viewport, relative to the size of the render target
  * @param width defines the width of the render target
