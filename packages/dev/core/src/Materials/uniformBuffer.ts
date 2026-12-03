@@ -947,10 +947,13 @@ export class UniformBuffer {
             this._currentFrameId = this._engine.frameId;
             this._createBufferOnWrite = false;
             if (this._buffers && this._buffers.length > 0) {
+                // Values staged in an earlier frame and not flushed by update() yet are still pending: keep them marked for upload, or a later
+                // write of equal values would find nothing changed and the GPU buffer would keep the older values
+                const pendingSync = this._needSync;
                 if (this._buffers.length === 1) {
-                    this._needSync = !this._bufferUpdatedLastFrame;
+                    this._needSync = pendingSync || !this._bufferUpdatedLastFrame;
                 } else {
-                    this._needSync = this._bufferIndex !== 0;
+                    this._needSync = pendingSync || this._bufferIndex !== 0;
                 }
                 this._bufferIndex = 0;
                 this._buffer = this._buffers[this._bufferIndex][0];

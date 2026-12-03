@@ -109,6 +109,7 @@ describe("Floating origin matrix overrides", () => {
             for (const uniform of ["world", "view", "viewProjection", "worldView", "worldViewProjection", "u_World"]) {
                 result.addUniform(uniform, 16);
             }
+            result.addUniform("alpha", 1);
             result.create();
             return result;
         }
@@ -231,6 +232,22 @@ describe("Floating origin matrix overrides", () => {
             engine.frameId++;
             ubo.updateUniform("world", staged.asArray(), 16);
             expect(frame([["world", Matrix.Translation(100030, 0, 100040)]])).toBe(1);
+            expect(uploaded("world")).toEqual(Array.from(staged.asArray()));
+        });
+
+        // The same, when an unchanged scalar write reaches the buffer first in the new frame and does the rollover bookkeeping
+        it("uploads an offset matrix that matches staged values when an unchanged scalar write comes first in the frame", () => {
+            ubo.updateFloat("alpha", 0.5);
+            frame([["world", Matrix.Translation(100010, 0, 100020)]]);
+            const staged = Matrix.Translation(30, -5, 40);
+            engine.frameId++;
+            ubo.updateUniform("world", staged.asArray(), 16);
+            engine.frameId++;
+            const before = engine.uploads;
+            ubo.updateFloat("alpha", 0.5);
+            ubo.updateMatrix("world", Matrix.Translation(100030, 0, 100040));
+            ubo.update();
+            expect(engine.uploads - before).toBe(1);
             expect(uploaded("world")).toEqual(Array.from(staged.asArray()));
         });
 
