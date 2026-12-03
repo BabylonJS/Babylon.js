@@ -422,7 +422,7 @@ describe("ThinNativeEngine", () => {
             vi.spyOn(ThinNativeEngine, "_createNativeDataStream").mockReturnValue({
                 writeNativeData: (data: Uint32Array) => commands.push(...data),
                 writeFloat32: (value: number) => commands.push(value),
-            } as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
+            } as unknown as ReturnType<typeof ThinNativeEngine._createNativeDataStream>);
             vi.stubGlobal("_native", {
                 Engine: class {
                     public static PROTOCOL_VERSION = -1;
@@ -2426,7 +2426,11 @@ describe("ThinNativeEngine", () => {
 
             (rtWrapper as any)._rebuild();
 
-            const allocations = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({ resource: call[0], srgb: call[6], samples: call[7] }));
+            const allocations: { resource: unknown; srgb: unknown; samples: unknown }[] = nativeEngine.initializeTexture.mock.calls.map((call: unknown[]) => ({
+                resource: call[0],
+                srgb: call[6],
+                samples: call[7],
+            }));
             expect(allocations.map(({ srgb, samples }) => [srgb, samples])).toEqual([
                 [false, 4],
                 [true, 4],
@@ -3401,6 +3405,8 @@ describe("ThinNativeEngine", () => {
                 Constants.TEXTURETYPE_UNSIGNED_BYTE,
                 true,
                 () => faces,
+                null,
+                null,
                 null
             );
             await flushAsync();

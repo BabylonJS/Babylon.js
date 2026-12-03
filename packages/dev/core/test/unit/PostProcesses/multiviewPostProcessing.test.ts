@@ -4,6 +4,7 @@ import { Camera } from "core/Cameras/camera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { type ThinEngine } from "core/Engines/thinEngine";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Color4 } from "core/Maths/math.color";
@@ -328,10 +329,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
     const recordEyeOutputWrites = (postProcessing: any) => {
         const written = new Map<number, string>();
         let bound: { target: unknown; layer: number } = { target: null, layer: 0 };
-        const bindFramebuffer = engine.bindFramebuffer;
-        vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
+        const bindFramebuffer = (engine as ThinEngine).bindFramebuffer;
+        vi.spyOn(engine as ThinEngine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
             bound = { target, layer: layer ?? 0 };
-            bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
+            bindFramebuffer.call(engine as ThinEngine, target, faceIndex, w, h, fullscreen, lod, layer);
         });
         const apply = PostProcess.prototype.apply;
         vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
@@ -988,10 +989,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
                     // every post-process draw of a frame: the camera of the scene, the target bound and its layer
                     const draws: { postProcess: string; camera: string; target: unknown; layer: number }[] = [];
                     let boundLayer = 0;
-                    const bindFramebuffer = engine.bindFramebuffer;
-                    vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
+                    const bindFramebuffer = (engine as ThinEngine).bindFramebuffer;
+                    vi.spyOn(engine as ThinEngine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
                         boundLayer = layer ?? 0;
-                        bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
+                        bindFramebuffer.call(engine as ThinEngine, target, faceIndex, w, h, fullscreen, lod, layer);
                     });
                     const apply = PostProcess.prototype.apply;
                     vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
@@ -1084,10 +1085,10 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             // the post-process drawing last into the layer of each eye
             const written = new Map<number, string>();
             let bound: { target: unknown; layer: number } = { target: null, layer: 0 };
-            const bindFramebuffer = engine.bindFramebuffer;
-            vi.spyOn(engine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
+            const bindFramebuffer = (engine as ThinEngine).bindFramebuffer;
+            vi.spyOn(engine as ThinEngine, "bindFramebuffer").mockImplementation((target, faceIndex, w, h, fullscreen, lod, layer) => {
                 bound = { target, layer: layer ?? 0 };
-                bindFramebuffer.call(engine, target, faceIndex, w, h, fullscreen, lod, layer);
+                bindFramebuffer.call(engine as ThinEngine, target, faceIndex, w, h, fullscreen, lod, layer);
             });
             const apply = PostProcess.prototype.apply;
             vi.spyOn(PostProcess.prototype, "apply").mockImplementation(function (this: PostProcess) {
