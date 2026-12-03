@@ -346,12 +346,16 @@ export class UniformBuffer {
 
     /**
      * Checks that every uniform of another buffer has the same offset and size in this one, so that this buffer can be bound
-     * to an effect compiled for the layout of the other one
+     * to an effect compiled for the layout of the other one. A buffer created from packed data has no named uniforms: only its
+     * size can be checked
      * @param other the buffer whose layout the effect was compiled for
      * @returns true if this buffer can be bound in place of the other one
      * @internal
      */
     public _hasCompatibleLayout(other: UniformBuffer): boolean {
+        if (!this._uniformNames.length) {
+            return (this._bufferData?.length ?? this._data.length) >= (other._bufferData?.length ?? other._data.length);
+        }
         for (const name in other._uniformLocations) {
             if (this._uniformLocations[name] !== other._uniformLocations[name] || this._uniformSizes[name] !== other._uniformSizes[name]) {
                 return false;

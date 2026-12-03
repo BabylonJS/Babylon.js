@@ -1615,6 +1615,26 @@ export class ShadowGenerator implements IShadowGenerator {
         return this._shadersLoaded && !!subMesh.getMaterial()?.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh);
     }
 
+    // whether the shadow map has nothing left to wait for to draw the sub mesh, checked in its own render passes rather than in the pass
+    // of the caller: the material it draws there can differ from the camera material (setMaterialForRenderPass)
+    private _isReadyForShadowMap(subMesh: SubMesh, useInstances: boolean): boolean {
+        const engine = this._scene.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        try {
+            const renderPassIds = this._shadowMap?.renderPassIds;
+            for (const renderPassId of renderPassIds?.length ? renderPassIds : [currentRenderPassId]) {
+                engine.currentRenderPassId = renderPassId;
+                const isTransparent = subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getMesh()) ?? false;
+                if (!this.isReady(subMesh, useInstances, isTransparent) && !this._isLeftOutOfShadowMap(subMesh)) {
+                    return false;
+                }
+            }
+        } finally {
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+        return true;
+    }
+
     protected _applyFilterValues(): void {
         if (!this._shadowMap) {
             return;
@@ -1672,14 +1692,7 @@ export class ShadowGenerator implements IShadowGenerator {
                 return;
             }
 
-            while (
-                this.isReady(
-                    subMeshes[currentIndex],
-                    localOptions.useInstances,
-                    subMeshes[currentIndex].getMaterial()?.needAlphaBlendingForMesh(subMeshes[currentIndex].getMesh()) ?? false
-                ) ||
-                this._isLeftOutOfShadowMap(subMeshes[currentIndex])
-            ) {
+            while (this._isReadyForShadowMap(subMeshes[currentIndex], localOptions.useInstances)) {
                 currentIndex++;
                 if (currentIndex >= subMeshes.length) {
                     if (onCompiled) {

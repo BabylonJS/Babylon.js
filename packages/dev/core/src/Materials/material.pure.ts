@@ -1640,7 +1640,8 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     public bind(world: Matrix, mesh?: Mesh): void {}
 
     /**
-     * Gets the uniform buffer that bindForSubMesh binds to the "Material" uniform block of the effect
+     * Gets the uniform buffer that bindForSubMesh binds to the "Material" uniform block of the effect.
+     * Materials that bind a buffer to that block must override it (a shadow depth wrapper leaves out a material that binds none)
      * @returns the buffer, or null if the material binds no buffer to that block
      * @internal
      */
