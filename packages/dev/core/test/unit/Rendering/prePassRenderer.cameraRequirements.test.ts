@@ -365,7 +365,7 @@ describe("PrePassRenderer camera requirements", () => {
         expect(names(frame.cleared)).toEqual(["other"]);
     });
 
-    it("stops checking again after four camera switches by an observer of the check after the render targets, and draws the camera selected", () => {
+    it("makes the last camera checked active and draws it after four camera switches by an observer of the check after the render targets", () => {
         const viewport = scene.activeCamera!;
         const other = new FreeCamera("other", Vector3.Zero(), scene);
         const frame = recordFrameCameras();
@@ -376,12 +376,261 @@ describe("PrePassRenderer camera requirements", () => {
             updateForFrame.call(prePassRenderer, camera, inheritedCamera);
             scene.activeCamera = camera === viewport ? other : viewport;
         });
+        const changes: (string | undefined)[] = [];
+        scene.onActiveCameraChanged.add(() => {
+            changes.push(scene.activeCamera?.name);
+        });
+        const atTargetsEnd: { camera?: string; renderPassId: number }[] = [];
+        // Its first notification is after the check, before the clear.
+        scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+            atTargetsEnd.push({ camera: scene.activeCamera?.name, renderPassId: engine.currentRenderPassId });
+        });
 
         expect(() => scene.render()).not.toThrow();
 
+        // The camera the fourth check prepared becomes active, as for any camera change, and draws with the render pass it was bound with.
         expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other"]);
+        expect(changes).toEqual(["other", "viewport", "other", "viewport", "other"]);
+        expect(atTargetsEnd).toEqual([{ camera: "other", renderPassId: other.renderPassId }]);
+        expect(names(frame.drawn)).toEqual(["other"]);
+        expect(names(frame.bound)).toEqual(["other"]);
+        expect(names(frame.cleared)).toEqual(["other"]);
+        expect(scene.activeCamera).toBe(other);
+    });
+
+    it("puts the last camera checked first in new active cameras when an observer of the check after the render targets keeps replacing the first one", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        const withViewport = [viewport, second];
+        const withOther = [other, second];
+        scene.activeCameras = withViewport;
+        const frame = recordFrameCameras();
+        // An observer that switches the first active camera on every check, so that the check never settles.
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            frame.checked.push(camera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCameras = camera === viewport ? withOther : withViewport;
+        });
+
+        scene.render();
+
+        expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other"]);
+        expect(names(frame.drawn)).toEqual(["other", "second"]);
+        expect(names(frame.bound)).toEqual(["other", "second"]);
+        expect(names(frame.cleared)).toEqual(["other"]);
+        expect(names(scene.activeCameras)).toEqual(["other", "second"]);
+        // The arrays the observer set are left as they were.
+        expect(scene.activeCameras).not.toBe(withViewport);
+        expect(names(withViewport)).toEqual(["viewport", "second"]);
+        expect(names(withOther)).toEqual(["other", "second"]);
+    });
+
+    it("moves the last camera checked to the front of the active cameras, which draw once each, when an observer of the check after the render targets keeps reordering them", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const viewportFirst = [viewport, other];
+        const otherFirst = [other, viewport];
+        scene.activeCameras = viewportFirst;
+        const frame = recordFrameCameras();
+        // An observer that swaps the two active cameras on every check, so that the check never settles.
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            frame.checked.push(camera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCameras = camera === viewport ? otherFirst : viewportFirst;
+        });
+
+        scene.render();
+
+        // The fourth check prepares the other camera, which moves to the front: each camera draws once.
+        expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other"]);
+        expect(names(frame.drawn)).toEqual(["other", "viewport"]);
+        expect(names(frame.bound)).toEqual(["other", "viewport"]);
+        expect(names(frame.cleared)).toEqual(["other"]);
+        expect(names(scene.activeCameras)).toEqual(["other", "viewport"]);
+        expect(names(viewportFirst)).toEqual(["viewport", "other"]);
+    });
+
+    it("clears the output render target of a camera that follows the last camera checked in the active cameras without being active at the start of the frame", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const third = new FreeCamera("third", Vector3.Zero(), scene);
+        const output = new RenderTargetTexture("thirdOutput", 16, scene);
+        third.outputRenderTarget = output;
+        // The third camera draws to its output render target in an earlier frame, which clears it.
+        scene.activeCameras = [third];
+        scene.render();
+        expect(output._cleared).toBe(true);
+
+        // The third camera is not active when the next frame starts.
+        scene.activeCamera = viewport;
+        scene.activeCameras = [viewport, other];
+        // An observer that swaps the first two cameras on every check, and lists the third camera after the viewport on the fourth.
+        const checked: Nullable<Camera>[] = [];
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            checked.push(camera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCameras = camera === viewport ? [other, viewport] : checked.length === 4 ? [viewport, third] : [viewport, other];
+        });
+        const sceneInternals = scene as unknown as { _clearFrameBuffer: (camera: Nullable<Camera>) => void };
+        const clearFrameBuffer = sceneInternals._clearFrameBuffer;
+        const clears: { camera?: string; color: boolean }[] = [];
+        vi.spyOn(sceneInternals, "_clearFrameBuffer").mockImplementation((camera) => {
+            if (camera?.outputRenderTarget) {
+                clears.push({ camera: camera.name, color: !camera.outputRenderTarget._cleared });
+            }
+            clearFrameBuffer.call(scene, camera);
+        });
+
+        scene.render();
+
+        // The other camera replaces the viewport at the front, and the third camera's output render target is cleared with its color.
+        expect(names(checked)).toEqual(["viewport", "other", "viewport", "other"]);
+        expect(names(scene.activeCameras!)).toEqual(["other", "third"]);
+        expect(clears).toEqual([{ camera: "third", color: true }]);
+    });
+
+    it("composes image processing for the last camera checked when it replaces the first of the active cameras", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        // The other camera's effect needs the prepass to compose image processing, as subsurface scattering does, and it has no image processing
+        // post-process of its own.
+        addEffect(other, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE])._prePassEffectConfiguration.needsImageProcessing = true;
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.activeCameras = [viewport, second];
+        // An observer that switches the first active camera on every check, so that the check never settles.
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCameras = [camera === viewport ? other : viewport, second];
+        });
+        const atDraw: { camera: string; enabled: boolean; composed: boolean }[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => {
+            atDraw.push({ camera: scene.activeCamera!.name, enabled: prePassRenderer.enabled, composed: scene.imageProcessingConfiguration.applyByPostProcess });
+        });
+
+        scene.render();
+
+        // The other camera draws first with its prepass, which composes image processing for it as for the first camera, and the second camera
+        // still draws as a secondary camera.
+        expect(atDraw).toEqual([
+            { camera: "other", enabled: true, composed: true },
+            { camera: "second", enabled: true, composed: false },
+        ]);
+    });
+
+    it("keeps the last camera checked active when it throws as it draws after four camera switches by an observer of the check after the render targets", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        // An observer that switches between the two cameras on every check of the first frame, so that the check never settles.
+        let switching = true;
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            if (switching) {
+                scene.activeCamera = camera === viewport ? other : viewport;
+            }
+        });
+        scene.onBeforeCameraRenderObservable.addOnce(() => {
+            throw new Error("Camera observer error");
+        });
+
+        expect(() => scene.render()).toThrow("Camera observer error");
+
+        // The camera that was drawing is the one the scene selected, and it draws in the next frame.
+        expect(scene.activeCamera).toBe(other);
+        switching = false;
+        const drawn: string[] = [];
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            drawn.push(camera.name);
+        });
+        scene.render();
+        expect(drawn).toEqual(["other"]);
+    });
+
+    it("draws the camera selected when an observer disposes the last camera checked during the fourth check after the render targets", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const frame = recordFrameCameras();
+        // An observer that switches between the two cameras on every check, and disposes the camera it replaces on the fourth.
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            frame.checked.push(camera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCamera = camera === viewport ? other : viewport;
+            if (frame.checked.length === 4) {
+                camera!.dispose();
+            }
+        });
+
+        scene.render();
+
+        expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other"]);
+        expect(other.isDisposed()).toBe(true);
         expect(names(frame.drawn)).toEqual(["viewport"]);
         expect(names(frame.bound)).toEqual(["viewport"]);
         expect(names(frame.cleared)).toEqual(["viewport"]);
+        expect(scene.activeCamera).toBe(viewport);
+    });
+
+    it("draws the last camera checked with its prepass when image processing observers keep switching cameras with different prepass requirements", () => {
+        const viewport = scene.activeCamera!;
+        // The viewport has image processing and an effect that needs the normal and depth attachments, as SSAO2 does, and the other camera
+        // has image processing only, which needs no prepass attachment.
+        new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        addEffect(viewport, "effect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE, Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        new ImageProcessingPostProcess("otherImageProcessing", 1, other);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+
+        // A scene render target makes the check after the render targets update the prepass for the viewport. Each update applies image
+        // processing by post-process again, and an observer of that change switches to the other camera, until the render targets end.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        scene.customRenderTargets.push(target);
+        let switching = false;
+        target.onAfterRenderObservable.addOnce(() => {
+            prePassRenderer.markAsDirty();
+            switching = true;
+        });
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (switching && scene.imageProcessingConfiguration.applyByPostProcess) {
+                scene.activeCamera = scene.activeCamera === viewport ? other : viewport;
+            }
+        });
+        scene.onAfterRenderTargetsRenderObservable.add(() => {
+            switching = false;
+        });
+        const updateForFrame = vi.spyOn(prePassRenderer, "_updateForFrame");
+        const atDraw: { camera: string; enabled: boolean; normal: boolean; depth: boolean }[] = [];
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            atDraw.push({
+                camera: camera.name,
+                enabled: prePassRenderer.enabled,
+                normal: prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE) !== -1,
+                depth: prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1,
+            });
+        });
+
+        scene.render();
+
+        // The fourth check prepares the other camera, which becomes active and draws with its prepass.
+        expect(updateForFrame).toHaveBeenCalledTimes(4);
+        expect(atDraw).toEqual([{ camera: "other", enabled: false, normal: false, depth: false }]);
+        expect(scene.activeCamera).toBe(other);
+
+        // The viewport, made active again, draws in the next frame with its prepass.
+        scene.activeCamera = viewport;
+        scene.render();
+
+        expect(atDraw[1]).toEqual({ camera: "viewport", enabled: true, normal: true, depth: true });
     });
 });

@@ -29,7 +29,8 @@ type Scenario =
     | "firstCameraReplaced"
     | "firstCameraReplacedWithoutPrePass"
     | "activeCameraRestored"
-    | "imageProcessingSwitch";
+    | "imageProcessingSwitch"
+    | "imageProcessingSwitchLimit";
 
 type PrePassState = { enabled: boolean; sceneTarget: boolean; ssao: boolean };
 
@@ -56,6 +57,8 @@ type ScenarioResult = {
     prePassAtViewportDraw?: PrePassState;
     prePassAtTargetCameraDraw?: PrePassState;
     attachmentsAtViewportDraw?: { depth: boolean; normal: boolean };
+    draws?: { camera: string; prePass: PrePassState; depth: boolean; normal: boolean }[];
+    activeCameraAfterSwitch?: string;
 };
 
 const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<ScenarioResult> => {
@@ -193,6 +196,13 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 new B.ImageProcessingPostProcess("captureImageProcessing", 1, capture);
                 createTarget("refreshing", null).useCameraPostProcesses = false;
                 scene.activeCamera = capture;
+            }
+            if (scenario === "imageProcessingSwitchLimit") {
+                // The viewport, with SSAO2 and image processing, renders first, and the capture camera has image processing only, which needs no
+                // prepass. A scene render target without post-processes renders before them.
+                new B.ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+                new B.ImageProcessingPostProcess("captureImageProcessing", 1, capture);
+                createTarget("refreshing", null).useCameraPostProcesses = false;
             }
             if (scenario === "activeCameraRestored") {
                 // The viewport, with SSAO2, renders first to its output render target, and the capture camera, without post-processes, after it.
@@ -397,6 +407,66 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                         }
                     })
                 );
+                return result;
+            }
+
+            if (scenario === "imageProcessingSwitchLimit") {
+                // The scene render target makes the prepass check after the render targets update the prepass for the viewport. Each update applies
+                // image processing by post-process again, and an observer of the image processing configuration switches between the two cameras
+                // then, until the render targets end: the checks stop after the fourth, which prepares the capture camera, and the observer selects
+                // the viewport again. The capture camera must become active and draw in that frame with its prepass, and the viewport, made active
+                // again, with SSAO2 in the next frame.
+                if (!prePassRenderer.enabled) {
+                    throw new Error("The viewport has SSAO2, but the prepass is disabled");
+                }
+                // The frames are rendered here from now on, so that the frames of the switch must render completely and their errors fail the test.
+                engine.stopRenderLoop();
+                let switching = false;
+                let switchFrame = false;
+                scene.customRenderTargets[0].onAfterRenderObservable.addOnce(() => {
+                    prePassRenderer.markAsDirty();
+                    switching = true;
+                    switchFrame = true;
+                });
+                scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+                    if (switching && scene.imageProcessingConfiguration.applyByPostProcess) {
+                        scene.activeCamera = scene.activeCamera === viewport ? capture : viewport;
+                    }
+                });
+                scene.onAfterRenderTargetsRenderObservable.add(() => {
+                    switching = false;
+                });
+                const draws: NonNullable<ScenarioResult["draws"]> = [];
+                scene.onBeforeDrawPhaseObservable.add(() => {
+                    if (switchFrame) {
+                        draws.push({
+                            camera: scene.activeCamera!.name,
+                            prePass: readPrePassState(),
+                            depth: prePassRenderer.getIndex(B.Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1,
+                            normal: prePassRenderer.getIndex(B.Constants.PREPASS_NORMAL_TEXTURE_TYPE) !== -1,
+                        });
+                    }
+                });
+                // Resolves once the scene render of the frame after the switch returns, after its SSAO2 post-processes ran.
+                await new Promise<void>((resolve, reject) =>
+                    engine.runRenderLoop(() => {
+                        try {
+                            scene.render();
+                        } catch (error) {
+                            engine.stopRenderLoop();
+                            reject(error instanceof Error ? error : new Error(String(error)));
+                            return;
+                        }
+                        if (switchFrame && result.activeCameraAfterSwitch === undefined) {
+                            result.activeCameraAfterSwitch = scene.activeCamera?.name;
+                            scene.activeCamera = viewport;
+                        } else if (switchFrame) {
+                            engine.stopRenderLoop();
+                            resolve();
+                        }
+                    })
+                );
+                result.draws = draws;
                 return result;
             }
 
@@ -700,6 +770,18 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
 
         expect(result.prePassAtViewportDraw).toEqual(viewportPrePass);
         expect(result.attachmentsAtViewportDraw).toEqual({ depth: true, normal: true });
+    });
+
+    test(`Observers switching cameras on every prepass check make the camera checked last active and draw it with its prepass on ${engineName}`, async ({ page }) => {
+        const result = await runScenarioAsync(page, "imageProcessingSwitchLimit");
+
+        // The capture camera, prepared by the fourth check, becomes active and draws in the frame of the switch, and the viewport, made active
+        // again, draws in the next frame with SSAO2.
+        expect(result.draws).toEqual([
+            { camera: "capture", prePass: { enabled: false, sceneTarget: false, ssao: false }, depth: false, normal: false },
+            { camera: "viewport", prePass: viewportPrePass, depth: true, normal: true },
+        ]);
+        expect(result.activeCameraAfterSwitch).toBe("capture");
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {
