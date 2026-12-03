@@ -16,6 +16,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
      * @internal
      */
     public _framebuffer: Nullable<WebGLFramebuffer> = null;
+    /** @internal Attachments supplied by an external compositor are not owned by the wrapper. */
+    public _externalAttachments?: { framebuffer: Nullable<WebGLFramebuffer>; color?: WebGLTexture; depth?: WebGLTexture };
     /**
      * @internal
      */
@@ -92,6 +94,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         super._swapRenderTargetWrapper(target);
 
         target._framebuffer = this._framebuffer;
+        target._externalAttachments = this._externalAttachments;
+        this._externalAttachments = undefined;
         target._depthStencilBuffer = this._depthStencilBuffer;
         target._MSAAFramebuffer = this._MSAAFramebuffer;
         target._colorTextureArray = this._colorTextureArray;
@@ -276,6 +280,10 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
     }
 
     public override resolveMSAATextures(): void {
+        if (!this._MSAAFramebuffer) {
+            return;
+        }
+
         const engine = this._engine as ThinEngine;
         const currentFramebuffer = engine._currentFramebuffer;
 
@@ -283,7 +291,11 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
 
         super.resolveMSAATextures();
 
-        engine._bindUnboundFramebuffer(currentFramebuffer);
+        // The resolve rebinds READ_FRAMEBUFFER and DRAW_FRAMEBUFFER without going through the engine cache,
+        // so restore both bindings unconditionally, including when the saved binding is the default framebuffer (null)
+        const gl = this._context;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, currentFramebuffer);
+        engine._currentFramebuffer = currentFramebuffer;
     }
 
     public override dispose(disposeOnlyFramebuffers = this._disposeOnlyFramebuffers): void {
@@ -291,17 +303,23 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
 
         if (!disposeOnlyFramebuffers) {
             if (this._colorTextureArray) {
-                this._context.deleteTexture(this._colorTextureArray);
+                if (this._colorTextureArray !== this._externalAttachments?.color) {
+                    gl.deleteTexture(this._colorTextureArray);
+                }
                 this._colorTextureArray = null;
             }
             if (this._depthStencilTextureArray) {
-                this._context.deleteTexture(this._depthStencilTextureArray);
+                if (this._depthStencilTextureArray !== this._externalAttachments?.depth) {
+                    gl.deleteTexture(this._depthStencilTextureArray);
+                }
                 this._depthStencilTextureArray = null;
             }
         }
 
         if (this._framebuffer) {
-            gl.deleteFramebuffer(this._framebuffer);
+            if (this._framebuffer !== this._externalAttachments?.framebuffer) {
+                gl.deleteFramebuffer(this._framebuffer);
+            }
             this._framebuffer = null;
         }
 
@@ -315,6 +333,9 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             this._MSAAFramebuffer = null;
         }
 
+        if (!disposeOnlyFramebuffers) {
+            this._externalAttachments = undefined;
+        }
         super.dispose(disposeOnlyFramebuffers);
     }
 }

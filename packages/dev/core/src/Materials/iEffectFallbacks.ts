@@ -21,4 +21,12 @@ export interface IEffectFallbacks {
      * Checks to see if more fallbacks are still available.
      */
     hasMoreFallbacks: boolean;
+
+    /**
+     * Prepares the sources of the effect again with its current defines, when its prepared sources resolved the defines they were prepared with.
+     * @param effect defines the effect whose defines a fallback reduced
+     * @returns whether the sources are being prepared again
+     * @internal
+     */
+    _prepareSourcesAgain?(effect: Effect): boolean;
 }

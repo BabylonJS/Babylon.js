@@ -883,8 +883,13 @@ export class PostProcess {
         const engine = scene.getEngine();
         const maxSize = engine.getCaps().maxTextureSize;
 
-        const requiredWidth = ((sourceTexture ? sourceTexture.width : this._engine.getRenderWidth(true)) * <number>this._options) | 0;
-        const requiredHeight = ((sourceTexture ? sourceTexture.height : this._engine.getRenderHeight(true)) * <number>this._options) | 0;
+        // a ratio keeps at least one pixel on each axis (a 1-pixel wide output at ratio 0.5 is 1 pixel wide, not 0); an explicit size leaves 0
+        let requiredWidth = ((sourceTexture ? sourceTexture.width : this._engine.getRenderWidth(true)) * <number>this._options) | 0;
+        let requiredHeight = ((sourceTexture ? sourceTexture.height : this._engine.getRenderHeight(true)) * <number>this._options) | 0;
+        if (typeof this._options === "number") {
+            requiredWidth = Math.max(1, requiredWidth);
+            requiredHeight = Math.max(1, requiredHeight);
+        }
 
         let desiredWidth = (<PostProcessOptions>this._options).width || requiredWidth;
         let desiredHeight = (<PostProcessOptions>this._options).height || requiredHeight;
@@ -901,8 +906,8 @@ export class PostProcess {
                 const currentViewport = engine.currentViewport;
 
                 if (currentViewport) {
-                    desiredWidth *= currentViewport.width;
-                    desiredHeight *= currentViewport.height;
+                    desiredWidth = Math.max(1, desiredWidth * currentViewport.width);
+                    desiredHeight = Math.max(1, desiredHeight * currentViewport.height);
                 }
             }
 

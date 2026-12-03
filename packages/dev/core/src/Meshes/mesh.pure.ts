@@ -2402,6 +2402,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 vertexAndArrayObjectBuffers["previousWorld3"] = instancesPreviousBuffer.createVertexBuffer("previousWorld3", 12, 4);
             }
             this._invalidateInstanceVertexArrayObject();
+            this._invalidateVertexBufferBindings();
         } else {
             if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) {
                 instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
@@ -2822,8 +2823,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * @param effectiveMesh the mesh providing the world matrix and the lights
      * @param withLights whether the draw binds the lights (not in the shadow maps)
      * @param domain what else writes its per-draw values (the shadow generator), or null
-     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 3 (the culling of
-     * forceBackFacesOnly, the texture of the alpha test of useOpacityTextureForTransparentShadow), compared too
+     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 7
      * @returns true if the draw can be encoded again
      * @internal
      */
@@ -2941,11 +2941,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * rendering of its render pass, the culling it reverses and the per-mesh values it writes, the object ID and the mesh-blending tag
      * (GeometryRendererTask.reverseCulling only updates the configuration a full bind reads, and mesh.meshBlendingTag or a provider
      * invalidates nothing)
-     * @param domainState what the domain sets, from 0 to 3
+     * @param domainState what the domain sets, from 0 to 7
      * @returns the state, packed in a number
      */
     private _getConfiguredState(domainState: number): number {
-        return domainState + 4 * MaterialHelperGeometryRendering._GetRecordedDrawState(this.getScene().getEngine().currentRenderPassId, this);
+        return domainState + 8 * MaterialHelperGeometryRendering._GetRecordedDrawState(this.getScene().getEngine().currentRenderPassId, this);
     }
 
     // the index buffer a draw of the mesh uses (see _draw): none for an unindexed mesh (isUnIndexed only dirties the defines of its sub
@@ -2993,8 +2993,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
      * @param effectiveMesh the mesh providing the world matrix and the lights
      * @param withLights whether the draw binds the lights (not in the shadow maps)
      * @param domain what else writes its per-draw values (the shadow generator), or null
-     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 3 (the culling of
-     * forceBackFacesOnly, the texture of the alpha test of useOpacityTextureForTransparentShadow)
+     * @param domainState what the domain sets in its full draws outside of the per-draw values, from 0 to 7
      * @internal
      */
     public _keepRecordedDraw(
@@ -3672,6 +3671,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Restore submeshes
         this.releaseSubMeshes();
         this.subMeshes = submeshes;
+        this._invalidateVertexBufferBindings();
         return this;
     }
 
@@ -3828,6 +3828,15 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     /** @internal */
     public _invalidateInstanceVertexArrayObject() {
         // Do nothing
+    }
+
+    /** Invalidates bindings cached by WebGPU draws without resetting their draw contexts. @internal */
+    public _invalidateVertexBufferBindings(): void {
+        if (this.getEngine().isWebGPU && this.subMeshes) {
+            for (const subMesh of this.subMeshes) {
+                subMesh._invalidateVertexBuffers();
+            }
+        }
     }
 
     /**

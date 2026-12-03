@@ -240,7 +240,7 @@ void main(void)
 		#ifdef UV2
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 			vUV = vec2(diffuseMatrix * vec4(uv2Updated, 1.0, 0.0));
-			#else
+			#elif !defined(UV1) || !defined(ALPHATEST_UV1)
 			vUV = uv2Updated;
 			#endif
 

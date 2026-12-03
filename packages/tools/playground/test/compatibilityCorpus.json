@@ -1,0 +1,38 @@
+{
+    "$comment": "Legacy compatibility corpus for the preview Playground. Every entry must keep working in the legacy Playground and must pass (or have a documented legacy route) in the preview before promotion. Streams A and I extend this list; fill every gap before the opt-in preview.",
+    "entries": [
+        { "id": "#WGZLGJ#4600", "format": "v1", "language": "JS", "features": ["glTF", "Loaders"], "notes": "Sample link used by CI snapshot comments." },
+        { "id": "#BCU1XR#0", "format": "v1", "language": "JS", "features": ["Scene"], "notes": "Sample link used by CI snapshot comments." },
+        { "id": "#NVAEWD#364", "format": "v1", "language": "JS", "features": ["GUI"] },
+        { "id": "#7QCYPB#320", "format": "v1", "language": "JS", "engine": "WebGL2", "features": ["NodeMaterial", "Layers"] },
+        { "id": "#FBH4J7#281", "format": "v1", "language": "JS", "engine": "WebGPU", "features": ["PostProcesses"] },
+        { "id": "#ZX8DJ3#1", "format": "v1", "language": "JS", "features": ["Sprites"] },
+        { "id": "#YQUTAY#12", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: pointer events." },
+        { "id": "#5NMCCT#2", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: pointer capture." },
+        { "id": "#Y4YWCD#9", "format": "v1", "language": "JS", "features": ["Input"], "notes": "Interaction test: keyboard." },
+        { "id": "#GAV8LX#1", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["GaussianSplatting", "glTF"] },
+        { "id": "#ND10JJ#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Physics"], "notes": "Havok runtime auto-loading." },
+        { "id": "#B1NNWI#2", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Particles"] },
+        { "id": "#ZH5HB3#3", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["PBR"] },
+        { "id": "#R6MGUZ#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["GaussianSplatting", "Shadows"] },
+        { "id": "#GC20U3#0", "format": "v2", "language": "JS", "engine": "WebGL2", "features": ["Textures", "Rendering"] }
+    ],
+    "gaps": [
+        "V1 TypeScript (class Playground with static CreateScene)",
+        "V2 TypeScript",
+        "V2 multi-file with relative imports",
+        "V2 with bare ESM imports (for example @babylonjs/core)",
+        "V2 hybrid: ESM imports plus BABYLON global",
+        "V2 with shader files (.wgsl/.glsl/.fx)",
+        "Custom createEngine (V1 and V2)",
+        "Async createScene / delayCreateScene",
+        "Unicode payload (unicode field)",
+        "Audio (legacy Sound and AudioV2)",
+        "WebGL1-only snippet",
+        "Ammo, Recast, Cannon, Oimo runtimes",
+        "Babylon Toolkit snippet",
+        "Relative asset paths resolved against the Playground base",
+        "Babylon Lite Playground payload (kind: babylon-lite)",
+        "Old framework version via ?version="
+    ]
+}

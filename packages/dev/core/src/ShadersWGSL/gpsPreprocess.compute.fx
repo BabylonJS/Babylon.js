@@ -244,7 +244,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     }
 
     // Clamp opacity after debug scaling/part visibility: debug opacity can exceed 1, while the sampling
-    // math below is defined on [0,1].
+    // math below is defined on [0,1]. Content with opacity above 1 (SOG v3) never reaches this shader:
+    // the controller falls back to classic splatting for it.
     var color = baseColor * pdata.dbg3.x;
     var opacity = clamp(baseOpacity * pdata.vis.x * pdata.dbg2.z * compensation, 0.0, 1.0);
     let saturate = pdata.dbg2.w > 0.5;

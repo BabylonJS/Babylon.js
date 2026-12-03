@@ -521,7 +521,7 @@ export class ObjectRenderer {
         return ubo;
     }
 
-    private _getSceneUBO(): UniformBuffer {
+    private _getSceneUBO(camera: Nullable<Camera>): UniformBuffer {
         if (this._currentFrameId !== this._engine.frameId) {
             this._currentSceneUBOIndex = 0;
             this._currentFrameId = this._engine.frameId;
@@ -532,8 +532,9 @@ export class ObjectRenderer {
             this._sceneUBOIsMultiview = [];
         }
 
-        const activeRenderTarget = this._engine._currentRenderTarget;
-        const isMultiview = !!(activeRenderTarget && activeRenderTarget.texture?.isMultiview) || !!(this._scene as any)._multiviewSceneUboIsActive;
+        // the layout the materials are compiled for: multiview when the camera of the pass renders both eyes at once (see PrepareDefinesForMultiview)
+        const output = camera?.outputRenderTarget;
+        const isMultiview = !!output && output.getViewCount() > 1;
 
         // Check if we have enough UBOs or if the current one is compatible
         if (this._currentSceneUBOIndex >= this._sceneUBOs.length) {
@@ -688,6 +689,7 @@ export class ObjectRenderer {
 
     private _defaultRenderListPrepared: boolean;
     private _currentSceneCamera: Nullable<Camera> = null;
+    private _currentTransformIsStereo = false;
     private _currentViewPassId = Constants.RENDERPASS_MAIN;
 
     /**
@@ -699,11 +701,14 @@ export class ObjectRenderer {
         const camera: Nullable<Camera> = this.activeCamera ?? this._scene.activeCamera;
 
         this._currentSceneCamera = this._scene.activeCamera;
+        // the pass sets the matrices of a single view: the views of a multiview camera are set again after it
+        this._currentTransformIsStereo = this._scene._transformIsStereo;
 
         if (this._useUBO) {
-            this._currentSceneUBO = this._scene.getSceneUniformBuffer();
-            this._currentSceneUBO.unbindEffect();
-            this._scene.setSceneUniformBuffer(this._getSceneUBO());
+            // the UBO the pass replaces (restored by finishRender) is the one of single views: the multiview UBO keeps its own slot
+            this._currentSceneUBO = this._scene._singleViewSceneUbo;
+            this._scene.getSceneUniformBuffer().unbindEffect();
+            this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
         }
 
         this.onInitRenderingObservable.notifyObservers(this);
@@ -748,7 +753,10 @@ export class ObjectRenderer {
         // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged for this internal render pass.
         scene._activeCamera = this._currentSceneCamera;
         if (this._currentSceneCamera) {
-            if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
+            if (this._currentTransformIsStereo) {
+                // both views, their UBO and the frustum covering both eyes
+                scene.updateTransformMatrix();
+            } else if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
                 scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
             }
             this._engine.setViewport(this._currentSceneCamera.viewport);
@@ -827,6 +835,9 @@ export class ObjectRenderer {
             }
         } else {
             this.onFastPathRenderObservable.notifyObservers(passIndex);
+            // the engine plays the draws it recorded: only the clears it recorded between the rendering groups are left to issue,
+            // after the initial clear of a render target, which an observer above issues
+            this._engine._issueRenderingGroupClearsAgain();
         }
 
         if (!skipOnAfterRenderObservable) {
