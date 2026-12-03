@@ -1680,34 +1680,55 @@ describe("PrePassRenderer targets of the scene", () => {
     });
 
     // The render targets of a rig camera are rendered with each of its eyes, with the TAA of that eye
-    it("keeps at the size of the canvas the eyes of a rig camera whose render targets list a texture without a camera of its own, not another camera", async () => {
-        const xr = rig("xr", [
-            [96, 64],
-            [96, 64],
-        ]);
-        const spectator = camera("spectator", [48, 80]);
-        await setup([xr, spectator], {
-            pipeline: () => {
-                new TAARenderingPipeline("spectator taa", scene, [spectator]).reprojectHistory = true;
-                const taa = new TAARenderingPipeline("xr taa", scene, [xr]);
-                taa.reprojectHistory = true;
-                return taa;
-            },
-        });
-        const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-        texture.renderList = [];
-        texture.useCameraPostProcesses = true;
-        xr.customRenderTargets.push(texture);
-        await settle();
-        for (let i = 0; i < 3; i++) {
-            frame();
-            expect(boundSizes()).toEqual([
-                ["xr_L", ...CanvasSize],
-                ["xr_R", ...CanvasSize],
-                ["spectator", 48, 80],
+    // (only the eye whose render targets list it, or that sees the mesh of a material scheduling it, renders it: the other eye keeps the
+    // size of the canvas too, as the eyes share the post-process of the TAA, whose textures follow the size of its input)
+    it.each([
+        ["the rig camera lists it", "rig", ["xr_L", "xr_R"]],
+        ["its right eye lists it", "eye", ["xr_R"]],
+        ["a material of a mesh only its right eye sees schedules it", "material", ["xr_R"]],
+    ])(
+        "keeps at the size of the canvas the eyes of a rig camera that render a texture without a camera of its own, not another camera: %s",
+        async (_name, route, renderingEyes) => {
+            const xr = rig("xr", [
+                [96, 64],
+                [96, 64],
             ]);
+            const spectator = camera("spectator", [48, 80]);
+            await setup([xr, spectator], {
+                pipeline: () => {
+                    new TAARenderingPipeline("spectator taa", scene, [spectator]).reprojectHistory = true;
+                    const taa = new TAARenderingPipeline("xr taa", scene, [xr]);
+                    taa.reprojectHistory = true;
+                    return taa;
+                },
+            });
+            const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
+            texture.renderList = [];
+            texture.useCameraPostProcesses = true;
+            if (route === "rig") {
+                xr.customRenderTargets.push(texture);
+            } else if (route === "eye") {
+                xr._rigCameras[1].customRenderTargets.push(texture);
+            } else {
+                xr._rigCameras[0].layerMask = 0x10000000;
+                spectator.layerMask = 0x10000000;
+                throughMaterial(texture);
+            }
+            await settle();
+            const rendered: string[] = [];
+            texture.onAfterRenderObservable.add(() => rendered.push(scene.activeCamera!.name));
+            for (let i = 0; i < 3; i++) {
+                rendered.length = 0;
+                frame();
+                expect(rendered).toEqual(renderingEyes);
+                expect(boundSizes()).toEqual([
+                    ["xr_L", ...CanvasSize],
+                    ["xr_R", ...CanvasSize],
+                    ["spectator", 48, 80],
+                ]);
+            }
         }
-    });
+    );
 
     // A texture without a camera of its own that two cameras render (both list it, or both see a mesh whose material schedules it) renders
     // once per camera, with the post-processes of the camera drawing it, whichever camera found it first. Every camera whose TAA it renders
