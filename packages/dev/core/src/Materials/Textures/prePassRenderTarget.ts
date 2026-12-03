@@ -76,6 +76,13 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      */
     public _sceneRenderId = -1;
 
+    /**
+     * The frame of the scene in which the `renderTargetTexture` of this target last rendered its prepass (-1: it did not yet). A texture
+     * that is no longer rendered keeps this target until it is disposed, but no longer takes part in the frame.
+     * @internal
+     */
+    public _renderedFrameId = -1;
+
     public constructor(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, size: any, count: number, scene?: Scene, options?: IMultiRenderTargetOptions) {
         super(name, size, count, scene, options);
 

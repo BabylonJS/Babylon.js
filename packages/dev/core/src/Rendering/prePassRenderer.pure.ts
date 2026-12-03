@@ -261,6 +261,8 @@ export class PrePassRenderer {
     public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>, camera?: Camera): void {
         if (prePassRenderTarget) {
             this._currentTarget = prePassRenderTarget;
+            // The texture of this target is being rendered (see _cameraRequiresCanvasSize)
+            prePassRenderTarget._renderedFrameId = this._scene.getFrameId();
         } else if (camera) {
             this._engine.currentRenderPassId = camera.renderPassId;
             // The target is selected for the up to date state of the prepass (_beforeDraw would only update it afterwards)
@@ -465,6 +467,21 @@ export class PrePassRenderer {
             return defaultRT;
         }
 
+        const last = this._lastSceneTarget;
+        if (
+            last &&
+            !camera.isRigCamera &&
+            !camera._multiviewTexture &&
+            this._scene.getFrameId() === this._lastCameraFrame &&
+            (GetCameraOutput(camera)?.uniqueId ?? -1) === this._lastCameraOutputId
+        ) {
+            // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
+            // does not clear: it renders through the same target, whatever changed since that camera selected it (a render target texture
+            // rendering the post-processes of this camera, rendered for the first time after the previous camera drew)
+            last._sceneRenderId = this._sceneRenderId;
+            return last;
+        }
+
         let output = camera.outputRenderTarget;
         let wrapper = output ? output.renderTarget : null;
         if (
@@ -510,6 +527,8 @@ export class PrePassRenderer {
      * post-processes keeps state sized from its input that cameras share, or keeps it per camera while a render target texture renders
      * that post-process too. The prepass of that texture has the size of the canvas (see _keepsCanvasSizeFor), and the post-process is
      * activated for the texture with the input it was last given: fed at two sizes, the state would be created again at every pass.
+     * Only the textures being rendered count (in the last frame, or within their refresh rate), not those that keep a prepass they no
+     * longer render: _setRenderTarget stamps the prepass of a texture when the texture renders, however that render was scheduled.
      */
     private _cameraRequiresCanvasSize(camera: Camera): boolean {
         const postProcesses = camera._postProcesses;
@@ -520,9 +539,10 @@ export class PrePassRenderer {
             return false;
         }
         const renderTargets = this.renderTargets;
+        const frameId = this._scene.getFrameId();
         for (let i = 0; i < renderTargets.length; i++) {
             const texture = renderTargets[i].renderTargetTexture;
-            if (!texture) {
+            if (!texture || renderTargets[i]._renderedFrameId + Math.max(texture.refreshRate || 0, 1) < frameId) {
                 continue;
             }
             // (a texture without a camera of its own renders with the camera being rendered)
