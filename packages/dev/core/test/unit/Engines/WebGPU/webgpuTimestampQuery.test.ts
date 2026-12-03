@@ -1,3 +1,4 @@
+import { type QueryType } from "core/Engines/WebGPU/webgpuConstants";
 import { WebGPUQuerySet } from "core/Engines/WebGPU/webgpuQuerySet";
 import { WebGPUDurationMeasure, WebGPUTimestampQuery } from "core/Engines/WebGPU/webgpuTimestampQuery";
 import { WebGPUEngine } from "core/Engines/webgpuEngine";
@@ -308,7 +309,7 @@ describe("WebGPU query set readback on device loss", () => {
     it("returns null from readValues when its mapAsync is aborted", async () => {
         const t = setup();
         t.mapAsync.mockRejectedValueOnce(aborted());
-        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as GPUQueryType, t.device as any, t.bufferManager as any);
+        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as QueryType, t.device as any, t.bufferManager as any);
 
         await expect(querySet.readValues(0, 2)).resolves.toBeNull();
     });
@@ -317,7 +318,7 @@ describe("WebGPU query set readback on device loss", () => {
         const t = setup();
         const error = new DOMException("Invalid buffer.", "OperationError");
         t.mapAsync.mockRejectedValueOnce(error);
-        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as GPUQueryType, t.device as any, t.bufferManager as any);
+        const querySet = new WebGPUQuerySet(t.engine as any, 2, "timestamp" as QueryType, t.device as any, t.bufferManager as any);
 
         await expect(querySet.readValue(0)).rejects.toBe(error);
     });
@@ -524,7 +525,7 @@ describe("WebGPU frame time capture disabled during a frame", () => {
 describe("WebGPU frame time capture released when disabled", () => {
     // A timed engine whose query set buffers record whether they were destroyed, or handed to the buffer manager to destroy at the end of a frame.
     function trackedEngine() {
-        const buffers: { destroy: ReturnType<typeof vi.fn>; deferred: boolean }[] = [];
+        const buffers: { destroy: ReturnType<typeof vi.fn>; unmap: ReturnType<typeof vi.fn>; deferred: boolean }[] = [];
         const f = timedEngine((t) => {
             t.bufferManager.createRawBuffer = vi.fn(() => {
                 const buffer = { mapAsync: t.mapAsync, getMappedRange: t.getMappedRange, unmap: vi.fn(), destroy: vi.fn(), deferred: false };
@@ -699,7 +700,7 @@ function pooledQuerySet(canUseMultipleBuffers: boolean) {
         return buffer;
     }) as any;
     t.bufferManager.releaseBuffer = vi.fn((buffer: unknown) => deferred.push(buffer)) as any;
-    const querySet = new WebGPUQuerySet(t.engine as any, 2, "occlusion" as GPUQueryType, t.device as any, t.bufferManager as any, canUseMultipleBuffers);
+    const querySet = new WebGPUQuerySet(t.engine as any, 2, "occlusion" as QueryType, t.device as any, t.bufferManager as any, canUseMultipleBuffers);
     const destroyed = () => buffers.filter((buffer) => buffer.destroy.mock.calls.length > 0);
     return { ...t, querySet, buffers, deferred, destroyed };
 }
