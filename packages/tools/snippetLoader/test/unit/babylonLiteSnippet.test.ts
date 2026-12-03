@@ -20,11 +20,11 @@ function MakeResponse(source: unknown, code?: string): ISnippetServerResponse {
 }
 
 describe("ParseBabylonLiteSnippetResponse", () => {
-    it("preserves authored import mappings from an unencoded Lite snippet", () => {
+    it.each([undefined, ""])("preserves authored import mappings from an unencoded Lite snippet (unicode: %s)", (unicode) => {
         const imports = { "@babylonjs/lite": "https://example.com/lite.js" };
         const source = { ...manifest, imports, files: { "scene.ts": "import '@babylonjs/lite';" } };
         const response: ISnippetServerResponse = {
-            jsonPayload: JSON.stringify({ code: JSON.stringify(source), engine: "WebGPU-Lite", version: 2 }),
+            jsonPayload: JSON.stringify({ code: JSON.stringify(source), unicode, engine: "WebGPU-Lite", version: 2 }),
             name: "",
             description: "",
             tags: "",

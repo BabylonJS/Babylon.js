@@ -56,7 +56,7 @@ export function ParseBabylonLiteSnippetResponse(response: ISnippetServerResponse
     if (payload?.unicode !== undefined) {
         if (typeof payload.unicode !== "string") {
             unicodeError = new Error("Babylon Lite Playground payload unicode must be a Base64-encoded UTF-8 string.");
-        } else {
+        } else if (payload.unicode !== "") {
             try {
                 code = DecodeBase64ToStringStrict(payload.unicode);
             } catch (error) {

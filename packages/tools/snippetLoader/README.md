@@ -66,7 +66,7 @@ Stored V3 documents use project-relative file paths. A `stable` framework pin mu
 
 Reads authored files, import mappings, and metadata from a Babylon Lite Playground snippet without transpiling or executing it. It returns `null` unless the nested manifest explicitly declares `kind: "babylon-lite"` and rejects malformed Lite manifests. It does not change how `LoadSnippet` or `ParseSnippetResponse` handles the same payload.
 
-Decoded `unicode` takes precedence over `code`. If `unicode` is invalid, `code` is used only to identify Lite and report the error; a non-Lite payload still returns `null`. File keys must be normalized project-relative paths, with no absolute paths, backslashes, colons, empty segments, `.` or `..` segments. The entry must name one of those files.
+Decoded nonempty `unicode` takes precedence over `code`; omitted or empty `unicode` uses `code`, matching V2. If `unicode` is invalid, `code` is used only to identify Lite and report the error; a non-Lite payload still returns `null`. File keys must be normalized project-relative paths, with no absolute paths, backslashes, colons, empty segments, `.` or `..` segments. The entry must name one of those files.
 
 ### `CreateTypeScriptTranspiler(tsInstance, moduleFormat?)`
 
