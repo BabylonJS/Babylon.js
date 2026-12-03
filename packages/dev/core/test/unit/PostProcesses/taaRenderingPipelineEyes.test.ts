@@ -353,11 +353,24 @@ describe("TAA of the eyes of a stereo camera", () => {
             const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
             const taa = createTAA();
 
+            // the Halton sequence (bases 2 and 3), centered on the pixel
+            const radicalInverse = (index: number, base: number) => {
+                let fraction = 1;
+                let result = 0;
+                while (index > 0) {
+                    fraction /= base;
+                    result += fraction * (index % base);
+                    index = Math.floor(index / base);
+                }
+                return result - 0.5;
+            };
+
             taa.camera = camera;
-            const hs = (taa as unknown as { _state: { halton: { x: number; y: number } } })._state.halton;
             for (let frame = 0; frame < 10; frame++) {
-                // the sequence of the camera is scaled to its 64x64 texture (the projection stores 32 bit floats)
-                const sample = [Math.fround(hs.x), Math.fround(hs.y)];
+                // (the TAA took a sample when it was created, and one for each dimension of its texture.) The sample is scaled to the 64x64
+                // texture of the camera: a pixel spans 2 / 64 in normalized device coordinates (the projection stores 32 bit floats)
+                const index = ((frame + 2) % taa.samples) + 1;
+                const sample = [Math.fround(radicalInverse(index, 2) / 32), Math.fround(radicalInverse(index, 3) / 32)];
                 taa._updateJitter();
                 const m = camera.getProjectionMatrix().m;
                 expect([m[8], m[9]]).toEqual(sample);
@@ -439,6 +452,145 @@ describe("TAA of the eyes of a stereo camera", () => {
             }
 
             expect(samples.size).toBe(taa.samples);
+
+            taa.dispose();
+        });
+
+        // an eye whose viewport rounds to no pixel (its texture has no width, no height, or neither) has no pixel to jitter over
+        const emptySizes: Array<[string, number, number]> = [
+            ["no width", 0, 64],
+            ["no height", 64, 0],
+            ["no pixel", 0, 0],
+        ];
+        const eyeOrders: Array<[string, boolean]> = [
+            ["first", true],
+            ["second", false],
+        ];
+        const emptyEyeCases = emptySizes.flatMap(([sizeName, width, height]) =>
+            eyeOrders.map(([orderName, emptyFirst]) => [`the ${orderName} eye has ${sizeName}`, width, height, emptyFirst] as [string, number, number, boolean])
+        );
+
+        it.each(emptyEyeCases)("keeps the projection of the visible eye finite and jittered, and does not jitter the empty eye, when %s", (_name, width, height, emptyFirst) => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+            const [empty, visible] = emptyFirst ? [left, right] : [right, left];
+            const original = new Map([left, right].map((eye) => [eye, eye.getProjectionMatrix().clone()]));
+            const taa = createTAA();
+            const halfPixel = 1 / 64;
+            const sizeOf = (eye: Camera) => (eye === empty ? [width, height] : [64, 64]);
+            const samples = new Set<string>();
+
+            const frame = () => {
+                const jitters = new Map<Camera, number[]>();
+                for (const eye of [left, right]) {
+                    taa.camera = eye;
+                    const [eyeWidth, eyeHeight] = sizeOf(eye);
+                    taa._setCameraTextureSize(eyeWidth, eyeHeight);
+                    taa._updateJitter();
+                    const m = eye.getProjectionMatrix().m;
+                    expect(Array.from(m).every((value) => Number.isFinite(value))).toBe(true);
+                    jitters.set(eye, [m[8] - original.get(eye)!.m[8], m[9] - original.get(eye)!.m[9]]);
+                }
+                engine.endFrame();
+                return jitters;
+            };
+
+            for (let index = 0; index < taa.samples; index++) {
+                const jitters = frame();
+                expect(jitters.get(empty)).toEqual([0, 0]);
+                const [x, y] = jitters.get(visible)!;
+                expect(Math.abs(x)).toBeLessThanOrEqual(halfPixel + 1e-6);
+                expect(Math.abs(y)).toBeLessThanOrEqual(halfPixel + 1e-6);
+                samples.add([x, y].map((value) => value.toFixed(5)).join());
+            }
+            // the visible eye goes through the whole sequence
+            expect(samples.size).toBe(taa.samples);
+
+            // the empty eye gets pixels: both eyes take the same sample again, over their own pixels
+            width = 32;
+            height = 64;
+            for (let index = 0; index < 3; index++) {
+                const jitters = frame();
+                const [x, y] = jitters.get(visible)!;
+                expect(jitters.get(empty)![0]).toBeCloseTo(x * 2, 6);
+                expect(jitters.get(empty)![1]).toBeCloseTo(y, 6);
+            }
+
+            taa.dispose();
+        });
+
+        it.each(emptySizes)("gives a reprojecting TAA a finite jitter: none over a texture with %s", (_name, width, height) => {
+            const { left } = CreateOffAxisStereoCamera(scene);
+            const taa = createTAA();
+            taa.reprojectHistory = true;
+            const jitter = (taa as unknown as { _taaMaterialManager: { jitter: { x: number; y: number } } })._taaMaterialManager.jitter;
+
+            taa.camera = left;
+            for (let frame = 0; frame < taa.samples; frame++) {
+                taa._setCameraTextureSize(width, height);
+                taa._updateJitter();
+                expect([jitter.x, jitter.y]).toEqual([0, 0]);
+                engine.endFrame();
+            }
+            taa._setCameraTextureSize(64, 64);
+            taa._updateJitter();
+            expect(Number.isFinite(jitter.x) && Number.isFinite(jitter.y)).toBe(true);
+            expect(Math.abs(jitter.x) + Math.abs(jitter.y)).toBeGreaterThan(0);
+
+            taa.dispose();
+        });
+
+        it("jitters a camera without rig over an empty texture by nothing, and over its pixels once it has some", () => {
+            const camera = new FreeCamera("camera", new Vector3(0, 1, -5), scene);
+            const taa = new ThinTAAPostProcess("taa", scene);
+
+            taa.camera = camera;
+            taa.textureWidth = 0;
+            taa.textureHeight = 0;
+            taa._updateJitter();
+            const m = camera.getProjectionMatrix().m;
+            expect([m[8], m[9]]).toEqual([0, 0]);
+
+            taa.textureWidth = 64;
+            taa.textureHeight = 64;
+            for (let frame = 0; frame < 10; frame++) {
+                taa._updateJitter();
+                const jittered = camera.getProjectionMatrix().m;
+                expect(Number.isFinite(jittered[8]) && Number.isFinite(jittered[9])).toBe(true);
+                expect(Math.abs(jittered[8]) + Math.abs(jittered[9])).toBeGreaterThan(0);
+                expect(Math.abs(jittered[8])).toBeLessThanOrEqual(1 / 64 + 1e-6);
+                expect(Math.abs(jittered[9])).toBeLessThanOrEqual(1 / 64 + 1e-6);
+                engine.endFrame();
+            }
+
+            taa.dispose();
+        });
+
+        it("allocates nothing to jitter the eyes on a steady frame, with an empty eye too", () => {
+            const { left, right } = CreateOffAxisStereoCamera(scene);
+            const taa = createTAA();
+            const frame = () => {
+                taa.camera = left;
+                taa._setCameraTextureSize(0, 64);
+                taa._updateJitter();
+                taa.camera = right;
+                taa._setCameraTextureSize(64, 64);
+                taa._updateJitter();
+                engine.endFrame();
+            };
+            frame();
+            frame();
+
+            const restore = vi.spyOn(taa, "_restoreProjection");
+            const weakMapSet = vi.spyOn(WeakMap.prototype, "set");
+            restore.mockClear();
+            weakMapSet.mockClear();
+            for (let index = 0; index < 5; index++) {
+                frame();
+            }
+            expect(weakMapSet).not.toHaveBeenCalled();
+            // (the empty eye holds no jitter to give back: one lookup per frame)
+            expect(restore).toHaveBeenCalledTimes(5);
+            weakMapSet.mockRestore();
 
             taa.dispose();
         });

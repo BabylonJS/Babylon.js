@@ -27,6 +27,7 @@ import { FrameGraphVolumetricLightingTask } from "core/FrameGraph/Tasks/PostProc
 import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
 import { FrameGraphIblShadowsTracingTask } from "core/FrameGraph/Tasks/Rendering/iblShadows/iblShadowsTracingTask";
 import { type IViewportLike } from "core/Maths/math.like";
+import { type Nullable } from "core/types";
 import { ThinPassPostProcess } from "core/PostProcesses/thinPassPostProcess";
 import { type IStencilStateProperties } from "core/States/IStencilState";
 import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector";
@@ -532,10 +533,17 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
     }
 
     it.each([
-        ["a stereo camera", true],
-        ["a camera without rig", false],
-    ])("drops every history when the graph is rebuilt at the same size, or the context is restored, for %s", async (_name, stereo) => {
-        const camera = stereo ? CreateSideBySideStereoCamera(scene).camera : new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        ["a stereo camera", "equal"],
+        ["a stereo camera whose eyes render at different sizes", "unequal"],
+        ["a camera without rig", "mono"],
+    ])("drops every history once when the graph is rebuilt at the same size, or the context is restored, for %s", async (_name, kind) => {
+        const stereo = kind !== "mono";
+        const rig = stereo ? CreateSideBySideStereoCamera(scene) : null;
+        const camera = rig ? rig.camera : new FreeCamera("mono", new Vector3(0, 1, -5), scene);
+        if (rig && kind === "unequal") {
+            rig.left.viewport = new Viewport(0, 0, 0.25, 1);
+            rig.right.viewport = new Viewport(0.25, 0, 0.75, 1);
+        }
         scene.activeCamera = camera;
         const taaTask = createTAATasks(camera);
         taaTask.postProcess.disableOnCameraMove = false;
@@ -544,21 +552,96 @@ describe("Frame graph post-process tasks with the eyes of a stereo camera", () =
         const factor = taaTask.postProcess.factor;
         const dropped = stereo ? [1, 1] : [1];
         const accumulated = stereo ? [factor, factor] : [factor];
+        // the size of the pixels each eye is jittered over stays the size of its viewport
+        const states = (taaTask.postProcess as unknown as { _cameraStates: WeakMap<Camera, { width: number; height: number }> })._cameraStates;
+        const expectJitterSizes = () => {
+            if (rig) {
+                for (const eye of [rig.left, rig.right]) {
+                    expect(states.get(eye)).toMatchObject({ width: Math.floor(eye.viewport.width * Width), height: Height });
+                }
+            }
+        };
 
         expect(execute().factors).toEqual(dropped);
         // (the history textures swap in every frame: the same allocation)
         expect(execute().factors).toEqual(accumulated);
         expect(execute().factors).toEqual(accumulated);
+        expectJitterSizes();
 
         // the graph is rebuilt, at the same size: new history textures
         execute = await recordResolves(taaTask);
         expect(execute().factors).toEqual(dropped);
+        expectJitterSizes();
+        // every eye accumulates from the second resolve
         expect(execute().factors).toEqual(accumulated);
+        expect(execute().factors).toEqual(accumulated);
+        expectJitterSizes();
 
         // a lost context loses the content of the history textures
         engine.onContextRestoredObservable.notifyObservers(engine);
         expect(execute().factors).toEqual(dropped);
+        expectJitterSizes();
         expect(execute().factors).toEqual(accumulated);
+        expect(execute().factors).toEqual(accumulated);
+
+        // so does disabling the TAA for a frame (the disabled task copies its source)
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation(() => {});
+        taaTask.disabled = true;
+        execute();
+        taaTask.disabled = false;
+        expect(execute().factors).toEqual(dropped);
+        expectJitterSizes();
+        expect(execute().factors).toEqual(accumulated);
+        expect(execute().factors).toEqual(accumulated);
+    });
+
+    it.each([
+        ["the projection", false],
+        ["the vertices (reprojected history)", true],
+    ])("keeps the jitter of the visible eye finite when the viewport of the first eye rounds to no pixel, jittering %s", async (_name, reproject) => {
+        const { camera, left, right } = CreateSideBySideStereoCamera(scene);
+        // less than a pixel of the 256 pixels of the texture
+        left.viewport = new Viewport(0, 0, 0.001, 1);
+        right.viewport = new Viewport(0.001, 0, 0.999, 1);
+        scene.activeCamera = camera;
+        const original = [left.getProjectionMatrix().clone(), right.getProjectionMatrix().clone()];
+        const taaTask = createTAATasks(camera);
+        taaTask.postProcess.disableOnCameraMove = false;
+        taaTask.postProcess.reprojectHistory = reproject;
+        if (reproject) {
+            taaTask.velocityTexture = createTexture("velocity");
+        }
+        // (the pixels outside the eyes take the source)
+        vi.spyOn(FrameGraphRenderContext.prototype, "copyTexture").mockImplementation(() => {});
+        const execute = await recordResolves(taaTask);
+        const factor = taaTask.postProcess.factor;
+        const manager = (taaTask.postProcess as unknown as { _taaMaterialManager: Nullable<{ jitter: { x: number; y: number } }> })._taaMaterialManager;
+        const rightWidth = Math.floor(0.999 * Width);
+        const jitters = new Set<string>();
+
+        for (let frame = 0; frame < taaTask.postProcess.samples; frame++) {
+            (left as unknown as { _hasMoved: boolean })._hasMoved = false;
+            (right as unknown as { _hasMoved: boolean })._hasMoved = false;
+            // (the scene jitters the vertices before it renders)
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            const { factors } = execute();
+            engine.endFrame();
+            expect(factors).toEqual(frame === 0 ? [1, 1] : [factor, factor]);
+            for (const [index, eye] of [left, right].entries()) {
+                expect(Array.from(eye.getProjectionMatrix().m).every((value) => Number.isFinite(value))).toBe(true);
+                if (reproject || eye === left) {
+                    // (the empty eye has no pixel to jitter over)
+                    expect(eye.getProjectionMatrix().equals(original[index])).toBe(true);
+                }
+            }
+            const m = right.getProjectionMatrix().m;
+            const jitter = reproject ? [manager!.jitter.x, manager!.jitter.y] : [m[8] - original[1].m[8], m[9] - original[1].m[9]];
+            // the visible eye is jittered over its own pixels
+            expect(Math.abs(jitter[0])).toBeLessThanOrEqual(1 / rightWidth + 1e-6);
+            expect(Math.abs(jitter[1])).toBeLessThanOrEqual(1 / Height + 1e-6);
+            jitters.add(jitter.map((value) => value.toFixed(6)).join());
+        }
+        expect(jitters.size).toBe(taaTask.postProcess.samples);
     });
 
     it("drops the history of an eye whose rectangle changes, and only its", async () => {

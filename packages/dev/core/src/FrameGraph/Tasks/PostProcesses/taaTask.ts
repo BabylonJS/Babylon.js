@@ -208,6 +208,7 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
         ) {
             this._historyTexture0 = historyRead;
             this._historyTexture1 = historyWrite;
+            // (every camera drops its color history at its next resolve, and keeps the size its jitter spans)
             this.postProcess._reset();
         }
 
@@ -372,6 +373,12 @@ export class FrameGraphTAATask extends FrameGraphPostProcessTask {
             return;
         }
         const rect = GetViewportRectToRef(viewportCamera.viewport, this._renderTextureWidth, this._renderTextureHeight, this._viewportRect);
+        if (eyes) {
+            // (the jitter of the vertices is shared by the eyes: it spans the pixels of the first eye that has some)
+            for (let index = 1; index < eyes.length && !(rect.width > 0 && rect.height > 0); index++) {
+                GetViewportRectToRef(eyes[index].viewport, this._renderTextureWidth, this._renderTextureHeight, rect);
+            }
+        }
         // (without resetting the histories: the cameras of the task can render at different sizes)
         this.postProcess._setCameraTextureSize(rect.width, rect.height);
     }

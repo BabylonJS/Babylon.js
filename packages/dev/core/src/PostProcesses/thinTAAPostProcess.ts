@@ -18,11 +18,11 @@ import { TAAMaterialManager } from "./RenderPipeline/Pipelines/taaMaterialManage
  *   changes, or when the camera would show pixels another camera wrote last.
  */
 interface IThinTAACameraState {
-    /** the jitter sequence, scaled for the size of the camera's texture */
+    /** the jitter sequence, in pixels */
     halton: Halton2DSequence;
     /** the sample count the sequence was generated for */
     samples: number;
-    /** the size of the texture the sequence is scaled for */
+    /** the size of the camera's texture, which the samples of the sequence are scaled to (an empty texture gets no jitter) */
     width: number;
     height: number;
     /** the camera's color history is dropped at its next resolve */
@@ -220,7 +220,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
     // jitter (not recomputed since, or frozen): row 2 (m8, m9) of a perspective projection, row 3 (m12, m13) of an orthographic one
     private readonly _unjitteredProjections = new WeakMap<Matrix, { updateFlag: number; row: number; x: number; y: number }>();
     // The eyes of a rig (stereo or XR camera) are rendered in turn in each frame: they take the same sample of the sequence in a frame (the
-    // sample of the first eye, in pixels, scaled to the texture of each eye), as each eye rendered alone would, and a multiview camera whose
+    // sample of the first eye, kept in pixels and scaled to the texture of each eye), as each eye rendered alone would, and a multiview camera whose
     // eyes are jittered before their draw keeps that sample for their post-processes
     private readonly _rigSamples = new WeakMap<Camera, { frameId: number; x: number; y: number }>();
     private readonly _sample = new Vector2();
@@ -255,9 +255,9 @@ export class ThinTAAPostProcess extends EffectWrapper {
      * @internal
      */
     public _reset(): void {
-        // the other cameras restart when the TAA switches to them
+        // the other cameras restart when the TAA switches to them. Each camera keeps the size of its own texture
         this._resetId++;
-        this._resetState(this._state);
+        this._restartState(this._state);
     }
 
     /**
@@ -302,7 +302,12 @@ export class ThinTAAPostProcess extends EffectWrapper {
     private _resetState(state: IThinTAACameraState): void {
         state.width = this._textureWidth;
         state.height = this._textureHeight;
-        state.halton.setDimensions(this._textureWidth / 2, this._textureHeight / 2);
+        this._restartState(state);
+    }
+
+    // restarts the accumulation of a camera, without changing the size of its texture: the texture size of the TAA is the size of the
+    // camera it was set for last, which can be another camera (the eyes of a rig can render at different sizes)
+    private _restartState(state: IThinTAACameraState): void {
         state.halton.next();
         state.firstUpdate = true;
         state.resetId = this._resetId;
@@ -328,7 +333,7 @@ export class ThinTAAPostProcess extends EffectWrapper {
             state.halton.regenerate(this._samples);
         }
         if (state.resetId !== this._resetId) {
-            this._resetState(state);
+            this._restartState(state);
         }
     }
 
@@ -356,14 +361,14 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     protected _nextJitterOffset(output = new Vector2()): Vector2 {
-        if (this._getRigSampleOfFrame(output)) {
-            return output;
+        if (!this._getRigSampleOfFrame(output)) {
+            if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
+                this._state.halton.next();
+            }
+            output.set(this._state.halton.x, this._state.halton.y);
+            this._setRigSampleOfFrame(output);
         }
-        if (!this.camera || !this.camera.hasMoved || !this.disableOnCameraMove) {
-            this._state.halton.next();
-        }
-        output.set(this._state.halton.x, this._state.halton.y);
-        this._setRigSampleOfFrame(output);
+        this._scaleSampleToTexture(output);
         return output;
     }
 
@@ -383,7 +388,12 @@ export class ThinTAAPostProcess extends EffectWrapper {
             this._setRigSampleOfFrame(sample);
         }
 
-        if (this.camera && !this.camera.hasMoved) {
+        if (!this._scaleSampleToTexture(sample)) {
+            // (an empty texture: the camera is not jittered)
+            if (this.camera) {
+                this._restoreProjection(this.camera);
+            }
+        } else if (this.camera && !this.camera.hasMoved) {
             if (this.camera.mode === Camera.PERSPECTIVE_CAMERA) {
                 this._jitterProjection(this.camera.getProjectionMatrix(), 2, sample.x, sample.y);
             } else {
@@ -399,7 +409,24 @@ export class ThinTAAPostProcess extends EffectWrapper {
     }
 
     /**
-     * Gets the sample of the sequence another eye of the rig of the camera took in this frame, if any, scaled to the texture of the camera
+     * Scales a sample of the sequence, in pixels, to the texture of the current camera (to its clip space: a pixel spans 2 / size). A texture
+     * without pixels (the viewport of an eye rounded to no pixel) has nothing to jitter over: its sample is zero
+     * @param sample defines the sample, in pixels, receiving the scaled sample
+     * @returns false if the texture of the camera has no pixel
+     */
+    private _scaleSampleToTexture(sample: Vector2): boolean {
+        const width = this._state.width;
+        const height = this._state.height;
+        if (width > 0 && height > 0) {
+            sample.set(sample.x / (width / 2), sample.y / (height / 2));
+            return true;
+        }
+        sample.set(0, 0);
+        return false;
+    }
+
+    /**
+     * Gets the sample of the sequence another eye of the rig of the camera took in this frame, if any, in pixels
      * @param output defines the vector receiving the sample
      * @returns true if an eye of the rig of the camera took a sample in this frame
      */
@@ -412,19 +439,22 @@ export class ThinTAAPostProcess extends EffectWrapper {
         if (!sample || sample.frameId !== this._scene.getEngine().frameId) {
             return false;
         }
-        // (the sample is kept in pixels)
-        output.set(sample.x / (this._state.width / 2), sample.y / (this._state.height / 2));
+        output.set(sample.x, sample.y);
         return true;
     }
 
+    /**
+     * Keeps the sample of the sequence the camera took in this frame for the other eyes of its rig
+     * @param value defines the sample, in pixels: it never goes through the size of the texture of an eye, which can have no pixel
+     */
     private _setRigSampleOfFrame(value: Vector2): void {
         const rigParent = this._camera?.rigParent;
         if (!rigParent) {
             return;
         }
         const frameId = this._scene.getEngine().frameId;
-        const x = value.x * (this._state.width / 2);
-        const y = value.y * (this._state.height / 2);
+        const x = value.x;
+        const y = value.y;
         const sample = this._rigSamples.get(rigParent);
         if (sample) {
             sample.frameId = frameId;
