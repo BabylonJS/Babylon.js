@@ -116,10 +116,11 @@ type EditorModel = {
     editingContent?: string;
 };
 
-function StripShaderComments(content: string, nestBlockComments: boolean): { source: string; hasUnclosedNestedBlock: boolean } {
+function StripShaderComments(content: string, nestBlockComments: boolean): { source: string; nestedBlock: "none" | "balanced" | "unclosed" } {
     const comments = /\/\/[^\r\n]*|\/\*/g;
     const blockTokens = /\/\*|\*\/|[\r\n]/g;
     const source: string[] = [];
+    let nestedBlock: "none" | "balanced" = "none";
     let start = 0;
     for (let comment = comments.exec(content); comment; comment = comments.exec(content)) {
         source.push(content.slice(start, comment.index), " ");
@@ -131,7 +132,7 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
             while (depth) {
                 const token = blockTokens.exec(content)?.[0];
                 if (!token) {
-                    return { source: source.join(""), hasUnclosedNestedBlock: hasNestedOpener };
+                    return { source: source.join(""), nestedBlock: hasNestedOpener ? "unclosed" : nestedBlock };
                 }
                 if (token === "/*") {
                     if (nestBlockComments) {
@@ -144,11 +145,14 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
                     source.push(token);
                 }
             }
+            if (hasNestedOpener) {
+                nestedBlock = "balanced";
+            }
             comments.lastIndex = blockTokens.lastIndex;
         }
         start = comments.lastIndex;
     }
-    return { source: source.join("") + content.slice(start), hasUnclosedNestedBlock: false };
+    return { source: source.join("") + content.slice(start), nestedBlock };
 }
 
 const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m;
@@ -157,14 +161,15 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
     if (ExtFromPath(path) !== "fx") {
         return MonacoLanguageFor(path, fallback);
     }
-    const { source, hasUnclosedNestedBlock } = StripShaderComments(content, true);
+    const { source, nestedBlock } = StripShaderComments(content, true);
     // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
     if (ExplicitGlsl.test(source)) {
         return "glsl";
     }
 
-    // Prefer balanced WGSL comments over GLSL markers that appear only when nesting is ignored.
-    if (hasUnclosedNestedBlock && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
+    // Babylon WGSL also uses #define. Only retry a balanced scan if it consumed all shader code and left a define.
+    const onlyDirectives = nestedBlock === "balanced" && /^[ \t]*#[ \t]*define\b/m.test(source) && !source.replace(/^[ \t]*#[^\r\n]*/gm, "").trim();
+    if ((nestedBlock === "unclosed" || onlyDirectives) && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
         const { source: glslSource } = StripShaderComments(content, false);
         // A stray closer means the GLSL scan exposed text from a nested comment.
         if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {

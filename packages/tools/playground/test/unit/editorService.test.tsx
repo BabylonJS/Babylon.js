@@ -260,7 +260,7 @@ describe("PlaygroundEditorService", () => {
                 "shader.wgsl": "",
                 "effect.fx": "// GLSL equivalent: void main()\nfn main() {}",
                 "nested.fx": "/* outer /* nested */ void main() {} // */\nfn main() {}",
-                "nestedLibrary.fx": "/* outer /* nested */ void main() {} // */\nconst Color = vec4f(0);",
+                "nestedLibrary.fx": "#define ENABLE_COLOR\n/* outer /* nested */ void main() {} // */\nconst Color = vec4f(0);",
                 "nonNesting.fx": "/* Example block opener: /* */\nvoid main() {}",
                 "directive.fx": "/*\nHeader\n*/\n\t# version 300 es\nuniform sampler2D textureSampler;",
             },
@@ -273,6 +273,19 @@ describe("PlaygroundEditorService", () => {
 
         expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl", "wgsl", "glsl", "glsl"]);
         expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
+        service.dispose();
+    });
+
+    test("keeps a GLSL FX model in GLSL when a line comment contains a block closer", () => {
+        const documentService = createDocumentService();
+        const shader = "#define LIGHT 1.0\n/* Example opener: /* */\nprecision mediump float;\nvoid main() { gl_FragColor = vec4(LIGHT); }";
+        documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": shader } });
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(models[0].language).toBe("glsl");
+        models[0].setValue(`${shader}\n// Literal closer: */`);
+        expect(models[0].language).toBe("glsl");
+
         service.dispose();
     });
 
