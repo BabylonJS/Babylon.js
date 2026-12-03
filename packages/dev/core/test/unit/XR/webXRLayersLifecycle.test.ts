@@ -1241,7 +1241,7 @@ describe("WebXRLayers lifecycle", () => {
                     harness.frame(throughRenderLoop);
                     const offered =
                         sessionManager.trySetViewportForView(viewport, leftEye) && (backend === "WebGL" || sessionManager.getRenderTargetTextureForView(leftEye) !== null);
-                    if (baseLayer() !== putBack || !offered) {
+                    if (baseLayer() !== (putBack as unknown as XRLayer) || !offered) {
                         violations.push("no eye target once the layer put back is in effect");
                     }
                     await flush();
@@ -1262,7 +1262,7 @@ describe("WebXRLayers lifecycle", () => {
                     harness.frame(throughRenderLoop);
                 }
                 // The feature's new projection layer replaced the others: the camera renders through it.
-                if (!harness.renderState.layers.includes(baseLayer() as unknown as MockLayer) || baseLayer() === previousProjection) {
+                if (!harness.renderState.layers.includes(baseLayer() as unknown as MockLayer) || baseLayer() === (previousProjection as unknown as XRLayer)) {
                     violations.push("the camera is not on the projection layer in effect");
                 }
                 if (!sessionManager.trySetViewportForView(viewport, leftEye)) {
@@ -2007,13 +2007,13 @@ describe("WebXRLayers lifecycle", () => {
             const subImages = () => harness.binding.getSubImage.mock.calls.filter((call) => call[0] === quadLayer).length;
 
             expect(feature.removeLayer(quad, false)).toBe(true);
-            feature.addXRSessionLayer(quad);
+            feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
             const disposed = followUp === "removeLayer (dispose)";
             const removed = followUp === "removeLayer (dispose)" || followUp === "removeLayer (keep)";
             const secondRemovalRequested = followUp !== "nothing" && feature.removeLayer(quad, disposed);
             expect(secondRemovalRequested).toBe(followUp !== "nothing");
             if (followUp === "removeLayer (keep), then add again") {
-                feature.addXRSessionLayer(quad);
+                feature.addXRSessionLayer(quad as WebXRLayerWrapper<WebXRSupportedLayerType>);
             }
             for (let frame = 0; frame < 3; frame++) {
                 await flush();
@@ -2116,7 +2116,7 @@ describe("WebXRLayers lifecycle", () => {
             const otherLayer = other.layer as unknown as MockLayer;
             harness.frame();
             harness.frame();
-            const provider = quad.renderTargetTextureProvider!;
+            const provider = (quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider!;
             const failure = new Error("render target disposal failed");
             const disposeProvider = vi.spyOn(provider, "dispose").mockImplementationOnce(() => {
                 throw failure;
@@ -2164,7 +2164,7 @@ describe("WebXRLayers lifecycle", () => {
             const nativeDestroyed = exitFails ? 0 : 1;
             expect({
                 providerDisposals: disposeProvider.mock.calls.length,
-                providerKept: quad.renderTargetTextureProvider === provider,
+                providerKept: (quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider === provider,
                 destroyed: quadLayer.destroy.mock.calls.length,
                 transformNodeDisposals: disposeTransformNode.mock.calls.length,
                 otherDestroyed: release === "app dispose" ? null : otherLayer.destroy.mock.calls.length,
@@ -2182,7 +2182,7 @@ describe("WebXRLayers lifecycle", () => {
             quad.dispose();
             quad.dispose();
             expect(disposeProvider).toHaveBeenCalledTimes(2);
-            expect(quad.renderTargetTextureProvider).toBeNull();
+            expect((quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider).toBeNull();
             expect(quadLayer.destroy).toHaveBeenCalledTimes(nativeDestroyed);
             expect(disposeTransformNode).toHaveBeenCalledTimes(1);
 
@@ -2214,7 +2214,7 @@ describe("WebXRLayers lifecycle", () => {
             const quadLayer = quad.layer as unknown as MockLayer;
             harness.frame();
             harness.frame();
-            const provider = quad.renderTargetTextureProvider!;
+            const provider = (quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider!;
             const renderTarget = (provider as any)._renderTargetTextures[0];
             expect(renderTarget).toBeDefined();
             let nestedCalls = 0;
@@ -2285,7 +2285,7 @@ describe("WebXRLayers lifecycle", () => {
                 destroyed: nativeDestroyed,
                 transformNodeDisposals: 1,
             });
-            expect(quad.renderTargetTextureProvider).toBe(failsOnce ? provider : null);
+            expect((quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider).toBe(failsOnce ? provider : null);
 
             // The guard does not outlive the disposal: disposing again retries what failed, and only that.
             quad.dispose();
@@ -2295,7 +2295,7 @@ describe("WebXRLayers lifecycle", () => {
                 destroyed: quadLayer.destroy.mock.calls.length,
                 transformNodeDisposals: disposeTransformNode.mock.calls.length,
             }).toEqual({ providerDisposals: failsOnce ? 2 : 1, renderTargetDisposals: 1, destroyed: nativeDestroyed, transformNodeDisposals: 1 });
-            expect(quad.renderTargetTextureProvider).toBeNull();
+            expect((quad as WebXRLayerWrapper<WebXRSupportedLayerType>).renderTargetTextureProvider).toBeNull();
 
             if (sessionManager.inXRSession) {
                 harness.markEnded();
@@ -2492,7 +2492,11 @@ describe("WebXRLayers lifecycle", () => {
     // state; 4.3 "Animation Frames"; WebXR Layers, 11.2 "updateRenderState changes"), and a later update can replace it
     // before that: the camera keeps the base layer it has until a frame starts with B in effect.
     type Registered = "the projection layer of an earlier attach" | "an XRWebGLLayer base layer";
-    type Outcome = "the app restores the previous layers through the session manager" | "the app restores the previous layers on the XRSession" | "the replacement takes effect";
+    type Outcome =
+        | "the app restores the previous layers through the session manager"
+        | "the app restores the previous layers on the XRSession"
+        | "the app restores the previous projection layer's wrapper with setXRSessionLayers"
+        | "the replacement takes effect";
     const replacedBeforeFirstFrameCases = backends.flatMap((backend) =>
         (["the projection layer of an earlier attach", "an XRWebGLLayer base layer"] as Registered[])
             .filter((registered) => registered !== "an XRWebGLLayer base layer" || backend === "WebGL")
@@ -2503,20 +2507,34 @@ describe("WebXRLayers lifecycle", () => {
                             [
                                 "the app restores the previous layers through the session manager",
                                 "the app restores the previous layers on the XRSession",
+                                "the app restores the previous projection layer's wrapper with setXRSessionLayers",
                                 "the replacement takes effect",
                             ] as Outcome[]
                         )
                             // Without the layers the runtime composes, an update made on the XRSession cannot be seen.
                             .filter((outcome) => reportsLayers || outcome !== "the app restores the previous layers on the XRSession")
-                            .map((outcome) => ({ backend, registered, release, reportsLayers, outcome }))
+                            // The wrapper-taking API restores a projection layer of the feature.
+                            .filter(
+                                (outcome) =>
+                                    registered === "the projection layer of an earlier attach" ||
+                                    outcome !== "the app restores the previous projection layer's wrapper with setXRSessionLayers"
+                            )
+                            .flatMap((outcome) =>
+                                // Restoring the registered base layer's wrapper keeps its provider once frames run as well.
+                                (["no XR frame yet", "XR frames already started"] as const)
+                                    .filter(
+                                        (frames) => frames === "no XR frame yet" || outcome === "the app restores the previous projection layer's wrapper with setXRSessionLayers"
+                                    )
+                                    .map((frames) => ({ backend, registered, release, reportsLayers, outcome, frames }))
+                            )
                     )
                 )
             )
     );
 
     it.each(replacedBeforeFirstFrameCases)(
-        "$backend, promise host: with $registered and no XR frame yet, $release while the replacement projection request is pending, accepted, then $outcome (reports layers: $reportsLayers)",
-        async ({ backend, registered, release, reportsLayers, outcome }) => {
+        "$backend, promise host: with $registered and $frames, $release while the replacement projection request is pending, accepted, then $outcome (reports layers: $reportsLayers)",
+        async ({ backend, registered, release, reportsLayers, outcome, frames }) => {
             const harness = createHarness(backend, "promise", reportsLayers);
             await sessionManager.initializeSessionAsync("immersive-vr");
             sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
@@ -2539,6 +2557,7 @@ describe("WebXRLayers lifecycle", () => {
             // A, registered before any XR frame.
             let previous: unknown;
             let restored: XRRenderStateInit;
+            let previousFeature: WebXRLayers | undefined;
             if (registered === "an XRWebGLLayer base layer") {
                 previous = { framebufferWidth: 512, framebufferHeight: 512 };
                 restored = { baseLayer: previous as XRWebGLLayer };
@@ -2547,11 +2566,20 @@ describe("WebXRLayers lifecycle", () => {
             } else {
                 enableFeature();
                 await flush();
+                previousFeature = featuresManager.getEnabledFeature(WebXRFeatureName.LAYERS) as WebXRLayers;
                 previous = harness.requests.at(-1)!.layers![0];
                 restored = { layers: [previous as XRLayer] };
                 releaseFeature();
             }
             expect(baseLayer()).toBe(previous);
+            const previousWrapper = sessionManager._getBaseLayerWrapper()!;
+            if (frames === "XR frames already started") {
+                for (let frame = 0; frame < 2; frame++) {
+                    harness.frame();
+                    await flush();
+                }
+                expect(baseLayer()).toBe(previous);
+            }
             const previousProvider = eyeProvider();
             expect(previousProvider).not.toBeNull();
 
@@ -2588,6 +2616,9 @@ describe("WebXRLayers lifecycle", () => {
             } else {
                 if (outcome === "the app restores the previous layers on the XRSession") {
                     await harness.session.updateRenderState(restored);
+                } else if (outcome === "the app restores the previous projection layer's wrapper with setXRSessionLayers") {
+                    // The wrapper of the registered base layer, which is still the camera's: it keeps its render target provider.
+                    previousFeature!.setXRSessionLayers([previousWrapper as WebXRLayerWrapper<WebXRSupportedLayerType>]);
                 } else {
                     sessionManager.updateRenderState(restored);
                 }

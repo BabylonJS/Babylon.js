@@ -694,7 +694,15 @@ describe("WebXRSessionManager", () => {
                 throw error;
             });
             sessionManager.updateRenderState({ baseLayer: second });
+            // The accepted render state takes effect when an XR frame starts: the second layer's target exists from then on.
+            sessionManager.currentFrame = {} as XRFrame;
+            sessionManager.currentTimestamp += 16;
+            sessionManager.onXRFrameObservable.notifyObservers(sessionManager.currentFrame);
             const secondTarget = sessionManager.getRenderTargetTextureForEye("left")!;
+            expect(secondTarget).toBeTruthy();
+            expect(secondTarget).not.toBe(firstTarget);
+            expect(scene.textures).toContain(firstTarget);
+            expect(scene.textures).toContain(secondTarget);
 
             expect(() => endHandler!()).toThrow(error);
             expect(scene.textures).not.toContain(secondTarget);

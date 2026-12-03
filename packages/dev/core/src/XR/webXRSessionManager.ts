@@ -940,6 +940,10 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         // A retired base layer's wrapper keeps its render target provider, and disposes it once the session no longer
         // renders through it: replacing the base layer must not dispose it now.
         const previous = this._baseLayerWrapper;
+        if (previous === wrappedLayer) {
+            // Unchanged (the app restored the registered base layer, for example): it keeps its provider, retired or not.
+            return;
+        }
         if (previous && this._isLayerWrapperRetired(previous) && this._baseLayerRTTProvider === previous.renderTargetTextureProvider) {
             this._baseLayerRTTProvider = null;
         }
