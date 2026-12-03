@@ -87,6 +87,7 @@ test("module export inspection preserves aliases through a cyclic barrel", async
 
     const nested = resolve(__dirname, "fixtures/esm-export-cycle/nested.js");
     const commented = resolve(__dirname, "fixtures/esm-export-cycle/commented.js");
+    const namespaceBarrel = resolve(__dirname, "fixtures/esm-export-cycle/namespace/barrel.js");
     const ambiguityDirectory = resolve(__dirname, "fixtures/esm-export-cycle/ambiguity");
     const ambiguityFiles = ["a.js", "b.js", "c.js"].map((file) => resolve(ambiguityDirectory, file));
     const { stdout: commentedStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", commented], { cwd: process.cwd() });
@@ -94,6 +95,10 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     expect(commentedExports.CommentedFoo).toEqual(barrelExports.Foo);
     expect(commentedExports.BraceCommentedFoo).toEqual(barrelExports.Foo);
     expect(commentedExports.QuotedFoo).toEqual(barrelExports.Foo);
+    const { stdout: namespaceStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", namespaceBarrel], {
+        cwd: process.cwd(),
+    });
+    expect(JSON.parse(namespaceStdout).Value).toBeUndefined();
     for (const ambiguityFile of ambiguityFiles) {
         const { stdout: ambiguityStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", ambiguityFile], {
             cwd: process.cwd(),
@@ -102,12 +107,12 @@ test("module export inspection preserves aliases through a cyclic barrel", async
         expect(JSON.parse(ambiguityStdout).X).toBeUndefined();
     }
 
-    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested, commented, ...ambiguityFiles], {
+    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested, commented, namespaceBarrel, ...ambiguityFiles], {
         cwd: process.cwd(),
     });
     const stats = JSON.parse(statsStdout);
-    expect(stats.rootCount).toBe(5);
-    expect(stats.moduleCount).toBe(14);
+    expect(stats.rootCount).toBe(6);
+    expect(stats.moduleCount).toBe(18);
     expect(stats.resolutionRuns).toBe(1);
     expect(stats.resolutionVisits).toBe(stats.resolutionPasses * stats.moduleCount);
     expect(stats.resolutionPasses).toBeLessThanOrEqual(stats.moduleCount + 1);
@@ -173,6 +178,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 guiUsesCoreDynamicTexture: Object.getPrototypeOf(gui.AdvancedDynamicTexture.prototype) === core.DynamicTexture.prototype,
                 guiReexportUsesCoreObservable: gui.FixtureObservable === core.Observable,
                 guiQuotedImportIsPreserved: gui.FixtureQuotedFoo === gui.FixtureFoo,
+                guiReexportUsesManifestGLTF2Loader: gui.FixtureGLTF2Loader === gltf2Loader,
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
                 gltfLoaderAliasesAreFunctions: typeof gltf1Loader === "function" && typeof gltf2Loader === "function",
@@ -192,6 +198,7 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.guiUsesCoreDynamicTexture).toBe(true);
     expect(result.guiReexportUsesCoreObservable).toBe(true);
     expect(result.guiQuotedImportIsPreserved).toBe(true);
+    expect(result.guiReexportUsesManifestGLTF2Loader).toBe(true);
     expect(result.materialUsesCorePushMaterial).toBe(true);
     expect(result.gltfRegistered).toBe(true);
     expect(result.gltfLoaderAliasesAreFunctions).toBe(true);

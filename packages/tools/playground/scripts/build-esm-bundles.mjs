@@ -249,11 +249,11 @@ function bindingForEmission(binding, file, exportedName, distDirectory) {
     return isWithinDirectory(distDirectory, binding.origin) ? binding : { ...binding, emissionOrigin: file, sourceName: exportedName };
 }
 
-function importedBinding(resolver, file, exportedName, importedName, targetFile) {
-    if (importedName === "*") {
-        return { origin: targetFile, identityName: "*", sourceName: exportedName, emissionOrigin: file };
+function importedBinding(resolver, file, exportedName, imported, targetFile) {
+    if (imported.kind === "namespace") {
+        return { origin: targetFile, identityName: "<namespace>", sourceName: exportedName, emissionOrigin: file };
     }
-    return resolver.modules.get(targetFile)?.exports.get(importedName);
+    return resolver.modules.get(targetFile)?.exports.get(imported.name);
 }
 
 function findWorkspacePackage(specifier) {
@@ -339,7 +339,7 @@ async function loadExportModule(file, resolver) {
                 if (statement.source) {
                     const targetFile = await resolveModuleFile(file, statement.source.value);
                     if (targetFile) {
-                        module.namedReexports.push({ exportedName, importedName: syntaxName(specifier.local), targetFile });
+                        module.namedReexports.push({ exportedName, imported: { kind: "named", name: syntaxName(specifier.local) }, targetFile });
                         await loadExportModule(targetFile, resolver);
                     }
                 } else {
@@ -361,7 +361,7 @@ async function loadExportModule(file, resolver) {
             if (statement.exported) {
                 const exportedName = syntaxName(statement.exported);
                 module.explicitExportNames.add(exportedName);
-                module.namedReexports.push({ exportedName, importedName: "*", targetFile });
+                module.namedReexports.push({ exportedName, imported: { kind: "namespace" }, targetFile });
             } else {
                 module.starTargets.push(targetFile);
             }
@@ -373,16 +373,20 @@ async function loadExportModule(file, resolver) {
         if (statement.type !== "ImportDeclaration") {
             continue;
         }
+        const exportedSpecifiers = statement.specifiers.filter((specifier) => localExportNames.has(specifier.local.name));
+        if (!exportedSpecifiers.length) {
+            continue;
+        }
         const targetFile = await resolveModuleFile(file, statement.source.value);
         if (!targetFile) {
             continue;
         }
-        for (const specifier of statement.specifiers) {
-            if (!localExportNames.has(specifier.local.name)) {
-                continue;
-            }
-            const importedName = specifier.type === "ImportSpecifier" ? syntaxName(specifier.imported) : specifier.type === "ImportDefaultSpecifier" ? "default" : "*";
-            module.importedBindings.set(specifier.local.name, { importedName, targetFile });
+        for (const specifier of exportedSpecifiers) {
+            const imported =
+                specifier.type === "ImportNamespaceSpecifier"
+                    ? { kind: "namespace" }
+                    : { kind: "named", name: specifier.type === "ImportSpecifier" ? syntaxName(specifier.imported) : "default" };
+            module.importedBindings.set(specifier.local.name, { imported, targetFile });
         }
         await loadExportModule(targetFile, resolver);
     }
@@ -402,14 +406,14 @@ function resolveExportGraph(resolver) {
             for (const { exportedName, localName } of module.localExports) {
                 const imported = module.importedBindings.get(localName);
                 const binding = imported
-                    ? importedBinding(resolver, file, exportedName, imported.importedName, imported.targetFile)
+                    ? importedBinding(resolver, file, exportedName, imported.imported, imported.targetFile)
                     : { origin: file, identityName: localName, sourceName: exportedName };
                 if (binding) {
                     result.set(exportedName, binding);
                 }
             }
-            for (const { exportedName, importedName, targetFile } of module.namedReexports) {
-                const binding = importedBinding(resolver, file, exportedName, importedName, targetFile);
+            for (const { exportedName, imported, targetFile } of module.namedReexports) {
+                const binding = importedBinding(resolver, file, exportedName, imported, targetFile);
                 if (binding) {
                     result.set(exportedName, binding);
                 }
@@ -446,12 +450,13 @@ function resolveExportGraph(resolver) {
     } while (changed);
 
     for (const [file, module] of resolver.modules) {
-        for (const { exportedName, importedName, targetFile } of module.namedReexports) {
+        for (const { exportedName, imported, targetFile } of module.namedReexports) {
             if (module.exports.has(exportedName)) {
                 continue;
             }
             const target = resolver.modules.get(targetFile);
-            const reason = target?.ambiguousExports.has(importedName) ? "is ambiguous" : "does not exist";
+            const importedName = imported.kind === "namespace" ? "the module namespace" : imported.name;
+            const reason = imported.kind === "named" && target?.ambiguousExports.has(imported.name) ? "is ambiguous" : "does not exist";
             throw new Error(`${relative(repoRoot, file)} re-exports ${importedName} as ${exportedName}, but ${relative(repoRoot, targetFile)} ${reason}.`);
         }
     }
@@ -621,17 +626,41 @@ async function createEntry(bundle) {
     };
 }
 
-function createFrameworkExternalPlugin(bundle) {
+function createFrameworkExternalPlugin(bundle, entries) {
+    const namespace = "playground-framework-external";
     return {
         name: "playground-framework-externals",
         setup(buildContext) {
+            buildContext.onResolve({ filter: /^\.\//, namespace }, (args) => ({ path: args.path, external: true }));
+            buildContext.onLoad({ filter: /.*/, namespace }, (args) => {
+                const { dependency, subpath } = args.pluginData;
+                const table = entries.get(dependency.packageName)?.subpathExports[subpath];
+                if (!table) {
+                    throw new Error(`${bundle.packageName} imports unknown public subpath ${args.path}.`);
+                }
+                const declarations = Object.entries(table)
+                    .sort(([left], [right]) => left.localeCompare(right))
+                    .map(([exportedName, bundleExportName]) => {
+                        const targetName = /^[$A-Z_a-z][$\w]*$/.test(exportedName) ? exportedName : JSON.stringify(exportedName);
+                        return bundleExportName === exportedName ? bundleExportName : `${bundleExportName} as ${targetName}`;
+                    });
+                return {
+                    contents: `export { ${declarations.join(", ")} } from ${JSON.stringify(`./${dependency.file}`)};`,
+                    loader: "js",
+                    pluginData: args.pluginData,
+                };
+            });
             buildContext.onResolve({ filter: /^[^./].*/ }, async (args) => {
                 const dependency = findWorkspacePackage(args.path);
                 if (!dependency) {
                     return undefined;
                 }
                 if (dependency.file && dependency !== bundle) {
-                    return { path: `./${dependency.file}`, external: true };
+                    return {
+                        path: args.path,
+                        namespace,
+                        pluginData: { dependency, subpath: packageSubpath(dependency, args.path) },
+                    };
                 }
                 const path = await resolveModuleFile(resolve(repoRoot, bundle.dist, "index.js"), args.path);
                 return path ? { path } : undefined;
@@ -752,8 +781,12 @@ const startedAt = performance.now();
 const summary = [];
 
 try {
+    const entries = new Map();
     for (const bundle of bundles) {
-        const entry = await createEntry(bundle);
+        entries.set(bundle.packageName, await createEntry(bundle));
+    }
+    for (const bundle of bundles) {
+        const entry = entries.get(bundle.packageName);
         const outfile = resolve(stagingDirectory, bundle.file);
         const result = await build({
             stdin: {
@@ -773,7 +806,7 @@ try {
             ignoreAnnotations: true,
             legalComments: "none",
             metafile: true,
-            plugins: [createFrameworkExternalPlugin(bundle), createStylePlugin()],
+            plugins: [createFrameworkExternalPlugin(bundle, entries), createStylePlugin()],
             loader: {
                 ".gif": "dataurl",
                 ".jpg": "dataurl",
