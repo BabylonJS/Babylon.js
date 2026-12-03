@@ -139,31 +139,38 @@ export interface ThinNativeEngineOptions extends AbstractEngineOptions {
     adaptToDeviceRatio?: boolean;
 }
 
+/** Only the owner that began a command scope may end it. */
+type CommandScopeOwner = "beginCommandScope" | "Scene.render";
+
 /** @internal */
 class CommandBufferEncoder {
     private readonly _commandStream: NativeDataStream;
     private readonly _pending = new Array<NativeData>();
-    private _isCommandBufferScopeActive = false;
+    private _commandScopeOwner: Nullable<CommandScopeOwner> = null;
 
     public constructor(private readonly _engine: INativeEngine) {
         this._commandStream = ThinNativeEngine._createNativeDataStream();
         this._engine.setCommandDataStream(this._commandStream);
     }
 
-    public beginCommandScope() {
-        if (this._isCommandBufferScopeActive) {
+    public beginCommandScope(owner: CommandScopeOwner) {
+        if (this._commandScopeOwner) {
             throw new Error("Command scope already active.");
         }
 
-        this._isCommandBufferScopeActive = true;
+        this._commandScopeOwner = owner;
     }
 
-    public endCommandScope() {
-        if (!this._isCommandBufferScopeActive) {
+    public endCommandScope(owner: CommandScopeOwner) {
+        if (!this._commandScopeOwner) {
             throw new Error("Command scope is not active.");
         }
 
-        this._isCommandBufferScopeActive = false;
+        if (this._commandScopeOwner !== owner) {
+            throw new Error(`Cannot end a command scope begun by ${this._commandScopeOwner}.`);
+        }
+
+        this._commandScopeOwner = null;
         this._submit();
     }
 
@@ -201,7 +208,7 @@ class CommandBufferEncoder {
     }
 
     public finishEncodingCommand() {
-        if (!this._isCommandBufferScopeActive) {
+        if (!this._commandScopeOwner) {
             this._submit();
         }
     }
@@ -705,13 +712,57 @@ export class ThinNativeEngine extends ThinEngine {
     }
 
     /**
+     * Begins a synchronous command scope for rendering without a Scene. Encoded commands are submitted
+     * in order when {@link endCommandScope} is called; outside a scope they are submitted individually.
+     * Scopes cannot be nested, including with a Scene render, and beginning an active scope throws.
+     * End a successfully started scope even when rendering throws, and do not leave it open across
+     * asynchronous work. If both rendering and submission fail, report the submission error separately
+     * and rethrow the rendering error, as the example shows; ending the scope in a `finally` block would
+     * replace the rendering error.
+     *
+     * Ordering applies only to encoded commands. Texture readbacks such as `readPixels()`, texture data
+     * uploads and dynamic buffer updates reach native immediately, ahead of commands still queued in the
+     * scope. End the scope before initiating a readback that depends on those commands, or an update whose
+     * order relative to them matters; a readback initiated inside the scope can return stale output even
+     * if it is awaited after the scope ends.
+     * @example
+     * ```ts
+     * engine.beginCommandScope();
+     * try {
+     *     render();
+     * } catch (renderError) {
+     *     try {
+     *         engine.endCommandScope();
+     *     } catch (submitError) {
+     *         console.error(submitError);
+     *     }
+     *     throw renderError;
+     * }
+     * engine.endCommandScope();
+     * ```
+     */
+    public beginCommandScope(): void {
+        this._commandBufferEncoder.beginCommandScope("beginCommandScope");
+    }
+
+    /**
+     * Ends the active command scope and submits its encoded commands, including commands encoded before
+     * a rendering exception. Calling this without an active scope, or while a Scene render owns the
+     * scope, throws without submitting. If submission throws, the scope is still closed, but the result
+     * of the native submission is not guaranteed.
+     */
+    public endCommandScope(): void {
+        this._commandBufferEncoder.endCommandScope("beginCommandScope");
+    }
+
+    /**
      * Brackets a scene's render with a command scope, so the commands it encodes are submitted together.
      * @param scene the scene whose render should be wrapped
      */
     private _wrapSceneRenderWithCommandScope(scene: Scene): void {
         const originalRender = scene.render;
         scene.render = (...args: Parameters<typeof originalRender>) => {
-            this._commandBufferEncoder.beginCommandScope();
+            this._commandBufferEncoder.beginCommandScope("Scene.render");
             try {
                 originalRender.apply(scene, args);
             } catch (renderException) {
@@ -720,7 +771,7 @@ export class ThinNativeEngine extends ThinEngine {
                 // active.", so one recoverable error permanently breaks the engine instead
                 // of affecting just this frame.
                 try {
-                    this._commandBufferEncoder.endCommandScope();
+                    this._commandBufferEncoder.endCommandScope("Scene.render");
                 } catch (endException) {
                     // Never let this replace the root cause; report it separately instead.
                     Logger.Error(`Failed to end the command scope while unwinding a render error: ${endException}`);
@@ -728,7 +779,7 @@ export class ThinNativeEngine extends ThinEngine {
                 throw renderException;
             }
 
-            this._commandBufferEncoder.endCommandScope();
+            this._commandBufferEncoder.endCommandScope("Scene.render");
         };
     }
 

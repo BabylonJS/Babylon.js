@@ -47,6 +47,21 @@ const response = await fetch("https://snippet.babylonjs.com/ABC123/0").then((r) 
 const result = await ParseSnippetResponse(response, "ABC123#0");
 ```
 
+### V3 document codec
+
+The V3 codec reads and builds modern Playground documents inside the existing snippet envelope without changing the legacy V1/V2 execution API.
+
+```ts
+import { BuildPlaygroundDocumentEnvelope, ParsePlaygroundDocumentResponse } from "@tools/snippet-loader";
+
+const envelope = BuildPlaygroundDocumentEnvelope(document, { name: "Modern snippet" });
+const parsedDocument = ParsePlaygroundDocumentResponse(envelope);
+```
+
+`BuildPlaygroundDocumentEnvelope` only creates data; it does not write to the snippet server. `ParsePlaygroundDocumentResponse` returns `null` for non-V3 payloads and rejects malformed payloads that explicitly claim version 3.
+
+Stored V3 documents use project-relative file paths. A `stable` framework pin must name an exact version, and a `snapshot` pin must provide a reference. If a resolution snapshot is present, each dependency key must match its specifier and each resolved URL must be absolute.
+
 ### `CreateTypeScriptTranspiler(tsInstance, moduleFormat?)`
 
 Creates a `TranspileFn` from any TypeScript compiler instance. Useful when you already have TS loaded and don't want to use the built-in Monaco transpiler.

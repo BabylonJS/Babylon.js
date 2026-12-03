@@ -222,11 +222,7 @@ describe("NullEngine", () => {
             }
         });
 
-        // Expected failure: NullEngine can now expose this multiview render-state bug, but this PR
-        // intentionally avoids changing Scene's production hot path. Until that path can tolerate one
-        // additional boolean compare in its transform-cache guard, making this pass requires a local
-        // monkey-patch of the transform invalidation behavior.
-        it.fails("restores active-camera frustum planes after a direct narrowed transform before multiview render", () => {
+        it("restores active-camera frustum planes after a direct narrowed transform before multiview render", () => {
             const { engine, scene, leftCamera } = createMultiviewScene();
             const visibleInWideFrustum = MeshBuilder.CreateBox("visibleInWideFrustum", { size: 1 }, scene);
 

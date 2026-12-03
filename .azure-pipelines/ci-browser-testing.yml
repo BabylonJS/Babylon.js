@@ -4,9 +4,11 @@
 #
 # Nightly: Webkit and Firefox WebGL2 visualization tests, full Chrome WebGL2
 #          and WebGPU visualization runs against the production CDN, plus
-#          Google Closure Compiler validation.
+#          Google Closure Compiler validation. Visualization jobs check out the
+#          release tag served by the CDN and load that release's versioned CDN
+#          folder, so tests always match the engine under test.
 # Weekly (Saturday): Full performance test suite across all visualization tests
-#          (WebGL2 and WebGPU combined in a single job).
+#          (WebGL2 and WebGPU run one after the other in separate jobs).
 #
 # Schedule: 1:00 AM PST daily (09:00 UTC), plus 3:00 AM PST Saturday (11:00 UTC)
 #
@@ -53,10 +55,13 @@ jobs:
     # ============================================================================
     - job: WebkitWebGL2
       displayName: "Webkit WebGL2 tests"
+      condition: ne(variables['Build.CronSchedule.DisplayName'], 'Weekly performance tests')
       steps:
           - checkout: self
             clean: true
             fetchTags: false
+
+          - template: templates/checkout-cdn-release.yml
 
           - task: UseNode@1
             displayName: "Use Node 24.x"
@@ -72,7 +77,7 @@ jobs:
           - script: npx playwright test --config ./playwright.browserstack.config.ts
             displayName: "Run tests (Webkit)"
             env:
-                CDN_BASE_URL: "https://cdn.babylonjs.com"
+                CDN_BASE_URL: "$(CdnReleaseBaseUrl)"
                 CI: "true"
                 BSTACK_TEST_TYPE: "webgl2"
                 BSTACK_BUILD_NAME: "Visualization Tests - Webkit"
@@ -86,28 +91,10 @@ jobs:
                 SCREENSHOT_MAX_PIXEL: "6"
                 SCREENSHOT_THRESHOLD: "0.05"
 
-          # Only upload reports when the run failed. Path is stable so the
-          # previous nightly's report is overwritten and the URL never changes.
-          - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/webkitplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
-            displayName: "Delete previous nightly Webkit report"
-            condition: failed()
-            continueOnError: true
-
-          - template: templates/upload-test-results.yml
+          - template: templates/replace-nightly-report.yml
             parameters:
-                reportDir: "packages/tools/tests/playwright-report"
-                fallbackReportDir: "playwright-report"
+                name: "nightly Webkit"
                 deployPath: "$(NightlyReportRoot)/webkitplaywright"
-                displayName: "Upload nightly Webkit report"
-                condition: "failed()"
-                continueOnError: true
-
-          - bash: |
-                echo "##[section]Nightly Webkit WebGL2 report URL"
-                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/webkitplaywright/index.html"
-            displayName: "Log nightly Webkit report URL"
-            condition: failed()
 
           - task: PublishTestResults@2
             displayName: "Publish Test Results"
@@ -120,10 +107,13 @@ jobs:
     # ============================================================================
     - job: FirefoxWebGL2
       displayName: "Firefox WebGL2 tests"
+      condition: ne(variables['Build.CronSchedule.DisplayName'], 'Weekly performance tests')
       steps:
           - checkout: self
             clean: true
             fetchTags: false
+
+          - template: templates/checkout-cdn-release.yml
 
           - task: UseNode@1
             displayName: "Use Node 24.x"
@@ -139,7 +129,7 @@ jobs:
           - script: npx playwright test --config ./playwright.browserstack.config.ts
             displayName: "Run tests (Firefox)"
             env:
-                CDN_BASE_URL: "https://cdn.babylonjs.com"
+                CDN_BASE_URL: "$(CdnReleaseBaseUrl)"
                 CI: "true"
                 BSTACK_TEST_TYPE: "webgl2"
                 BSTACK_BUILD_NAME: "Visualization Tests - Firefox"
@@ -153,28 +143,10 @@ jobs:
                 SCREENSHOT_THRESHOLD: "0.05"
                 SCREENSHOT_MAX_PIXEL: "5"
 
-          # Only upload reports when the run failed. Path is stable so the
-          # previous nightly's report is overwritten and the URL never changes.
-          - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/firefoxplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
-            displayName: "Delete previous nightly Firefox report"
-            condition: failed()
-            continueOnError: true
-
-          - template: templates/upload-test-results.yml
+          - template: templates/replace-nightly-report.yml
             parameters:
-                reportDir: "packages/tools/tests/playwright-report"
-                fallbackReportDir: "playwright-report"
+                name: "nightly Firefox"
                 deployPath: "$(NightlyReportRoot)/firefoxplaywright"
-                displayName: "Upload nightly Firefox report"
-                condition: "failed()"
-                continueOnError: true
-
-          - bash: |
-                echo "##[section]Nightly Firefox WebGL2 report URL"
-                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/firefoxplaywright/index.html"
-            displayName: "Log nightly Firefox report URL"
-            condition: failed()
 
           - task: PublishTestResults@2
             displayName: "Publish Test Results"
@@ -196,6 +168,8 @@ jobs:
             clean: true
             fetchTags: false
 
+          - template: templates/checkout-cdn-release.yml
+
           - task: UseNode@1
             displayName: "Use Node 24.x"
             inputs:
@@ -210,7 +184,7 @@ jobs:
           - bash: .azure-pipelines/browserstack-wait.sh npx playwright test --config ./playwright.browserstack.config.ts
             displayName: "Run tests (Chrome WebGL2 ALL)"
             env:
-                CDN_BASE_URL: "https://cdn.babylonjs.com"
+                CDN_BASE_URL: "$(CdnReleaseBaseUrl)"
                 CI: "true"
                 EXCLUDE_REGEX_ARRAY: "Procedural textures playground"
                 BSTACK_TEST_TYPE: "webgl2"
@@ -220,28 +194,10 @@ jobs:
                 BROWSERSTACK_USERNAME: $(BROWSERSTACK_USERNAME)
                 BROWSERSTACK_ACCESS_KEY: $(BROWSERSTACK_ACCESS_KEY)
 
-          # Only upload reports when the run failed. The path is stable so the
-          # previous nightly's report is overwritten and the URL never changes.
-          - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/webgl2playwright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
-            displayName: "Delete previous nightly WebGL2 report"
-            condition: failed()
-            continueOnError: true
-
-          - template: templates/upload-test-results.yml
+          - template: templates/replace-nightly-report.yml
             parameters:
-                reportDir: "packages/tools/tests/playwright-report"
-                fallbackReportDir: "playwright-report"
+                name: "nightly WebGL2"
                 deployPath: "$(NightlyReportRoot)/webgl2playwright"
-                displayName: "Upload nightly WebGL2 report"
-                condition: "failed()"
-                continueOnError: true
-
-          - bash: |
-                echo "##[section]Nightly Chrome WebGL2 report URL"
-                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/webgl2playwright/index.html"
-            displayName: "Log nightly WebGL2 report URL"
-            condition: failed()
 
           - task: PublishTestResults@2
             displayName: "Publish Test Results"
@@ -264,6 +220,8 @@ jobs:
             clean: true
             fetchTags: false
 
+          - template: templates/checkout-cdn-release.yml
+
           - task: UseNode@1
             displayName: "Use Node 24.x"
             inputs:
@@ -279,7 +237,7 @@ jobs:
             displayName: "Run tests (Chrome WebGPU ALL)"
             retryCountOnTaskFailure: 1
             env:
-                CDN_BASE_URL: "https://cdn.babylonjs.com"
+                CDN_BASE_URL: "$(CdnReleaseBaseUrl)"
                 CI: "true"
                 EXCLUDE_REGEX_ARRAY: "Sample depth texture,Render to 3D RT,apply-all-post-processes"
                 BSTACK_TEST_TYPE: "webgpu"
@@ -289,28 +247,10 @@ jobs:
                 BROWSERSTACK_USERNAME: $(BROWSERSTACK_USERNAME)
                 BROWSERSTACK_ACCESS_KEY: $(BROWSERSTACK_ACCESS_KEY)
 
-          # Only upload reports when the run failed. The path is stable so the
-          # previous nightly's report is overwritten and the URL never changes.
-          - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/webgpuplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
-            displayName: "Delete previous nightly WebGPU report"
-            condition: failed()
-            continueOnError: true
-
-          - template: templates/upload-test-results.yml
+          - template: templates/replace-nightly-report.yml
             parameters:
-                reportDir: "packages/tools/tests/playwright-report"
-                fallbackReportDir: "playwright-report"
+                name: "nightly WebGPU"
                 deployPath: "$(NightlyReportRoot)/webgpuplaywright"
-                displayName: "Upload nightly WebGPU report"
-                condition: "failed()"
-                continueOnError: true
-
-          - bash: |
-                echo "##[section]Nightly Chrome WebGPU report URL"
-                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/webgpuplaywright/index.html"
-            displayName: "Log nightly WebGPU report URL"
-            condition: failed()
 
           - task: PublishTestResults@2
             displayName: "Publish Test Results"
@@ -326,6 +266,7 @@ jobs:
     # ============================================================================
     - job: ClosureCompile
       displayName: "Compile with closure"
+      condition: ne(variables['Build.CronSchedule.DisplayName'], 'Weekly performance tests')
       steps:
           - checkout: self
             clean: true
@@ -343,9 +284,12 @@ jobs:
                 jdkArchitectureOption: x64
                 jdkSourceOption: PreInstalled
 
+          # Install Closure Compiler outside the workspace. Installing it into the
+          # repository re-resolves the whole tree and fails on peer conflicts.
           - script: |
+                set -e
                 npm ci
-                npm install --no-save --package-lock=false google-closure-compiler
+                npm install --prefix "$(Agent.TempDirectory)/closure-compiler" --no-save --package-lock=false google-closure-compiler
             displayName: "npm ci and install Closure Compiler"
             env:
                 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
@@ -363,22 +307,22 @@ jobs:
                 command: custom
                 customCommand: "run build:umd"
 
-          - script: npx google-closure-compiler --js ./packages/public/umd/babylonjs/babylon.max.js --js_output_file file.out.js
+          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs/babylon.max.js --js_output_file file.out.js'
             displayName: "Test core"
 
-          - script: npx google-closure-compiler --js ./packages/public/umd/babylonjs-loaders/babylonjs.loaders.js --js_output_file loaders.out.js
+          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-loaders/babylonjs.loaders.js --js_output_file loaders.out.js'
             displayName: "Test loaders"
 
-          - script: npx google-closure-compiler --js ./packages/public/umd/babylonjs-serializers/babylonjs.serializers.js --js_output_file serializers.out.js
+          - script: '"$(Agent.TempDirectory)/closure-compiler/node_modules/.bin/google-closure-compiler" --js ./packages/public/umd/babylonjs-serializers/babylonjs.serializers.js --js_output_file serializers.out.js'
             displayName: "Test serializers"
 
     # ============================================================================
     # WEEKLY PERFORMANCE TESTS (Saturday)
-    # Runs ALL visualization tests (WebGL2 and WebGPU) as a single performance job.
+    # Runs ALL visualization tests as performance tests, split into a WebGL2
+    # and a WebGPU job that run one after the other so each gets every
+    # BrowserStack session and stays within the job time limit.
     # Compares the two most recent stable @babylonjs/core releases from npm,
     # e.g. 9.12.0 (baseline) vs 9.13.0 (candidate).
-    # Uses all available BrowserStack parallel agents.
-    # Job timeout is set to 120 minutes to accommodate the full suite.
     # ============================================================================
     - job: ResolvePerfVersions
       displayName: "Resolve perf versions"
@@ -415,7 +359,14 @@ jobs:
       displayName: "Weekly perf - all tests"
       dependsOn: ResolvePerfVersions
       condition: and(succeeded(), eq(variables['Build.CronSchedule.DisplayName'], 'Weekly performance tests'))
-      timeoutInMinutes: 120
+      timeoutInMinutes: 240
+      strategy:
+          maxParallel: 1
+          matrix:
+              WebGL2:
+                  PERF_ENGINE: "webgl2"
+              WebGPU:
+                  PERF_ENGINE: "webgpu"
       variables:
           PERF_CDN_BASELINE: $[ dependencies.ResolvePerfVersions.outputs['ResolveVersions.PERF_CDN_BASELINE'] ]
           PERF_CDN_CANDIDATE: $[ dependencies.ResolvePerfVersions.outputs['ResolveVersions.PERF_CDN_CANDIDATE'] ]
@@ -437,8 +388,8 @@ jobs:
 
           - bash: |
                 set +e
-                echo "Baseline: $(PERF_CDN_BASELINE), Candidate: $(PERF_CDN_CANDIDATE)"
-                .azure-pipelines/browserstack-wait.sh npx playwright test --config ./playwright.browserstack.config.ts
+                echo "Engine: ${PERF_ENGINE}, Baseline: $(PERF_CDN_BASELINE), Candidate: $(PERF_CDN_CANDIDATE)"
+                .azure-pipelines/browserstack-wait.sh npx playwright test --config ./playwright.browserstack.config.ts -g "Visualization Performance \\(${PERF_ENGINE}\\)"
                 EXIT=$?
                 if [ $EXIT -ne 0 ]; then
                   echo "##vso[task.setvariable variable=PerfTestsFailed]true"
@@ -446,13 +397,13 @@ jobs:
                   echo "##vso[task.setvariable variable=PerfTestsFailed]false"
                 fi
                 exit 0
-            displayName: "Performance - ALL (BStack)"
+            displayName: "Performance - ALL $(PERF_ENGINE) (BStack)"
             continueOnError: true
             env:
                 CDN_BASE_URL: "https://cdn.babylonjs.com"
                 CI: "true"
                 BSTACK_TEST_TYPE: "performance"
-                BSTACK_BUILD_NAME: "Weekly Perf - ALL ($(PERF_CDN_BASELINE) vs $(PERF_CDN_CANDIDATE))"
+                BSTACK_BUILD_NAME: "Weekly Perf - ALL $(PERF_ENGINE) ($(PERF_CDN_BASELINE) vs $(PERF_CDN_CANDIDATE))"
                 VISUALIZATION_PERF: "true"
                 VISUALIZATION_PERF_ALL: "true"
                 CDN_VERSION: $(PERF_CDN_BASELINE)
@@ -463,10 +414,10 @@ jobs:
                 BROWSERSTACK_USERNAME: $(BROWSERSTACK_USERNAME)
                 BROWSERSTACK_ACCESS_KEY: $(BROWSERSTACK_ACCESS_KEY)
 
-          # Upload reports only when the perf run failed. Path is stable so the
-          # previous weekly's report is overwritten and the URL never changes.
+          # Upload reports only when the perf run failed. Path is stable per
+          # engine so the previous weekly's report is overwritten.
           - script: |
-                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/perfplaywright" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
+                curl --fail-with-body --silent --show-error "$(DEPLOYMENT_SERVER)/$(DEPLOY_ENDPOINT_DELETE)?path=$(NightlyReportRoot)/perfplaywright-$(PERF_ENGINE)" -X POST -H "Authorization: Bearer $(DEPLOY_TOKEN)"
             displayName: "Delete previous weekly perf report"
             condition: eq(variables['PerfTestsFailed'], 'true')
             continueOnError: true
@@ -475,14 +426,14 @@ jobs:
             parameters:
                 reportDir: "packages/tools/tests/playwright-report"
                 fallbackReportDir: "playwright-report"
-                deployPath: "$(NightlyReportRoot)/perfplaywright"
+                deployPath: "$(NightlyReportRoot)/perfplaywright-$(PERF_ENGINE)"
                 displayName: "Upload weekly perf report"
                 condition: "eq(variables['PerfTestsFailed'], 'true')"
                 continueOnError: true
 
           - bash: |
                 echo "##[section]Weekly Perf report URL"
-                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/perfplaywright/index.html"
+                echo "  $(SNAPSHOT_CDN_URL)/$(NightlyReportRoot)/perfplaywright-$(PERF_ENGINE)/index.html"
             displayName: "Log weekly perf report URL"
             condition: eq(variables['PerfTestsFailed'], 'true')
 
@@ -492,4 +443,4 @@ jobs:
             inputs:
                 testResultsFormat: JUnit
                 testResultsFiles: "junit.xml"
-                testRunTitle: "Weekly Perf - ALL"
+                testRunTitle: "Weekly Perf - ALL $(PERF_ENGINE)"

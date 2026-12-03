@@ -89,6 +89,14 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(helper).toBeDefined();
     });
 
+    it("should render the background of each eye in a layer of its own target in multiview, from its first render", async () => {
+        const gltf = buildTransmissionGltf();
+        await ImportMeshAsync(`data:${gltf}`, scene);
+
+        // the transmissive materials are the only consumers of the target: it can render the eyes' views instead of itself
+        expect(getTransmissionHelper(scene).getOpaqueTarget()._renderEyeLayersInMultiview).toBe(true);
+    });
+
     it("should run depth peeling for the camera but not for the transmission background", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));

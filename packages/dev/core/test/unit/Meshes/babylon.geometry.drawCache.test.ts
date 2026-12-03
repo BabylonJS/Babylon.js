@@ -8,7 +8,8 @@ import { WebGPUDataBuffer } from "core/Meshes/WebGPU/webgpuDataBuffer";
 import { Scene } from "core/scene";
 import { Matrix } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
-import { type Mesh } from "core/Meshes/mesh";
+import { Mesh } from "core/Meshes/mesh";
+import { Geometry } from "core/Meshes/geometry";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { type DrawWrapper } from "core/Materials/drawWrapper";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
@@ -145,6 +146,18 @@ describe("Geometry WebGPU draw cache invalidation", () => {
         expectInvalidated(draws);
         expect(mesh.subMeshes[0]._getDrawWrapper(0)).toBe(draws[0].wrapper);
         expect(clone.subMeshes[0]._getDrawWrapper(7)).toBe(draws[3].wrapper);
+    });
+
+    it("allows vertex data before the first submesh and still invalidates subsequent meshes sharing the geometry", () => {
+        const geometry = new Geometry("shared", scene);
+        const pending = new Mesh("pending", scene);
+        geometry.applyToMesh(pending);
+        geometry.setVerticesData(VertexBuffer.UVKind, [0, 0, 1, 0, 1, 1]);
+
+        geometry.applyToMesh(mesh);
+        const draws = cacheDraws(mesh);
+        geometry.setVerticesData(VertexBuffer.UVKind, [0, 1, 1, 1, 1, 0]);
+        expectInvalidated(draws);
     });
 
     it("invalidates cached draws when adding a vertex buffer", () => {

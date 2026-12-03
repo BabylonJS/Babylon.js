@@ -3,6 +3,7 @@ import { type Material } from "core/Materials/material";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type Nullable } from "core/types";
 import { Color3, Color4 } from "core/Maths/math.color";
+import { Constants } from "core/Engines/constants";
 import { type IMaterialLoadingAdapter } from "./materialLoadingAdapter";
 import { type GLTFLoader } from "./glTFLoader";
 import {
@@ -305,6 +306,7 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
     /**
      * Sets the specular weight texture of the OpenPBR material.
      * If the same texture is used for specular color, optimizes by using alpha channel for weight.
+     * glTF stores the specular weight in the alpha channel, so a separate texture is read from alpha too.
      * @param value The specular weight texture or null
      */
     public set specularWeightTexture(value: Nullable<BaseTexture>) {
@@ -313,7 +315,15 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
             this._material._useSpecularWeightFromSpecularColorTexture = true;
             this._material._useSpecularWeightFromAlpha = true;
         } else {
+            // Assigning a new texture resets the material to red and marks it dirty, so select alpha afterwards.
+            const alreadyAssigned = this._material.specularWeightTexture === value;
             this._material.specularWeightTexture = value;
+            if (value && !this._material._useSpecularWeightFromAlpha) {
+                this._material._useSpecularWeightFromAlpha = true;
+                if (alreadyAssigned) {
+                    this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+                }
+            }
         }
     }
 

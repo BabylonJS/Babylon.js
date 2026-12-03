@@ -19,7 +19,7 @@ import { MaterialDefines } from "../materialDefines";
 import { type Engine } from "../../Engines/engine";
 import { type Scene } from "../../scene";
 import { type PBRBaseMaterial } from "./pbrBaseMaterial";
-import { BindTextureMatrix, PrepareDefinesForMergedUV } from "../materialHelper.functions";
+import { BindTextureMatrix, EffectHasDefine, EyeLayersNeedHighPrecision, GetMultiviewEyeLayers, PrepareDefinesForMergedUV } from "../materialHelper.functions";
 
 /**
  * @internal
@@ -56,6 +56,10 @@ export class MaterialSubSurfaceDefines extends MaterialDefines {
     public SS_ALBEDOFORTRANSLUCENCYTINT = false;
     public SS_USE_LOCAL_REFRACTIONMAP_CUBIC = false;
     public SS_USE_THICKNESS_AS_DEPTH = false;
+    /** The 2D refraction texture holds the view of each eye in a layer (multiview) */
+    public SS_REFRACTIONMAP_EYE_LAYERS = false;
+    /** The layers of the refraction texture are sampled in high precision (a full float capture) */
+    public SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
 
     public SS_USE_GLTF_TEXTURES = false;
     public SS_APPLY_ALBEDO_AFTER_SUBSURFACE = false;
@@ -500,6 +504,8 @@ export class PBRSubSurfaceConfiguration extends MaterialPluginBase {
             defines.SS_ALBEDOFORTRANSLUCENCYTINT = false;
             defines.SS_USE_LOCAL_REFRACTIONMAP_CUBIC = false;
             defines.SS_USE_THICKNESS_AS_DEPTH = false;
+            defines.SS_REFRACTIONMAP_EYE_LAYERS = false;
+            defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
             defines.SS_USE_GLTF_TEXTURES = false;
             defines.SS_TRANSLUCENCYCOLOR_TEXTURE = false;
             defines.SS_TRANSLUCENCYCOLOR_TEXTUREDIRECTUV = 0;
@@ -585,6 +591,18 @@ export class PBRSubSurfaceConfiguration extends MaterialPluginBase {
             if (this._isTranslucencyEnabled) {
                 defines.SS_ALBEDOFORTRANSLUCENCYTINT = this._useAlbedoToTintTranslucency;
             }
+        }
+
+        // In multiview, a 2D refraction texture rendered for the scene's camera holds the view of each eye in a layer
+        const eyeLayers =
+            defines.SS_REFRACTION && !defines.SS_REFRACTIONMAP_3D && defines.LODBASEDMICROSFURACE
+                ? GetMultiviewEyeLayers(this._getRefractionTexture(scene), defines.MULTIVIEW)
+                : null;
+        const eyeLayersHighp = EyeLayersNeedHighPrecision(eyeLayers);
+        if (defines.SS_REFRACTIONMAP_EYE_LAYERS !== !!eyeLayers || defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP !== eyeLayersHighp) {
+            defines.SS_REFRACTIONMAP_EYE_LAYERS = !!eyeLayers;
+            defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = eyeLayersHighp;
+            defines.markAsUnprocessed();
         }
     }
 
@@ -716,7 +734,10 @@ export class PBRSubSurfaceConfiguration extends MaterialPluginBase {
             }
 
             if (refractionTexture && MaterialFlags.RefractionTextureEnabled) {
-                if (lodBasedMicrosurface) {
+                // the sampler of the effect drawing, which can be the previous variant while the next one compiles
+                if ((defines.MULTIVIEW || defines.SS_REFRACTIONMAP_EYE_LAYERS) && EffectHasDefine(subMesh.effect, "SS_REFRACTIONMAP_EYE_LAYERS")) {
+                    uniformBuffer.setTexture("refractionSampler", (refractionTexture as RenderTargetTexture)._eyeLayersTexture);
+                } else if (lodBasedMicrosurface) {
                     uniformBuffer.setTexture("refractionSampler", refractionTexture);
                 } else {
                     uniformBuffer.setTexture("refractionSampler", refractionTexture._lodTextureMid || refractionTexture);

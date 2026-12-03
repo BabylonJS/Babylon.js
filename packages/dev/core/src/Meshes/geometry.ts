@@ -840,6 +840,9 @@ export class Geometry implements IGetSetVerticesData {
 
         // Render bundles retain buffer bindings even when the vertex layout does not change.
         for (const mesh of this._meshes) {
+            if (!mesh.subMeshes) {
+                continue;
+            }
             for (const subMesh of mesh.subMeshes) {
                 subMesh._invalidateVertexBuffers();
             }

@@ -1,3 +1,9 @@
+// A 2D refraction texture holding the view of each eye (multiview) defines these with its sampler (pbrFragmentSamplersDeclaration)
+#if defined(SS_REFRACTION) && (!defined(MULTIVIEW) || !defined(SS_REFRACTIONMAP_EYE_LAYERS))
+    #define refractionSampler2D sampler2D
+    #define refractionProjectionCoords(p, view, refractionMatrix) vec3(refractionMatrix * (view * vec4(p, 1.0)))
+#endif
+
 struct subSurfaceOutParams
 {
     vec3 specularEnvironmentReflectance;
@@ -50,7 +56,7 @@ struct subSurfaceOutParams
                     , in samplerCube refractionSamplerHigh
                 #endif
             #else
-                , in sampler2D refractionSampler
+                , in refractionSampler2D refractionSampler
                 #ifndef LODBASEDMICROSFURACE
                     , in sampler2D refractionSamplerLow
                     , in sampler2D refractionSamplerHigh
@@ -88,9 +94,9 @@ struct subSurfaceOutParams
                 refractionCoords = vec3(refractionMatrix * vec4(refractionCoords, 0));
             #else
                 #ifdef SS_USE_THICKNESS_AS_DEPTH
-                    vec3 vRefractionUVW = vec3(refractionMatrix * (view * vec4(vPositionW + refractionVector * thickness, 1.0)));
+                    vec3 vRefractionUVW = refractionProjectionCoords(vPositionW + refractionVector * thickness, view, refractionMatrix);
                 #else
-                    vec3 vRefractionUVW = vec3(refractionMatrix * (view * vec4(vPositionW + refractionVector * vRefractionInfos.z, 1.0)));
+                    vec3 vRefractionUVW = refractionProjectionCoords(vPositionW + refractionVector * vRefractionInfos.z, view, refractionMatrix);
                 #endif
                 vec2 refractionCoords = vRefractionUVW.xy / vRefractionUVW.z;
                 refractionCoords.y = 1.0 - refractionCoords.y;
@@ -220,7 +226,7 @@ struct subSurfaceOutParams
                 , in samplerCube refractionSamplerHigh
             #endif
         #else
-            , in sampler2D refractionSampler
+            , in refractionSampler2D refractionSampler
             #ifndef LODBASEDMICROSFURACE
                 , in sampler2D refractionSamplerLow
                 , in sampler2D refractionSamplerHigh

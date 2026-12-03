@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { NullEngine } from "core/Engines/nullEngine";
@@ -294,6 +294,27 @@ describe("WebXRLayers", () => {
             expect(createQuadLayer).not.toHaveBeenCalled();
             expect(updateRenderState).toHaveBeenCalledTimes(1);
             expect(updateRenderState.mock.lastCall?.[0].layers).toEqual([projectionLayer]);
+        });
+    });
+
+    describe("WebGPU projection layer initialization", () => {
+        it.each([undefined, 0.75, 1.5])("uses the requested scale (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor) => {
+            const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, colorFormat: 0x1908 } });
+
+            expect(feature.attach()).toBe(true);
+            expect(createProjectionLayer).toHaveBeenCalledExactlyOnceWith({
+                colorFormat: "rgba8unorm",
+                depthStencilFormat: "depth24plus-stencil8",
+                textureUsage: 0x10,
+                scaleFactor: scaleFactor ?? 1,
+            });
         });
     });
 
@@ -763,6 +784,49 @@ describe("WebXRLayers", () => {
             expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
             expect(render).toHaveBeenCalledOnce();
             renderTargetTexture.dispose();
+        });
+
+        it("renders a fullscreen ADT only into the render target that replaced the previous one", () => {
+            const projectionLayer = { textureWidth: 1024, textureHeight: 512 };
+            const quadLayer = { layout: "mono", width: 0, height: 0, needsRedraw: true, destroy: vi.fn() };
+            const binding = {
+                createProjectionLayer: vi.fn(() => projectionLayer),
+                createQuadLayer: vi.fn(() => quadLayer),
+                getSubImage: vi.fn(),
+            };
+            testGlobals.XRWebGLBinding = vi.fn().mockImplementation(function () {
+                return binding;
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._gl = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager);
+            feature.attach();
+            const texture = {};
+            addBabylonLayer(texture);
+            const wrapper = feature.addFullscreenAdvancedDynamicTexture(texture as any)!;
+            const provider = wrapper.renderTargetTextureProvider as WebXRCompositionLayerRenderTargetTextureProvider;
+            const [first, replacement] = ["first", "replacement"].map((name) => new RenderTargetTexture(`fullscreen ADT ${name}`, 1, scene));
+            const renderFirst = vi.spyOn(first, "render").mockImplementation(() => {});
+            const renderReplacement = vi.spyOn(replacement, "render").mockImplementation(() => {});
+            const babylonLayer = scene.layers[0];
+
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: first, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            // The sub-image was resized: the provider retires the first target and creates its replacement.
+            first.dispose();
+            provider.onRenderTargetTextureCreatedObservable.notifyObservers({ texture: replacement, eye: "none" });
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+
+            expect(renderFirst).toHaveBeenCalledOnce();
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([replacement]);
+
+            expect(feature.removeXRSessionLayer(wrapper)).toBe(true);
+            scene.onBeforeRenderObservable.notifyObservers(scene);
+            expect(renderReplacement).toHaveBeenCalledOnce();
+            expect(babylonLayer.renderTargetTextures).toEqual([]);
+            expect(babylonLayer.renderOnlyInRenderTargetTextures).toBe(false);
+            replacement.dispose();
         });
 
         it("uses a Babylon VideoTexture for media fallbacks without taking control of playback", () => {
