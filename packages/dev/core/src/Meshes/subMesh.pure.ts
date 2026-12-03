@@ -214,6 +214,8 @@ export class SubMesh implements ICullable {
     public _queueStamp = 0;
     /** @internal Written with _queueStamp: the index of the source of the frozen evaluation the submesh was dispatched for */
     public _queueOrder = 0;
+    /** @internal The order of its last dispatch by a rendering manager that records its evaluation (RenderingManager._recordsEvaluation) */
+    public _queueRank = 0;
 
     /** @internal */
     public _renderId = 0;

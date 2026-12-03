@@ -414,8 +414,20 @@ export class ObjectRenderer {
                         this._activeMeshes.data[index]._freeze();
                     }
                 }
-                this._prepareRenderingManager(0, true);
-                this._renderingManager._freezeQueues(this._activeMeshes, this.cameraForLOD ?? this._scene.activeCamera);
+                // the camera the evaluation selects the levels of detail with, read as it reads it, before its observers can change it
+                const lodCamera = this.cameraForLOD ?? this._scene.activeCamera;
+                this._renderingManager._recordsEvaluation = true;
+                // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._registerInstanceForRenderId)
+                this._scene.incrementRenderId();
+                try {
+                    this._prepareRenderingManager(0, true);
+                } catch (e) {
+                    if (!this._isFrozen) {
+                        this._renderingManager._unfreezeQueues();
+                    }
+                    throw e;
+                }
+                this._renderingManager._freezeQueues(this._activeMeshes, lodCamera);
                 this._isFrozen = true;
             },
             (err, isTimeout) => {
@@ -1169,47 +1181,64 @@ export class ObjectRenderer {
         }
 
         const meshes = manager._replacedMeshes;
-        for (let index = 0; index < meshes.length; index++) {
-            const mesh = meshes[index];
-            let drawn = false;
-            let evaluated = false;
-            for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
-                const sourceMesh = manager._sourceAt(source);
-                if (!sourceMesh) {
-                    continue;
-                }
-                drawn = true;
-                // the readiness of each source, as _prepareRenderingManager checks it
-                if (this.customIsReadyFunction ? !this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : !sourceMesh.isReady(this.refreshRate === 0)) {
-                    this.resetRefreshCounter();
-                    continue;
-                }
-                if (!evaluated) {
-                    evaluated = true;
-                    manager._replaceMesh(mesh);
-                    // the bounds the distance keys of the queues read
-                    RenderingManager._SyncReplacementBounds(mesh);
-                }
-                const subMeshes = mesh.subMeshes;
-                for (let subIndex = 0; subMeshes && subIndex < subMeshes.length; subIndex++) {
-                    const subMesh = subMeshes[subIndex];
-                    if (manager._claimReplacement(subMesh, source)) {
-                        // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
-                        const wasDispatched = subMesh._wasDispatched;
-                        subMesh._wasDispatched = false;
-                        manager.dispatch(subMesh, mesh);
-                        subMesh._wasDispatched ||= wasDispatched;
+        let changed: boolean;
+        try {
+            for (let index = 0; index < meshes.length; index++) {
+                const mesh = meshes[index];
+                let drawn = false;
+                let evaluated = false;
+                let drawsItself = false;
+                let instances: Nullable<AbstractMesh[]> = null;
+                for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
+                    const sourceMesh = manager._sourceAt(source);
+                    if (!sourceMesh) {
+                        continue;
+                    }
+                    drawn = true;
+                    // the readiness of each source, as _prepareRenderingManager checks it
+                    if (this.customIsReadyFunction ? !this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : !sourceMesh.isReady(this.refreshRate === 0)) {
+                        this.resetRefreshCounter();
+                        continue;
+                    }
+                    if (!evaluated) {
+                        evaluated = true;
+                        manager._replaceMesh(mesh);
+                        // the bounds the distance keys of the queues read
+                        RenderingManager._SyncReplacementBounds(mesh);
+                        instances = RenderingManager._ResetFrozenInstances(mesh, true);
+                    }
+                    // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
+                    if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
+                        drawsItself = true;
+                    } else {
+                        instances?.push(sourceMesh);
+                    }
+                    const subMeshes = mesh.subMeshes;
+                    for (let subIndex = 0; subMeshes && subIndex < subMeshes.length; subIndex++) {
+                        const subMesh = subMeshes[subIndex];
+                        if (manager._claimReplacement(subMesh, source)) {
+                            // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                            const wasDispatched = subMesh._wasDispatched;
+                            subMesh._wasDispatched = false;
+                            manager.dispatch(subMesh, mesh);
+                            subMesh._wasDispatched ||= wasDispatched;
+                        }
                     }
                 }
+                if (evaluated) {
+                    RenderingManager._EndFrozenInstances(mesh, true, drawsItself);
+                } else if (!drawn) {
+                    manager._replaceMesh(mesh);
+                }
             }
-            if (!drawn) {
-                manager._replaceMesh(mesh);
-            }
+        } finally {
+            // also when a readiness check throws: the queues hold what was dispatched, the meshes not evaluated wait
+            changed = manager._endReplacement();
         }
 
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = this.enableBoundingBoxRendering ? ((this._scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>) : null;
-        if (manager._endReplacement() && boundingBoxRenderer) {
+        if (changed && boundingBoxRenderer) {
             boundingBoxRenderer.reset();
             for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
                 boundingBoxRenderer._preActiveMesh(activeMeshes.data[meshIndex]);
@@ -1308,6 +1337,12 @@ export class ObjectRenderer {
             }
         }
         this._sceneUBOs = undefined as any;
+
+        // a freeze waiting for readiness stops, and nothing of the frozen evaluation or of the queues stays referenced
+        this._freezeActiveMeshesCancel?.();
+        this._freezeActiveMeshesCancel = null;
+        this._renderingManager._releaseFrozenQueues();
+        this._renderingManager.freeRenderingGroups();
 
         this._scene.removeObjectRenderer(this);
     }

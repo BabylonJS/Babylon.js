@@ -6,17 +6,18 @@ import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { FrameGraph } from "core/FrameGraph/frameGraph";
 import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
 import { Material } from "core/Materials/material";
+import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
-import { type AbstractMesh } from "core/Meshes/abstractMesh";
-import { type Mesh } from "core/Meshes/mesh";
+import { AbstractMesh } from "core/Meshes/abstractMesh";
+import { Mesh } from "core/Meshes/mesh";
 import "core/Meshes/instancedMesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { SmartArray } from "core/Misc/smartArray";
-import "core/Rendering/edgesRenderer";
+import { EdgesRenderer } from "core/Rendering/edgesRenderer";
 import { type RenderingGroup } from "core/Rendering/renderingGroup";
 import { type ObjectRenderer } from "core/Rendering/objectRenderer";
 import { type RenderingManager } from "core/Rendering/renderingManager";
@@ -37,7 +38,7 @@ interface IWorld {
     meshes: AbstractMesh[];
     material: (name: string, mode?: number) => StandardMaterial;
     box: (name: string, x: number, y: number, z: number, material: Material) => Mesh;
-    renderer: () => { customIsReadyFunction: (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean) => boolean } | null;
+    renderer: () => ObjectRenderer | null;
 }
 
 interface IScenario {
@@ -47,6 +48,8 @@ interface IScenario {
     build: (world: IWorld) => void;
     // changes the frozen scene, renders the frames it needs (frozen) and leaves what holds for the frame compared
     change: (world: IWorld, frame: () => void) => void;
+    // runs code of the application in the evaluation that freezes (before freezeActiveMeshes is called)
+    freeze?: (world: IWorld) => void;
 }
 
 const Describe = (subMesh: SubMesh) => `${subMesh.getMesh().name} ${subMesh.indexStart}+${subMesh.indexCount}`;
@@ -61,6 +64,14 @@ function CreateWorld(path: Path) {
     vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
         draws.push(Describe(this));
         return originalRender.call(this, enableAlphaMode);
+    });
+    // what the batch of each draw submits: the mesh itself or not, and the instances
+    const originalProcess = Mesh.prototype._processRendering;
+    vi.spyOn(Mesh.prototype, "_processRendering").mockImplementation(function (this: Mesh, ...args: Parameters<Mesh["_processRendering"]>) {
+        const [, subMesh, , , batch] = args;
+        const instances = batch.visibleInstances[subMesh._id];
+        draws.push(`batch of ${Describe(subMesh)}: self ${batch.renderSelf[subMesh._id]}, instances [${instances ? instances.map((instance) => instance.name).join(", ") : ""}]`);
+        return originalProcess.apply(this, args);
     });
     let task: FrameGraphObjectRendererTask | null = null;
     const world: IWorld = {
@@ -158,7 +169,7 @@ function CreateWorld(path: Path) {
         scene.dispose();
         engine.dispose();
     };
-    return { world, addFrameGraphAsync, manager, owner, frame, freezeAsync, snapshot, dispose };
+    return { world, addFrameGraphAsync, manager, owner, frame, freezeAsync, snapshot, dispose, draws };
 }
 
 // what a renderer's readiness check rejects: the scene evaluates a mesh only if it is ready, an object renderer asks its check
@@ -184,23 +195,93 @@ function Reject(world: IWorld, rejected: AbstractMesh[]) {
 
 const Reverse = (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!].reverse());
 
+// a camera with the pose of the camera of the world: an evaluation draws the same with either
+function Twin(world: IWorld) {
+    const twin = new FreeCamera("twin", world.camera.position.clone(), world.scene);
+    twin.rotation.copyFrom(world.camera.rotation);
+    return twin;
+}
+
+// switches the camera of the scene until the next frame
+function SwitchCamera(world: IWorld, camera: FreeCamera) {
+    world.scene.activeCamera = camera;
+    world.scene.onBeforeRenderObservable.addOnce(() => (world.scene.activeCamera = world.camera));
+}
+
+// a material whose render target the scene renders while an entry of the queues uses it
+function TargetMaterial(world: IWorld, name: string, mode: number) {
+    const target = new RenderTargetTexture(`${name} target`, 16, world.scene);
+    const material = world.material(name, mode);
+    Object.defineProperty(material, "hasRenderTargetTextures", { get: () => true });
+    material.getRenderTargetTextures = () => {
+        const targets = new SmartArray<RenderTargetTexture>(1);
+        targets.push(target);
+        return targets;
+    };
+    return material;
+}
+
+// two submeshes: the first uses the first material of the mesh (a multi material), the second the second one
+function SplitInTwo(mesh: Mesh) {
+    mesh.subdivide(2);
+    mesh.subMeshes[1].materialIndex = 1;
+}
+
+// a mesh with two submeshes whose materials have render targets, a producer then a consumer, that the scene evaluates in the reverse order
+function BuildReversedPair(world: IWorld) {
+    const pair = new MultiMaterial("pair", world.scene);
+    pair.subMaterials.push(TargetMaterial(world, "producer", Material.MATERIAL_ALPHABLEND), TargetMaterial(world, "consumer", Material.MATERIAL_OPAQUE));
+    SplitInTwo(world.box("pair", 0, 0, 2, pair));
+    world.box("unrelated", 0, 0, -2, world.material("plain", Material.MATERIAL_OPAQUE));
+    world.scene.getActiveSubMeshCandidates = (mesh: AbstractMesh) => {
+        const subMeshes = mesh.subMeshes.slice().reverse();
+        return { data: subMeshes, length: subMeshes.length };
+    };
+}
+
+// a source, a mesh between, an instance and a mirrored instance of the source
+function BuildInstances(world: IWorld) {
+    const material = world.material("transparent");
+    const source = world.box("source", 0, 0, 0, material);
+    world.box("between", 0, 0, 2, material);
+    const instance = source.createInstance("instance");
+    instance.position.set(0, 0, -2);
+    world.meshes.push(instance);
+    const mirrored = source.createInstance("mirrored");
+    mirrored.position.set(0, 2, 0);
+    mirrored.scaling.x = -1;
+    world.meshes.push(mirrored);
+}
+
+// a source, an instance of it with its own edges renderer, and another mesh
+function BuildEdgedInstance(world: IWorld) {
+    const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+    const source = world.box("source", 0, 0, 2, material);
+    const instance = source.createInstance("edged instance");
+    instance.position.set(0, 2, 0);
+    instance.enableEdgesRendering();
+    world.meshes.push(instance);
+    world.box("other", 0, 0, -2, material);
+}
+
+// a custom level of detail selector draws "chosen" (an invisible mesh of its own) for "chooser"
+function BuildCustomSelection(world: IWorld) {
+    const material = world.material("transparent");
+    world.box("first", 0, 0, 2, material);
+    const chooser = world.box("chooser", 0, 0, 0, material);
+    world.box("last", 0, 0, -2, material);
+    const chosen = CreateBox("chosen", { size: 0.5 }, world.scene);
+    chosen.material = material;
+    chosen.isVisible = false;
+    world.scene.customLODSelector = (mesh) => (mesh === chooser ? chosen : mesh);
+}
+
 const Scenarios: IScenario[] = [
     {
         // the readiness is checked for each source, as the normal path does
         name: "an instance of a replaced mesh is rejected by the readiness check: the source and its other instances draw the replacements",
         paths: Paths,
-        build: (world) => {
-            const material = world.material("transparent");
-            const source = world.box("source", 0, 0, 0, material);
-            world.box("between", 0, 0, 2, material);
-            const instance = source.createInstance("instance");
-            instance.position.set(0, 0, -2);
-            world.meshes.push(instance);
-            const mirrored = source.createInstance("mirrored");
-            mirrored.position.set(0, 2, 0);
-            mirrored.scaling.x = -1;
-            world.meshes.push(mirrored);
-        },
+        build: BuildInstances,
         change: (world, frame) => {
             Reject(world, [world.meshes[2]]);
             Reverse(world.meshes[0] as Mesh);
@@ -268,15 +349,56 @@ const Scenarios: IScenario[] = [
         // the association of a source with the mesh a custom selector chose is the frozen one
         name: "a mesh a custom level of detail selector draws for another mesh is replaced",
         paths: Paths,
-        build: (world) => {
-            const material = world.material("transparent");
-            world.box("first", 0, 0, 2, material);
-            const chooser = world.box("chooser", 0, 0, 0, material);
-            world.box("last", 0, 0, -2, material);
-            const chosen = CreateBox("chosen", { size: 0.5 }, world.scene);
-            chosen.material = material;
-            chosen.isVisible = false;
-            world.scene.customLODSelector = (mesh) => (mesh === chooser ? chosen : mesh);
+        build: BuildCustomSelection,
+        change: (world, frame) => {
+            Reverse(world.scene.getMeshByName("chosen") as Mesh);
+            frame();
+        },
+    },
+    {
+        // the association is recorded as the evaluation that freezes dispatched, before its observers run
+        name: "an observer of the evaluation that freezes switches the camera, then a mesh a custom level of detail selector draws for another mesh is replaced",
+        paths: Paths,
+        build: BuildCustomSelection,
+        freeze: (world) => {
+            const twin = Twin(world);
+            const renderer = world.renderer();
+            if (!renderer) {
+                world.scene.onAfterActiveMeshesEvaluationObservable.addOnce(() => SwitchCamera(world, twin));
+                return;
+            }
+            // the last observer of the evaluation of the renderer (outside its renderings: the evaluation that freezes) selects with the twin
+            const observer = world.scene.onAfterParticlesRenderingObservable.add(() => {
+                if (world.engine.currentRenderPassId !== renderer.renderPassId) {
+                    world.scene.onAfterParticlesRenderingObservable.remove(observer);
+                    renderer.cameraForLOD = twin;
+                    world.scene.onBeforeRenderObservable.addOnce(() => (renderer.cameraForLOD = world.camera));
+                }
+            });
+        },
+        change: (world, frame) => {
+            Reverse(world.scene.getMeshByName("chosen") as Mesh);
+            frame();
+        },
+    },
+    {
+        // the selection of a source is the one the evaluation made for it, whatever camera it made it with
+        name: "the readiness check of the last mesh switches the camera during the evaluation that freezes, then a mesh a custom level of detail selector draws for an earlier mesh is replaced",
+        paths: ["the scene"],
+        build: BuildCustomSelection,
+        freeze: (world) => {
+            const twin = Twin(world);
+            const last = world.meshes[2];
+            const isReady = last.isReady.bind(last);
+            let armed = true;
+            vi.spyOn(last, "isReady").mockImplementation((completeCheck?: boolean) => {
+                // the check of the evaluation (the one of the readiness of the scene is complete)
+                if (armed && !completeCheck) {
+                    armed = false;
+                    SwitchCamera(world, twin);
+                }
+                return isReady(completeCheck);
+            });
         },
         change: (world, frame) => {
             Reverse(world.scene.getMeshByName("chosen") as Mesh);
@@ -381,11 +503,60 @@ const Scenarios: IScenario[] = [
             frame();
         },
     },
+    {
+        // within a source, the order of the evaluation is the order of its submesh candidates, not the one of the submeshes of its mesh
+        name: "an unrelated mesh is replaced while the submesh candidates reverse a producer and a consumer of render targets on one mesh",
+        paths: ["the scene"],
+        build: BuildReversedPair,
+        change: (world, frame) => {
+            Reverse(world.meshes[1] as Mesh);
+            frame();
+        },
+    },
+    {
+        name: "a mesh whose submesh candidates reverse a producer and a consumer of render targets gets two new submeshes",
+        paths: ["the scene"],
+        build: BuildReversedPair,
+        change: (world, frame) => {
+            SplitInTwo(world.meshes[0] as Mesh);
+            frame();
+        },
+    },
+    {
+        // an edges renderer registered by the activation of an instance (InstancedMesh._postActivate), not by a dispatch
+        name: "an instance with its own edges renderer shares the geometry of its source, and another mesh is replaced",
+        paths: Paths,
+        build: BuildEdgedInstance,
+        change: (world, frame) => {
+            Reverse(world.meshes[2] as Mesh);
+            frame();
+        },
+    },
+    {
+        name: "the source of an instance with its own edges renderer is replaced",
+        paths: Paths,
+        build: BuildEdgedInstance,
+        change: (world, frame) => {
+            Reverse(world.meshes[0] as Mesh);
+            frame();
+        },
+    },
+    {
+        // the batch draws the accepted sources only (the scene asks the source for the readiness of its instances: the frame graph only)
+        name: "the source of a replaced mesh is rejected by the readiness check: its instances draw the replacements without it",
+        paths: ["a frame graph object renderer"],
+        build: BuildInstances,
+        change: (world, frame) => {
+            Reject(world, [world.meshes[0]]);
+            Reverse(world.meshes[0] as Mesh);
+            frame();
+        },
+    },
 ];
 
 it.each(Scenarios.flatMap((scenario) => scenario.paths.map((path) => ({ ...scenario, path }))))(
     "refreshes frozen queues as an unfrozen evaluation of the same frame fills them, when $name, through $path",
-    async ({ path, build, change }) => {
+    async ({ path, build, change, freeze }) => {
         const { world, addFrameGraphAsync, owner, frame, freezeAsync, snapshot, dispose } = CreateWorld(path);
         try {
             build(world);
@@ -395,6 +566,7 @@ it.each(Scenarios.flatMap((scenario) => scenario.paths.map((path) => ({ ...scena
             frame();
             await world.scene.whenReadyAsync();
             frame();
+            freeze?.(world);
             await freezeAsync();
             frame();
             const refreshes = vi.spyOn(owner(), "_dispatchReplacementSubMeshes");
@@ -420,12 +592,21 @@ it.each(Scenarios.flatMap((scenario) => scenario.paths.map((path) => ({ ...scena
     }
 );
 
+// the searches of an edges renderer in an array (Array.prototype.indexOf, of which SmartArray.indexOf is one)
+function SpyEdgesSearches() {
+    const searches = vi.spyOn(Array.prototype, "indexOf");
+    return {
+        count: () => searches.mock.calls.filter((call) => call[0] instanceof EdgesRenderer).length,
+        restore: () => searches.mockRestore(),
+    };
+}
+
 it.each(Paths)("refreshes a batch of replaced meshes with one readiness check per source and no search of the queues, through %s", async (path) => {
     const { world, addFrameGraphAsync, frame, freezeAsync, snapshot, dispose } = CreateWorld(path);
     try {
         const material = world.material("transparent");
         for (let index = 0; index < 48; index++) {
-            world.box(`box${index}`, 0, (index % 8) - 4, Math.floor(index / 8) - 3, material);
+            world.box(`box${index}`, 0, (index % 8) - 4, Math.floor(index / 8) - 3, material).enableEdgesRendering();
         }
         if (path !== "the scene") {
             await addFrameGraphAsync();
@@ -447,9 +628,147 @@ it.each(Paths)("refreshes a batch of replaced meshes with one readiness check pe
         }
         searches.mockRestore();
         const refreshed = snapshot();
+        expect(refreshed.groups[0].edges).toHaveLength(48);
+
+        // One replacement among 47 retained edged meshes: the edges renderers they keep are found without a search.
+        const retainedSearches = vi.spyOn(SmartArray.prototype, "indexOf");
+        const edgesSearches = SpyEdgesSearches();
+        Reverse(world.meshes[20] as Mesh);
+        frame();
+        const edgesSearchCount = edgesSearches.count();
+        edgesSearches.restore();
+        expect(edgesSearchCount).toBe(0);
+        expect(retainedSearches).not.toHaveBeenCalled();
+        retainedSearches.mockRestore();
+        const retained = snapshot();
+        expect(retained.groups[0].edges).toEqual(refreshed.groups[0].edges);
+
         world.scene.unfreezeActiveMeshes();
         frame();
-        expect(refreshed).toEqual(snapshot());
+        expect(retained).toEqual(snapshot());
+    } finally {
+        dispose();
+    }
+});
+
+// What a readiness check run by a refresh can do to the queues being merged: turn maintainStateBetweenFrames on (which claims and compacts the
+// queues), or render them. Two meshes are replaced; the readiness check of the second runs the code once the first one's replacement is queued.
+const RefreshCallbacks = [
+    { callback: "turns maintainStateBetweenFrames on", run: (manager: RenderingManager) => (manager.maintainStateBetweenFrames = true) },
+    {
+        callback: "renders",
+        run: (manager: RenderingManager, world: IWorld) => {
+            const renderer = world.renderer();
+            if (renderer) {
+                renderer.render();
+            } else {
+                world.scene.render();
+            }
+        },
+    },
+];
+
+it.each(Paths.flatMap((path) => RefreshCallbacks.map((callback) => ({ path, ...callback }))))(
+    "keeps the replacements of two meshes when the readiness check of the second $callback during the refresh, through $path",
+    async ({ path, run }) => {
+        const { world, addFrameGraphAsync, manager, frame, freezeAsync, dispose, draws } = CreateWorld(path);
+        try {
+            const material = world.material("transparent");
+            const [a, b] = ["a", "b"].map((name, index) => world.box(name, 0, 0, 2 - 4 * index, material));
+            world.box("other", 0, 3, 0, material);
+            if (path !== "the scene") {
+                await addFrameGraphAsync();
+                world.renderer()!.customIsReadyFunction = (mesh) => mesh.isReady(true);
+            }
+            frame();
+            await world.scene.whenReadyAsync();
+            frame();
+            await freezeAsync();
+            const isReady = b.isReady.bind(b);
+            let calls = 0;
+            let waiting: AbstractMesh[] = [];
+            vi.spyOn(b, "isReady").mockImplementation((...args) => {
+                if (manager()._refreshing && calls++ === 0) {
+                    // in the refresh, once the replacement of "a" is in the queues
+                    waiting = manager()._replacedMeshes.slice();
+                    run(manager(), world);
+                }
+                return isReady(...args);
+            });
+            Reverse(a);
+            Reverse(b);
+            for (let index = 0; index < 3; index++) {
+                frame();
+                const drawn = draws.slice();
+                expect(drawn.filter((draw) => draw === "a 0+36")).toHaveLength(1);
+                expect(drawn.filter((draw) => draw === "b 0+36")).toHaveLength(1);
+                expect(drawn.filter((draw) => draw === "other 0+36")).toHaveLength(1);
+            }
+            expect(calls).toBeGreaterThan(0);
+            expect(waiting).toEqual([a, b]);
+            for (const mesh of [a, b]) {
+                const queued = manager().renderingGroups[0]._queues[2];
+                expect(queued.data.slice(0, queued.length)).toContain(mesh.subMeshes[0]);
+            }
+            manager().maintainStateBetweenFrames = false;
+        } finally {
+            dispose();
+        }
+    }
+);
+
+// everything an object reaches through its properties, arrays, maps and sets, except through a scene (which references all its meshes)
+function ReachedMeshes(root: object) {
+    const seen = new Set<object>([root]);
+    const reached: string[] = [];
+    const pending: object[] = [root];
+    while (pending.length) {
+        const value = pending.pop()!;
+        const children = value instanceof Map ? [...value.keys(), ...value.values()] : value instanceof Set ? [...value] : Object.values(value);
+        for (const child of children) {
+            if (!child || typeof child !== "object" || seen.has(child) || child instanceof Scene) {
+                continue;
+            }
+            seen.add(child);
+            if (child instanceof AbstractMesh || child instanceof SubMesh) {
+                reached.push(child instanceof SubMesh ? `submesh of ${child.getMesh().name}` : child.name);
+                continue;
+            }
+            pending.push(child);
+        }
+    }
+    return reached;
+}
+
+it.each(Paths)("references no mesh from the rendering manager of %s once it is disposed while frozen, without an unfreeze", async (path) => {
+    const { world, addFrameGraphAsync, manager, frame, freezeAsync, dispose } = CreateWorld(path);
+    try {
+        const material = world.material("transparent");
+        const [replaced, waiting] = ["replaced", "waiting"].map((name, index) => world.box(name, 0, 0, 2 - 4 * index, material));
+        world.box("kept", 0, 3, 0, material);
+        if (path !== "the scene") {
+            await addFrameGraphAsync();
+            world.renderer()!.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        }
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+        // a refresh lists the entries (RenderingManager._dispatchOrder), and a mesh waits for its readiness (_replacedMeshes)
+        Reject(world, [waiting]);
+        Reverse(replaced);
+        Reverse(waiting);
+        frame();
+        const disposed = manager();
+        expect(disposed._replacedMeshes).toEqual([waiting]);
+        expect(ReachedMeshes(disposed)).toContain("kept");
+        if (path === "the scene") {
+            world.scene.dispose();
+        } else {
+            // the renderer of the task (FrameGraph.dispose leaves its tasks to their owner)
+            world.renderer()!.dispose();
+        }
+        expect(ReachedMeshes(disposed)).toEqual([]);
     } finally {
         dispose();
     }

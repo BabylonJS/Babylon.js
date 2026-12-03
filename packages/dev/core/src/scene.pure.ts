@@ -4882,8 +4882,22 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.updateTransformMatrix();
             }
 
-            this._evaluateActiveMeshes();
-            this._renderingManager._freezeQueues(this._activeMeshes, this.activeCamera);
+            // the evaluation records itself before its observers run (see RenderingManager._freezeQueues), or the queues are claimed as they are
+            const renderingManager = this._renderingManager;
+            renderingManager._recordsEvaluation = true;
+            // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._preActivate)
+            this.incrementRenderId();
+            try {
+                this._evaluateActiveMeshes();
+            } catch (e) {
+                if (!this._activeMeshesFrozen) {
+                    renderingManager._unfreezeQueues();
+                }
+                throw e;
+            }
+            if (!renderingManager._refreshesReleases) {
+                renderingManager._freezeQueues(this._activeMeshes, this.activeCamera);
+            }
             this._activeMeshesFrozen = true;
             this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
             this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -5081,8 +5095,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 mesh._postActivate();
             }
         }
-        if (this._activeMeshesFrozen && this._activeMeshes.length) {
-            // evaluated again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this evaluation on
+        if (this._renderingManager._recordsEvaluation && this._activeMeshes.length) {
+            // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
+            // evaluation on, as it dispatched, whatever its observers change after (the camera)
             this._renderingManager._freezeQueues(this._activeMeshes, this.activeCamera);
         }
 
@@ -5153,29 +5168,46 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return false;
         }
         const meshes = manager._replacedMeshes;
-        for (let index = 0; index < meshes.length; index++) {
-            const mesh = meshes[index];
-            let drawn = false;
-            let evaluated = false;
-            for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
-                const sourceMesh = manager._sourceAt(source);
-                drawn ||= !!sourceMesh;
-                if (!sourceMesh?.isReady()) {
-                    continue;
+        let changed: boolean;
+        try {
+            for (let index = 0; index < meshes.length; index++) {
+                const mesh = meshes[index];
+                let drawn = false;
+                let evaluated = false;
+                let drawsItself = false;
+                let instances: Nullable<AbstractMesh[]> = null;
+                for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
+                    const sourceMesh = manager._sourceAt(source);
+                    drawn ||= !!sourceMesh;
+                    if (!sourceMesh?.isReady()) {
+                        continue;
+                    }
+                    if (!evaluated) {
+                        evaluated = true;
+                        manager._replaceMesh(mesh);
+                        // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
+                        RenderingManager._SyncReplacementBounds(mesh);
+                        instances = RenderingManager._ResetFrozenInstances(mesh, false);
+                    }
+                    // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
+                    if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
+                        drawsItself = true;
+                    } else {
+                        instances?.push(sourceMesh);
+                    }
+                    this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
                 }
-                if (!evaluated) {
-                    evaluated = true;
+                if (evaluated) {
+                    RenderingManager._EndFrozenInstances(mesh, false, drawsItself);
+                } else if (!drawn) {
                     manager._replaceMesh(mesh);
-                    // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
-                    RenderingManager._SyncReplacementBounds(mesh);
                 }
-                this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
             }
-            if (!drawn) {
-                manager._replaceMesh(mesh);
-            }
+        } finally {
+            // also when a readiness check throws: the queues hold what was dispatched, the meshes not evaluated wait
+            changed = manager._endReplacement();
         }
-        if (manager._endReplacement()) {
+        if (changed) {
             // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
             const activeMeshes = this._activeMeshes;
             for (const step of this._beforeEvaluateActiveMeshStage) {
