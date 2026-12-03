@@ -116,6 +116,9 @@ export class TransmissionHelper {
     private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
     // The scene's default material that the meshes without a material were classified with, once one was.
     private _classifiedDefaultMaterial: Nullable<Material> = null;
+    // The meshes without a material that were classified while they had no submeshes, so were drawing nothing. A mesh can get
+    // its geometry later (a ground from a height map gets it when the image is loaded); it is then drawn with the default material.
+    private readonly _meshesWithoutSubMeshes = new Set<AbstractMesh>();
     // The targets the helper created. A refraction texture that is one of them was bound by the helper, not by the application.
     private readonly _createdTargets = new WeakSet<object>();
 
@@ -238,14 +241,21 @@ export class TransmissionHelper {
      */
     private _getEffectiveMaterial(mesh: AbstractMesh): Nullable<Material> {
         if (mesh.material) {
+            this._meshesWithoutSubMeshes.delete(mesh);
             return mesh.material;
         }
-        // The default material is created on first use, so it isn't requested for a mesh that draws nothing.
-        if (!mesh.subMeshes?.length || !this._scene._hasDefaultMaterial) {
+        // The default material is created on first use, so it isn't requested for a mesh that draws nothing. The mesh is
+        // classified again by _refreshMeshesWithoutMaterial when it gets submeshes.
+        if (!mesh.subMeshes?.length) {
+            this._meshesWithoutSubMeshes.add(mesh);
+            return null;
+        }
+        this._meshesWithoutSubMeshes.delete(mesh);
+        if (!this._scene._hasDefaultMaterial) {
             return null;
         }
         const defaultMaterial = this._scene.defaultMaterial;
-        // Recorded on first use only: a later change is found by _refreshDefaultMaterial, which reclassifies all the meshes using it.
+        // Recorded on first use only: a later change is found by _refreshMeshesWithoutMaterial, which reclassifies all the meshes using it.
         if (!this._classifiedDefaultMaterial) {
             this._classifiedDefaultMaterial = defaultMaterial;
         }
@@ -253,16 +263,27 @@ export class TransmissionHelper {
     }
 
     /**
-     * Reclassify the meshes without a material when the scene's default material, which they are drawn with, has changed.
-     * The scene doesn't notify the change, so it is checked before a mesh is classified or its cache indices are read, by the
-     * ready check, and before each capture. The caches are updated in place, in one pass: the opaque one is the target's render list.
+     * Reclassify the meshes without a material when the scene's default material, which they are drawn with, has changed, and
+     * the ones that got submeshes since they were classified without any. The scene notifies neither, so they are checked before
+     * a mesh is classified or its cache indices are read, by the ready check, and before each capture. The caches are updated
+     * in place, in one pass: the opaque one is the target's render list.
      */
-    private _refreshDefaultMaterial(): void {
-        // Checked only once the default material is used, so that the check doesn't create it.
-        if (!this._classifiedDefaultMaterial || this._scene.defaultMaterial === this._classifiedDefaultMaterial) {
+    private _refreshMeshesWithoutMaterial(): void {
+        // The default material is checked only once it is used, so that the check doesn't create it.
+        const defaultMaterialChanged = !!this._classifiedDefaultMaterial && this._scene.defaultMaterial !== this._classifiedDefaultMaterial;
+        let meshesWithNewSubMeshes: Nullable<Set<AbstractMesh>> = null;
+        for (const mesh of this._meshesWithoutSubMeshes) {
+            if (mesh.subMeshes?.length) {
+                (meshesWithNewSubMeshes ??= new Set()).add(mesh);
+            }
+        }
+        if (!defaultMaterialChanged && !meshesWithNewSubMeshes) {
             return;
         }
-        this._classifiedDefaultMaterial = this._scene.defaultMaterial;
+        if (defaultMaterialChanged) {
+            this._classifiedDefaultMaterial = this._scene.defaultMaterial;
+        }
+        const needsClassification = (mesh: AbstractMesh) => (defaultMaterialChanged && !mesh.material) || !!meshesWithNewSubMeshes?.has(mesh);
 
         const opaqueMeshes = this._opaqueMeshesCache;
         const transparentMeshes = this._transparentMeshesCache;
@@ -271,7 +292,7 @@ export class TransmissionHelper {
         let kept = 0;
         for (let i = 0; i < opaqueMeshes.length; i++) {
             const mesh = opaqueMeshes[i];
-            if (!mesh.material && this._classifyMeshMaterials(mesh) === "transparent") {
+            if (needsClassification(mesh) && this._classifyMeshMaterials(mesh) === "transparent") {
                 toTransparent.push(mesh);
             } else {
                 opaqueMeshes[kept++] = mesh;
@@ -281,7 +302,7 @@ export class TransmissionHelper {
         kept = 0;
         for (let i = 0; i < transparentMeshes.length; i++) {
             const mesh = transparentMeshes[i];
-            if (!mesh.material && this._classifyMeshMaterials(mesh) !== "transparent") {
+            if (needsClassification(mesh) && this._classifyMeshMaterials(mesh) !== "transparent") {
                 toOpaque.push(mesh);
             } else {
                 transparentMeshes[kept++] = mesh;
@@ -415,7 +436,7 @@ export class TransmissionHelper {
             }
             this._pendingClassifications.delete(mesh);
             // A mesh without a material is classified by the scene's default material, which it is drawn with.
-            this._refreshDefaultMaterial();
+            this._refreshMeshesWithoutMaterial();
             const classification = this._classifyMeshMaterials(mesh);
             if (classification === "transparent") {
                 if (this._transparentMeshesCache.indexOf(mesh) === -1) {
@@ -446,7 +467,7 @@ export class TransmissionHelper {
         if (reconcile) {
             this._reconcileMeshes();
         }
-        this._refreshDefaultMaterial();
+        this._refreshMeshesWithoutMaterial();
         return this._pendingClassifications.size === 0;
     }
 
@@ -481,6 +502,7 @@ export class TransmissionHelper {
         }
         this._translucentMaterialIndices.delete(mesh);
         this._opaqueOnlySubMeshes.delete(mesh);
+        this._meshesWithoutSubMeshes.delete(mesh);
     }
 
     private _parseScene(): void {
@@ -494,7 +516,7 @@ export class TransmissionHelper {
     // When one of the meshes in the scene has its material changed, make sure that it's in the correct cache list.
     private _onMeshMaterialChanged(mesh: AbstractMesh) {
         // Reclassify the meshes using a changed default material first: that moves this mesh too if it has no material any more.
-        this._refreshDefaultMaterial();
+        this._refreshMeshesWithoutMaterial();
         const transparentIdx = this._transparentMeshesCache.indexOf(mesh);
         const opaqueIdx = this._opaqueMeshesCache.indexOf(mesh);
 
@@ -566,8 +588,9 @@ export class TransmissionHelper {
 
         let saveSceneEnvIntensity: number;
         this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
-            // Meshes without a material are drawn with the scene's default material, which may have changed since they were classified.
-            this._refreshDefaultMaterial();
+            // Meshes without a material are drawn with the scene's default material, which may have changed since they were classified,
+            // or which they may have started to draw with by getting submeshes.
+            this._refreshMeshesWithoutMaterial();
             // Scene depth peeling uses the camera's prepass even with no transparent meshes.
             // Capture only the opaque background when OIT is active, without changing the camera pass.
             objectRenderer.renderTransparentMeshes = !this._scene._useOrderIndependentTransparency;
@@ -605,7 +628,7 @@ export class TransmissionHelper {
 
         // Bind the new target to the translucent materials of the transparent and mixed meshes (see _bindCapture), once the
         // meshes without a material are classified with the current default material.
-        this._refreshDefaultMaterial();
+        this._refreshMeshesWithoutMaterial();
         for (const mesh of this._transparentMeshesCache) {
             this._classifyMeshMaterials(mesh);
         }
@@ -635,6 +658,7 @@ export class TransmissionHelper {
         this._materialObservers.clear();
         this._pendingClassifications.clear();
         this._classifiedDefaultMaterial = null;
+        this._meshesWithoutSubMeshes.clear();
 
         this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;

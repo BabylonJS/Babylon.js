@@ -2,7 +2,7 @@ import { describe, it, beforeEach, afterEach, expect, vi } from "vitest";
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { Mesh } from "core/Meshes/mesh";
-import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { CreateBox, CreateBoxVertexData } from "core/Meshes/Builders/boxBuilder";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
@@ -283,6 +283,32 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         await scene.whenReadyAsync();
         expect(helper._opaqueMeshesCache).not.toContain(box);
         expect(helper._transparentMeshesCache).toContain(box);
+    });
+
+    it("should move a mesh without a material out of the opaque target when it gets its geometry later, and the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        // Like a ground created from a height map, the meshes are classified before their geometry is loaded.
+        const captured = new Mesh("captured", scene);
+        const awaited = new Mesh("awaited", scene);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(captured);
+        expect(helper._opaqueMeshesCache).toContain(awaited);
+
+        // The scene doesn't notify that a mesh gets submeshes: the next capture reclassifies it.
+        CreateBoxVertexData({}).applyToMesh(captured);
+        helper.getOpaqueTarget().render();
+        expect(helper._opaqueMeshesCache).not.toContain(captured);
+        expect(helper._transparentMeshesCache).toContain(captured);
+
+        // So does the ready check.
+        CreateBoxVertexData({}).applyToMesh(awaited);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(awaited);
+        expect(helper._transparentMeshesCache).toContain(awaited);
     });
 
     it("should keep the refraction texture of a transmissive default material, also when the target is recreated", async () => {
