@@ -720,9 +720,9 @@ export class ShadowGenerator implements IShadowGenerator {
 
     /**
      * Enables or disables shadows with varying strength based on the transparency
-     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility
+     * When it is enabled, the strength of the shadow is taken equal to mesh.visibility * material.alpha
      * If you enabled an alpha texture on your material, the alpha value read from the texture is also combined to compute the strength:
-     *          mesh.visibility * alpha
+     *          mesh.visibility * material.alpha * textureAlpha
      * See useOpacityTextureForTransparentShadow for the texture and channel the alpha is read from.
      * Note that by definition transparencyShadow must be set to true for enableSoftTransparentShadow to work!
      */
