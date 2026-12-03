@@ -8,7 +8,7 @@ import { Logger } from "core/Misc/logger";
 import { type Observable } from "core/Misc/observable";
 import { Vector3 } from "core/Maths/math.vector";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
-import { WebXRFeatureName, WebXRFeaturesManager, type IWebXRFeature } from "core/XR/webXRFeaturesManager";
+import { WebXRFeatureName, WebXRFeaturesManager, type IWebXRFeature, type WebXRFeatureNameType } from "core/XR/webXRFeaturesManager";
 import { WebXRAbstractFeature } from "core/XR/features/WebXRAbstractFeature";
 import { RegisterWebXRAnchorSystem, type WebXRAnchorSystem } from "core/XR/features/WebXRAnchorSystem.pure";
 import { type IWebXRHitResult, RegisterWebXRHitTest, type WebXRHitTest } from "core/XR/features/WebXRHitTest.pure";
@@ -298,7 +298,7 @@ const SessionRuntimes: ISessionRuntime[] = [
 
 interface IManagedFeature {
     nativeName: string;
-    name: string;
+    name: WebXRFeatureNameType;
     options?: object;
     /** The observable that fires when the feature turns frame data into results. */
     results: (feature: IWebXRFeature) => Observable<any>;
