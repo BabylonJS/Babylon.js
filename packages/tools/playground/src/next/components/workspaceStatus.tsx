@@ -1,4 +1,4 @@
-import { type FunctionComponent } from "react";
+import { type FunctionComponent, useCallback } from "react";
 
 import { Caption1, makeStyles, tokens } from "@fluentui/react-components";
 
@@ -28,6 +28,7 @@ const BackendLabels: Record<EffectiveBackend, string> = { webgl1: "WebGL 1", web
 
 const useStyles = makeStyles({
     root: {
+        flexShrink: 0,
         display: "flex",
         flexWrap: "wrap",
         alignItems: "center",
@@ -35,8 +36,18 @@ const useStyles = makeStyles({
         padding: `${tokens.spacingVerticalXXS} ${tokens.spacingHorizontalS}`,
         overflowWrap: "anywhere",
         color: tokens.colorNeutralForeground2,
+        borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
     },
 });
+
+const WorkspaceFps: FunctionComponent<{ runService: IRunService }> = (props) => {
+    const { runService } = props;
+    const fps = useObservableState(
+        useCallback(() => (runService.fps === undefined ? undefined : Math.round(runService.fps)), [runService]),
+        runService.onChanged
+    );
+    return fps === undefined ? null : <Caption1>{fps} FPS</Caption1>;
+};
 
 /**
  * Displays document and run status without announcing every FPS update.
@@ -46,24 +57,46 @@ const useStyles = makeStyles({
 export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) => {
     const { actions, documentService, runService } = props;
     const classes = useStyles();
-    const runtime = useObservableState(() => documentService.document.runtime, documentService.onChanged);
+    const runtime = useObservableState(
+        useCallback(() => documentService.document.runtime, [documentService]),
+        documentService.onChanged
+    );
     const version = useObservableState(
-        () =>
-            (actions.runState === "running" ? actions.frameworkVersion : undefined) ??
-            documentService.document.framework.version ??
-            documentService.document.resolution?.dependencies["@babylonjs/core"]?.version,
+        useCallback(
+            () =>
+                (actions.availability.run && actions.runState === "running" ? actions.frameworkVersion : undefined) ??
+                documentService.document.framework.version ??
+                documentService.document.resolution?.dependencies["@babylonjs/core"]?.version,
+            [actions, documentService]
+        ),
         actions.onChanged,
         documentService.onChanged,
         runService.onChanged
     );
     const saveState = useObservableState(
-        () => (actions.isSaving ? "Saving" : documentService.isDirty ? "Unsaved changes" : documentService.origin.kind === "snippet" ? "Saved" : "Not saved"),
+        useCallback(
+            () =>
+                actions.isSaving
+                    ? "Saving"
+                    : documentService.isDirty
+                      ? "Unsaved changes"
+                      : actions.availability.save && documentService.origin.kind === "snippet"
+                        ? "Saved"
+                        : "Not saved",
+            [actions, documentService]
+        ),
         actions.onChanged,
         documentService.onChanged
     );
-    const runState = useObservableState(() => actions.runState, actions.onChanged, runService.onChanged);
-    const backend = useObservableState(() => runService.backend, runService.onChanged);
-    const fps = useObservableState(() => (runService.fps === undefined ? undefined : Math.round(runService.fps)), runService.onChanged);
+    const runState = useObservableState(
+        useCallback(() => actions.runState, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const backend = useObservableState(
+        useCallback(() => (actions.availability.run && runService.state === "running" ? runService.backend : undefined), [actions, runService]),
+        runService.onChanged
+    );
 
     return (
         <div className={classes.root} role="group" aria-label="Playground status">
@@ -71,8 +104,9 @@ export const WorkspaceStatus: FunctionComponent<WorkspaceStatusProps> = (props) 
             {version && <Caption1>Version {version}</Caption1>}
             {backend && <Caption1>{BackendLabels[backend]}</Caption1>}
             <Caption1 aria-live="polite">{saveState}</Caption1>
-            <Caption1 aria-live="polite">{RunLabels[runState]}</Caption1>
-            {fps !== undefined && <Caption1>{fps} FPS</Caption1>}
+            {!actions.availability.save && <Caption1>Save unavailable</Caption1>}
+            <Caption1 aria-live="polite">{actions.availability.run ? RunLabels[runState] : "Preview execution unavailable"}</Caption1>
+            {actions.availability.run && <WorkspaceFps runService={runService} />}
         </div>
     );
 };

@@ -19,15 +19,17 @@ import {
     ResolverServiceIdentity,
     RunServiceIdentity,
 } from "../contracts/services";
-import { MakeWorkspaceActions } from "./workspaceActions";
+import { type WorkspaceAvailability, MakeWorkspaceActions } from "./workspaceActions";
 
 /**
  * Creates the workspace shell service for the root containing both the toolbar and the panes.
  * @param root Playground root.
+ * @param availability Commands backed by real services in this entry point.
  * @returns The workspace service definition.
  */
 export const MakeWorkspaceServiceDefinition = (
-    root: HTMLElement
+    root: HTMLElement,
+    availability: WorkspaceAvailability
 ): ServiceDefinition<[], [IShellService, IDocumentService, IEditorService, IResolverService, IRunService, IToastService]> => ({
     friendlyName: "Playground Workspace",
     consumes: [ShellServiceIdentity, DocumentServiceIdentity, EditorServiceIdentity, ResolverServiceIdentity, RunServiceIdentity, ToastServiceIdentity],
@@ -39,7 +41,7 @@ export const MakeWorkspaceServiceDefinition = (
         // Fluent menus portal to the document body rather than the Playground root.
         const fullscreenTarget = fullscreenDocument.documentElement;
         const narrowQuery = fullscreenDocument.defaultView?.matchMedia(NarrowWorkspaceQuery);
-        const actions = MakeWorkspaceActions(fullscreenDocument, documentService, resolverService, runService, toastService);
+        const actions = MakeWorkspaceActions(fullscreenDocument, documentService, resolverService, runService, toastService, availability);
 
         const notifyViewChanged = () => onChanged.notifyObservers();
         fullscreenDocument.addEventListener("fullscreenchange", notifyViewChanged);
@@ -86,10 +88,16 @@ export const MakeWorkspaceServiceDefinition = (
             },
         };
 
-        const workspaceContent: FunctionComponent = () => <Workspace editorService={editorService} runService={runService} controller={controller} />;
+        const workspaceContent: FunctionComponent = () => (
+            <Workspace
+                editorService={editorService}
+                runService={runService}
+                controller={controller}
+                footer={<WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />}
+            />
+        );
         const identityContent: FunctionComponent = () => <WorkspaceIdentity documentService={documentService} />;
         const commandBarContent: FunctionComponent = () => <WorkspaceCommandBar actions={actions} documentService={documentService} runService={runService} />;
-        const statusContent: FunctionComponent = () => <WorkspaceStatus actions={actions} documentService={documentService} runService={runService} />;
         const viewControlsContent: FunctionComponent = () => <WorkspaceViewControls controller={controller} />;
 
         const registrations = [
@@ -128,13 +136,6 @@ export const MakeWorkspaceServiceDefinition = (
                 order: -200,
                 teachingMoment: false,
                 component: viewControlsContent,
-            }),
-            shellService.addToolbarItem({
-                key: "PlaygroundStatus",
-                horizontalLocation: "left",
-                verticalLocation: "bottom",
-                teachingMoment: false,
-                component: statusContent,
             }),
         ];
 

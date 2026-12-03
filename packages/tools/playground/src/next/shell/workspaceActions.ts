@@ -5,6 +5,12 @@ import { type RunState } from "../contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService } from "../contracts/services";
 
 export type WorkspaceActions = ReturnType<typeof MakeWorkspaceActions>;
+export type WorkspaceAvailability = {
+    /** The runner actually executes the current snippet. */
+    readonly run: boolean;
+    /** The document service persists recoverable revisions. */
+    readonly save: boolean;
+};
 
 /**
  * Coordinates shell commands that need more than one Playground service.
@@ -13,6 +19,7 @@ export type WorkspaceActions = ReturnType<typeof MakeWorkspaceActions>;
  * @param resolverService Prepares the runnable snapshot.
  * @param runService Owns the preview runtime.
  * @param toastService Reports command failures.
+ * @param availability Commands backed by real services in this entry point.
  * @returns The disposable workspace commands and their observable UI state.
  */
 export function MakeWorkspaceActions(
@@ -20,7 +27,8 @@ export function MakeWorkspaceActions(
     documentService: IDocumentService,
     resolverService: IResolverService,
     runService: IRunService,
-    toastService: IToastService
+    toastService: IToastService,
+    availability: WorkspaceAvailability
 ) {
     const onChanged = new Observable<void>();
     let activeRun: AbortController | undefined;
@@ -39,6 +47,7 @@ export function MakeWorkspaceActions(
 
     const actions = {
         onChanged,
+        availability,
         get runState() {
             return runStateOverride ?? runService.state;
         },
@@ -49,16 +58,22 @@ export function MakeWorkspaceActions(
             return isSaving;
         },
         get canChangeDocument() {
-            return !isSaving && !isStopping;
+            return !disposed && !isSaving && !isStopping;
+        },
+        get canSave() {
+            return availability.save && actions.canChangeDocument;
         },
         get canRun() {
-            return !activeRun && !isStopping && runService.state !== "preparing";
+            return availability.run && !disposed && !activeRun && !isStopping && runService.state !== "preparing";
         },
         get canStop() {
-            return !isStopping && (!!activeRun || runService.state === "preparing" || runService.state === "running");
+            return availability.run && !disposed && !isStopping && (!!activeRun || runService.state === "preparing" || runService.state === "running");
         },
         runAsync: async () => {
             if (!actions.canRun) {
+                return;
+            }
+            if (runService.state === "running" && (!(await actions.stopAsync()) || !actions.canRun)) {
                 return;
             }
             const request = new AbortController();
@@ -109,7 +124,7 @@ export function MakeWorkspaceActions(
             }
         },
         saveAsync: async () => {
-            if (!actions.canChangeDocument) {
+            if (!actions.canSave) {
                 return;
             }
             isSaving = true;
@@ -124,15 +139,33 @@ export function MakeWorkspaceActions(
             }
         },
         newDocumentAsync: async () => {
-            if (actions.canChangeDocument && (!actions.canStop || (await actions.stopAsync())) && !disposed) {
-                try {
-                    documentService.newDocument(documentService.document.runtime);
-                    runStateOverride = undefined;
-                    frameworkVersion = undefined;
-                    onChanged.notifyObservers();
-                } catch (error) {
-                    reportError("Could not create a new snippet", error);
+            if (!actions.canChangeDocument) {
+                return;
+            }
+            try {
+                if (actions.canStop) {
+                    let documentChanged = false;
+                    const observer = documentService.onChanged.add(() => {
+                        documentChanged = true;
+                    });
+                    try {
+                        if (!(await actions.stopAsync()) || disposed) {
+                            return;
+                        }
+                        if (documentChanged) {
+                            toastService.showToast("The snippet changed while stopping the preview. Choose New again to start over.", { intent: "warning" });
+                            return;
+                        }
+                    } finally {
+                        observer.remove(true);
+                    }
                 }
+                documentService.newDocument(documentService.document.runtime);
+                runStateOverride = undefined;
+                frameworkVersion = undefined;
+                onChanged.notifyObservers();
+            } catch (error) {
+                reportError("Could not create a new snippet", error);
             }
         },
         dispose: () => {
@@ -145,12 +178,12 @@ export function MakeWorkspaceActions(
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-        if (event.isComposing || (event.target instanceof Element && event.target.closest("[aria-modal='true']"))) {
+        if (event.isComposing) {
             return;
         }
-        const run = event.key === "Enter" && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
-        const save = event.key.toLowerCase() === "s" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
-        if (run || save) {
+        const run = availability.run && event.altKey && event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+        const save = availability.save && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !event.altKey && !event.shiftKey;
+        if ((run || save) && !(event.target instanceof Element && event.target.closest("[aria-modal='true']"))) {
             event.preventDefault();
             event.stopPropagation();
             if (!event.repeat) {

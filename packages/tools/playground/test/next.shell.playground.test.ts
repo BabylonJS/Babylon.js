@@ -69,12 +69,11 @@ test.describe("Playground next workspace", () => {
         await expect(run).toBeInViewport({ ratio: 1 });
         await expect(page.getByRole("button", { name: "Enter fullscreen" })).toBeInViewport({ ratio: 1 });
         await expect(page.getByRole("link", { name: "Classic" })).toBeInViewport({ ratio: 1 });
-        await run.click();
-        const status = page.getByRole("group", { name: "Playground status" });
-        await expect(status.getByText("Running", { exact: true })).toBeVisible();
+        await expect(run).toBeDisabled();
         await page.getByRole("button", { name: "More actions" }).click();
-        await page.getByRole("menuitem", { name: "Stop" }).click();
-        await expect(status.getByText("Stopped", { exact: true })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Stop" })).toBeDisabled();
+        await expect(page.getByRole("menuitem", { name: "Save" })).toBeDisabled();
+        await page.keyboard.press("Escape");
 
         await codeButton.click();
         await expect(originalEditor).toBeVisible();
@@ -82,37 +81,43 @@ test.describe("Playground next workspace", () => {
         await expect(originalRunner).toBeAttached();
     });
 
-    test("reports the effective run and save status when using shortcuts from the editor", async ({ page }) => {
+    test("does not promise execution or persistence in the deployed preview", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
         const status = page.getByRole("group", { name: "Playground status" });
         await expect(status.getByText("Babylon.js ESM")).toBeVisible();
         await expect(status.getByText("Version 0.0.0-mock")).toBeVisible();
-        await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
-        await expect(status.getByText("Idle", { exact: true })).toBeVisible();
-        await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
 
         const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
         await editor.press("ControlOrMeta+a");
-        await page.keyboard.insertText("// Edited before running");
+        await page.keyboard.insertText("// Keep this until confirmed");
         await expect(status.getByText("Unsaved changes")).toBeVisible();
         await editor.press("Alt+Enter");
-        await expect(status.getByText("Running", { exact: true })).toBeVisible();
-        await expect(status.getByText("Unsaved changes")).toBeVisible();
-        await expect(status.getByText("WebGL 2")).toBeVisible();
-        await expect(status.getByText("60 FPS")).toBeVisible();
-
-        for (const shortcut of ["Control+s", "Meta+s"]) {
-            await editor.press("ControlOrMeta+a");
-            await page.keyboard.insertText(`// Edited before ${shortcut}`);
-            await expect(status.getByText("Unsaved changes")).toBeVisible();
-            await editor.press(shortcut);
-            await expect(status.getByText("Saved", { exact: true })).toBeVisible();
-        }
-
-        await page.getByRole("button", { name: "Stop", exact: true }).click();
-        await expect(status.getByText("Stopped", { exact: true })).toBeVisible();
+        await editor.press("ControlOrMeta+s");
+        await expect(status.getByText("Preview execution unavailable")).toBeVisible();
+        await expect(status.getByText("Save unavailable")).toBeVisible();
         await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
+
+        await page.getByRole("button", { name: "New", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Start a new snippet?" })).toBeVisible();
+    });
+
+    test("keeps every status visible when enlarged text wraps on a narrow screen", async ({ page }) => {
+        await page.setViewportSize({ width: 320, height: 800 });
+        await OpenWorkspaceAsync(page);
+        await page.addStyleTag({ content: '[aria-label="Playground status"] { zoom: 2; }' });
+
+        const status = page.getByRole("group", { name: "Playground status" });
+        const profile = status.getByText("Babylon.js ESM");
+        const preview = status.getByText("Preview execution unavailable");
+        await expect(profile).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Version 0.0.0-mock")).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Not saved", { exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Save unavailable", { exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(preview).toBeInViewport({ ratio: 1 });
+        expect((await preview.boundingBox())!.y).toBeGreaterThan((await profile.boundingBox())!.y);
     });
 
     test("confirms before replacing a snippet with unsaved edits", async ({ page }) => {

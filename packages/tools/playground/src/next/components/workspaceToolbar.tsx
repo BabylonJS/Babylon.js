@@ -164,9 +164,24 @@ export const CurrentPlaygroundLink: FunctionComponent = () => <Link url={Current
 export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = (props) => {
     const { actions, documentService, runService } = props;
     const classes = useStyles();
-    const canRun = useObservableState(() => actions.canRun, actions.onChanged, runService.onChanged);
-    const canStop = useObservableState(() => actions.canStop, actions.onChanged, runService.onChanged);
-    const canChangeDocument = useObservableState(() => actions.canChangeDocument, actions.onChanged);
+    const canRun = useObservableState(
+        useCallback(() => actions.canRun, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const canStop = useObservableState(
+        useCallback(() => actions.canStop, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const canSave = useObservableState(
+        useCallback(() => actions.canSave, [actions]),
+        actions.onChanged
+    );
+    const canChangeDocument = useObservableState(
+        useCallback(() => actions.canChangeDocument, [actions]),
+        actions.onChanged
+    );
     const [confirmNew, setConfirmNew] = useState(false);
 
     const requestNewAsync = async () => {
@@ -179,7 +194,15 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
 
     return (
         <div className={classes.controls} role="group" aria-label="Playground actions">
-            <Button className={classes.command} appearance="primary" icon={PlayRegular} label="Run" title="Run (Alt+Enter)" disabled={!canRun} onClick={actions.runAsync} />
+            <Button
+                className={classes.command}
+                appearance="primary"
+                icon={PlayRegular}
+                label="Run"
+                title={actions.availability.run ? "Run (Alt+Enter)" : "Preview execution unavailable"}
+                disabled={!canRun}
+                onClick={actions.runAsync}
+            />
             <div className={mergeClasses(classes.controls, classes.secondaryActions)}>
                 <Button className={classes.command} appearance="subtle" icon={StopRegular} label="Stop" disabled={!canStop} onClick={actions.stopAsync} />
                 <Button
@@ -187,8 +210,8 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                     appearance="subtle"
                     icon={SaveRegular}
                     label="Save"
-                    title="Save (Ctrl+S or Cmd+S)"
-                    disabled={!canChangeDocument}
+                    title={actions.availability.save ? "Save (Ctrl+S or Cmd+S)" : "Save unavailable"}
+                    disabled={!canSave}
                     onClick={actions.saveAsync}
                 />
                 <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
@@ -203,7 +226,7 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             <MenuItem icon={<StopRegular />} disabled={!canStop} onClick={actions.stopAsync}>
                                 Stop
                             </MenuItem>
-                            <MenuItem icon={<SaveRegular />} disabled={!canChangeDocument} onClick={actions.saveAsync}>
+                            <MenuItem icon={<SaveRegular />} disabled={!canSave} onClick={actions.saveAsync}>
                                 Save
                             </MenuItem>
                             <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>

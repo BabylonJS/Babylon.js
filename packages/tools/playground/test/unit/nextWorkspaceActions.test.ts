@@ -1,0 +1,155 @@
+// @vitest-environment happy-dom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
+
+import { type IExecutionSnapshot } from "../../src/next/contracts/runner";
+import { type IDocumentService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
+import { MockDocumentServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
+import { type WorkspaceAvailability, MakeWorkspaceActions } from "../../src/next/shell/workspaceActions";
+
+const Disposers: (() => void)[] = [];
+
+afterEach(() => {
+    Disposers.splice(0).forEach((dispose) => dispose());
+});
+
+function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save: true }) {
+    const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
+    const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
+    const runService = MockRunServiceDefinition.factory() as IRunService;
+    const toastService = { showToast: vi.fn() } satisfies IToastService;
+    const actions = MakeWorkspaceActions(document, documentService, resolverService, runService, toastService, availability);
+    Disposers.push(actions.dispose);
+    return { actions, documentService, resolverService, runService, toastService };
+}
+
+describe("Playground next workspace actions", () => {
+    it("does not save or run with unavailable services, even through the shortcuts", async () => {
+        const { actions, documentService, resolverService } = CreateWorkspace({ run: false, save: false });
+        const save = vi.spyOn(documentService, "saveAsync");
+        const resolve = vi.spyOn(resolverService, "createSnapshotAsync");
+        documentService.setFileContent("index.js", "// Keep my changes");
+
+        for (const keys of [
+            { key: "s", ctrlKey: true },
+            { key: "s", metaKey: true },
+            { key: "Enter", altKey: true },
+        ]) {
+            const event = new KeyboardEvent("keydown", { ...keys, cancelable: true });
+            document.dispatchEvent(event);
+            expect(event.defaultPrevented).toBe(false);
+        }
+        await actions.saveAsync();
+        await actions.runAsync();
+
+        expect(save).not.toHaveBeenCalled();
+        expect(resolve).not.toHaveBeenCalled();
+        expect(documentService.isDirty).toBe(true);
+    });
+
+    it("runs and saves with the shortcuts before the editor can consume them", async () => {
+        const { documentService, runService } = CreateWorkspace();
+        const run = vi.spyOn(runService, "runAsync");
+        const save = vi.spyOn(documentService, "saveAsync");
+        const editor = document.createElement("textarea");
+        editor.addEventListener("keydown", (event) => event.stopPropagation());
+        document.body.appendChild(editor);
+        Disposers.push(() => editor.remove());
+
+        const runEvent = new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true });
+        editor.dispatchEvent(runEvent);
+        expect(runEvent.defaultPrevented).toBe(true);
+        await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+
+        for (const modifiers of [{ ctrlKey: true }, { metaKey: true }]) {
+            documentService.setFileContent("index.js", "// Save from the editor");
+            const saveEvent = new KeyboardEvent("keydown", { key: "s", ...modifiers, bubbles: true, cancelable: true });
+            editor.dispatchEvent(saveEvent);
+            expect(saveEvent.defaultPrevented).toBe(true);
+            await vi.waitFor(() => expect(documentService.isDirty).toBe(false));
+        }
+        expect(save).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["fulfills", "rejects"] as const)("cancels snapshot creation when the resolver later %s", async (outcome) => {
+        const { actions, documentService, resolverService, runService, toastService } = CreateWorkspace();
+        const snapshot = await resolverService.createSnapshotAsync(documentService.document);
+        const pending = Promise.withResolvers<IExecutionSnapshot>();
+        const resolve = vi.spyOn(resolverService, "createSnapshotAsync").mockReturnValueOnce(pending.promise);
+        const run = vi.spyOn(runService, "runAsync");
+
+        const first = actions.runAsync();
+        const signal = resolve.mock.calls[0]?.[1];
+        expect(actions.canStop).toBe(true);
+        await actions.stopAsync();
+        expect(signal?.aborted).toBe(true);
+        expect(actions.canRun).toBe(true);
+
+        if (outcome === "fulfills") {
+            pending.resolve(snapshot);
+        } else {
+            pending.reject(new Error("Late resolver failure"));
+        }
+        await first;
+        expect(run).not.toHaveBeenCalled();
+        expect(actions.runState).toBe("stopped");
+        expect(toastService.showToast).not.toHaveBeenCalled();
+
+        await actions.runAsync();
+        expect(run).toHaveBeenCalledOnce();
+        expect(actions.runState).toBe("running");
+    });
+
+    it("preserves edits made while New waits for the preview to stop", async () => {
+        const { actions, documentService, runService, toastService } = CreateWorkspace();
+        await actions.runAsync();
+        documentService.setFileContent("index.js", "// The edits the user confirmed discarding");
+        const stop = runService.stopAsync;
+        const pending = Promise.withResolvers<void>();
+        vi.spyOn(runService, "stopAsync").mockImplementationOnce(async () => {
+            await pending.promise;
+            await stop();
+        });
+
+        const replacement = actions.newDocumentAsync();
+        documentService.setFileContent("index.js", "// A newer edit");
+        pending.resolve();
+        await replacement;
+
+        expect(documentService.document.files["index.js"]).toBe("// A newer edit");
+        expect(documentService.isDirty).toBe(true);
+        expect(actions.runState).toBe("stopped");
+        expect(toastService.showToast).toHaveBeenCalledWith(expect.stringContaining("Choose New again"), { intent: "warning" });
+    });
+
+    it("stops the previous preview before publishing preparation or failure of a rerun", async () => {
+        const { actions, resolverService, runService, toastService } = CreateWorkspace();
+        const run = vi.spyOn(runService, "runAsync");
+        await actions.runAsync();
+        expect(runService.backend).toBe("webgl2");
+        expect(runService.fps).toBe(60);
+        const pending = Promise.withResolvers<IExecutionSnapshot>();
+        const started = Promise.withResolvers<void>();
+        vi.spyOn(resolverService, "createSnapshotAsync").mockImplementationOnce(() => {
+            started.resolve();
+            return pending.promise;
+        });
+
+        const rerun = actions.runAsync();
+        await started.promise;
+        expect(actions.runState).toBe("preparing");
+        expect(runService.backend).toBeUndefined();
+        expect(runService.fps).toBeUndefined();
+
+        pending.reject(new Error("Invalid source"));
+        await rerun;
+        expect(actions.runState).toBe("failed");
+        expect(run).toHaveBeenCalledOnce();
+        expect(runService.backend).toBeUndefined();
+        expect(runService.fps).toBeUndefined();
+        expect(actions.canRun).toBe(true);
+        expect(toastService.showToast).toHaveBeenCalledWith("Could not run the snippet: Invalid source", { intent: "error" });
+    });
+});

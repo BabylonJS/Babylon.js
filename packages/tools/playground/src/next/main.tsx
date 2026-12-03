@@ -16,7 +16,7 @@ MakeModularTool({
         MockEditorServiceDefinition,
         ResolverServiceDefinition,
         MockRunServiceDefinition,
-        MakeWorkspaceServiceDefinition(RootElement),
+        MakeWorkspaceServiceDefinition(RootElement, { run: false, save: false }),
         MakeReadyServiceDefinition(RootElement),
     ],
     toolbarMode: "full",
