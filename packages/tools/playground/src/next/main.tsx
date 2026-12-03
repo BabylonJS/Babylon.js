@@ -1,3 +1,5 @@
+import "./editor/monacoWorkerSetup";
+
 import { MakeModularTool } from "shared-ui-components/modularTool/modularTool";
 
 import { EditorServiceDefinition } from "./editor/editorService";

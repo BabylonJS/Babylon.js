@@ -155,8 +155,8 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
     return { source: source.join("") + content.slice(start), nestedBlock };
 }
 
-const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m;
-const ExplicitWgsl = /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
+const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+\s+\w+)/m;
+const ExplicitWgsl = /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\b(?:attribute|varying)\s+\w+\s*:|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
 
 function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string, currentLanguage?: string) {
     if (ExtFromPath(path) !== "fx") {
@@ -167,10 +167,13 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
     if (ExplicitGlsl.test(source)) {
         return "glsl";
     }
+    if (ExplicitWgsl.test(source)) {
+        return "wgsl";
+    }
 
     // A non-nesting scan may expose commented-out GLSL. When nesting is balanced, it can only retain an existing GLSL mode.
     const tryNonNesting = nestedBlock === "unclosed" || (nestedBlock === "balanced" && currentLanguage === "glsl");
-    if (tryNonNesting && !ExplicitWgsl.test(source)) {
+    if (tryNonNesting) {
         const { source: glslSource } = StripShaderComments(content, false);
         // A stray closer means the GLSL scan exposed text from a nested comment.
         if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {

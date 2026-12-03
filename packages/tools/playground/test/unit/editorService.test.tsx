@@ -277,6 +277,19 @@ describe("PlaygroundEditorService", () => {
         service.dispose();
     });
 
+    test.each([
+        ["attribute position: vec3f;\n@vertex fn main() {}", "wgsl"],
+        ["varying uv : vec2f;", "wgsl"],
+        ["attribute highp vec3 position;", "glsl"],
+    ])("recognizes shader declarations in %s as %s", (source, language) => {
+        const documentService = createDocumentService();
+        documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": source } });
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(models[0].language).toBe(language);
+        service.dispose();
+    });
+
     test.each(["fn main() {}", "var<private> counter: u32;", "var<storage, read> data: array<u32>;"])("keeps ambiguous FX edits in GLSL but switches for %s", (wgsl) => {
         const documentService = createDocumentService();
         const shader = "#define LIGHT 1.0\n/* Example opener: /* */\nprecision mediump float;\nvoid main() { gl_FragColor = vec4(LIGHT); }";
