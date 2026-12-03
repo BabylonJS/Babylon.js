@@ -17,6 +17,7 @@ import "core/Meshes/instancedMesh";
 import { SubMesh } from "core/Meshes/subMesh";
 import { SmartArray } from "core/Misc/smartArray";
 import { DepthRenderer } from "core/Rendering/depthRenderer";
+import "core/Rendering/boundingBoxRenderer";
 import { RenderingGroup } from "core/Rendering/renderingGroup";
 import { type RenderingManager } from "core/Rendering/renderingManager";
 import { ThinDepthPeelingRenderer } from "core/Rendering/thinDepthPeelingRenderer";
@@ -77,7 +78,7 @@ const All = ["changed 0+36", "far 0+36", "near 0+36"];
 const Others = ["far 0+36", "near 0+36"];
 
 // A frame graph with one object renderer task that draws the boxes to a texture, built in the null engine (which creates no GPU texture).
-async function AddFrameGraphAsync(recorded: ReturnType<typeof CreateRecordedScene>) {
+async function AddFrameGraphAsync(recorded: ReturnType<typeof CreateRecordedScene>, taskCount = 1) {
     const { engine, scene, camera, boxes } = recorded;
     vi.spyOn(engine, "buildTextureLayout").mockImplementation((enabled) => enabled.map((value, index) => (value ? index + 1 : 0)));
     vi.spyOn(engine, "_createInternalTexture").mockImplementation((_size, _options, _delay, source) => new InternalTexture(engine, source ?? InternalTextureSource.RenderTarget));
@@ -100,14 +101,18 @@ async function AddFrameGraphAsync(recorded: ReturnType<typeof CreateRecordedScen
         },
         sizeIsPercentage: false,
     });
-    const task = new FrameGraphObjectRendererTask("objects", frameGraph, scene);
-    task.targetTexture = color;
-    task.camera = camera;
-    task.objectList = { meshes: boxes, particleSystems: [] };
-    frameGraph.addTask(task);
+    const tasks: FrameGraphObjectRendererTask[] = [];
+    for (let index = 0; index < taskCount; index++) {
+        const task = new FrameGraphObjectRendererTask(`objects${index}`, frameGraph, scene);
+        task.targetTexture = color;
+        task.camera = camera;
+        task.objectList = { meshes: boxes, particleSystems: [] };
+        frameGraph.addTask(task);
+        tasks.push(task);
+    }
     await frameGraph.buildAsync(false);
     scene.frameGraph = frameGraph;
-    return { frameGraph, task, renderer: task.objectRenderer };
+    return { frameGraph, task: tasks[0], renderer: tasks[0].objectRenderer, tasks };
 }
 
 it.each(
@@ -1040,6 +1045,130 @@ it("drops a mesh disposed while the active meshes are frozen from the frozen lis
         const active = renderer.getActiveMeshes();
         expect(active.data.slice(0, active.length).map((mesh) => mesh.name)).toEqual(["far", "near"]);
         expect(active.data).not.toContain(changed);
+        expect(renderer._isFrozen).toBe(true);
+        scene.frameGraph = null;
+        frameGraph.dispose();
+    } finally {
+        recorded.dispose();
+    }
+});
+
+// Several renderers draw the same mesh: the first that dispatches a replacement sets its dispatch flag, which a rendering manager that keeps its
+// queues between frames reads as "already queued".
+it.each([
+    { path: "two frame graph object renderers", frameGraph: true, firstToDispatch: "the first renderer" },
+    { path: "two frame graph object renderers", frameGraph: true, firstToDispatch: "the second renderer" },
+    { path: "the scene and a render target", frameGraph: false, firstToDispatch: "the render target" },
+    { path: "the scene and a render target", frameGraph: false, firstToDispatch: "the scene" },
+])(
+    "adds the replacement to every frozen queue kept between frames that held the released submesh, whoever dispatches it first ($path, $firstToDispatch first)",
+    async ({ frameGraph: useFrameGraph, firstToDispatch }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, camera, boxes, changed, draws, render } = recorded;
+        try {
+            // the draws of each renderer
+            const passes: Record<string, string[]> = {};
+            const watch = (name: string, before: { add: (callback: () => void) => unknown }, after: { add: (callback: () => void) => unknown }) => {
+                let start = 0;
+                before.add(() => (start = draws.length));
+                after.add(() => (passes[name] = draws.slice(start).sort()));
+            };
+            let graph: Awaited<ReturnType<typeof AddFrameGraphAsync>> | null = null;
+            let target: RenderTargetTexture | null = null;
+            const kept: RenderingManager[] = [];
+            if (useFrameGraph) {
+                graph = await AddFrameGraphAsync(recorded, 2);
+                graph.tasks.forEach((task, index) => {
+                    watch(`renderer${index}`, task.objectRenderer.onBeforeRenderObservable, task.objectRenderer.onAfterRenderObservable);
+                    kept.push(task.objectRenderer.renderingManager);
+                });
+            } else {
+                target = new RenderTargetTexture("target", 16, scene);
+                target.activeCamera = camera;
+                target.renderList = boxes;
+                watch("target", target.onBeforeRenderObservable, target.onAfterRenderObservable);
+                kept.push(scene.renderingManager);
+            }
+            const frame = () => {
+                if (target && firstToDispatch === "the render target") {
+                    target.render();
+                }
+                const all = render();
+                if (target && firstToDispatch === "the scene") {
+                    target.render();
+                }
+                return all;
+            };
+            frame();
+            await scene.whenReadyAsync();
+            frame();
+            scene.freezeActiveMeshes(false, undefined, undefined, false);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            frame();
+            for (const manager of kept) {
+                manager.maintainStateBetweenFrames = true;
+            }
+            if (graph && firstToDispatch === "the second renderer") {
+                // the second renderer takes the replacement first: its queues are refreshed before those of the first one
+                const second = graph.tasks[1].objectRenderer as any;
+                const first = graph.tasks[0].objectRenderer as any;
+                const refresh = first._dispatchReplacementSubMeshes.bind(first);
+                vi.spyOn(first, "_dispatchReplacementSubMeshes").mockImplementation((camera: unknown) => {
+                    second._dispatchReplacementSubMeshes(camera);
+                    second._releasedSubMeshCount = scene._releasedSubMeshCounts[second.renderingManager._releaseBit];
+                    refresh(camera);
+                });
+            }
+            const expected = ["changed 0+3", "far 0+36", "near 0+36"];
+            changed.setIndices([0, 1, 2]);
+            for (let index = 0; index < 4; index++) {
+                const all = frame();
+                if (graph) {
+                    expect(passes.renderer0).toEqual(expected);
+                    expect(passes.renderer1).toEqual(expected);
+                } else {
+                    expect(all).toEqual(expected);
+                    expect(passes.target).toEqual(expected);
+                }
+            }
+            expect(scene._activeMeshesFrozen).toBe(true);
+            if (graph) {
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+            target?.dispose();
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it("refreshes the submesh bounding boxes a frozen frame graph object renderer shows when a mesh receives new submeshes", async () => {
+    const recorded = CreateRecordedScene();
+    const { scene, changed, render } = recorded;
+    try {
+        const { frameGraph, renderer } = await AddFrameGraphAsync(recorded);
+        renderer.enableBoundingBoxRendering = true;
+        changed.showSubMeshesBoundingBox = true;
+        const boundingBoxRenderer = scene.getBoundingBoxRenderer();
+        // what is shown is checked, not drawn: its shaders are not loaded
+        vi.spyOn(boundingBoxRenderer, "render").mockImplementation(() => {});
+        let shown: unknown[] = [];
+        renderer.onBeforeRenderingManagerRenderObservable.add(() => (shown = boundingBoxRenderer.renderList.data.slice(0, boundingBoxRenderer.renderList.length)));
+        render();
+        await scene.whenReadyAsync();
+        render();
+        scene.freezeActiveMeshes();
+        render();
+        const retired = changed.subMeshes.map((sub) => sub.getBoundingInfo().boundingBox);
+        expect(shown).toEqual(retired);
+
+        changed.subdivide(2);
+        const replaced = changed.subMeshes.map((sub) => sub.getBoundingInfo().boundingBox);
+        for (let frame = 0; frame < 3; frame++) {
+            render();
+            expect(shown).toEqual(replaced);
+        }
         expect(renderer._isFrozen).toBe(true);
         scene.frameGraph = null;
         frameGraph.dispose();

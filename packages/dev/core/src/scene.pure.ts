@@ -5163,7 +5163,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 if (subMesh._queueStamp !== stamp) {
                     // stamped once: the instances of a mesh share its submeshes
                     subMesh._queueStamp = stamp;
+                    // the stamp decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                    const wasDispatched = subMesh._wasDispatched;
+                    subMesh._wasDispatched = false;
                     this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush);
+                    subMesh._wasDispatched ||= wasDispatched;
                 }
             }
         }
