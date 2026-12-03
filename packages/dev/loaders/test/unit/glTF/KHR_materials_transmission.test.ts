@@ -307,6 +307,59 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(defaultMaterial.subSurface.refractionTexture).toBe(refractionTexture);
     });
 
+    it("should rebind the capture to a default material that only meshes without a material use, when the target is recreated", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const transmissiveMesh = helper._transparentMeshesCache[0];
+        const gltfMaterial = transmissiveMesh.material as PBRMaterial;
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+        scene.defaultMaterial = gltfMaterial;
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(box);
+
+        // The material the helper bound is now only drawn as the default material.
+        transmissiveMesh.material = null;
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(transmissiveMesh);
+
+        const previousTarget = helper.getOpaqueTarget();
+        helper.updateOptions({ renderSize: 256 });
+        expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+    });
+
+    it("should move a mesh whose material is cleared in the same turn as the default material changes, and keep the other meshes", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const transmissiveMaterial = helper._transparentMeshesCache[0].material;
+        const opaqueMesh = getOpaqueMesh(helper);
+        // The box makes the helper classify meshes with the default material; the neighbor is opaque and follows them in the cache.
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        const neighbor = opaqueMesh.clone("neighbor")!;
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache.indexOf(opaqueMesh)).toBeLessThan(helper._opaqueMeshesCache.indexOf(box));
+        expect(helper._opaqueMeshesCache.indexOf(box)).toBeLessThan(helper._opaqueMeshesCache.indexOf(neighbor));
+        const renderList = helper.getOpaqueTarget().renderList;
+
+        scene.defaultMaterial = transmissiveMaterial;
+        opaqueMesh.material = null;
+
+        const count = (meshes: Mesh[], mesh: Mesh) => meshes.filter((m) => m === mesh).length;
+        for (const mesh of [opaqueMesh, box]) {
+            expect(count(helper._transparentMeshesCache, mesh)).toBe(1);
+            expect(helper._opaqueMeshesCache).not.toContain(mesh);
+        }
+        expect(count(helper._opaqueMeshesCache, neighbor)).toBe(1);
+        expect(helper._transparentMeshesCache).not.toContain(neighbor);
+        expect(helper.getOpaqueTarget().renderList).toBe(renderList);
+    });
+
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {
         const gltf = buildTransmissionGltf();
         const result = await ImportMeshAsync(`data:${gltf}`, scene);
