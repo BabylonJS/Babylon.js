@@ -213,4 +213,57 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect(log).toEqual(expected);
         layer.dispose();
     });
+
+    /**
+     * An overlay layer that forwards only the pointer events that hit it (onlyCheckPointerDownEvents off, pickUtilitySceneFirst
+     * on). The press began on the layer's mesh, or on the main scene's; when it ends, the layer's mesh has moved away and
+     * another mesh of the layer is under the scene's shared screen coordinates. A canceled press (with or without a ray) ends
+     * at the layer that received its pointer down, on nothing; the main scene, which did not receive that pointer down, does
+     * not hear it. An ordinary pointer up is forwarded only if it hits the layer, as before.
+     */
+    it.each([
+        ["a press on the layer, canceled with no ray", "layer", "cancel", false, ["layer: up canceled on nothing"]],
+        ["a press on the layer, canceled with a ray that misses it", "layer", "cancel", true, ["layer: up canceled on nothing"]],
+        ["a press on the layer, released with no ray, as before", "layer", "up", false, ["layer: up on decoy"]],
+        ["a press on the layer, released with a ray that misses it, as before", "layer", "up", true, ["main: up on nothing"]],
+        ["a press on the main scene, canceled with no ray", "main", "cancel", false, ["main: up canceled on nothing"]],
+    ] as const)("on an overlay layer that forwards only hits, %s", (_, pressedOn, ending, withRay, expected) => {
+        const layer = createLayer("an overlay layer (the default)");
+        layer.onlyCheckPointerDownEvents = false;
+        layer.utilityLayerScene.activeCamera = scene.activeCamera;
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+        const log: string[] = [];
+        const record = (where: string) => (pointerInfo: PointerInfoBase & { pickInfo: PickingInfo | null }) => {
+            const canceled = (pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : "";
+            log.push(`${where}: up${canceled} on ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}`);
+        };
+        layer.utilityLayerScene.onPointerObservable.add(record("layer"), PointerEventTypes.POINTERUP);
+        scene.onPointerObservable.add(record("main"), PointerEventTypes.POINTERUP);
+
+        const downRay = pressedOn === "layer" ? new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100) : new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100);
+        const downPick = (pressedOn === "layer" ? layer.utilityLayerScene : scene).pickWithRay(downRay)!;
+        expect(downPick.pickedMesh).toBe(pressedOn === "layer" ? layerMesh : mainMesh);
+        scene.simulatePointerDown(downPick, pointerEventInit);
+
+        layerMesh.position.x = 10;
+        layerMesh.computeWorldMatrix(true);
+        createBox("decoy", layer.utilityLayerScene);
+        scene.pointerX = engine.getRenderWidth() / 2;
+        scene.pointerY = engine.getRenderHeight() / 2;
+        expect(layer.utilityLayerScene.pick(scene.pointerX, scene.pointerY).pickedMesh?.name).toBe("decoy");
+
+        const endPick = withRay ? scene.pickWithRay(new Ray(new Vector3(0, -5, -5), new Vector3(0, 0, 1), 100))! : new PickingInfo();
+        expect(endPick.hit).toBe(false);
+        if (ending === "up") {
+            scene.simulatePointerUp(endPick, pointerEventInit);
+        } else {
+            scene._inputManager._simulatePointerCancel(endPick, pointerEventInit);
+        }
+
+        expect(log).toEqual(expected);
+        layer.dispose();
+    });
 });

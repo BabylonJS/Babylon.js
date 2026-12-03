@@ -231,6 +231,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             finalPointerUpTriggered?: boolean;
             // set when a switch of selection ended the press, until the input's own release of it or its next press
             pressEndedBySwitch?: boolean;
+            // set while the gamepad button is held from a press that began while near interaction owned the pointer: that press
+            // delivered no pointer down, so its release delivers no pointer up
+            buttonPressedDuringNearInteraction?: boolean;
             // set while that switch's pointer up waits for the pointer event being delivered: 1 releases with an empty pick,
             // 2 ends the press with the last pick and cancels it if the scene did not capture the pointer
             switchEndPending?: number;
@@ -575,14 +578,29 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
+     * Disables or enables the pointer of a controller while near interaction owns it. Near interaction disables it before it
+     * delivers a pointer down of its own with the same pointer id: a press this feature still holds on it ends there, with no
+     * target, so that each press gets its own pointer up and the near press is not ended by this one's later release.
+     * @param id the pointer id
+     * @param state whether near interaction owns the pointer
      * @internal
      */
     public _setPointerSelectionDisabledByPointerId(id: number, state: boolean) {
         const keys = Object.keys(this._controllers);
 
         for (let i = 0; i < keys.length; ++i) {
-            if (this._controllers[keys[i]].id === id) {
-                this._controllers[keys[i]].disabledByNearInteraction = state;
+            const controllerData = this._controllers[keys[i]];
+            if (controllerData.id === id) {
+                const takesOver = state && !controllerData.disabledByNearInteraction;
+                controllerData.disabledByNearInteraction = state;
+                if (takesOver) {
+                    // From here on the pointer has no pick of this feature, as from its next frame: a button press or select
+                    // until then starts no far press on the pick of the frame before.
+                    controllerData.pick = null;
+                    if (controllerData.pointerDownTriggered) {
+                        this._endPressOnNearTakeover(controllerData);
+                    }
+                }
                 return;
             }
         }
@@ -883,12 +901,15 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                         // is not a second pointer up, wherever selection is by then.
                         const endedBySwitch = !pressed && !!controllerData.pressEndedBySwitch;
                         controllerData.pressEndedBySwitch = false;
+                        // Nor is the release of a press that began while near interaction owned the pointer (no pointer down).
+                        const pressedDuringNearInteraction = !pressed && !!controllerData.buttonPressedDuringNearInteraction;
+                        controllerData.buttonPressedDuringNearInteraction = pressed && controllerData.disabledByNearInteraction;
                         if (controllerData.pick) {
                             if (this._options.enablePointerSelectionOnAllControllers || xrController.uniqueId === this._attachedController) {
                                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                                 if (pressed) {
                                     this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
-                                } else if (!endedBySwitch) {
+                                } else if (!endedBySwitch && !pressedDuringNearInteraction) {
                                     this._pointerUp(controllerData, controllerData.pick, pointerEventInit);
                                 }
                                 this._setSelectionColors(controllerData, pressed);
@@ -948,7 +969,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // selectstart when the primary action begins; select then selectend, in one task, when it ends; selectend alone
             // when it is cancelled). A press is released by the input only when the action it was pressed for completed, so
             // a later action of the same source that completes before the next frame does not release an earlier held press.
-            type SelectAction = { completed: boolean; ended: boolean };
+            // An action that began while near interaction owned the pointer delivered no pointer down, so its selectend delivers
+            // no pointer up either, as for the gamepad button.
+            type SelectAction = { completed: boolean; ended: boolean; duringNearInteraction?: boolean };
             let currentAction: Nullable<SelectAction> = null;
             // the action whose pointer down was delivered last; it is held while pointerDownTriggered is set
             let pressedAction: Nullable<SelectAction> = null;
@@ -965,6 +988,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                         pressedAction = action;
                         this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
                         this._setSelectionColors(controllerData, true);
+                    } else {
+                        action.duringNearInteraction = controllerData.disabledByNearInteraction;
                     }
                 });
             };
@@ -997,7 +1022,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     const held = controllerData.pointerDownTriggered && pressedAction === action;
                     if (!endedBySwitch) {
                         // A completed action releases its own press; with nothing held, it delivers its pointer up on the pick, as before.
-                        if (completed && (held || (pick && !controllerData.pointerDownTriggered))) {
+                        if (completed && (held || (pick && !controllerData.pointerDownTriggered && !action.duringNearInteraction))) {
                             this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                             this._pointerUp(controllerData, pick, pointerEventInit);
                         } else if (!completed && held) {
@@ -1360,6 +1385,33 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pointerEventInit,
             this._switchCancelsPress(controllerData, cancelUncaptured)
         );
+    }
+
+    /**
+     * Ends the press a controller holds when near interaction takes its pointer over: the pointer produces no more events of
+     * this feature, so its press is canceled now, with no target (Pointer Events, pointercancel), before the near pointer down
+     * that shares its pointer id. The input's later release of it (trigger up or selectend) is not a second pointer up, even
+     * if the input had already completed it. A detached controller's press is left to its teardown's release.
+     * @param controllerData the controller near interaction takes over
+     */
+    private _endPressOnNearTakeover(controllerData: (typeof this._controllers)[string]): void {
+        if (controllerData.detached) {
+            return;
+        }
+        controllerData.pressEndedBySwitch = true;
+        if (this._pointerDispatchDepth > 0) {
+            controllerData.switchEndPending = 1;
+            this._deferredReleases.push(controllerData);
+            return;
+        }
+        controllerData.pointerDownTriggered = false;
+        controllerData.finalPointerUpTriggered = true;
+        const pointerEventInit: PointerEventInit = {
+            pointerId: controllerData.id,
+            pointerType: "xr",
+        };
+        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, null, pointerEventInit, true);
     }
 
     private _switchCancelsPress(controllerData: (typeof this._controllers)[string], cancelUncaptured: boolean): boolean {

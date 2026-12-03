@@ -14,9 +14,10 @@ import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { PointerEventTypes } from "core/Events/pointerEvents";
-import { Vector3 } from "core/Maths/math.vector";
+import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
-import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
+import { WebXRControllerPointerSelection, WebXRNearInteraction, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
+import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Sprite } from "core/Sprites/sprite";
@@ -909,7 +910,7 @@ describe("WebXRControllerPointerSelection", () => {
                     if (type !== PointerEventTypes.POINTERDOWN && type !== PointerEventTypes.POINTERUP && type !== PointerEventTypes.POINTERMOVE) {
                         return;
                     }
-                    delivered.push({ type, pointerId: (pointerInfo.event as PointerEvent).pointerId, nested: dispatchDepth > 0 });
+                    delivered.push({ type, pointerId: (pointerInfo.event as IPointerEvent).pointerId, nested: dispatchDepth > 0 });
                     dispatchDepth++;
                     try {
                         onEvent?.(type);
@@ -931,6 +932,7 @@ describe("WebXRControllerPointerSelection", () => {
 
                 return {
                     feature,
+                    xrInput,
                     fireEnd,
                     frame,
                     select,
@@ -1361,7 +1363,7 @@ describe("WebXRControllerPointerSelection", () => {
                     // What the application sees, in order: "up#0", "dispose#0", ...
                     const log: string[] = [];
                     scene.onPointerObservable.add((pointerInfo) => {
-                        log.push(`up#${pointerIds.indexOf((pointerInfo.event as PointerEvent).pointerId)}`);
+                        log.push(`up#${pointerIds.indexOf((pointerInfo.event as IPointerEvent).pointerId)}`);
                     }, PointerEventTypes.POINTERUP);
                     setup.inputs.forEach((input, index) => {
                         expect(input.pointerId).toBe(pointerIds[index]);
@@ -1804,7 +1806,7 @@ describe("WebXRControllerPointerSelection", () => {
                     xrInput.onControllerRemovedObservable.add((source: unknown) => order.push(source === removedSource ? "removed" : "other removed"));
                     const error = new Error("pointer-up observer failed");
                     scene.onPointerObservable.add((pointerInfo) => {
-                        if ((pointerInfo.event as PointerEvent).pointerId === setup.pointerId) {
+                        if ((pointerInfo.event as IPointerEvent).pointerId === setup.pointerId) {
                             order.push("up");
                             throw error;
                         }
@@ -2140,7 +2142,7 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
                     // A controller that selection stays switched away from has no pick: its release has no target, and picks
                     // nothing at the scene's screen coordinates either.
-                    const unrelated = back ? null : setUpUnrelatedTargets();
+                    const unrelated = back ? null : await setUpUnrelatedTargets();
 
                     // The input completes the action (select, then selectend); the release waits for the next frame.
                     setup.select("selectend");
@@ -2163,8 +2165,8 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(hit.onPick).toHaveBeenCalledTimes(clicks);
                     expect(hit.picks).toHaveBeenCalledTimes(clicks);
                     if (unrelated) {
-                        expect(hit.taps).not.toHaveBeenCalled();
                         unrelated.expectUntouched();
+                        expect(hit.taps).not.toHaveBeenCalled();
                     }
                     expect(scenePressHeld(setup.pointerId)).toBe(false);
                     expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
@@ -2323,7 +2325,7 @@ describe("WebXRControllerPointerSelection", () => {
                 "select events: when %s's release is waiting for its frame and another controller's click switches selection, the press ends once and nothing is clicked or picked",
                 async (_, end, kind) => {
                     const { hit, setup } = await holdGamepadWithSecondPad("select events");
-                    const unrelated = setUpUnrelatedTargets();
+                    const unrelated = await setUpUnrelatedTargets();
 
                     end(setup);
                     clickPad(setup, true);
@@ -2341,8 +2343,13 @@ describe("WebXRControllerPointerSelection", () => {
              * Targets the switched-away pointer's release must not reach: a sprite and a utility layer mesh, both under the
              * scene's screen coordinates, where an ordinary pointer up without a mesh picks.
              */
-            function setUpUnrelatedTargets() {
+            async function setUpUnrelatedTargets() {
                 const manager = new SpriteManager("sprites", "", 1, 64, scene);
+                // The renderer loads its shaders asynchronously; let it finish before the test ends.
+                await vi.waitUntil(() => (manager.spriteRenderer as any)._shadersLoaded === true);
+                // The scene registers a new component's pointer stages the next time it renders: register the sprite
+                // component's now, so that an ordinary pointer up reaches scene.pickSprite (see the control case below).
+                (scene as any)._registerTransientComponents();
                 const sprite = new Sprite("unrelated", manager);
                 const spriteActions = vi.fn();
                 sprite.actionManager = new ActionManager(scene);
@@ -2376,14 +2383,28 @@ describe("WebXRControllerPointerSelection", () => {
                         expect(layerHits).not.toHaveBeenCalled();
                         layer.dispose();
                     },
+                    expectReached: () => {
+                        // OnPickUpTrigger and OnPickTrigger
+                        expect(spriteActions).toHaveBeenCalledTimes(2);
+                        expect(layerHits).toHaveBeenCalledWith(PointerEventTypes.POINTERUP);
+                        layer.dispose();
+                    },
                 };
             }
+
+            it("control case: an ordinary pointer up with an empty pick and no ray reaches the unrelated sprite and utility layer mesh at the screen coordinates", async () => {
+                const unrelated = await setUpUnrelatedTargets();
+
+                scene.simulatePointerUp(new PickingInfo(), { pointerId: 999, pointerType: "xr" });
+
+                unrelated.expectReached();
+            });
 
             it.each(["gamepad button", "select events"] as const)(
                 "%s: when near interaction takes over a held pointer and the input then releases it, the press ends once on no target: nothing is clicked or picked",
                 async (path) => {
                     const { hit, setup } = await holdOnHit(path);
-                    const unrelated = setUpUnrelatedTargets();
+                    const unrelated = await setUpUnrelatedTargets();
                     setup.feature._setPointerSelectionDisabledByPointerId(setup.pointerId, true);
                     setup.frame();
                     expect((setup.feature as any)._controllers["input-0"].pick).toBeNull();
@@ -2396,6 +2417,155 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
                 }
             );
+
+            /**
+             * Far and near interaction on the same input, both features attached. Near interaction is the real feature, its
+             * sphere picks stubbed so that the test decides when the input touches or only hovers a near target; the two
+             * features share the pointer id, as they do when both number their controllers in the same order. Logged: every
+             * pointer down and up the scene delivers, by pointer type ("xr" is this feature's, "xr-near" near interaction's).
+             */
+            async function setUpFarAndNear(path: "gamepad button" | "select events") {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
+                const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
+                // Off the far ray, which runs along +z through the origin.
+                nearTarget.position.x = 3;
+                nearTarget.computeWorldMatrix(true);
+                if (path === "gamepad button") {
+                    // A motion controller's interaction point is in front of its pointer.
+                    setup.inputSource.pointer.rotationQuaternion = Quaternion.Identity();
+                } else {
+                    // A tracked hand, which selects with select events; no joint pose is needed, the sphere picks are stubbed.
+                    setup.inputSource.inputSource.hand = new Map();
+                }
+                (WebXRNearInteraction as any)._IdCounter = setup.pointerId;
+                const near = new WebXRNearInteraction(sessionManager, { xrInput: setup.xrInput, farInteractionFeature: setup.feature, useUtilityLayer: false });
+                near.attach();
+                // Without a utility layer, near interaction's touch sphere is in the scene, at the controller, on the far ray.
+                (near as any)._controllers["input-0"].touchCollisionMesh.isPickable = false;
+                let reach: "nothing" | "hover" | "touch" = "nothing";
+                vi.spyOn(near as any, "_pickWithSphere").mockImplementation((...args: unknown[]) => {
+                    // The hover sphere is the largest; a touch reaches the near pick sphere too.
+                    if (reach === "touch" || (reach === "hover" && (args[1] as number) >= 0.1)) {
+                        const pick = new PickingInfo();
+                        pick.hit = true;
+                        pick.pickedMesh = nearTarget;
+                        pick.pickedPoint = new Vector3(2.5, 0, 0);
+                        pick.distance = 0.01;
+                        return pick;
+                    }
+                    return null;
+                });
+                const log: string[] = [];
+                scene.onPointerObservable.add((pointerInfo) => {
+                    const event = pointerInfo.event as IPointerEvent;
+                    const kind = pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up";
+                    log.push(`${event.pointerType} ${kind}${event._pressCanceled ? " canceled" : ""} on ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}`);
+                }, PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+                const run = (step: HandoffStep) => {
+                    switch (step) {
+                        case "far press":
+                            return setup.press();
+                        case "far release":
+                            return setup.release();
+                        case "near touch":
+                        case "near hover":
+                            reach = step === "near touch" ? "touch" : "hover";
+                            return setup.frame();
+                        case "near leaves":
+                            reach = "nothing";
+                            setup.frame();
+                            // The far pointer picks again from the frame after the one in which near interaction let it go.
+                            return setup.frame();
+                        case "session ends":
+                            return setup.fireEnd();
+                    }
+                };
+                return { hit, setup, log, run };
+            }
+
+            type HandoffStep = "far press" | "far release" | "near touch" | "near hover" | "near leaves" | "session ends";
+            /**
+             * The handoffs between a far press and a near touch of the same input. Each press gets exactly one pointer up, for
+             * the target its pointer down was for (Pointer Events); a far press that near interaction takes over is canceled
+             * before the near pointer down, with no target, and its later release delivers nothing.
+             */
+            const handoffs: Array<[string, HandoffStep[], string[]]> = [
+                [
+                    "far press, near touch, far release, near leaves",
+                    ["far press", "near touch", "far release", "near leaves"],
+                    ["xr down on target", "xr up canceled on nothing", "xr-near down on nearTarget", "xr-near up on nearTarget"],
+                ],
+                [
+                    "far press, near touch, near leaves, far release, then an ordinary far click",
+                    ["far press", "near touch", "near leaves", "far release", "far press", "far release"],
+                    ["xr down on target", "xr up canceled on nothing", "xr-near down on nearTarget", "xr-near up on nearTarget", "xr down on target", "xr up on target"],
+                ],
+                [
+                    "near touch, far press, far release, near leaves",
+                    ["near touch", "far press", "far release", "near leaves"],
+                    ["xr-near down on nearTarget", "xr-near up on nearTarget"],
+                ],
+                [
+                    "near touch, far press, near leaves, far release, then an ordinary far click",
+                    ["near touch", "far press", "near leaves", "far release", "far press", "far release"],
+                    ["xr-near down on nearTarget", "xr-near up on nearTarget", "xr down on target", "xr up on target"],
+                ],
+                [
+                    "far press, near hover (no near press), far release, near leaves",
+                    ["far press", "near hover", "far release", "near leaves"],
+                    ["xr down on target", "xr up canceled on nothing"],
+                ],
+                [
+                    "far press, near touch, session ends",
+                    ["far press", "near touch", "session ends"],
+                    ["xr down on target", "xr up canceled on nothing", "xr-near down on nearTarget"],
+                ],
+                ["near touch, far press, session ends", ["near touch", "far press", "session ends"], ["xr-near down on nearTarget"]],
+            ];
+
+            it.each((["gamepad button", "select events"] as const).flatMap((path) => handoffs.map(([name, steps, expected]) => [path, name, steps, expected] as const)))(
+                "%s with near interaction: %s: each press is ended once, for its own target",
+                async (path, _, steps, expected) => {
+                    const { hit, setup, log, run } = await setUpFarAndNear(path);
+                    for (const step of steps) {
+                        run(step);
+                    }
+                    setup.frame();
+
+                    // This feature's pointer events ("xr") are checked in full. Near interaction's are checked in full on the
+                    // gamepad path during the session; on the select path it also ends its touch on any selectend, and at the
+                    // session's end it tears down on its own: there, only the order matters, a far cancel before the near down.
+                    const far = (entries: readonly string[]) => entries.filter((entry) => entry.startsWith("xr "));
+                    expect(far(log)).toEqual(far(expected));
+                    if (path === "gamepad button" && !steps.includes("session ends")) {
+                        expect(log).toEqual(expected);
+                    }
+                    const nearDown = log.indexOf("xr-near down on nearTarget");
+                    expect(nearDown).toBe(expected.indexOf("xr-near down on nearTarget"));
+                    // A far press that was canceled clicked nothing; an ordinary far click clicked its target once.
+                    expect(hit.onPick).toHaveBeenCalledTimes(far(expected).filter((entry) => entry === "xr up on target").length);
+                    if (!steps.includes("session ends")) {
+                        expect(scenePressHeld(setup.pointerId)).toBe(false);
+                    }
+                }
+            );
+
+            it("gamepad button with near interaction: releasing the far trigger while the near target is still held leaves the near press held, and the near target's release completes it", async () => {
+                const { setup, log, run } = await setUpFarAndNear("gamepad button");
+                run("far press");
+                run("near touch");
+                const nearPress = (scene._inputManager as any)._simulatedPressedMeshes.get(setup.pointerId);
+                expect(nearPress?.name).toBe("nearTarget");
+
+                run("far release");
+                setup.frame();
+
+                expect(log).toEqual(["xr down on target", "xr up canceled on nothing", "xr-near down on nearTarget"]);
+                expect((scene._inputManager as any)._simulatedPressedMeshes.get(setup.pointerId)).toBe(nearPress);
+                run("near leaves");
+                expect(log.slice(3)).toEqual(["xr-near up on nearTarget"]);
+            });
 
             it("select events: after a reported selectend completed the press on a switch away and back, the next press of the same trigger is an ordinary one", async () => {
                 const { hit, setup } = await holdGamepadWithSecondPad("select events");
@@ -2519,7 +2689,7 @@ describe("WebXRControllerPointerSelection", () => {
                     const events: Array<{ type: number; pointerId: number }> = [];
                     scene.onPointerObservable.add((pointerInfo) => {
                         if (pointerInfo.type === PointerEventTypes.POINTERDOWN || pointerInfo.type === PointerEventTypes.POINTERUP) {
-                            events.push({ type: pointerInfo.type, pointerId: (pointerInfo.event as PointerEvent).pointerId });
+                            events.push({ type: pointerInfo.type, pointerId: (pointerInfo.event as IPointerEvent).pointerId });
                         }
                     });
                     const count = (type: number, pointerId: number) => events.filter((event) => event.type === type && event.pointerId === pointerId).length;

@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { type PickingInfo } from "core/Collisions/pickingInfo";
+import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
@@ -508,6 +508,50 @@ describe("GUI controls and a canceled XR press", () => {
             expect(counts).toEqual({ down: 2, up: 1, click: 1 });
             control._onPointerUp(control, Vector3.Zero(), 201, 0, true);
             expect(counts).toEqual({ down: 2, up: 2, click: 2 });
+        });
+
+        /**
+         * A layer set up as an overlay that forwards only the pointer events that hit it (onlyCheckPointerDownEvents off,
+         * pickUtilitySceneFirst on). The press began on the control; when it is canceled, the control has moved away and
+         * another control is at the scene's shared screen coordinates, where an ordinary rayless pointer up is picked.
+         */
+        it.each([
+            ["with no ray and an empty pick", false],
+            ["with a ray that no longer reaches the control", true],
+        ] as const)("on an overlay layer that forwards only hits, a canceled press %s releases the control that received its pointer down once, without a click", (_, withRay) => {
+            manager.utilityLayer!.pickUtilitySceneFirst = true;
+            const { control, node } = createControl("a mesh button");
+            const counts = observe3D(control);
+            node.computeWorldMatrix(true);
+            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const downPick = utilityLayerScene.pickWithRay(ray)!;
+            expect(downPick.pickedMesh).toBe(node);
+            downPick.originMesh = pointer as unknown as AbstractMesh;
+            scene.simulatePointerMove(downPick, pointerEventInit);
+            scene.simulatePointerDown(downPick, pointerEventInit);
+            expect(counts).toEqual({ down: 1, up: 0, click: 0 });
+
+            node.position.x = 10;
+            node.computeWorldMatrix(true);
+            const other = new MeshButton3D(createBox("other", utilityLayerScene), "other");
+            manager.addControl(other);
+            other.node!.computeWorldMatrix(true);
+            const otherCounts = observe3D(other);
+            const mainSceneUps = vi.fn();
+            scene.onPointerObservable.add(mainSceneUps, PointerEventTypes.POINTERUP);
+            scene.pointerX = engine.getRenderWidth() / 2;
+            scene.pointerY = engine.getRenderHeight() / 2;
+            expect(utilityLayerScene.pick(scene.pointerX, scene.pointerY).pickedMesh).toBe(other.node);
+
+            const endPick = withRay ? utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100))! : new PickingInfo();
+            expect(endPick.hit).toBe(false);
+            scene._inputManager._simulatePointerCancel(endPick, pointerEventInit);
+
+            expect(counts).toEqual({ down: 1, up: 1, click: 0 });
+            expect(otherCounts).toEqual({ down: 0, up: 0, click: 0 });
+            expect(Object.keys(manager._lastControlDown)).toEqual([]);
+            // The main scene received neither the pointer down nor its pointer up.
+            expect(mainSceneUps).not.toHaveBeenCalled();
         });
 
         it("a pointer-out notification without a pointer info releases the held control as before", () => {
