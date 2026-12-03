@@ -1230,6 +1230,8 @@ export class ThinEngine extends AbstractEngine {
         }
 
         this.wipeCaches();
+
+        this._onFramebufferBound?.(rtWrapper);
     }
 
     public override setStateCullFaceType(cullBackFaces?: boolean, force?: boolean): void {

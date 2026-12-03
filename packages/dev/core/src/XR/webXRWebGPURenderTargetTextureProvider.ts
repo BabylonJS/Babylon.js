@@ -90,6 +90,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
         }
         const renderTargetTexture = new WebXRLayerRenderTargetTexture("XR renderTargetTexture", { width, height }, this._scene);
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
+        // the XR compositor reads it, not a material
+        renderTargetTexture._usedOnlyAsCameraOutput = true;
         // The projection-layer texture is presented directly by the XR compositor (top-left origin, never
         // re-sampled by Babylon), so opt this target out of the engine's render-target Y-flip / winding
         // compensation and render it upright, matching the WebXR/WebGPU spec's plain render pass.
@@ -155,7 +157,7 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
      */
     private _attachPerEyeClearObserver(renderTargetTexture: RenderTargetTexture): void {
         let lastColorClearedFrameId = -1;
-        renderTargetTexture.onClearObservable.add((engine, state) => {
+        const observer = renderTargetTexture.onClearObservable.add((engine, state) => {
             // Honor skipInitialClear so this observer preserves the default clear semantics it replaces.
             if (renderTargetTexture.skipInitialClear) {
                 return;
@@ -173,7 +175,12 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             const renderingScene = state.target ?? scene;
             const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
             if (clearColor || clearDepthStencil) {
-                engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+                // the scene may issue it after the camera's render targets
+                if (renderingScene) {
+                    renderingScene._clearCameraTarget(color, clearColor, clearDepthStencil, clearDepthStencil);
+                } else {
+                    engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+                }
             }
             if (clearColor) {
                 lastColorClearedFrameId = engine.frameId;
@@ -181,6 +188,8 @@ export abstract class WebXRWebGPURenderTargetTextureProvider<
             // Kept in sync so anything else reading the flag still sees this target as cleared this frame.
             renderTargetTexture._cleared = true;
         });
+        // clears the eye's target only
+        this._scene._observersDrawingIntoCameraTarget.set(observer, () => false);
     }
 
     /**

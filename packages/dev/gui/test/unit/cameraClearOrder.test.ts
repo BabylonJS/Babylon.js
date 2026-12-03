@@ -47,6 +47,8 @@ describe("Clear of a camera's target with a GUI texture", () => {
         events = [];
         camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
         output = new RenderTargetTexture("output", 32, scene);
+        // used by the camera alone, as a WebXR view's target is: its clear can wait for the render targets
+        output._usedOnlyAsCameraOutput = true;
         camera.outputRenderTarget = output;
         const box = CreateBox("box", { size: 1 }, scene);
         box.material = new StandardMaterial("material", scene);

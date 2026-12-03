@@ -4188,6 +4188,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         this.wipeCaches();
+
+        this._onFramebufferBound?.(texture);
     }
 
     /**

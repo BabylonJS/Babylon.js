@@ -66,6 +66,8 @@ export abstract class WebXRLayerRenderTargetTextureProvider<LayerTypeT extends W
         const textureSize = { width, height };
         const renderTargetTexture = multiview ? new MultiviewRenderTarget(this._scene, textureSize) : new RenderTargetTexture("XR renderTargetTexture", textureSize, this._scene);
         renderTargetTexture.renderTarget!._samples = renderTargetTexture.samples;
+        // the XR compositor reads it, not a material
+        renderTargetTexture._usedOnlyAsCameraOutput = true;
         return renderTargetTexture;
     }
 

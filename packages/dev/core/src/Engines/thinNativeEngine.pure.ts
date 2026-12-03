@@ -5107,6 +5107,7 @@ export class ThinNativeEngine extends ThinEngine {
             this._bindLayeredMultiFramebuffer(nativeRTWrapper);
             nativeRTWrapper._resolvePendingGeneratedDepthShares();
             this._applyBoundViewport(forceFullscreenViewport);
+            this._onFramebufferBound?.(texture);
             return;
         }
 
@@ -5167,6 +5168,7 @@ export class ThinNativeEngine extends ThinEngine {
 
         // Match ThinEngine: re-apply the cached viewport (or the fullscreen override) after a framebuffer bind.
         this._applyBoundViewport(forceFullscreenViewport);
+        this._onFramebufferBound?.(texture);
     }
 
     // Re-apply the engine's cached viewport onto the newly bound framebuffer (WebGL/WebGPU behaviour).

@@ -410,6 +410,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public _cleared = false;
     /**
+     * @internal
+     * Whether only the cameras that render into this texture use it (the target of a WebXR view): no material samples it, so that a
+     * camera may clear it after the camera's render targets have rendered
+     */
+    public _usedOnlyAsCameraOutput = false;
+    /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
      */
     public skipInitialClear = false;

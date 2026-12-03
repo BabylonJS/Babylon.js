@@ -1106,6 +1106,7 @@ export class NullEngine extends Engine {
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         }
+        this._onFramebufferBound?.(rtWrapper);
     }
 
     /**

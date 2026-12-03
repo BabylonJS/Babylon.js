@@ -1424,6 +1424,13 @@ export abstract class AbstractEngine {
     ): void;
 
     /**
+     * @internal
+     * Called right after bindFramebuffer binds a render target while a scene renders the render targets of a camera whose clear it
+     * defers: the scene issues that clear when the camera's target is bound
+     */
+    public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>) => void> = null;
+
+    /**
      * Update the sampling mode of a given texture
      * @param texture defines the texture to update
      * @param wrapU defines the texture wrap mode of the u coordinates
