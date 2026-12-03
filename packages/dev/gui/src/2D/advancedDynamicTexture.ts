@@ -1106,11 +1106,11 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
                 // Not picked again at the scene's pointer coordinates, which may be another pointer's by now: the pointer lets
                 // go of this texture without a click, and its pointer up reaches the scene's observers unless this texture
-                // kept the pointer down from them.
-                this._releaseCanceledPointer(pointerId, pi);
+                // kept the pointer down from them. That routing is settled before the controls hear of the release.
                 if (this._pointerDownsTakenFromScene.delete(pointerId)) {
                     pi.skipOnPointerObservable = true;
                 }
+                this._releaseCanceledPointer(pointerId, pi);
                 return;
             }
             const skippedBefore = pi.skipOnPointerObservable;
@@ -1410,25 +1410,53 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      * it held a control: nothing is picked for its pointer up and nothing is clicked. The control the pointer holds is
      * released, a control capturing it lets go of it, and the control it is over hears that it left (Pointer Events:
      * pointercancel, then pointerout). The other pointers keep what they hold.
+     * The texture forgets everything the press held before any control hears of it: a control observer that throws leaves
+     * nothing of the press behind, and a press it starts for the same pointer is a new one, which this release leaves alone.
+     * Every control hears of the release even if an observer of an earlier one throws; the first error surfaces afterwards.
      * @param pointerId the pointer
      * @param pi the pointer info of the canceled pointer up, which the controls' observers get
      */
     private _releaseCanceledPointer(pointerId: number, pi: PointerInfoBase): void {
         const controlDown = this._lastControlDown[pointerId];
-        delete this._lastControlDown[pointerId];
-        if (controlDown) {
-            controlDown._forcePointerUp(pointerId, false, pi);
-        }
         const capturingControl = this._capturingControl[pointerId];
-        delete this._capturingControl[pointerId];
-        if (capturingControl && capturingControl !== controlDown) {
-            capturingControl._forcePointerUp(pointerId, false, pi);
-        }
-        this._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
         const controlOver = this._lastControlOver[pointerId];
+        delete this._lastControlDown[pointerId];
+        delete this._capturingControl[pointerId];
+        delete this._lastControlOver[pointerId];
+        this._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
+
+        let failed = false;
+        let firstError: unknown;
+        if (controlDown) {
+            try {
+                controlDown._forcePointerUp(pointerId, false, pi);
+            } catch (error) {
+                failed = true;
+                firstError = error;
+            }
+        }
+        if (capturingControl && capturingControl !== controlDown) {
+            try {
+                capturingControl._forcePointerUp(pointerId, false, pi);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
         if (controlOver) {
-            delete this._lastControlOver[pointerId];
-            controlOver._onPointerOut(controlOver, pi);
+            try {
+                controlOver._onPointerOut(controlOver, pi);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
         }
     }
 

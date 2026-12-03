@@ -180,11 +180,11 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             currentAnimationState: ControllerOrbAnimationState.DEHYDRATED,
             grabRay: new Ray(new Vector3(), new Vector3()),
             hoverInteraction: false,
+            detached: false,
+            dispatching: 0,
             nearInteraction: false,
             grabInteraction: false,
             downTriggered: false,
-            detached: false,
-            dispatching: 0,
             id: WebXRNearInteraction._IdCounter++,
             pickedPointVisualCue: selectionMesh,
         };
@@ -316,9 +316,30 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             return false;
         }
 
-        const keys = Object.keys(this._controllers);
-        for (const controllerId of keys) {
-            this._detachController(controllerId);
+        // Every controller is torn down before any of their presses is released, and every press is released even if an
+        // observer of an earlier release throws (e.g. an application observer of the pointer up); the first error surfaces
+        // once all are.
+        const detached: ControllerData[] = [];
+        for (const controllerId of Object.keys(this._controllers)) {
+            const controllerData = this._tearDownController(controllerId);
+            if (controllerData) {
+                detached.push(controllerData);
+            }
+        }
+        let failed = false;
+        let firstError: unknown;
+        for (const controllerData of detached) {
+            try {
+                this._releaseDetachedPress(controllerData);
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
         }
 
         return true;
@@ -900,9 +921,22 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
     }
 
     private _detachController(xrControllerUniqueId: string) {
+        const controllerData = this._tearDownController(xrControllerUniqueId);
+        if (controllerData) {
+            this._releaseDetachedPress(controllerData);
+        }
+    }
+
+    /**
+     * Tears a controller down: removes its observers, listeners and meshes, and the controller itself. Runs no application code,
+     * so that every controller is torn down whatever an observer of a press's release then does (see _releaseDetachedPress).
+     * @param xrControllerUniqueId the controller's id
+     * @returns the controller that was torn down, if there was one
+     */
+    private _tearDownController(xrControllerUniqueId: string): Nullable<ControllerData> {
         const controllerData = this._controllers[xrControllerUniqueId];
         if (!controllerData) {
-            return;
+            return null;
         }
         controllerData.detached = true;
         if (controllerData.squeezeComponent) {
@@ -930,25 +964,6 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.touchCollisionMesh.dispose();
         controllerData.pickedPointVisualCue.dispose();
 
-        // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
-        if (!controllerData.dispatching && controllerData.downTriggered) {
-            const sessionManager = this._xrSessionManager;
-            if (sessionManager.inXRFrameLoop || !sessionManager.inXRSession) {
-                // In a frame, or with no frame to come: the session's end detaches the features once XR is no longer active
-                this._endDetachedPress(controllerData);
-            } else {
-                // On the next frame, or when the session ends first: no frame follows the end of a session
-                const endObserver = sessionManager.onXRSessionEnded.addOnce(() => {
-                    sessionManager.onXRFrameObservable.remove(frameObserver);
-                    this._endDetachedPress(controllerData);
-                });
-                const frameObserver = sessionManager.onXRFrameObservable.addOnce(() => {
-                    sessionManager.onXRSessionEnded.remove(endObserver);
-                    this._endDetachedPress(controllerData);
-                });
-            }
-        }
-
         // remove world scale observer
         if (controllerData._worldScaleObserver) {
             this._xrSessionManager.onWorldScaleFactorChangedObservable.remove(controllerData._worldScaleObserver);
@@ -965,6 +980,34 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 this._attachedController = "";
             }
         }
+        return controllerData;
+    }
+
+    /**
+     * Releases the press of a controller that was torn down, if it is still on, once. In a frame, or with no frame to come (the
+     * session's end detaches the features once XR is no longer active), it is released now. Otherwise on the next frame, or at
+     * the session's cleanup if the session ends first: no frame follows the end of a session, and the frame observable outlives
+     * it. The first of the two releases the press and removes the other.
+     * @param controllerData the controller that was torn down
+     */
+    private _releaseDetachedPress(controllerData: ControllerData) {
+        // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
+        if (controllerData.dispatching || !controllerData.downTriggered) {
+            return;
+        }
+        const sessionManager = this._xrSessionManager;
+        if (sessionManager.inXRFrameLoop || !sessionManager.inXRSession) {
+            this._endDetachedPress(controllerData);
+            return;
+        }
+        const cleanupObserver = sessionManager._onSessionCleanupObservable.addOnce(() => {
+            sessionManager.onXRFrameObservable.remove(frameObserver);
+            this._endDetachedPress(controllerData);
+        });
+        const frameObserver = sessionManager.onXRFrameObservable.addOnce(() => {
+            sessionManager._onSessionCleanupObservable.remove(cleanupObserver);
+            this._endDetachedPress(controllerData);
+        });
     }
 
     private _generateNewTouchPointMesh() {

@@ -453,9 +453,17 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     public _cancelPointerDown(pointerId: number) {
         // A pointer the control no longer counts as down (e.g. forcePointerUp() released it) has nothing to let go: releasing
         // it anyway would take a press away from another pointer.
-        while (this._downPointerIds[pointerId] > 0) {
-            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
+        const count = this._downPointerIds[pointerId];
+        if (!(count > 0)) {
+            return;
         }
+        // Only the downs counted on entry are released, in one pointer up whose bookkeeping is done before its observers run:
+        // a press one of them starts for this pointer is a new one, which stays down.
+        if (count > 1) {
+            this._downPointerIds[pointerId] = 1;
+            this._downCount = Math.max(this._downCount - (count - 1), 1);
+        }
+        this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
     }
 
     /**

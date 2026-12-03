@@ -117,7 +117,8 @@ export class InputManager {
     // A canceled press notifies what its own pointer pressed, whatever the other pointers pressed before or since.
     private _simulatedPressedMeshes = new Map<number, Nullable<AbstractMesh>>();
     private _simulatedPressedSpritePicks = new Map<number, PickingInfo>();
-    // The pointer type of each of those presses, in a record of its own (see _cancelSimulatedPresses)
+    // The pointer type of each of those presses, in a record of its own: its identity tells the press apart from a later press
+    // of the same pointer (see _cancelSimulatedPresses)
     private _simulatedPresses = new Map<number, { pointerType: string }>();
     // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
     // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
@@ -639,22 +640,29 @@ export class InputManager {
     }
 
     /**
-     * Cancels (see _simulatePointerCancel) every simulated press whose pointer type starts with the given prefix and that has
-     * not ended, e.g. those of the inputs of an XR session that is over: a press whose input would have released it on its
-     * next frame gets no such frame. Other presses go on. Each press is canceled even if an observer of an earlier one throws;
-     * the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
-     * @param pointerTypePrefix the start of the pointer types to cancel, e.g. "xr"
+     * Cancels (see _simulatePointerCancel) the simulated presses that have not ended of the pointers whose ids are in a range,
+     * e.g. those an XR session that is over gave its inputs: a press whose input would have released it on its next frame gets
+     * no such frame. Every other press goes on, whatever its pointer type. Each press is canceled even if an observer of an
+     * earlier one throws; the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
+     * @param firstPointerId the first pointer id of the range
+     * @param endPointerId the pointer id that follows the range
      * @internal
      */
-    public _cancelSimulatedPresses(pointerTypePrefix: string): void {
+    public _cancelSimulatedPresses(firstPointerId: number, endPointerId: number): void {
         if (!this._simulatedPresses.size) {
             return;
         }
-        const presses = Array.from(this._simulatedPresses);
+        // The presses held now, and only those
+        const presses: Array<[number, { pointerType: string }]> = [];
+        for (const entry of this._simulatedPresses) {
+            if (entry[0] >= firstPointerId && entry[0] < endPointerId) {
+                presses.push(entry);
+            }
+        }
         let failed = false;
         let firstError: unknown;
         for (const [pointerId, press] of presses) {
-            if (this._simulatedPresses.get(pointerId) !== press || !press.pointerType.startsWith(pointerTypePrefix)) {
+            if (this._simulatedPresses.get(pointerId) !== press) {
                 continue;
             }
             try {

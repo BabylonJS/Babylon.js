@@ -889,9 +889,15 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 sessionManager.inXRSession = true;
                 frame.feature.attach();
             }
+            // As the session manager's cleanup does: the end observers (the features manager detaches the features), then the
+            // cleanup observers
             function endSession() {
                 sessionManager.inXRSession = false;
-                sessionManager.onXRSessionEnded.notifyObservers(null);
+                try {
+                    sessionManager.onXRSessionEnded.notifyObservers(null);
+                } finally {
+                    sessionManager._onSessionCleanupObservable.notifyObservers();
+                }
             }
             const pressedMeshes = () => (scene._inputManager as any)._simulatedPressedMeshes as Map<number, unknown>;
 
@@ -930,6 +936,39 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                     seen.length = 0;
                 }
             });
+        });
+
+        it("tears down every controller when the session ends with two presses on, releases each press once even though an observer of the first release throws, and surfaces that error", () => {
+            const a = touching("A", scene);
+            sessionManager.inXRSession = true;
+            const frame = prepareAttachedFeature();
+            const second: any = { ...frame.xrInput.controllers[0], uniqueId: "left", inputSource: { handedness: "left", targetRayMode: "tracked-pointer", gamepad: {} } };
+            frame.xrInput.controllers.push(second);
+            frame.xrInput.onControllerAddedObservable.notifyObservers(second);
+            const controllers = (frame.feature as any)._controllers;
+            const ids: number[] = [controllers.right.id, controllers.left.id];
+            const seen = recordPointerEvents(true);
+            frame();
+            expect(seen.filter((event) => event.includes("down"))).toEqual([`${ids[0]} down A`, `${ids[1]} down A`]);
+            const failure = new Error("pointer up observer");
+            const observer = scene.onPointerObservable.add((pointerInfo) => {
+                if ((pointerInfo.event as IPointerEvent)._pressCanceled) {
+                    scene.onPointerObservable.remove(observer);
+                    throw failure;
+                }
+            }, PointerEventTypes.POINTERUP);
+            // The features manager detaches the features at the session's end, once XR is no longer active
+            sessionManager.onXRSessionEnded.addOnce(() => frame.feature.detach());
+            seen.length = 0;
+
+            sessionManager.inXRSession = false;
+            expect(() => sessionManager.onXRSessionEnded.notifyObservers(null)).toThrow(failure);
+
+            expect(seen).toEqual([`${ids[0]} up nothing canceled`, `${ids[1]} up nothing canceled`]);
+            expect(Object.keys(controllers)).toEqual([]);
+            expect(sessionManager.onWorldScaleFactorChangedObservable.hasObservers()).toBe(false);
+            expect([...(scene._inputManager as any)._simulatedPressedMeshes.keys()]).toEqual([]);
+            expect(a.isDisposed()).toBe(false);
         });
 
         it("hands the press to the attached-again controller when the observer of the release detaches and attaches the feature", () => {

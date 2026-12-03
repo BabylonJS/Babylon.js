@@ -68,6 +68,26 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      */
     public onXRSessionEnded: Observable<any> = new Observable<any>();
     /**
+     * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
+     * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session; every
+     * observer is notified even if an earlier one throws.
+     * @internal
+     */
+    public readonly _onSessionCleanupObservable = new Observable<void>();
+    // The pointer ids given to the controllers of the XR features (see _allocatePointerId), and the first one of the current
+    // session: the session owns the simulated presses of the ids given from there on, and its cleanup cancels those still held.
+    private static _NextPointerId = 200;
+    private _sessionFirstPointerId = WebXRSessionManager._NextPointerId;
+    // The runInXRFrame callbacks waiting for this session's next frame, and the one frame observer that runs them: a session
+    // that ends first drops them, so that none reaches a frame of a later session.
+    private readonly _nextFrameCallbacks = new Observable<XRFrame>();
+    private _nextFrameObserver: Nullable<Observer<XRFrame>> = null;
+    private readonly _runNextFrameCallbacks = (frame: XRFrame) => {
+        this._nextFrameObserver = null;
+        this._nextFrameCallbacks.notifyObservers(frame);
+    };
+    /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
     public onXRSessionInit: Observable<XRSession> = new Observable<XRSession>();
@@ -418,8 +438,47 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
-                // Notify frame observers
-                this.onXRSessionEnded.notifyObservers(null);
+                let failed = false;
+                let firstError: unknown;
+                try {
+                    // Notify frame observers
+                    this.onXRSessionEnded.notifyObservers(null);
+                } catch (error) {
+                    failed = true;
+                    firstError = error;
+                }
+                // Every cleanup observer runs, even after one throws: each releases what it holds for the session, and the
+                // ones after it would otherwise hold theirs. The first error, from an end observer if any, surfaces.
+                for (const observer of this._onSessionCleanupObservable.observers.slice()) {
+                    try {
+                        this._onSessionCleanupObservable.notifyObserver(observer, undefined);
+                    } catch (error) {
+                        if (!failed) {
+                            failed = true;
+                            firstError = error;
+                        }
+                    }
+                }
+                // No frame follows the end of the session: what waited for its next frame does not wait for a later
+                // session's, and a press of one of its pointers whose pointer up was left for that frame (e.g. by a feature
+                // detached at the end) is canceled now, once every observer has released its own. Only the presses of the
+                // pointers the session gave its inputs: an application's own simulated presses go on.
+                this._nextFrameCallbacks.clear();
+                this.onXRFrameObservable.remove(this._nextFrameObserver);
+                this._nextFrameObserver = null;
+                const firstPointerId = this._sessionFirstPointerId;
+                this._sessionFirstPointerId = WebXRSessionManager._NextPointerId;
+                try {
+                    this.scene._inputManager._cancelSimulatedPresses(firstPointerId, this._sessionFirstPointerId);
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
+                if (failed) {
+                    throw firstError;
+                }
             } finally {
                 try {
                     if (engine && !engine.isDisposed) {
@@ -717,14 +776,30 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Run a callback in the xr render loop
      * @param callback the callback to call when in XR Frame
-     * @param ignoreIfNotInSession if no session is currently running, run it first thing on the next session
+     * @param ignoreIfNotInSession if true (the default), the callback runs in the current session only: it is ignored if no
+     * session is running, and dropped if the session ends before its next frame. If false and no session is running, it runs
+     * first thing on the next session.
      */
     public runInXRFrame(callback: () => void, ignoreIfNotInSession = true): void {
         if (this.inXRFrameLoop) {
             callback();
+        } else if (this.inXRSession && ignoreIfNotInSession) {
+            this._nextFrameCallbacks.addOnce(callback);
+            this._nextFrameObserver ||= this.onXRFrameObservable.addOnce(this._runNextFrameCallbacks);
         } else if (this.inXRSession || !ignoreIfNotInSession) {
             this.onXRFrameObservable.addOnce(callback);
         }
+    }
+
+    /**
+     * Gives a controller of an XR feature the pointer id its simulated pointer events carry. Every controller of every feature
+     * gets its own, so that two inputs never share a pointer (Pointer Events: a pointerId identifies one pointer). The session
+     * owns the presses of the ids it gives: when it ends, those still held are canceled, and no other press is.
+     * @returns the pointer id
+     * @internal
+     */
+    public _allocatePointerId(): number {
+        return WebXRSessionManager._NextPointerId++;
     }
 
     /**

@@ -139,8 +139,6 @@ export interface IWebXRControllerPointerSelectionOptions {
  * A module that will enable pointer selection for motion controllers of XR Input Sources
  */
 export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
-    private static _IdCounter = 200;
-
     private _attachController = (xrController: WebXRInputSource) => {
         if (this._controllers[xrController.uniqueId]) {
             // already attached
@@ -158,7 +156,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pick: null,
             tmpRay: new Ray(new Vector3(), new Vector3()),
             disabledByNearInteraction: false,
-            id: WebXRControllerPointerSelection._IdCounter++,
+            id: this._xrSessionManager._allocatePointerId(),
         };
 
         if (this._attachedController) {
@@ -329,7 +327,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pick: null,
                 tmpRay: new Ray(new Vector3(), new Vector3()),
                 disabledByNearInteraction: false,
-                id: WebXRControllerPointerSelection._IdCounter++,
+                id: this._xrSessionManager._allocatePointerId(),
             };
             this._attachGazeMode();
         }
