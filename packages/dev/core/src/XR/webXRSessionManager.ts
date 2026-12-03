@@ -917,13 +917,17 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Makes a layer the base layer, whose render target provider feeds the WebXR camera, once the render state that holds
      * it is in effect: a render state update takes effect when the next XR frame starts, and until then the session keeps
      * composing the previous base layer. Call it once the session accepted that render state.
+     * An accepted render state is the session's pending render state until an XR animation frame applies it (WebXR Device
+     * API, 4.1 "XRSession" and 4.3 "Animation Frames"), so this holds before the first XR frame as well: a base layer that is
+     * already registered stays until a frame starts with the new one in effect.
      * @param wrappedLayer the new base layer
      * @internal
      */
     public _useBaseLayerWrapperWhenInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): void {
-        if (!this.inXRSession || !this.currentFrame) {
-            // No XR frame of this session has started yet: the first one uses the new render state, unless a later update
-            // supersedes it before that frame, which the start of every frame checks (see _applyPendingBaseLayer).
+        if (!this.inXRSession || (!this.currentFrame && !this._baseLayerWrapper)) {
+            // No XR frame of this session has started yet and there is no base layer to keep: the first frame uses the new
+            // render state, unless a later update supersedes it before that frame, which the start of every frame checks
+            // (see _applyPendingBaseLayer).
             this._pendingBaseLayer = null;
             this._switchBaseLayer(wrappedLayer);
             return;

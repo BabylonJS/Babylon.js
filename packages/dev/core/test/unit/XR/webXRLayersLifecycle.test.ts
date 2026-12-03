@@ -2486,4 +2486,140 @@ describe("WebXRLayers lifecycle", () => {
             expect((sessionManager as any)._removeRetirementObservers).toBeNull();
         }
     );
+    // A base layer is registered and no XR frame has started. Layers is disabled while the request with its projection
+    // layer B is pending, and the session then accepts it. An accepted render state is the session's pending render state
+    // until an XR animation frame applies it (WebXR Device API, 4.1 "XRSession": `renderState` is the active render
+    // state; 4.3 "Animation Frames"; WebXR Layers, 11.2 "updateRenderState changes"), and a later update can replace it
+    // before that: the camera keeps the base layer it has until a frame starts with B in effect.
+    type Registered = "the projection layer of an earlier attach" | "an XRWebGLLayer base layer";
+    type Outcome = "the app restores the previous layers through the session manager" | "the app restores the previous layers on the XRSession" | "the replacement takes effect";
+    const replacedBeforeFirstFrameCases = backends.flatMap((backend) =>
+        (["the projection layer of an earlier attach", "an XRWebGLLayer base layer"] as Registered[])
+            .filter((registered) => registered !== "an XRWebGLLayer base layer" || backend === "WebGL")
+            .flatMap((registered) =>
+                (["disable", "detach"] as const).flatMap((release) =>
+                    [true, false].flatMap((reportsLayers) =>
+                        (
+                            [
+                                "the app restores the previous layers through the session manager",
+                                "the app restores the previous layers on the XRSession",
+                                "the replacement takes effect",
+                            ] as Outcome[]
+                        )
+                            // Without the layers the runtime composes, an update made on the XRSession cannot be seen.
+                            .filter((outcome) => reportsLayers || outcome !== "the app restores the previous layers on the XRSession")
+                            .map((outcome) => ({ backend, registered, release, reportsLayers, outcome }))
+                    )
+                )
+            )
+    );
+
+    it.each(replacedBeforeFirstFrameCases)(
+        "$backend, promise host: with $registered and no XR frame yet, $release while the replacement projection request is pending, accepted, then $outcome (reports layers: $reportsLayers)",
+        async ({ backend, registered, release, reportsLayers, outcome }) => {
+            const harness = createHarness(backend, "promise", reportsLayers);
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
+            sessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer as unknown;
+            const eyeProvider = () => ((sessionManager as any)._eyeRTTProvider ?? null) as unknown;
+            const featuresManager = new WebXRFeaturesManager(sessionManager);
+            const releaseFeature = () => {
+                if (release === "disable") {
+                    featuresManager.disableFeature(WebXRFeatureName.LAYERS);
+                } else {
+                    featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+                }
+            };
+            const enableFeature = () => {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                featuresManager.attachFeature(WebXRFeatureName.LAYERS);
+            };
+
+            // A, registered before any XR frame.
+            let previous: unknown;
+            let restored: XRRenderStateInit;
+            if (registered === "an XRWebGLLayer base layer") {
+                previous = { framebufferWidth: 512, framebufferHeight: 512 };
+                restored = { baseLayer: previous as XRWebGLLayer };
+                sessionManager.updateRenderState(restored);
+                await flush();
+            } else {
+                enableFeature();
+                await flush();
+                previous = harness.requests.at(-1)!.layers![0];
+                restored = { layers: [previous as XRLayer] };
+                releaseFeature();
+            }
+            expect(baseLayer()).toBe(previous);
+            const previousProvider = eyeProvider();
+            expect(previousProvider).not.toBeNull();
+
+            // B, requested, then its feature released, then accepted: all before the first XR frame.
+            const pending = harness.holdNextRequest();
+            enableFeature();
+            releaseFeature();
+            const request = harness.requests.at(-1)!;
+            const replacement = request.layers![0];
+            expect(request.layers).toEqual([replacement]);
+            expect(replacement).not.toBe(previous);
+            expect(request.state).toBe("pending");
+            pending.resolve();
+            await flush();
+            expect(request.state).toBe("accepted");
+            // Accepted, not in effect: no XR frame has applied it.
+            expect(baseLayer()).toBe(previous);
+            expect(eyeProvider()).toBe(previousProvider);
+
+            if (outcome === "the replacement takes effect") {
+                const requestCount = harness.requests.length;
+                for (let frame = 0; frame < 4; frame++) {
+                    harness.frame();
+                    expect(harness.renderState.layers).toEqual([replacement]);
+                    expect(baseLayer()).toBe(replacement);
+                    expect(eyeProvider()).not.toBeNull();
+                    if (backend !== "WebGL") {
+                        // The WebGL provider needs a real context to wrap the sub-image textures.
+                        expect(sessionManager.getRenderTargetTextureForView(leftEye)).not.toBeNull();
+                    }
+                    await flush();
+                }
+                expect(harness.requests).toHaveLength(requestCount);
+            } else {
+                if (outcome === "the app restores the previous layers on the XRSession") {
+                    await harness.session.updateRenderState(restored);
+                } else {
+                    sessionManager.updateRenderState(restored);
+                }
+                await flush();
+                const requestCount = harness.requests.length;
+                for (let frame = 0; frame < 4; frame++) {
+                    harness.frame();
+                    // The session composes A, and never composed B.
+                    if (registered === "an XRWebGLLayer base layer") {
+                        expect(harness.renderState.baseLayer).toBe(previous);
+                    } else {
+                        expect(harness.renderState.layers).toEqual([previous]);
+                    }
+                    expect(baseLayer()).toBe(previous);
+                    expect(eyeProvider()).toBe(previousProvider);
+                    if (backend !== "WebGL") {
+                        expect(sessionManager.getRenderTargetTextureForView(leftEye)).not.toBeNull();
+                    }
+                    await flush();
+                }
+                expect(harness.requests).toHaveLength(requestCount);
+            }
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            expect(sessionManager._getBaseLayerWrapper()).toBeNull();
+            expect(harness.destroyedInUse).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+            expect((sessionManager as any)._pendingBaseLayer).toBeNull();
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
+        }
+    );
 });
