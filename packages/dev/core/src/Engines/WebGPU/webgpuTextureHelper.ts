@@ -141,7 +141,7 @@ export class WebGPUTextureHelper {
             case WebGPUConstants.TextureFormat.R32Sint:
             case WebGPUConstants.TextureFormat.RG32Sint:
             case WebGPUConstants.TextureFormat.RGBA32Sint:
-                return Constants.TEXTURETYPE_UNSIGNED_INTEGER;
+                return Constants.TEXTURETYPE_INT;
 
             case WebGPUConstants.TextureFormat.R32Float:
             case WebGPUConstants.TextureFormat.RG32Float:
