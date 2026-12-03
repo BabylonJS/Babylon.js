@@ -5415,6 +5415,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** The camera's scene UBO and view-history pass when that render target started: its clear in the pass binds them again */
     private _pendingClearSceneUbo: Nullable<UniformBuffer> = null;
     private _pendingClearViewPassId = 0;
+    /** The scene's clip planes when that render target started, before its pass set its own: the camera's, for its clear in the pass */
+    private _pendingClearClipPlane: Nullable<Plane> = null;
+    private _pendingClearClipPlane2: Nullable<Plane> = null;
+    private _pendingClearClipPlane3: Nullable<Plane> = null;
+    private _pendingClearClipPlane4: Nullable<Plane> = null;
+    private _pendingClearClipPlane5: Nullable<Plane> = null;
+    private _pendingClearClipPlane6: Nullable<Plane> = null;
 
     /**
      * @internal
@@ -5468,8 +5475,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._pendingClearRenderTarget = renderTarget;
                 this._pendingClearSceneUbo = this._sceneUbo;
                 this._pendingClearViewPassId = this._viewPassId;
+                this._capturePendingClearClipPlanes();
             }
         }
+    }
+
+    /** Keeps the scene's clip planes as the camera has them, for its clear in the pass of the render target about to render */
+    private _capturePendingClearClipPlanes(): void {
+        this._pendingClearClipPlane = this.clipPlane;
+        this._pendingClearClipPlane2 = this.clipPlane2;
+        this._pendingClearClipPlane3 = this.clipPlane3;
+        this._pendingClearClipPlane4 = this.clipPlane4;
+        this._pendingClearClipPlane5 = this.clipPlane5;
+        this._pendingClearClipPlane6 = this.clipPlane6;
     }
 
     /**
@@ -5485,10 +5503,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const pendingClearRenderTarget = this._pendingClearRenderTarget;
         const pendingClearSceneUbo = this._pendingClearSceneUbo;
         const pendingClearViewPassId = this._pendingClearViewPassId;
+        const pendingClearClipPlane = this._pendingClearClipPlane;
+        const pendingClearClipPlane2 = this._pendingClearClipPlane2;
+        const pendingClearClipPlane3 = this._pendingClearClipPlane3;
+        const pendingClearClipPlane4 = this._pendingClearClipPlane4;
+        const pendingClearClipPlane5 = this._pendingClearClipPlane5;
+        const pendingClearClipPlane6 = this._pendingClearClipPlane6;
         this._pendingClearCamera = camera;
         this._pendingClearRenderTarget = renderTarget;
         this._pendingClearSceneUbo = this._sceneUbo;
         this._pendingClearViewPassId = this._viewPassId;
+        this._capturePendingClearClipPlanes();
         try {
             renderTarget.render(useCameraPostProcess, this.dumpNextRenderTargets);
             return this._pendingClearCamera === camera;
@@ -5498,6 +5523,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._pendingClearRenderTarget = pendingClearRenderTarget;
             this._pendingClearSceneUbo = pendingClearSceneUbo;
             this._pendingClearViewPassId = pendingClearViewPassId;
+            this._pendingClearClipPlane = pendingClearClipPlane;
+            this._pendingClearClipPlane2 = pendingClearClipPlane2;
+            this._pendingClearClipPlane3 = pendingClearClipPlane3;
+            this._pendingClearClipPlane4 = pendingClearClipPlane4;
+            this._pendingClearClipPlane5 = pendingClearClipPlane5;
+            this._pendingClearClipPlane6 = pendingClearClipPlane6;
         }
     }
 
@@ -5506,8 +5537,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * selects the LOD of, which runs before the pass clears or draws): with the camera's state, as between two render targets, then
      * with the pass's state back, and its target bound again as the pass bound it. The callback finds what it found when the
      * camera's target was cleared before the render targets: the camera, its viewport, render pass id, transform, scene UBO and
-     * view-history pass for the clear, and no eye position forced or mirrored by the pass nor clip plane it set (a mirror's, a
-     * refraction texture's), all given back to the pass after the clear. The observers of the pass that ran before
+     * view-history pass for the clear, no eye position forced or mirrored by the pass, and the scene's clip planes as the camera has
+     * them (the application's, captured when the render target started) instead of those the pass set (a mirror's, a refraction
+     * texture's), all given back to the pass after the clear. The observers of the pass that ran before
      * are known not to draw into the camera's target (else it was cleared before the render target), so the target bound is the
      * render target's (or the input of its post process, a 2D texture). The render targets' time leaves out the whole switch.
      * @param camera the camera
@@ -5539,7 +5571,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._activeCamera = camera;
         this._forcedViewPosition = null;
         this._mirroredCameraPosition = null;
-        this.clipPlane = this.clipPlane2 = this.clipPlane3 = this.clipPlane4 = this.clipPlane5 = this.clipPlane6 = null;
+        if (renderTarget) {
+            // the camera's planes (the application's), as they were before the pass set its own
+            this.clipPlane = this._pendingClearClipPlane;
+            this.clipPlane2 = this._pendingClearClipPlane2;
+            this.clipPlane3 = this._pendingClearClipPlane3;
+            this.clipPlane4 = this._pendingClearClipPlane4;
+            this.clipPlane5 = this._pendingClearClipPlane5;
+            this.clipPlane6 = this._pendingClearClipPlane6;
+        }
         engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
         engine.setViewport(camera.viewport);
         this._clearPendingCameraFrameBuffer(camera, true, false, renderTarget ? this._pendingClearSceneUbo : null, this._pendingClearViewPassId);
@@ -5913,6 +5953,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 const pendingClearRenderTarget = this._pendingClearRenderTarget;
                 const pendingClearSceneUbo = this._pendingClearSceneUbo;
                 const pendingClearViewPassId = this._pendingClearViewPassId;
+                // a step captures the clip planes only while the clear is deferred (see _clearCameraFrameBufferBeforeRenderTarget)
+                const capturesClipPlanes = clearPending;
+                const pendingClearClipPlane = capturesClipPlanes ? this._pendingClearClipPlane : null;
+                const pendingClearClipPlane2 = capturesClipPlanes ? this._pendingClearClipPlane2 : null;
+                const pendingClearClipPlane3 = capturesClipPlanes ? this._pendingClearClipPlane3 : null;
+                const pendingClearClipPlane4 = capturesClipPlanes ? this._pendingClearClipPlane4 : null;
+                const pendingClearClipPlane5 = capturesClipPlanes ? this._pendingClearClipPlane5 : null;
+                const pendingClearClipPlane6 = capturesClipPlanes ? this._pendingClearClipPlane6 : null;
                 try {
                     for (const step of this._cameraDrawRenderTargetStage) {
                         this._pendingClearCamera = clearPending ? camera : null;
@@ -5927,6 +5975,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     this._pendingClearRenderTarget = pendingClearRenderTarget;
                     this._pendingClearSceneUbo = pendingClearSceneUbo;
                     this._pendingClearViewPassId = pendingClearViewPassId;
+                    if (capturesClipPlanes) {
+                        this._pendingClearClipPlane = pendingClearClipPlane;
+                        this._pendingClearClipPlane2 = pendingClearClipPlane2;
+                        this._pendingClearClipPlane3 = pendingClearClipPlane3;
+                        this._pendingClearClipPlane4 = pendingClearClipPlane4;
+                        this._pendingClearClipPlane5 = pendingClearClipPlane5;
+                        this._pendingClearClipPlane6 = pendingClearClipPlane6;
+                    }
                 }
 
                 if (boundingBoxRenderer && currentBoundingBoxMeshList) {

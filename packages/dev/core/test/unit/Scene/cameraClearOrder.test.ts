@@ -16,6 +16,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { MultiviewRenderTarget } from "core/Materials/Textures/MultiviewRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
+import { Plane } from "core/Maths/math.plane";
 import { Color3 } from "core/Maths/math.color";
 import { type EffectLayer } from "core/Layers/effectLayer";
 import { GlowLayer } from "core/Layers/glowLayer";
@@ -931,24 +932,31 @@ describe("Clear of a camera's target", () => {
         });
 
         // A mirror or a refraction texture sets a clip plane for its pass: the camera's clear that a LOD level selection callback brings
-        // into that pass finds none (a clear observer that draws would be clipped), and the pass's draws after it find the pass's plane.
+        // into that pass (or into a plain render target's) finds the scene's planes as the camera's own rendering has them, the
+        // application's (a clear observer that draws is clipped as the camera's draws are), not the pass's nor none; the pass's draws
+        // after it find the pass's planes again.
         it.each([
             {
                 pass: "a mirror",
                 arrange: () => {
                     const mirror = new MirrorTexture("mirror", 32, scene);
-                    return { renderTarget: mirror as RenderTargetTexture, plane: () => mirror.mirrorPlane };
+                    return { renderTarget: mirror as RenderTargetTexture, plane: () => mirror.mirrorPlane, leavesPlane1: true };
                 },
             },
             {
                 pass: "a refraction texture",
                 arrange: () => {
                     const refraction = new RefractionTexture("refraction", 32, scene);
-                    return { renderTarget: refraction as RenderTargetTexture, plane: () => refraction.refractionPlane };
+                    // a refraction texture sets the scene's first plane to null after its pass, whatever it was before
+                    return { renderTarget: refraction as RenderTargetTexture, plane: () => refraction.refractionPlane, leavesPlane1: false };
                 },
             },
-        ])("clears the camera's target with no clip plane in the pass of $pass, and gives the pass its plane back", ({ arrange }) => {
-            const { renderTarget, plane } = arrange();
+            {
+                pass: "a plain render target",
+                arrange: () => ({ renderTarget: new RenderTargetTexture("plain", 32, scene), plane: () => null, leavesPlane1: true }),
+            },
+        ])("clears the camera's target with the application's clip planes in the pass of $pass, and gives the pass its planes back", ({ arrange }) => {
+            const { renderTarget, plane, leavesPlane1 } = arrange();
             Name(renderTarget, "clipped");
             const mesh = CreateBox("lod", { size: 1 }, scene);
             mesh.addLODLevel(1000, null);
@@ -957,22 +965,90 @@ describe("Clear of a camera's target", () => {
             const textureCamera = scene.activeCameras![1];
             textureCamera.customRenderTargets = [renderTarget];
             mesh.onLODLevelSelection = () => {};
+            const appPlane = new Plane(0, 1, 0, 0);
+            const appPlane4 = new Plane(1, 0, 0, 0);
             const ClipPlanes = () =>
                 [scene.clipPlane, scene.clipPlane2, scene.clipPlane3, scene.clipPlane4, scene.clipPlane5, scene.clipPlane6]
-                    .map((clipPlane) => (clipPlane === plane() ? "pass plane" : clipPlane ? "other plane" : "none"))
+                    .map((clipPlane) =>
+                        clipPlane && clipPlane === plane() ? "pass" : clipPlane === appPlane ? "app" : clipPlane === appPlane4 ? "app4" : clipPlane ? "other" : "none"
+                    )
                     .join(" ");
             const reads: string[] = [];
             output.onClearObservable.add(() => reads.push(`clear: ${ClipPlanes()}`));
             NotDrawing(renderTarget._renderer.onBeforeRenderingManagerRenderObservable.add(() => reads.push(`draws: ${ClipPlanes()}`)));
 
-            for (let frame = 0; frame < 3; frame++) {
+            for (const withAppPlanes of [false, true, false, true]) {
+                scene.clipPlane = withAppPlanes ? appPlane : null;
+                scene.clipPlane4 = withAppPlanes ? appPlane4 : null;
                 reads.length = 0;
                 scene.render();
                 engine.endFrame();
-                expect(reads).toEqual(["clear: none none none none none none", "draws: pass plane none none none none none"]);
+                const app = withAppPlanes ? "app none none app4 none none" : "none none none none none none";
+                const passFirst = plane() ? "pass" : withAppPlanes ? "app" : "none";
+                expect(reads).toEqual([`clear: ${app}`, `draws: ${passFirst} none none ${withAppPlanes ? "app4" : "none"} none none`]);
                 // the scene's planes after the pass, as the pass left them
-                expect(scene.clipPlane).toBeFalsy();
+                expect(ClipPlanes()).toBe(leavesPlane1 ? app : app.replace(/^app/, "none"));
             }
+        });
+
+        // The same for the pass of an effect layer's main texture, which a step of the camera renders (the planes are captured when
+        // the step is about to render it): a pass plane set by an observer of the pass is not the clear's, the application's is.
+        it("clears the camera's target with the application's clip planes in the pass of an effect layer", () => {
+            const textureCamera = scene.activeCameras![1];
+            // a glow layer: no observers of its meshes, which would have the camera's target cleared before its render targets
+            const layer = new GlowLayer("glow", scene, { camera: textureCamera });
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(1000, null);
+            // rendered by the layer's pass only, which selects its LOD level
+            scene.removeMesh(mesh);
+            (layer as any)._mainTexture.renderList = [mesh];
+            const appPlane = new Plane(0, 1, 0, 0);
+            const passPlane = new Plane(0, 0, 1, 0);
+            const Plane1 = () => (scene.clipPlane === appPlane ? "app" : scene.clipPlane === passPlane ? "pass" : scene.clipPlane ? "other" : "none");
+            const reads: string[] = [];
+            output.onClearObservable.add(() => reads.push(`clear: ${Plane1()}`));
+            // the pass sets a plane of its own, and the LOD level selection callback runs only in it
+            const renderer = (layer as any)._mainTexture._renderer;
+            NotDrawing(
+                renderer.onBeforeRenderObservable.add(() => {
+                    scene.clipPlane = passPlane;
+                    mesh.onLODLevelSelection = () => reads.push(`callback: ${Plane1()}`);
+                })
+            );
+            NotDrawing(
+                renderer.onAfterRenderObservable.add(() => {
+                    scene.clipPlane = appPlane;
+                    mesh.onLODLevelSelection = undefined as any;
+                })
+            );
+
+            for (let frame = 0; frame < 3; frame++) {
+                scene.clipPlane = appPlane;
+                reads.length = 0;
+                scene.render();
+                engine.endFrame();
+                // the clear runs in the pass, right before the callback
+                expect(reads).toEqual(["clear: app", "callback: pass"]);
+                expect(scene.clipPlane).toBe(appPlane);
+            }
+        });
+
+        // Nothing is captured or set when the camera's target is cleared before its render targets (its clear is not deferred)
+        it("captures no clip plane and leaves the planes alone when the camera's clear is not deferred", () => {
+            const mirror = new MirrorTexture("mirror", 32, scene);
+            mirror.renderList = [scene.getMeshByName("box")!];
+            scene.activeCameras![1].customRenderTargets = [mirror];
+            // an observer that may draw into the camera's target has it cleared first
+            scene.onBeforeCameraRenderObservable.add(() => {});
+            const appPlane = new Plane(0, 1, 0, 0);
+            scene.clipPlane = appPlane;
+            const capture = vi.spyOn(scene as any, "_capturePendingClearClipPlanes");
+            for (let frame = 0; frame < 3; frame++) {
+                scene.render();
+                engine.endFrame();
+                expect(scene.clipPlane).toBe(appPlane);
+            }
+            expect(capture).not.toHaveBeenCalled();
         });
 
         // The clear that a LOD level selection callback brings into a render target's pass is left out of the render targets' time, with
