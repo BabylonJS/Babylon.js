@@ -65,6 +65,10 @@ export class PrePassRenderer {
     private _mrtFormats: number[] = [];
     private _mrtLayout: number[] = [];
     private _mrtNames: string[] = [];
+    // The textures that the prepass targets were last given (see _enable)
+    private _targetLayout: number[] = [];
+    private _targetTypes: number[] = [];
+    private _targetFormats: number[] = [];
     private _textureIndices: number[] = [];
 
     private _multiRenderAttachments: number[];
@@ -261,8 +265,17 @@ export class PrePassRenderer {
     public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>, camera?: Camera): void {
         if (prePassRenderTarget) {
             this._currentTarget = prePassRenderTarget;
-            // The texture of this target is being rendered (see _cameraRequiresCanvasSize)
-            prePassRenderTarget._renderedFrameId = this._scene.getFrameId();
+            // A texture rendered without being in the render targets of the scene or of a rendered camera (from an observer, a material):
+            // only its renders tell that it takes part in the frames (see _cameraRequiresCanvasSize). The render targets of the scene are
+            // rendered before _scheduleRenderTargets stamps them: the list is searched in the first frame a texture is in it.
+            const renderId = this._sceneRenderId;
+            if (
+                prePassRenderTarget._scheduledRenderId !== renderId &&
+                prePassRenderTarget._renderedRenderId !== renderId &&
+                !(this._scene.renderTargetsEnabled && this._scene.customRenderTargets.indexOf(prePassRenderTarget.renderTargetTexture!) !== -1)
+            ) {
+                prePassRenderTarget._renderedRenderId = renderId;
+            }
         } else if (camera) {
             this._engine.currentRenderPassId = camera.renderPassId;
             // The target is selected for the up to date state of the prepass (_beforeDraw would only update it afterwards)
@@ -283,6 +296,9 @@ export class PrePassRenderer {
                     this._forgetDisposedOutputs(this._sceneTargets[i]);
                 }
                 this._releaseUnusedSceneTargets();
+            }
+            if (this._scene.renderTargetsEnabled) {
+                this._scheduleRenderTargets();
             }
             this._currentTarget = this.defaultRT;
             this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
@@ -319,6 +335,49 @@ export class PrePassRenderer {
      */
     public _keepsCanvasSizeFor(target: PrePassRenderTarget): boolean {
         return this._keepsCanvasSize || this._requiresCanvasSize(this._getPostProcessesSource(target), false);
+    }
+
+    /**
+     * The render targets of the scene and of the cameras about to be rendered are known before any camera draws: their prepass targets
+     * exist from then on (the layout of the prepass, which the post-processes they render can change, is established before the first
+     * camera draws rather than at their first render, between two cameras), and they are stamped, so that the size of a camera is decided
+     * with them from the first frame they are listed in, and without them from the first frame they no longer are.
+     * Once per render of the scene: one loop over these lists (empty for most cameras), which allocates nothing once the targets exist.
+     */
+    private _scheduleRenderTargets(): void {
+        const scene = this._scene;
+        this._scheduleRenderTargetList(scene.customRenderTargets);
+        const cameras = scene.activeCameras;
+        if (cameras && cameras.length > 0) {
+            for (let i = 0; i < cameras.length; i++) {
+                this._scheduleCameraRenderTargets(cameras[i]);
+            }
+        } else if (scene.activeCamera) {
+            this._scheduleCameraRenderTargets(scene.activeCamera);
+        }
+    }
+
+    private _scheduleCameraRenderTargets(camera: Camera): void {
+        this._scheduleRenderTargetList(camera.customRenderTargets);
+        const eyes = camera._rigCameras;
+        for (let i = 0; i < eyes.length; i++) {
+            this._scheduleRenderTargetList(eyes[i].customRenderTargets);
+        }
+    }
+
+    private _scheduleRenderTargetList(textures: Nullable<RenderTargetTexture[]>): void {
+        if (!textures) {
+            return;
+        }
+        for (let i = 0; i < textures.length; i++) {
+            const texture = textures[i];
+            if (texture.noPrePassRenderer) {
+                continue;
+            }
+            // (as the scene component creates it when the texture is first rendered)
+            texture._prePassRenderTarget ??= this._createRenderTarget(texture.name + "_prePassRTT", texture);
+            texture._prePassRenderTarget._scheduledRenderId = this._sceneRenderId;
+        }
     }
 
     private _geometryBuffer: Nullable<GeometryBufferRenderer>;
@@ -477,7 +536,8 @@ export class PrePassRenderer {
         ) {
             // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
             // does not clear: it renders through the same target, whatever changed since that camera selected it (a render target texture
-            // rendering the post-processes of this camera, rendered for the first time after the previous camera drew)
+            // rendering the post-processes of this camera, first rendered from an observer or a material after the previous camera drew:
+            // nothing tells about it before, unlike the listed ones, see _scheduleRenderTargets)
             last._sceneRenderId = this._sceneRenderId;
             return last;
         }
@@ -527,8 +587,10 @@ export class PrePassRenderer {
      * post-processes keeps state sized from its input that cameras share, or keeps it per camera while a render target texture renders
      * that post-process too. The prepass of that texture has the size of the canvas (see _keepsCanvasSizeFor), and the post-process is
      * activated for the texture with the input it was last given: fed at two sizes, the state would be created again at every pass.
-     * Only the textures being rendered count (in the last frame, or within their refresh rate), not those that keep a prepass they no
-     * longer render: _setRenderTarget stamps the prepass of a texture when the texture renders, however that render was scheduled.
+     * Only the textures taking part in the frames count, not those that keep a prepass they no longer render: the textures listed in
+     * the render targets of the scene or of a rendered camera, for as long as they are listed, whatever their refresh rate (see
+     * _scheduleRenderTargets), and a texture rendered by other means (from an observer, a material) from its first render until it has
+     * not been rendered for _UnusedSceneTargetRenders renders of the scene, however sparse its renders are within that delay.
      */
     private _cameraRequiresCanvasSize(camera: Camera): boolean {
         const postProcesses = camera._postProcesses;
@@ -539,10 +601,12 @@ export class PrePassRenderer {
             return false;
         }
         const renderTargets = this.renderTargets;
-        const frameId = this._scene.getFrameId();
+        const renderId = this._sceneRenderId;
+        const oldest = renderId - PrePassRenderer._UnusedSceneTargetRenders;
         for (let i = 0; i < renderTargets.length; i++) {
-            const texture = renderTargets[i].renderTargetTexture;
-            if (!texture || renderTargets[i]._renderedFrameId + Math.max(texture.refreshRate || 0, 1) < frameId) {
+            const target = renderTargets[i];
+            const texture = target.renderTargetTexture;
+            if (!texture || (target._scheduledRenderId !== renderId && (target._renderedRenderId < 0 || target._renderedRenderId < oldest))) {
                 continue;
             }
             // (a texture without a camera of its own renders with the camera being rendered)
@@ -1112,17 +1176,27 @@ export class PrePassRenderer {
         return null;
     }
 
-    private _enable(previousLayout: number[]) {
+    private _enable() {
         for (let i = 0; i < this._effectConfigurations.length; i++) {
             if (this._effectConfigurations[i].enabled) {
                 this._enableTextures(this._effectConfigurations[i].texturesRequired);
             }
         }
 
-        // A target that already has the textures of the layout keeps them, and what was drawn into them in this frame
-        let layoutChanged = previousLayout.length !== this._mrtLayout.length;
-        for (let i = 0; !layoutChanged && i < previousLayout.length; i++) {
-            layoutChanged = previousLayout[i] !== this._mrtLayout[i];
+        // A target that already has these textures (the same purposes, types and formats, in the same order) keeps them, and what was
+        // drawn into them in this frame. They are compared with what the targets were last given, not with the previous layout: the
+        // types of TextureFormats can be changed, and the prepass disabled in between.
+        let layoutChanged = this._targetLayout.length !== this._mrtLayout.length;
+        for (let i = 0; !layoutChanged && i < this._mrtLayout.length; i++) {
+            layoutChanged = this._targetLayout[i] !== this._mrtLayout[i] || this._targetTypes[i] !== this._mrtTypes[i] || this._targetFormats[i] !== this._mrtFormats[i];
+        }
+        if (layoutChanged) {
+            // (_resetLayout creates new arrays at each update)
+            this._targetLayout = this._mrtLayout;
+            this._targetTypes = this._mrtTypes;
+            this._targetFormats = this._mrtFormats;
+            // The targets no longer hold what the previous camera of the frame drew: the next one does not overlay it (see _beforeDraw)
+            this._lastCameraFrame = -1;
         }
 
         for (let i = 0; i < this.renderTargets.length; i++) {
@@ -1337,8 +1411,6 @@ export class PrePassRenderer {
     }
 
     private _update() {
-        // (_disable resets the layout to a new array)
-        const previousLayout = this._mrtLayout;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
@@ -1415,7 +1487,7 @@ export class PrePassRenderer {
         this._isDirty = false;
 
         if (enablePrePass) {
-            this._enable(previousLayout);
+            this._enable();
         }
     }
 
