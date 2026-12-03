@@ -52,6 +52,12 @@ interface IFramebufferState {
     drawBuffers: string[];
 }
 
+/** A sampler uniform of the program a draw runs: the unit it is set to, and the target of that unit its type reads */
+interface ISampler {
+    unit: number;
+    type: "2D" | "2D array";
+}
+
 interface IContext {
     engine: Engine;
     /** A render target with a depth and stencil buffer */
@@ -94,7 +100,8 @@ interface IContext {
     calls: string[];
     /** Issues a clear as a scene does for the target of a camera */
     clearLazily: (color?: Color4 | null, depth?: boolean, stencil?: boolean) => void;
-    draw: (what?: string) => void;
+    /** Draws into the bound framebuffer with a program whose sampler uniforms are the given ones: it samples nothing else */
+    draw: (what?: string, samplers?: ISampler[]) => void;
     /** Samples a texture with a draw into the bound framebuffer */
     sample: (target: RenderTargetWrapper) => void;
     /** Samples a texture as a material does, with a draw into the bound framebuffer: the texture stays bound */
@@ -209,6 +216,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         textureTargets: new Map<unknown, number>(),
     };
     let label = "mesh";
+    // the sampler uniforms of the program the next draw runs
+    let samplers: ISampler[] = [];
 
     // A framebuffer is told by its color attachment: a framebuffer without a name (the one the engine reads a texture with), or
     // one that is given the texture of another, draws into the render target the texture belongs to
@@ -473,11 +482,11 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         });
         stateOf(state.drawFramebuffer).drawBuffers = points;
     };
-    // The textures the units hold, in the order of the units: a draw can sample any of them
-    const boundTextures = (): IGLObject[] =>
-        Array.from(state.boundTextures.keys())
-            .sort()
-            .map((binding) => state.boundTextures.get(binding)!);
+    // What a draw samples: for each sampler uniform of its program, the texture bound to the target its type names, on the unit it
+    // is set to. A texture bound to another target of that unit, or to a unit no sampler uses, is not read (OpenGL ES 3.0 and
+    // GLSL ES 3.00, Samplers)
+    const sampledBy = (sampler: ISampler): IGLObject | undefined =>
+        state.boundTextures.get(`${String(sampler.unit).padStart(2, "0")} ${sampler.type === "2D array" ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D}`);
     const drawn = () => {
         calls.push(`draw ${label} into ${nameOf(state.drawFramebuffer)}`);
         if (state.rasterizerDiscard || !isComplete("draw into")) {
@@ -485,7 +494,22 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         }
         // what the draw reads of the textures it samples: every image of each, where it is kept
         let sampled = "";
-        for (const texture of new Set(boundTextures())) {
+        const attachments = Array.from(stateOf(state.drawFramebuffer).attachments.values(), (attachment) => attachment.object);
+        for (const sampler of samplers) {
+            // INVALID_OPERATION: two samplers of different types on the same unit (OpenGL ES 3.0, Samplers)
+            if (samplers.some((other) => other.unit === sampler.unit && other.type !== sampler.type)) {
+                reads.push(`error: draw ${label} uses unit ${sampler.unit} with samplers of different types`);
+            }
+            const texture = sampledBy(sampler);
+            if (!texture) {
+                // a unit without a texture on the target of the sampler returns (0, 0, 0, 1)
+                sampled += ` sampling nothing on unit ${sampler.unit}`;
+                continue;
+            }
+            // a texture attached to the framebuffer the draw writes is a feedback loop, whose result is undefined (OpenGL ES 3.0, 4.4.3)
+            if (attachments.includes(texture)) {
+                reads.push(`error: draw ${label} samples ${names.get(texture) ?? "a texture"}, which is attached to the framebuffer it draws into`);
+            }
             sampled += ` sampling ${names.get(texture) ?? `${texture.kind} ${texture.id}`}=${everyImageOf(texture)}`;
         }
         const what = `draw ${label}${where()} with depth function ${state.depthFunc}${sampled}`;
@@ -659,10 +683,12 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         delete contents[name];
     }
 
-    const draw = (what = "mesh") => {
+    const draw = (what = "mesh", uses: ISampler[] = []) => {
         label = what;
+        samplers = uses;
         engine.drawElementsType(Constants.MATERIAL_TriangleFillMode, 0, 3);
         label = "mesh";
+        samplers = [];
     };
 
     return {
@@ -700,16 +726,16 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         draw,
         sample: (target) => {
             engine._bindTexture(0, target.texture, "sampler");
-            draw("sampler");
+            draw("sampler", [{ unit: 0, type: "2D" }]);
             engine._bindTexture(0, null, "sampler");
         },
         sampleAsMaterial: (target) => {
             engine._setTexture(0, new ThinTexture(target.texture));
-            draw("material");
+            draw("material", [{ unit: 0, type: "2D" }]);
         },
         drawWithBoundTexture: () => {
             (engine as any)._currentEffect = { _samplerList: ["sampler"] };
-            draw("material again");
+            draw("material again", [{ unit: 0, type: "2D" }]);
         },
         aAlias,
         present: () => {
@@ -877,7 +903,10 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
     "is sampled by another target, with a texture that is bound already": {
         target: "a",
         steps: [
+            // the texture is bound by a draw into another target: sampling it into its own is a feedback loop
+            (c) => c.engine.bindFramebuffer(c.b),
             (c) => c.sampleAsMaterial(c.a),
+            (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.clearLazily(),
             (c) => c.engine.bindFramebuffer(c.b),
             (c) => c.sampleAsMaterial(c.a),
@@ -1045,7 +1074,7 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.engine.bindFramebuffer(c.b),
             (c) => {
                 c.engine._bindTexture(0, c.aAlias, "sampler");
-                c.draw("sampler");
+                c.draw("sampler", [{ unit: 0, type: "2D" }]);
             },
             (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.draw(),
@@ -1076,7 +1105,10 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
     "is sampled by another target, with a texture that stays bound to the unit of the sampler": {
         target: "a",
         steps: [
+            // the texture is bound by a draw into another target: sampling it into its own is a feedback loop
+            (c) => c.engine.bindFramebuffer(c.b),
             (c) => c.sampleAsMaterial(c.a),
+            (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.clearLazily(),
             (c) => c.engine.bindFramebuffer(c.b),
             (c) => c.drawWithBoundTexture(),
@@ -1132,7 +1164,7 @@ const MultiviewUses: { [name: string]: { steps: Step[]; shares: boolean } } = {
             (c) => {
                 c.calls.push(`sample the alias, clear ${c.engine._lazyClearPending ? "recorded" : "issued"}`);
                 c.engine._bindTexture(0, c.viewsAlias, "sampler");
-                c.draw("other");
+                c.draw("other", [{ unit: 0, type: "2D array" }]);
                 c.engine._bindTexture(0, null, "sampler");
             },
         ],
@@ -1275,6 +1307,22 @@ describe("Lazy clear with WebGL", () => {
             "draw mesh into views",
         ]);
         expect(lazy.reads).toEqual([]);
+    });
+
+    // The alias is a 2D array texture: unbinding unit 0 with _bindTexture(0, null) unbinds its 2D target only, and the array stays
+    // bound to unit 0. Only a program with a 2D array sampler on that unit reads it; the camera's draw, which has none, does not.
+    it("shows the clear to the draw whose sampler reads the alias of a multiview color texture array, and to no draw without one", () => {
+        const cleared = JSON.stringify({ "color layer 0": ["cleared to 0,0,1,1"], "color layer 1": ["cleared to 0,0,1,1"] });
+        for (const lazy of [true, false]) {
+            const { contents, reads } = RunScenario("is a multiview render target, and uses a texture that wraps its color texture array, sampled into another target first", lazy);
+
+            expect(contents["b color"]).toEqual([`draw other with depth function 515 sampling views=${cleared}`]);
+            for (const layer of ["layer 0", "layer 1"]) {
+                expect(contents[`views color ${layer}`]).toEqual(["cleared to 0,0,1,1", "draw mesh with depth function 515"]);
+            }
+            // no feedback loop: the camera's draw does not sample the color texture array it draws into
+            expect(reads).toEqual([]);
+        }
     });
 
     it("keeps apart the depth and stencil of two multiview render targets over the same color texture array", () => {
