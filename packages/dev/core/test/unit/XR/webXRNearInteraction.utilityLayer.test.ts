@@ -10,6 +10,9 @@ import { Ray } from "core/Culling/ray";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { Sprite } from "core/Sprites/sprite";
 import { SpriteManager } from "core/Sprites/spriteManager";
+// The sprite renderer imports its shaders when it is created: loaded here, they are not loaded after a test that creates one ends
+import "core/Shaders/sprites.vertex";
+import "core/Shaders/sprites.fragment";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
