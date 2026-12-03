@@ -32,7 +32,7 @@ export const renderEffectFallbackAsync = async (page: Page, engineName: "webgl2"
     await page.goto(baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
+    await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
     // Load the GLSL translators that WebGPU needs from the build under test.
     await page.evaluate(evaluateInitEngine, { engineName, baseUrl });
 
