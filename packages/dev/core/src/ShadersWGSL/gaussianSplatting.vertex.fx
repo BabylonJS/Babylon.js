@@ -49,6 +49,7 @@ var colorsTexture: texture_2d<f32>;
 var sogQuatsTexture: texture_2d<f32>;
 uniform sogMeansMin: vec3f;
 uniform sogMeansMax: vec3f;
+uniform sogSplatCount: f32;
 #ifdef USE_SOG_V2
 var sogCodebookTexture: texture_2d<f32>;
 #else
@@ -125,6 +126,15 @@ fn main(input : VertexInputs) -> FragmentInputs {
     let splatIndex: f32 = getSplatIndex(i32(vertexInputs.position.z + 0.5), vertexInputs.splatIndex0, vertexInputs.splatIndex1, vertexInputs.splatIndex2, vertexInputs.splatIndex3);
 
     var splat: Splat = readSplat(splatIndex, uniforms.dataTextureSize);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them before any SH label texture access (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= uniforms.sogSplatCount) {
+        vertexOutputs.position = vec4f(0.0, 0.0, 2.0, 1.0);
+        vertexOutputs.vColor = vec4f(0.0);
+        vertexOutputs.vPosition = vertexInputs.position.xy;
+        return vertexOutputs;
+    }
+#endif
     var covA: vec3f = splat.covA.xyz;
     var covB: vec3f = vec3f(splat.covA.w, splat.covB.xy);
 

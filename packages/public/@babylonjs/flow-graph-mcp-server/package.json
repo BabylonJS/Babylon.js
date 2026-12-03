@@ -23,13 +23,16 @@
                     "{workspaceRoot}/packages/public/@babylonjs/mcp-servers/scripts/**/*"
                 ]
             }
-        }
+        },
+        "implicitDependencies": [
+            "@babylonjs/mcp-servers"
+        ]
     },
     "scripts": {
-        "build": "npm run clean && npm run build -w @tools/mcp-server-core && npm run build -w @tools/flow-graph-mcp-server && npm run copy:server",
+        "build": "npm run clean && npm run copy:server",
         "clean": "rimraf dist",
         "copy:server": "node ../mcp-servers/scripts/copyMcpServerPackage.mjs flow-graph",
-        "prepack": "npm run build"
+        "prepack": "nx run @babylonjs/flow-graph-mcp-server:build --outputStyle=static"
     },
     "engines": {
         "node": "^20.19.0 || >=22.13.0 <23.0.0 || >=24.0.0 <25.0.0"

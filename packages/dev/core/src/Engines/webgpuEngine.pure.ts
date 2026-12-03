@@ -447,6 +447,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private _commandBuffers: GPUCommandBuffer[] = [null as any, null as any];
     private _submitted: Nullable<Promise<void>> = null;
+    /** @internal The number of submissions of the engine's encoders so far: commands recorded since the last one are not submitted yet */
+    public _submissionCount = 0;
     private _resolveSubmitted: Nullable<() => void> = null;
 
     // Frame Buffer Life Cycle (recreated for each render target pass)
@@ -1347,11 +1349,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthStencilAttachment: mainDepthAttachment,
         };
 
-        this.beginFrame();
-        this._startMainRenderPass(true, null, true, false);
-        this._endCurrentRenderPass();
-        this._frameId--; // We don't want to count the frame as a real frame, because it was only used to initialize the depth texture
-        this.endFrame();
+        // A resize can come in the middle of a frame (registered views of different sizes): the depth clear frame must not end its timestamp sample
+        this._timestampQuery.framesSuspended = true;
+        try {
+            this.beginFrame();
+            this._startMainRenderPass(true, null, true, false);
+            this._endCurrentRenderPass();
+            this._frameId--; // We don't want to count the frame as a real frame, because it was only used to initialize the depth texture
+            this.endFrame();
+        } finally {
+            this._timestampQuery.framesSuspended = false;
+        }
     }
 
     /**
@@ -4005,6 +4013,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Begin a new frame
      */
     public override beginFrame(): void {
+        this._timestampQuery.startFrame(this._uploadEncoder);
         this._measureFps();
         if (this._snapshotRecordAgain) {
             this._snapshotRecordAgain = false;
@@ -4132,6 +4141,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._commandBuffers[1] = this._renderEncoder.finish();
 
         this._device.queue.submit(this._commandBuffers);
+        this._submissionCount++;
         this._notifySubmitted();
 
         const frameCounter = this._internalFrameCounter++;
@@ -4149,8 +4159,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         } else {
             this._debugPushAfterStartOfEncoder();
         }
-
-        this._timestampQuery.startFrame(this._uploadEncoder);
 
         this._textureHelper.setCommandEncoder(this._uploadEncoder);
 

@@ -1397,7 +1397,13 @@ export class ThinEngine extends AbstractEngine {
         this._bindUnboundFramebuffer(webglRtWrapper._framebuffer);
 
         const gl = this._gl;
-        if (!rtWrapper.isMulti) {
+        // the texture arrays of a multiview target are attached by bindMultiviewFramebuffer: its textures here have no WebGL texture
+        const isMultiview = !!rtWrapper.texture?.isMultiview || !!webglRtWrapper._colorTextureArray;
+        if (!isMultiview) {
+            // what bindMultiviewFramebuffer attached may be replaced here
+            webglRtWrapper._attachedMultiviewTextures = null;
+        }
+        if (!rtWrapper.isMulti && !isMultiview) {
             if (rtWrapper.is2DArray || rtWrapper.is3D) {
                 gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, rtWrapper.texture!._hardwareTexture?.underlyingResource, lodLevel, layer);
                 webglRtWrapper._currentLOD = lodLevel;
@@ -1416,7 +1422,7 @@ export class ThinEngine extends AbstractEngine {
         }
 
         const depthStencilTexture = rtWrapper._depthStencilTexture;
-        if (depthStencilTexture) {
+        if (depthStencilTexture && !isMultiview) {
             if (rtWrapper.is3D) {
                 if (
                     rtWrapper.texture!.width !== depthStencilTexture.width ||
