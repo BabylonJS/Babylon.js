@@ -269,10 +269,10 @@ describe("PrePassRenderer camera requirements", () => {
         const other = new FreeCamera("other", Vector3.Zero(), scene);
         const frame = recordFrameCameras();
         // Stands for an observer of a notification during the check, such as onUpdateParameters of the image processing configuration.
-        const updateForFrame = prePassRenderer._updateForFrame.bind(prePassRenderer);
+        const updateForFrame = prePassRenderer._updateForFrame;
         vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
             frame.checked.push(camera);
-            updateForFrame(camera, inheritedCamera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
             scene.activeCamera = other;
         });
 
@@ -370,10 +370,10 @@ describe("PrePassRenderer camera requirements", () => {
         const other = new FreeCamera("other", Vector3.Zero(), scene);
         const frame = recordFrameCameras();
         // An observer that switches between the two cameras on every check, so that the check never settles.
-        const updateForFrame = prePassRenderer._updateForFrame.bind(prePassRenderer);
+        const updateForFrame = prePassRenderer._updateForFrame;
         vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
             frame.checked.push(camera);
-            updateForFrame(camera, inheritedCamera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
             scene.activeCamera = camera === viewport ? other : viewport;
         });
 
