@@ -2437,6 +2437,39 @@ describe("PrePassRenderer targets of the scene", () => {
         }
     });
 
+    // A texture taking the post-processes of the camera drawing it, rendered by hand from a camera with a pass post-process (its prepass
+    // target stays disabled), then from a camera with TAA: in its first render with that camera, the plan enables its target at the clear
+    // stage, and the TAA is prepared once, before the draw, with that target as its input
+    it("prepares the TAA of a camera once with the prepass of a texture that its first render with that camera enables", async () => {
+        const first = camera("first", [64, 32]);
+        const second = camera("second", [48, 80]);
+        await setup([first, second], {
+            pipeline: (cameras) => {
+                new PassPostProcess("pass", 1, cameras[1]);
+                return taaOnEach([cameras[0]])();
+            },
+        });
+        const taa = first._postProcesses.find((postProcess) => !!postProcess)!;
+        const box = CreateBox("drawn", {}, scene);
+        const texture = cameraless();
+        texture.renderList = [box];
+        const watched = watchTextureRender(texture, box, taa, () => []);
+        let renderer = second;
+        scene.onBeforeCameraRenderObservable.add((rendered) => rendered === renderer && texture.render());
+        await settle();
+        frames(2);
+        expect(texture._prePassRenderTarget!.enabled).toBe(false);
+        expect(watched.events.map((event) => event[0])).toEqual(["draw"]);
+
+        renderer = first;
+        frame();
+        const target = texture._prePassRenderTarget!;
+        expect(target.enabled).toBe(true);
+        expect(watched.events.map((event) => event[0])).toEqual(["activate", "draw"]);
+        expect(watched.activatedInto).toEqual([target.renderTarget]);
+        expect(watched.drawnInto).toEqual([target.renderTarget]);
+    });
+
     // The fast path of snapshot rendering replays the draws of a texture without the stages of its render, the prepass ones included: the
     // texture is prepared as without a prepass, so that its clear and its replayed draws go to the input of the first post-process
     it("prepares a texture rendering the TAA of its camera through its prepass under the fast path of snapshot rendering", async () => {
