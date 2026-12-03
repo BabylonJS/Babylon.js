@@ -86,7 +86,9 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     const ambiguityDirectory = resolve(__dirname, "fixtures/esm-export-cycle/ambiguity");
     const ambiguityFiles = ["a.js", "b.js", "c.js"].map((file) => resolve(ambiguityDirectory, file));
     const { stdout: commentedStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", commented], { cwd: process.cwd() });
-    expect(JSON.parse(commentedStdout).CommentedFoo).toEqual(barrelExports.Foo);
+    const commentedExports = JSON.parse(commentedStdout);
+    expect(commentedExports.CommentedFoo).toEqual(barrelExports.Foo);
+    expect(commentedExports.BraceCommentedFoo).toEqual(barrelExports.Foo);
     for (const ambiguityFile of ambiguityFiles) {
         const { stdout: ambiguityStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", ambiguityFile], {
             cwd: process.cwd(),

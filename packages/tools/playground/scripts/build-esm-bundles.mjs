@@ -181,9 +181,12 @@ function setsAreEqual(left, right) {
     return left.size === right.size && [...left].every((value) => right.has(value));
 }
 
+function stripComments(source) {
+    return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, " ");
+}
+
 function parseNamedBindings(declaration) {
-    return declaration
-        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, " ")
+    return stripComments(declaration)
         .split(",")
         .map((part) => part.trim().split(/\s+as\s+/))
         .filter(([name]) => name);
@@ -272,7 +275,7 @@ async function loadExportModule(file, resolver) {
         if (!targetFile) {
             continue;
         }
-        const declaration = source.slice(imported.ss, imported.se).match(/^import\s+\{([^}]+)\}\s+from\b/)?.[1];
+        const declaration = stripComments(source.slice(imported.ss, imported.se)).match(/^import\s+\{([^}]+)\}\s+from\b/)?.[1];
         if (!declaration) {
             continue;
         }
@@ -296,7 +299,7 @@ async function loadExportModule(file, resolver) {
         if (!targetFile) {
             continue;
         }
-        const statement = source.slice(reexport.ss, reexport.se);
+        const statement = stripComments(source.slice(reexport.ss, reexport.se));
         const declaration = statement.match(/\{([^}]+)\}/)?.[1];
         const importedName =
             parseNamedBindings(declaration ?? "").find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ??
