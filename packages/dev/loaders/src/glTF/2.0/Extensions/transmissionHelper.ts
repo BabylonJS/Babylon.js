@@ -124,21 +124,22 @@ export class TransmissionHelper {
     private readonly _meshesWithoutSubMeshes = new Set<AbstractMesh>();
     private _meshesWithNewSubMeshes = new Set<AbstractMesh>();
     /**
-     * Tell the opaque target whether it can draw a mesh of its render list, as it prepares a capture or checks its readiness.
-     * It visits each of them, so a mesh without a material that got submeshes since it was classified without any is found here
-     * at no extra cost. It is queued, to be moved between the caches once the target is unbound, and left out of this capture
-     * when the material it is now drawn with is translucent: it would sample the capture it draws into.
+     * Tell the opaque target whether it can draw a mesh of its render list, as it prepares a pass of a capture or checks its
+     * readiness. It visits each of them, so a mesh without a material that got submeshes since it was classified without any is
+     * found here at no extra cost. It is queued, to be moved between the caches once the target is unbound. Until then it stays
+     * in the render list, and each pass visits it again (the target renders a pass per eye in multiview): it is left out of all
+     * of them when the material it is now drawn with is translucent, since it would sample the capture it draws into.
      * @param mesh - The mesh
      * @param refreshRate - The target's refresh rate
-     * @param preWarm - Whether the target checks its readiness rather than prepares a capture
+     * @param preWarm - Whether the target checks its readiness rather than prepares a pass
      * @returns Whether the mesh is ready to be drawn into the capture
      */
     private readonly _isMeshReadyForCapture = (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean): boolean => {
         if (this._meshesWithoutSubMeshes.has(mesh) && mesh.subMeshes?.length) {
             this._meshesWithNewSubMeshes.add(mesh);
-            if (this._classifyMeshMaterials(mesh) !== "opaque") {
-                return false;
-            }
+        }
+        if (this._meshesWithNewSubMeshes.has(mesh) && this._classifyMeshMaterials(mesh) !== "opaque") {
+            return false;
         }
         // What the target checks without this function.
         return mesh.isReady(!!preWarm || refreshRate === 0);
@@ -542,6 +543,21 @@ export class TransmissionHelper {
     private _onMeshMaterialChanged(mesh: AbstractMesh) {
         // Reclassify the meshes using a changed default material first: that moves this mesh too if it has no material any more.
         this._refreshMeshesWithoutMaterial();
+        this._moveMesh(mesh);
+        // The instances of a mesh are drawn with its material, but only the mesh notifies the change. An instance still pending is
+        // classified with the current material when its classification runs.
+        const instances = (mesh as { instances?: AbstractMesh[] }).instances;
+        if (instances) {
+            for (const instance of instances) {
+                if (this._materialObservers.has(instance) && !this._pendingClassifications.has(instance)) {
+                    this._moveMesh(instance);
+                }
+            }
+        }
+    }
+
+    // Put a mesh in the cache of its current classification.
+    private _moveMesh(mesh: AbstractMesh) {
         const transparentIdx = this._transparentMeshesCache.indexOf(mesh);
         const opaqueIdx = this._opaqueMeshesCache.indexOf(mesh);
 

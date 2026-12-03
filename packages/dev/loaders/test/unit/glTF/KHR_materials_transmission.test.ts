@@ -317,6 +317,44 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         }
     });
 
+    it("should leave a mesh without a material out of the capture of each eye in multiview once it gets its geometry, when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        const late = new Mesh("late", scene);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(late);
+        const opaqueMesh = getOpaqueMesh(helper);
+
+        // The camera renders both eyes at once (WebXR multiview) into a 2-view output: the target renders a pass per eye, each in a
+        // layer of a texture array, and is unbound after the last one.
+        const camera = scene.activeCamera!;
+        camera._rigCameras = [new FreeCamera("left", new Vector3(-0.03, 0, 0), scene), new FreeCamera("right", new Vector3(0.03, 0, 0), scene)];
+        camera.outputRenderTarget = new RenderTargetTexture("output", 64, scene);
+        vi.spyOn(camera.outputRenderTarget, "getViewCount").mockReturnValue(2);
+        // NullEngine has no GL context to generate the mipmaps of the layers with.
+        vi.spyOn(engine, "generateMipmaps").mockImplementation(() => {});
+
+        CreateBoxVertexData({}).applyToMesh(late);
+        const target = helper.getOpaqueTarget();
+        const render = vi.spyOn(Mesh.prototype, "render");
+        const passes: Array<{ camera: string | undefined; firstDraw: number }> = [];
+        const observer = target.onBeforeRenderObservable.add(() => passes.push({ camera: scene.activeCamera?.name, firstDraw: render.mock.calls.length }));
+        target.render();
+        target.onBeforeRenderObservable.remove(observer);
+        const drawnMeshes = passes.map((pass, i) => new Set(render.mock.calls.slice(pass.firstDraw, passes[i + 1]?.firstDraw).map(([subMesh]) => subMesh.getMesh())));
+        render.mockRestore();
+        expect(passes.map((pass) => pass.camera)).toEqual(["left", "right"]);
+        for (const drawn of drawnMeshes) {
+            expect(drawn).toContain(opaqueMesh);
+            expect(drawn).not.toContain(late);
+        }
+        expect(helper._opaqueMeshesCache).not.toContain(late);
+        expect(helper._transparentMeshesCache).toContain(late);
+    });
+
     it("should draw a mesh without a material into the next capture once it gets its geometry, when the default material is opaque", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
@@ -516,6 +554,27 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         const opaque: any[] = helper._opaqueMeshesCache;
         expect(opaque).toContain(transmissiveMesh);
         expect(transparent).not.toContain(transmissiveMesh);
+    });
+
+    it("should move the instances of a mesh along with it when its material changes", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const source = CreateBox("source", {}, scene);
+        const instance = source.createInstance("instance");
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(instance);
+
+        // An instance is drawn with the material of its source, which alone notifies the change.
+        source.material = glass;
+        expect(helper._opaqueMeshesCache).not.toContain(instance);
+        expect(helper._transparentMeshesCache).toContain(instance);
+
+        source.material = new PBRMaterial("plain", scene);
+        expect(helper._transparentMeshesCache).not.toContain(instance);
+        expect(helper._opaqueMeshesCache).toContain(instance);
     });
 
     it("should clean up tracking when merged mesh is disposed", async () => {
