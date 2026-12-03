@@ -282,6 +282,36 @@ describe("PrePassRenderer targets of the scene", () => {
         });
     });
 
+    // From now on, each with the camera rendered: the history textures that the TAA resolves bind, and the weight of the new frame they
+    // blend with (1 ignores the history)
+    const watchTaa = () => {
+        const histories: { camera: string; texture: Nullable<InternalTexture> }[] = [];
+        const factors: { camera: string; factor: number }[] = [];
+        const bindTexture = Effect.prototype._bindTexture;
+        const setFloat = Effect.prototype.setFloat;
+        const spies = [
+            vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, texture: Nullable<InternalTexture>) {
+                if (name === "historySampler") {
+                    histories.push({ camera: scene.activeCamera!.name, texture });
+                }
+                bindTexture.call(this, name, texture);
+            }),
+            vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
+                if (name === "factor") {
+                    factors.push({ camera: scene.activeCamera!.name, factor: value });
+                }
+                return setFloat.call(this, name, value);
+            }),
+        ];
+        return {
+            histories,
+            factors,
+            textures: () => histories.map((history) => history.texture),
+            weights: () => factors.map((factor) => factor.factor),
+            restore: () => spies.forEach((spy) => spy.mockRestore()),
+        };
+    };
+
     const frames = (count: number) => {
         for (let i = 0; i < count; i++) {
             frame();
@@ -897,23 +927,7 @@ describe("PrePassRenderer targets of the scene", () => {
         it("renders the render target camera at the expected size, and reallocates nothing after warm-up", async () => {
             const cameras = [camera("canvas"), camera("target", [64, 32])];
             const { pipeline: built } = await setup(cameras, { pipeline });
-            const histories: { camera: string; texture: Nullable<InternalTexture> }[] = [];
-            const bindTexture = Effect.prototype._bindTexture;
-            vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, texture: Nullable<InternalTexture>) {
-                if (name === "historySampler") {
-                    histories.push({ camera: scene.activeCamera!.name, texture });
-                }
-                bindTexture.call(this, name, texture);
-            });
-            // the weight of the new frame in the resolve of each camera (1 ignores the history)
-            const factors: { camera: string; factor: number }[] = [];
-            const setFloat = Effect.prototype.setFloat;
-            vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
-                if (name === "factor") {
-                    factors.push({ camera: scene.activeCamera!.name, factor: value });
-                }
-                return setFloat.call(this, name, value);
-            });
+            const { histories, factors } = watchTaa();
             const backDepth = built instanceof SSRRenderingPipeline ? built.backfaceDepthRenderer?.getDepthMap() : undefined;
             expect(!!backDepth).toBe(state.backDepth);
             const resizeBackDepth = vi.spyOn(backDepth ?? new RenderTargetTexture("none", 1, scene), "resize");
@@ -1091,22 +1105,7 @@ describe("PrePassRenderer targets of the scene", () => {
             scene.customRenderTargets.push(texture);
             await settle();
             frames(4);
-            const histories: { camera: string; texture: Nullable<InternalTexture> }[] = [];
-            const bindTexture = Effect.prototype._bindTexture;
-            vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
-                if (name === "historySampler") {
-                    histories.push({ camera: scene.activeCamera!.name, texture: bound });
-                }
-                bindTexture.call(this, name, bound);
-            });
-            const factors: number[] = [];
-            const setFloat = Effect.prototype.setFloat;
-            vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
-                if (name === "factor") {
-                    factors.push(value);
-                }
-                return setFloat.call(this, name, value);
-            });
+            const { histories, weights } = watchTaa();
             const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
             take(created);
             take(disposed);
@@ -1130,7 +1129,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 expect(new Set(own).size).toBeLessThanOrEqual(2);
                 expect(new Set(own.map((bound) => `${bound!.width}x${bound!.height}`)).size).toBe(1);
             }
-            expect(factors).toEqual(histories.map(() => taa.factor));
+            expect(weights()).toEqual(histories.map(() => taa.factor));
         });
     });
 
@@ -1176,11 +1175,23 @@ describe("PrePassRenderer targets of the scene", () => {
         ],
     ];
 
-    const auxiliary = (owner: Camera) => {
+    const taaOnEach = (cameras: Camera[]) => () => {
+        const pipelines = cameras.map((taaCamera, i) => new TAARenderingPipeline(`taa ${i}`, scene, [taaCamera]));
+        pipelines.forEach((pipeline) => (pipeline.reprojectHistory = true));
+        return pipelines[0];
+    };
+
+    // a texture rendering the post-processes of the camera drawing it
+    const cameraless = () => {
         const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
         texture.renderList = [];
-        texture.activeCamera = owner;
         texture.useCameraPostProcesses = true;
+        return texture;
+    };
+
+    const auxiliary = (owner: Camera) => {
+        const texture = cameraless();
+        texture.activeCamera = owner;
         return texture;
     };
 
@@ -1324,22 +1335,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 }
                 expect(boundSizes()[0]).toEqual(["main", 64, 32]);
                 frames(3);
-                const histories: Nullable<InternalTexture>[] = [];
-                const bindTexture = Effect.prototype._bindTexture;
-                const bindSpy = vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
-                    if (name === "historySampler") {
-                        histories.push(bound);
-                    }
-                    bindTexture.call(this, name, bound);
-                });
-                const factors: number[] = [];
-                const setFloat = Effect.prototype.setFloat;
-                const floatSpy = vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
-                    if (name === "factor") {
-                        factors.push(value);
-                    }
-                    return setFloat.call(this, name, value);
-                });
+                const watched = watchTaa();
                 const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
                 take(created);
                 take(disposed);
@@ -1351,12 +1347,11 @@ describe("PrePassRenderer targets of the scene", () => {
                 expect(createRenderTargetTexture).not.toHaveBeenCalled();
                 expect(take(created)).toEqual([]);
                 expect(take(disposed)).toEqual([]);
-                expect(histories.length).toBe(6);
-                expect(new Set(histories).size).toBe(2);
-                expect(new Set(histories.map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set(["64x32"]));
-                expect(factors).toEqual(histories.map(() => taa.factor));
-                bindSpy.mockRestore();
-                floatSpy.mockRestore();
+                expect(watched.textures().length).toBe(6);
+                expect(new Set(watched.textures()).size).toBe(2);
+                expect(new Set(watched.textures().map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set(["64x32"]));
+                expect(watched.weights()).toEqual(watched.textures().map(() => taa.factor));
+                watched.restore();
                 createRenderTargetTexture.mockRestore();
 
                 // from the first frame the texture (another one, after a disposal) is rendered in again
@@ -1406,22 +1401,7 @@ describe("PrePassRenderer targets of the scene", () => {
             frame();
         }
         rendered.mockClear();
-        const histories: Nullable<InternalTexture>[] = [];
-        const bindTexture = Effect.prototype._bindTexture;
-        vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
-            if (name === "historySampler") {
-                histories.push(bound);
-            }
-            bindTexture.call(this, name, bound);
-        });
-        const factors: number[] = [];
-        const setFloat = Effect.prototype.setFloat;
-        vi.spyOn(Effect.prototype, "setFloat").mockImplementation(function (this: Effect, name: string, value: number) {
-            if (name === "factor") {
-                factors.push(value);
-            }
-            return setFloat.call(this, name, value);
-        });
+        const watched = watchTaa();
         const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
         take(created);
         take(disposed);
@@ -1432,10 +1412,10 @@ describe("PrePassRenderer targets of the scene", () => {
         }
         expect(rendered).toHaveBeenCalledTimes(cycles);
         // the camera and the texture feed one history, at one size, blended with the configured factor in every pass
-        expect(histories.length).toBe(period * cycles + cycles);
-        expect(new Set(histories).size).toBe(2);
-        expect(new Set(histories.map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set([CanvasSize.join("x")]));
-        expect(factors).toEqual(histories.map(() => taa.factor));
+        expect(watched.textures().length).toBe(period * cycles + cycles);
+        expect(new Set(watched.textures()).size).toBe(2);
+        expect(new Set(watched.textures().map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set([CanvasSize.join("x")]));
+        expect(watched.weights()).toEqual(watched.textures().map(() => taa.factor));
         expect(createRenderTargetTexture).not.toHaveBeenCalled();
         expect(take(created)).toEqual([]);
         expect(take(disposed)).toEqual([]);
@@ -1508,14 +1488,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 expect(prePass.renderTargets).toContain(texture._prePassRenderTarget);
                 expect(boundSizes()[0]).toEqual(["main", 64, 32]);
 
-                const histories: Nullable<InternalTexture>[] = [];
-                const bindTexture = Effect.prototype._bindTexture;
-                const bindSpy = vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
-                    if (name === "historySampler") {
-                        histories.push(bound);
-                    }
-                    bindTexture.call(this, name, bound);
-                });
+                const watched = watchTaa();
                 take(created);
                 take(disposed);
                 for (let i = 0; i < 6; i++) {
@@ -1523,11 +1496,11 @@ describe("PrePassRenderer targets of the scene", () => {
                     expect(boundSizes()[0]).toEqual(["main", 64, 32]);
                 }
                 expect(rendered).toHaveBeenCalledTimes(1);
-                expect(new Set(histories).size).toBe(2);
-                expect(new Set(histories.map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set(["64x32"]));
+                expect(new Set(watched.textures()).size).toBe(2);
+                expect(new Set(watched.textures().map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set(["64x32"]));
                 expect(take(created)).toEqual([]);
                 expect(take(disposed)).toEqual([]);
-                bindSpy.mockRestore();
+                watched.restore();
 
                 texture.resetRefreshCounter();
             }
@@ -1547,9 +1520,7 @@ describe("PrePassRenderer targets of the scene", () => {
         // the layout of the targets of the scene comes from the first camera: no velocity until the texture renders the TAA
         expect(prePass.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE)).toBe(-1);
 
-        const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-        texture.renderList = [];
-        texture.useCameraPostProcesses = true;
+        const texture = cameraless();
         expect(texture.activeCamera).toBeFalsy();
         const velocities: { camera: string; texture: Nullable<ThinTexture> | undefined }[] = [];
         // (setTexture is already spied on, see beforeEach)
@@ -1593,9 +1564,7 @@ describe("PrePassRenderer targets of the scene", () => {
             new TAARenderingPipeline("taa", scene, [second]).reprojectHistory = true;
             const prePass = scene.prePassRenderer!;
             await settle();
-            const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-            texture.renderList = [];
-            texture.useCameraPostProcesses = true;
+            const texture = cameraless();
             const seenBySecond = second.layerMask;
             if (route === "list") {
                 first.customRenderTargets.push(texture);
@@ -1665,9 +1634,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 return taa;
             },
         });
-        const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-        texture.renderList = [];
-        texture.useCameraPostProcesses = true;
+        const texture = cameraless();
         cameras[owner].customRenderTargets.push(texture);
         await settle();
         for (let i = 0; i < 3; i++) {
@@ -1702,9 +1669,7 @@ describe("PrePassRenderer targets of the scene", () => {
                     return taa;
                 },
             });
-            const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-            texture.renderList = [];
-            texture.useCameraPostProcesses = true;
+            const texture = cameraless();
             if (route === "rig") {
                 xr.customRenderTargets.push(texture);
             } else if (route === "eye") {
@@ -1777,14 +1742,7 @@ describe("PrePassRenderer targets of the scene", () => {
                         size: `${target.getRenderWidth()}x${target.getRenderHeight()}`,
                     });
                 });
-                const histories: { camera: string; texture: Nullable<InternalTexture> }[] = [];
-                const bindTexture = Effect.prototype._bindTexture;
-                vi.spyOn(Effect.prototype, "_bindTexture").mockImplementation(function (this: Effect, name: string, bound: Nullable<InternalTexture>) {
-                    if (name === "historySampler") {
-                        histories.push({ camera: scene.activeCamera!.name, texture: bound });
-                    }
-                    bindTexture.call(this, name, bound);
-                });
+                const { histories } = watchTaa();
                 const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
                 take(created);
                 take(disposed);
@@ -2176,19 +2134,6 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(bound.every((texture) => texture === lastTarget.textures[depthIndex].getInternalTexture())).toBe(true);
         expect([bound[0].width, bound[0].height]).toEqual(last === "canvas" ? CanvasSize : [64, 32]);
     });
-
-    const taaOnEach = (cameras: Camera[]) => () => {
-        const pipelines = cameras.map((taaCamera, i) => new TAARenderingPipeline(`taa ${i}`, scene, [taaCamera]));
-        pipelines.forEach((pipeline) => (pipeline.reprojectHistory = true));
-        return pipelines[0];
-    };
-
-    const cameraless = () => {
-        const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
-        texture.renderList = [];
-        texture.useCameraPostProcesses = true;
-        return texture;
-    };
 
     // A texture without a camera of its own, rendered by hand, renders the TAA of whichever camera draws it. Once a camera lists it, it
     // counts as listed: only that camera keeps the size of the canvas.
