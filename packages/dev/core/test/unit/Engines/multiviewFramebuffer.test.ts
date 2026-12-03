@@ -171,7 +171,13 @@ describe("Multiview framebuffer binding (WebGL)", () => {
     it("attaches the texture arrays of a target rebuilt into the same wrapper", () => {
         Bind();
         // as when the context is restored: a new framebuffer and arrays, moved into the wrapper the camera keeps
-        const rebuilt = engine.createMultiviewRenderTargetTexture(64, 64, { name: "color1" } as WebGLTexture, { name: "depth1" } as WebGLTexture) as WebGLRenderTargetWrapper;
+        // the engine's own WebGL signature (installed above), which takes the texture arrays; NullEngine's override does not
+        const rebuilt = (engine as Engine).createMultiviewRenderTargetTexture(
+            64,
+            64,
+            { name: "color1" } as WebGLTexture,
+            { name: "depth1" } as WebGLTexture
+        ) as WebGLRenderTargetWrapper;
         (rebuilt as any)._swapRenderTargetWrapper(wrapper);
 
         expect(Bind()).toEqual([`attachMultisampleMultiview(${gl.COLOR_ATTACHMENT0}, color1)`, `attachMultisampleMultiview(${gl.DEPTH_STENCIL_ATTACHMENT}, depth1)`]);
@@ -180,7 +186,7 @@ describe("Multiview framebuffer binding (WebGL)", () => {
 
     it("attaches a space warp target's arrays on every bind, without the generic attachments", () => {
         engine.bindSpaceWarpFramebuffer = Engine.prototype.bindSpaceWarpFramebuffer;
-        const spaceWarp = engine.createMultiviewRenderTargetTexture(64, 64, { name: "motion" } as WebGLTexture, { name: "motionDepth" } as WebGLTexture);
+        const spaceWarp = (engine as Engine).createMultiviewRenderTargetTexture(64, 64, { name: "motion" } as WebGLTexture, { name: "motionDepth" } as WebGLTexture);
         const bind = () => {
             gl.calls.length = 0;
             engine.bindSpaceWarpFramebuffer(spaceWarp);
