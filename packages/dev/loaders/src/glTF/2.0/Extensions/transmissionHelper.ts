@@ -300,11 +300,16 @@ export class TransmissionHelper {
      * Bind the capture to a translucent material. The helper binds the materials the meshes are given. The scene's default
      * material, used by the meshes without a material, keeps its own refraction texture, which the application owns, unless
      * the helper bound it to one of its targets: then it is moved to the current one, as the target may have been recreated.
+     * A material already bound to the current target isn't written again: a material such as OpenPBR invalidates its texture
+     * state on each write, and the default material is bound once per mesh without a material.
      * @param adapter - The adapter of the translucent material
      * @param isMeshMaterial - Whether the mesh is given the material, rather than drawn with the default one
      */
     private _bindCapture(adapter: IMaterialLoadingAdapter, isMeshMaterial: boolean): void {
         const texture = adapter.refractionBackgroundTexture;
+        if (texture === this._opaqueRenderTarget) {
+            return;
+        }
         if (isMeshMaterial || (texture && this._createdTargets.has(texture))) {
             adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
         }

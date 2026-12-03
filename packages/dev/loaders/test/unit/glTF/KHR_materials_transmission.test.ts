@@ -5,6 +5,7 @@ import { Mesh } from "core/Meshes/mesh";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { ImportMeshAsync } from "core/Loading";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -14,6 +15,7 @@ import { TimingTools } from "core/Misc/timingTools";
 import { Vector3 } from "core/Maths/math.vector";
 import "core/Rendering/depthPeelingSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
+import { OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
 import "loaders/glTF";
 
 /**
@@ -329,6 +331,34 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         helper.updateOptions({ renderSize: 256 });
         expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
         expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+    });
+
+    it("should bind a shared OpenPBR default material once per target, not once per mesh without a material", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        helper.addMaterialImpl({ materialClass: OpenPBRMaterial, adapterClass: OpenPBRMaterialLoadingAdapter });
+        const boxes = [0, 1, 2].map((i) => CreateBox(`box${i}`, {}, scene));
+        await scene.whenReadyAsync();
+
+        // The helper binds the material of a mesh, which then becomes the default material of the boxes.
+        const glass = new OpenPBRMaterial("glass", scene);
+        glass.transmissionWeight = 1;
+        getOpaqueMesh(helper).material = glass;
+        expect(glass.backgroundRefractionTexture).toBe(helper.getOpaqueTarget());
+        const setter = vi.spyOn(glass, "backgroundRefractionTexture", "set");
+
+        scene.defaultMaterial = glass;
+        helper.getOpaqueTarget().render();
+        for (const box of boxes) {
+            expect(helper._transparentMeshesCache).toContain(box);
+        }
+        expect(setter).not.toHaveBeenCalled();
+
+        helper.updateOptions({ renderSize: 256 });
+        expect(setter).toHaveBeenCalledTimes(1);
+        expect(glass.backgroundRefractionTexture).toBe(helper.getOpaqueTarget());
     });
 
     it("should move a mesh whose material is cleared in the same turn as the default material changes, and keep the other meshes", async () => {
