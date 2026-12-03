@@ -72,8 +72,8 @@ describe("Floating origin matrix overrides", () => {
         beforeEach(() => {
             eye.set(100000, 5, 100000);
             FloatingOriginCurrentScene.eyeAtCamera = true;
-            FloatingOriginCurrentScene.getScene = () =>
-                ({ floatingOriginOffset: eye, getViewMatrix: () => view, getProjectionMatrix: () => projection, getTransformMatrix: () => transform }) as any;
+            const scene = { floatingOriginOffset: eye, getViewMatrix: () => view, getProjectionMatrix: () => projection, getTransformMatrix: () => transform } as any;
+            FloatingOriginCurrentScene.getScene = () => scene;
         });
 
         afterEach(() => {
@@ -129,6 +129,39 @@ describe("Floating origin matrix overrides", () => {
             const second = sent("view", lightView);
             expect(second.flag).not.toBe(first.flag);
             expect(second.values).not.toEqual(first.values);
+        });
+
+        // ShadowGenerator turns eyeAtCamera off and back on around every shadow map render
+        it("keeps the flag of an offset world matrix while the eye mode switches", () => {
+            const world = Matrix.Translation(100010, 0, 100020);
+            const first = sent("world", world);
+            FloatingOriginCurrentScene.eyeAtCamera = false;
+            expect(sent("world", world)).toEqual(first);
+            FloatingOriginCurrentScene.eyeAtCamera = true;
+            expect(sent("world", world)).toEqual(first);
+        });
+
+        it("gives the offset view matrix its flag back when the eye returns to the camera", () => {
+            const lightView = Matrix.LookAtLH(new Vector3(100050, 80, 100050), new Vector3(100000, 0, 100100), Vector3.Up());
+            const atCamera = sent("view", lightView);
+            FloatingOriginCurrentScene.eyeAtCamera = false;
+            const notAtCamera = sent("view", lightView);
+            expect(notAtCamera.flag).not.toBe(atCamera.flag);
+            FloatingOriginCurrentScene.eyeAtCamera = true;
+            expect(sent("view", lightView)).toEqual(atCamera);
+            FloatingOriginCurrentScene.eyeAtCamera = false;
+            expect(sent("view", lightView)).toEqual(notAtCamera);
+        });
+
+        it("keeps the flags of many offset world matrices from one frame to the next", () => {
+            const worlds: Matrix[] = [];
+            for (let i = 0; i < 10000; i++) {
+                worlds.push(Matrix.Translation(100000 + i, 0, 100000));
+            }
+            const firstFrame = worlds.map((world) => sent("world", world).flag);
+            const secondFrame = worlds.map((world) => sent("world", world).flag);
+            expect(new Set(firstFrame).size).toBe(worlds.length);
+            expect(secondFrame).toEqual(firstFrame);
         });
 
         it("keeps the flag of the offset view projection matrix until the camera or the offset changes", () => {
