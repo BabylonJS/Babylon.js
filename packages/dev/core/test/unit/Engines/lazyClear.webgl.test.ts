@@ -17,15 +17,39 @@ import "core/Engines/Extensions/engine.transformFeedback";
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
 
 /**
- * A WebGL context that keeps what each framebuffer holds: a clear leaves in the buffers it clears, as the write masks, the
- * scissor and the rasterizer state let it, only itself; a draw adds itself to the buffers, with the state it was issued with.
- * The engine under test is the WebGL engine: the lazy clear must leave in every framebuffer what a clear issued at once leaves,
+ * A WebGL context modelled after OpenGL ES 3.0. The contents of an image (a level and a layer or a face of a texture, a
+ * renderbuffer, a buffer of the canvas) are kept with the image, whatever is attached to; the attachments are kept per
+ * framebuffer object and per attachment point (4.4.2); the draw and the read framebuffer bindings, and the texture bindings of
+ * each unit and target, are kept apart. A clear leaves in the images it clears, as the write masks, the scissor and the
+ * rasterizer state let it, only itself; a draw adds itself to the images, with the state it was issued with. What a framebuffer
+ * holds is read from the images that are attached to it when it is read.
+ * The engine under test is the WebGL engine: the lazy clear must leave in every image what a clear issued at once leaves,
  * show to every read what it would have shown, and leave the context in the same state.
  */
-interface IBuffers {
-    color: string[];
-    depth: string[];
-    stencil: string[];
+/** What a framebuffer holds, by attachment point: the contents of the image, or of each layer of a multiview attachment */
+type Held = Record<string, string[] | Record<string, string[]>>;
+
+/** A texture, a renderbuffer or a framebuffer of the context */
+interface IGLObject {
+    id: number;
+    kind: string;
+}
+
+/** What an attachment point of a framebuffer refers to */
+interface IAttachment {
+    /** The texture, the renderbuffer, or the drawing buffer of the canvas */
+    object: IGLObject;
+    /** The images of the object the attachment covers: one, or one per view (" level 1", " layer 0", " face 2"...) */
+    images: string[];
+    /** How the bound framebuffer is told in the calls, when a layer of an array is attached */
+    label: string;
+}
+
+interface IFramebufferState {
+    /** By attachment point: "color", "color1"..., "depth", "stencil" */
+    attachments: Map<string, IAttachment>;
+    /** The color attachment points the draws and the clears write, as drawBuffers set them */
+    drawBuffers: string[];
 }
 
 interface IContext {
@@ -60,8 +84,10 @@ interface IContext {
     repointToNew: (target: RenderTargetWrapper) => void;
     /** A 2D array texture over the color texture array of the first multiview render target, as an application wraps the image of an XR layer */
     viewsAlias: InternalTexture;
-    /** The contents of the framebuffers, by name */
-    contents: Record<string, IBuffers>;
+    /** The contents of every image that was written, by the name of its texture or renderbuffer and by aspect, level and layer */
+    contents: Record<string, string[]>;
+    /** What the framebuffer of a render target (the canvas when null) holds: read from the images attached to it now */
+    held: (target: RenderTargetWrapper | null) => Held;
     /** What each read saw */
     reads: string[];
     /** The clears, draws and framebuffer binds, in order */
@@ -88,21 +114,84 @@ const Red = new Color4(1, 0, 0, 1);
 function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean; preserveDrawingBuffer?: boolean } = {}): IContext {
     const { canvas, context } = CreateMockWebGL2Canvas();
     const gl = context as any;
-    // the bits a clear combines, with their real values
+    // the constants the engine combines or adds an index to, with their real values
+    gl.NONE = 0;
     gl.COLOR_BUFFER_BIT = 0x4000;
     gl.DEPTH_BUFFER_BIT = 0x100;
     gl.STENCIL_BUFFER_BIT = 0x400;
+    gl.BACK = 0x405;
+    gl.TEXTURE_2D = 0xde1;
+    gl.COLOR = 0x1800;
+    gl.DEPTH = 0x1801;
+    gl.STENCIL = 0x1802;
+    gl.DEPTH_STENCIL = 0x84f9;
+    gl.TEXTURE0 = 0x84c0;
+    gl.TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515;
+    gl.READ_FRAMEBUFFER = 0x8ca8;
+    gl.DRAW_FRAMEBUFFER = 0x8ca9;
+    gl.COLOR_ATTACHMENT0 = 0x8ce0;
+    gl.DEPTH_ATTACHMENT = 0x8d00;
+    gl.STENCIL_ATTACHMENT = 0x8d20;
+    gl.DEPTH_STENCIL_ATTACHMENT = 0x821a;
+    gl.FRAMEBUFFER = 0x8d40;
+    for (let index = 0; index < 16; index++) {
+        gl[`COLOR_ATTACHMENT${index}`] = gl.COLOR_ATTACHMENT0 + index;
+        gl[`TEXTURE${index}`] = gl.TEXTURE0 + index;
+    }
 
-    const contents: Record<string, IBuffers> = {};
+    const contents: Record<string, string[]> = {};
     const reads: string[] = [];
     const calls: string[] = [];
     const names = new Map<unknown, string>();
+    let nextId = 0;
+    const createObject = (kind: string) => (): IGLObject => ({ id: ++nextId, kind });
+
+    // The contents of the images, by the object they belong to: nothing but a write, or the deletion of the object, changes them
+    const images = new Map<IGLObject, Map<string, string[]>>();
+    const imageOf = (object: IGLObject, image: string): string[] | undefined => images.get(object)?.get(image);
+    const imageToWrite = (object: IGLObject, image: string): string[] => {
+        let ofObject = images.get(object);
+        if (!ofObject) {
+            images.set(object, (ofObject = new Map()));
+        }
+        let store = ofObject.get(image);
+        if (!store) {
+            ofObject.set(image, (store = []));
+            const name = `${names.get(object) ?? `${object.kind} ${object.id}`} ${image}`;
+            // two objects with the same name stay apart
+            contents[name in contents ? `${name} (${object.kind} ${object.id})` : name] = store;
+        }
+        return store;
+    };
+    const everyImageOf = (object: IGLObject): string => JSON.stringify(Object.fromEntries(images.get(object) ?? []));
+
+    // The canvas: its framebuffer has no object, and holds the buffers the context was created with
+    const drawingBuffer: IGLObject = { id: 0, kind: "canvas" };
+    names.set(drawingBuffer, "canvas");
+    const canvasFramebuffer: IFramebufferState = {
+        attachments: new Map(["color", "depth", "stencil"].map((point) => [point, { object: drawingBuffer, images: [point], label: "" }])),
+        drawBuffers: ["color"],
+    };
+    // The state of each framebuffer object: its attachments and its draw buffers are its own (OpenGL ES 3.0, 4.4.1 and 4.2.1)
+    const framebuffers = new Map<IGLObject, IFramebufferState>();
+    const stateOf = (framebuffer: IGLObject | null): IFramebufferState => {
+        if (!framebuffer) {
+            return canvasFramebuffer;
+        }
+        let framebufferState = framebuffers.get(framebuffer);
+        if (!framebufferState) {
+            // a new framebuffer draws into its first color attachment
+            framebuffers.set(framebuffer, (framebufferState = { attachments: new Map(), drawBuffers: ["color"] }));
+        }
+        return framebufferState;
+    };
+
     const state = {
-        framebuffer: null as unknown,
-        // the layer or the level attached to each framebuffer
-        attachments: new Map<unknown, string>(),
+        // the framebuffers bound to DRAW_FRAMEBUFFER and to READ_FRAMEBUFFER: FRAMEBUFFER binds both
+        drawFramebuffer: null as IGLObject | null,
+        readFramebuffer: null as IGLObject | null,
         depthMask: true,
-        colorMask: true,
+        colorMask: [true, true, true, true],
         stencilMask: 0xff,
         depthFunc: 0,
         scissor: false,
@@ -112,156 +201,187 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         clearColor: "",
         clearDepth: 1,
         clearStencil: 0,
-        boundTextures: new Set<unknown>(),
+        renderbuffer: null as IGLObject | null,
+        activeTexture: 0,
+        // the texture bound to each target of each unit
+        boundTextures: new Map<string, IGLObject>(),
         // the target each texture was first bound to: it is the only one the texture can be bound to
         textureTargets: new Map<unknown, number>(),
-        // the framebuffers each texture is attached to
-        textureFramebuffers: new Map<unknown, Set<unknown>>(),
-        // the depth and stencil renderbuffer of each framebuffer
-        renderbuffers: new Map<unknown, unknown>(),
-        // the color texture of each framebuffer
-        colorTextures: new Map<unknown, unknown>(),
-        // the framebuffers that do not draw into their color attachment
-        noDrawBuffer: new Set<unknown>(),
-        // the depth texture array of each multiview framebuffer
-        depthTextures: new Map<unknown, unknown>(),
     };
     let label = "mesh";
-    let nextId = 0;
 
-    // A framebuffer holds what its color texture holds: a framebuffer without a name (the one the engine reads a texture with) is
-    // told by the render target its texture belongs to
-    const nameOf = (framebuffer: unknown): string => {
-        // a multiview framebuffer holds what the texture array attached to it holds: two of them can share one
-        let name = framebuffer ? (names.get(state.colorTextures.get(framebuffer)) ?? names.get(framebuffer)) : "canvas";
-        if (!name) {
-            const texture = state.colorTextures.get(framebuffer);
-            for (const [other, otherTexture] of state.colorTextures) {
-                if (texture && otherTexture === texture && names.has(other)) {
-                    name = names.get(other);
+    // A framebuffer is told by its color attachment: a framebuffer without a name (the one the engine reads a texture with), or
+    // one that is given the texture of another, draws into the render target the texture belongs to
+    const nameOf = (framebuffer: IGLObject | null): string => {
+        const color = stateOf(framebuffer).attachments.get("color");
+        const name = (color && names.get(color.object)) ?? names.get(framebuffer) ?? `framebuffer ${framebuffer?.id}`;
+        return color?.label ? `${name} ${color.label}` : name;
+    };
+    // What a framebuffer holds: the images that are attached to it now, read where they are kept
+    const held = (framebuffer: IGLObject | null): Held => {
+        const result: Held = {};
+        for (const [point, attachment] of stateOf(framebuffer).attachments) {
+            if (attachment.images.length === 1) {
+                result[point] = imageOf(attachment.object, attachment.images[0]) ?? [];
+            } else {
+                const views: Record<string, string[]> = (result[point] = {});
+                for (const image of attachment.images) {
+                    views[image] = imageOf(attachment.object, image) ?? [];
                 }
             }
         }
-        name ??= `framebuffer ${(framebuffer as { id: number }).id}`;
-        const attachment = state.attachments.get(framebuffer);
-        return attachment ? `${name} ${attachment}` : name;
+        return result;
     };
-    // Each buffer is kept by its own attachment. The color of a framebuffer is the one of its color attachment, which its name
-    // tells; its depth and stencil are those of its depth texture or renderbuffer. Framebuffers can share the one and not the other.
-    const colors = new Map<string, string[]>();
-    const depthStencils = new Map<unknown, { depth: string[]; stencil: string[] }>();
-    const depthKeyOf = (framebuffer: unknown): unknown => state.depthTextures.get(framebuffer) ?? state.renderbuffers.get(framebuffer) ?? framebuffer;
-    // What a framebuffer holds is told by its color attachment and, when it is the one of another target, by its depth attachment
-    const keyOf = (framebuffer: unknown): string => {
-        const name = nameOf(framebuffer);
-        const depthName = names.get(depthKeyOf(framebuffer));
-        const colorName = framebuffer ? (names.get(state.colorTextures.get(framebuffer)) ?? names.get(framebuffer)) : "canvas";
-        return depthName === undefined || depthName === colorName ? name : `${name} + depth of ${depthName}`;
-    };
-    const buffers = (framebuffer: unknown): IBuffers => {
-        const name = nameOf(framebuffer);
-        let color = colors.get(name);
-        if (!color) {
-            colors.set(name, (color = []));
-        }
-        const depthKey = depthKeyOf(framebuffer);
-        let depthStencil = depthStencils.get(depthKey);
-        if (!depthStencil) {
-            depthStencils.set(depthKey, (depthStencil = { depth: [], stencil: [] }));
-        }
-        const key = keyOf(framebuffer);
-        const current = contents[key];
-        if (!current || current.color !== color || current.depth !== depthStencil.depth) {
-            contents[key] = { color, depth: depthStencil.depth, stencil: depthStencil.stencil };
-        }
-        return contents[key];
-    };
-    const held = (framebuffer: unknown): string => JSON.stringify(contents[keyOf(framebuffer)] ?? null);
     const where = () => (state.scissor ? ` in ${state.scissorBox}` : "");
+    const writesColor = () => state.colorMask.some((channel) => channel);
+    const colorMask = () => (state.colorMask.every((channel) => channel) ? "" : ` with color mask ${state.colorMask.join(",")}`);
+    /** Writes an attachment of the draw framebuffer: nothing when the point has none; every view of a multiview attachment */
+    const write = (point: string, entry: string, replace: boolean) => {
+        const attachment = stateOf(state.drawFramebuffer).attachments.get(point);
+        if (!attachment) {
+            return;
+        }
+        for (const image of attachment.images) {
+            const store = imageToWrite(attachment.object, image);
+            if (replace) {
+                store.length = 0;
+            }
+            store.push(entry);
+        }
+    };
+    /** INVALID_FRAMEBUFFER_OPERATION: a framebuffer object without an attachment is not complete (OpenGL ES 3.0, 4.4.4) */
+    const isComplete = (what: string): boolean => {
+        if (state.drawFramebuffer && stateOf(state.drawFramebuffer).attachments.size === 0) {
+            reads.push(`error: ${what} a framebuffer without attachments`);
+            return false;
+        }
+        return true;
+    };
 
-    gl.createFramebuffer = () => ({ id: ++nextId });
-    gl.createTexture = () => ({ id: ++nextId });
-    gl.createRenderbuffer = () => ({ id: ++nextId });
+    gl.createFramebuffer = createObject("framebuffer");
+    gl.createTexture = createObject("texture");
+    gl.createRenderbuffer = createObject("renderbuffer");
     gl.checkFramebufferStatus = () => gl.FRAMEBUFFER_COMPLETE;
-    // what is deleted cannot be used anymore
+    // What is deleted cannot be bound anymore. A deleted texture or renderbuffer is detached from the bound framebuffers only, and
+    // a deleted texture is unbound from every unit (OpenGL ES 3.0, 4.4.2.3 and 3.8.1); a deleted framebuffer is unbound (4.4.1).
     const deleted = new Set<unknown>();
-    gl.deleteTexture = (texture: unknown) => deleted.add(texture);
-    gl.deleteFramebuffer = (framebuffer: unknown) => deleted.add(framebuffer);
-    gl.bindFramebuffer = (_target: number, framebuffer: unknown) => {
+    const detach = (object: IGLObject) => {
+        for (const framebuffer of new Set([state.drawFramebuffer, state.readFramebuffer])) {
+            if (framebuffer) {
+                const attachments = stateOf(framebuffer).attachments;
+                for (const [point, attachment] of attachments) {
+                    if (attachment.object === object) {
+                        attachments.delete(point);
+                    }
+                }
+            }
+        }
+    };
+    gl.deleteTexture = (texture: IGLObject | null) => {
+        if (texture) {
+            deleted.add(texture);
+            detach(texture);
+            for (const [binding, bound] of state.boundTextures) {
+                if (bound === texture) {
+                    state.boundTextures.delete(binding);
+                }
+            }
+        }
+    };
+    gl.deleteRenderbuffer = (renderbuffer: IGLObject | null) => {
+        if (renderbuffer) {
+            deleted.add(renderbuffer);
+            detach(renderbuffer);
+            if (state.renderbuffer === renderbuffer) {
+                state.renderbuffer = null;
+            }
+        }
+    };
+    gl.deleteFramebuffer = (framebuffer: IGLObject | null) => {
+        if (framebuffer) {
+            deleted.add(framebuffer);
+            if (state.drawFramebuffer === framebuffer) {
+                state.drawFramebuffer = null;
+            }
+            if (state.readFramebuffer === framebuffer) {
+                state.readFramebuffer = null;
+            }
+        }
+    };
+    gl.bindFramebuffer = (target: number, framebuffer: IGLObject | null) => {
         if (deleted.has(framebuffer)) {
             reads.push("error: a deleted framebuffer is bound");
         }
-        if (state.framebuffer !== framebuffer) {
-            state.framebuffer = framebuffer;
+        if (target !== gl.DRAW_FRAMEBUFFER) {
+            state.readFramebuffer = framebuffer;
+        }
+        if (target !== gl.READ_FRAMEBUFFER && state.drawFramebuffer !== framebuffer) {
+            state.drawFramebuffer = framebuffer;
             calls.push(`bind ${nameOf(framebuffer)}`);
         }
     };
-    // a depth, stencil or depth and stencil attachment that is a texture
-    const attachDepthTexture = (texture: unknown) => {
-        const key = keyOf(state.framebuffer);
-        if (texture) {
-            state.depthTextures.set(state.framebuffer, texture);
-        } else {
-            state.depthTextures.delete(state.framebuffer);
+    // The attachment points an attachment enum names: a depth and stencil attachment is both the depth and the stencil one
+    const pointsOf = (attachment: number): string[] => {
+        if (attachment === gl.DEPTH_STENCIL_ATTACHMENT) {
+            return ["depth", "stencil"];
         }
-        if (keyOf(state.framebuffer) !== key) {
-            delete contents[key];
+        if (attachment === gl.DEPTH_ATTACHMENT || attachment === gl.STENCIL_ATTACHMENT) {
+            return [attachment === gl.DEPTH_ATTACHMENT ? "depth" : "stencil"];
         }
+        return [`color${attachment - gl.COLOR_ATTACHMENT0 || ""}`];
     };
-    gl.framebufferTextureLayer = (_target: number, attachment: number, texture: unknown, level: number, layer: number) => {
-        if (attachment === gl.COLOR_ATTACHMENT0) {
-            state.attachments.set(state.framebuffer, `layer ${layer}`);
-            state.colorTextures.set(state.framebuffer, texture);
-        } else {
-            attachDepthTexture(texture);
+    /** Attaches images of an object to the framebuffer bound to the target, or detaches what is attached when there is no object */
+    const attach = (target: number, attachment: number, object: IGLObject | null, level: number, imagesOfLevel: string[], attachmentLabel = "") => {
+        const framebuffer = target === gl.READ_FRAMEBUFFER ? state.readFramebuffer : state.drawFramebuffer;
+        if (!framebuffer) {
+            reads.push("error: the framebuffer of the canvas is given an attachment");
+            return;
         }
-        let framebuffers = state.textureFramebuffers.get(texture);
-        if (!framebuffers) {
-            state.textureFramebuffers.set(texture, (framebuffers = new Set()));
-        }
-        framebuffers.add(state.framebuffer);
-    };
-    gl.framebufferTexture2D = (_target: number, attachment: number, _textureTarget: number, texture: unknown) => {
-        if (attachment === gl.COLOR_ATTACHMENT0) {
-            state.colorTextures.set(state.framebuffer, texture);
-        } else {
-            attachDepthTexture(texture);
-        }
-        let framebuffers = state.textureFramebuffers.get(texture);
-        if (!framebuffers) {
-            state.textureFramebuffers.set(texture, (framebuffers = new Set()));
-        }
-        framebuffers.add(state.framebuffer);
-    };
-    // OVR_multiview2: the texture arrays of a multiview render target are attached at every bind
-    const multiview = {
-        framebufferTextureMultiviewOVR: (_target: number, attachment: number, texture: unknown) => {
-            if (attachment === gl.COLOR_ATTACHMENT0) {
-                state.colorTextures.set(state.framebuffer, texture);
-                calls.push(`attach ${names.get(texture)}`);
-                let framebuffers = state.textureFramebuffers.get(texture);
-                if (!framebuffers) {
-                    state.textureFramebuffers.set(texture, (framebuffers = new Set()));
-                }
-                framebuffers.add(state.framebuffer);
+        const attachments = stateOf(framebuffer).attachments;
+        for (const point of pointsOf(attachment)) {
+            if (object) {
+                // each point keeps the aspect it writes: the depth and the stencil of one texture are two images
+                const aspect = point.startsWith("color") ? "color" : point;
+                attachments.set(point, { object, images: imagesOfLevel.map((image) => `${aspect}${level ? ` level ${level}` : ""}${image}`), label: attachmentLabel });
             } else {
-                attachDepthTexture(texture);
-            }
-        },
-    };
-    gl.framebufferRenderbuffer = (_target: number, attachment: number, _renderbufferTarget: number, renderbuffer: unknown) => {
-        if (attachment !== gl.COLOR_ATTACHMENT0 && renderbuffer) {
-            // the framebuffer keeps its color, and gets the depth and stencil of the renderbuffer
-            const key = keyOf(state.framebuffer);
-            state.renderbuffers.set(state.framebuffer, renderbuffer);
-            if (contents[key]) {
-                delete contents[key];
-                buffers(state.framebuffer);
+                attachments.delete(point);
             }
         }
+    };
+    gl.framebufferTextureLayer = (target: number, attachment: number, texture: IGLObject | null, level: number, layer: number) => {
+        attach(target, attachment, texture, level, [` layer ${layer}`], `layer ${layer}`);
+    };
+    gl.framebufferTexture2D = (target: number, attachment: number, textureTarget: number, texture: IGLObject | null, level: number) => {
+        attach(target, attachment, texture, level, [textureTarget === gl.TEXTURE_2D ? "" : ` face ${textureTarget - gl.TEXTURE_CUBE_MAP_POSITIVE_X}`]);
+    };
+    gl.framebufferRenderbuffer = (target: number, attachment: number, _renderbufferTarget: number, renderbuffer: IGLObject | null) => {
+        attach(target, attachment, renderbuffer, 0, [""]);
+    };
+    // OVR_multiview2: the texture arrays of a multiview render target are attached at every bind, a layer per view
+    const attachViews = (target: number, attachment: number, texture: IGLObject | null, level: number, baseViewIndex: number, numViews: number) => {
+        const views: string[] = [];
+        for (let view = 0; view < numViews; view++) {
+            views.push(` layer ${baseViewIndex + view}`);
+        }
+        attach(target, attachment, texture, level, views);
+        if (attachment === gl.COLOR_ATTACHMENT0) {
+            calls.push(`attach ${names.get(texture)}`);
+        }
+    };
+    const multiview = {
+        framebufferTextureMultiviewOVR: attachViews,
+        framebufferTextureMultisampleMultiviewOVR: (
+            target: number,
+            attachment: number,
+            texture: IGLObject | null,
+            level: number,
+            _samples: number,
+            baseViewIndex: number,
+            numViews: number
+        ) => attachViews(target, attachment, texture, level, baseViewIndex, numViews),
     };
     gl.depthMask = (value: boolean) => (state.depthMask = value);
-    gl.colorMask = (value: boolean) => (state.colorMask = value);
+    gl.colorMask = (r: boolean, g: boolean, b: boolean, a: boolean) => (state.colorMask = [r, g, b, a]);
     gl.stencilMask = (value: number) => (state.stencilMask = value);
     gl.depthFunc = (value: number) => (state.depthFunc = value);
     gl.enable = (capability: number) => {
@@ -286,84 +406,109 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     gl.clearColor = (r: number, g: number, b: number, a: number) => (state.clearColor = [r, g, b, a].join(","));
     gl.clearDepth = (value: number) => (state.clearDepth = value);
     gl.clearStencil = (value: number) => (state.clearStencil = value);
+    // a clear replaces what the image holds, unless the scissor keeps it to a part of it
+    const clearPoint = (point: string, value: string) => write(point, `cleared to ${value}${where()}`, !state.scissor);
     gl.clear = (mask: number) => {
-        calls.push(`clear ${nameOf(state.framebuffer)}`);
-        if (deleted.has(state.colorTextures.get(state.framebuffer))) {
+        calls.push(`clear ${nameOf(state.drawFramebuffer)}`);
+        // A deleted texture lives as long as a framebuffer that is not bound holds it (OpenGL ES 3.0, D.1.2): the clear is not an
+        // error of the context, but the engine has no reason to clear a texture it released
+        if (deleted.has(stateOf(state.drawFramebuffer).attachments.get("color")?.object)) {
             reads.push("error: a framebuffer without its texture is cleared");
         }
-        if (state.rasterizerDiscard) {
+        // a clear is ignored when the rasterizer discards (OpenGL ES 3.0, 3.1)
+        if (state.rasterizerDiscard || !isComplete("clear of")) {
             return;
         }
-        const target = buffers(state.framebuffer);
-        const clear = (buffer: keyof IBuffers, value: string) => {
-            if (!state.scissor) {
-                target[buffer].length = 0;
+        if (mask & gl.COLOR_BUFFER_BIT && writesColor()) {
+            for (const point of stateOf(state.drawFramebuffer).drawBuffers) {
+                clearPoint(point, `${state.clearColor}${colorMask()}${state.dither ? "" : " without dithering"}`);
             }
-            target[buffer].push(`cleared to ${value}${where()}`);
-        };
-        if (mask & gl.COLOR_BUFFER_BIT && state.colorMask && !state.noDrawBuffer.has(state.framebuffer)) {
-            clear("color", `${state.clearColor}${state.dither ? "" : " without dithering"}`);
         }
         if (mask & gl.DEPTH_BUFFER_BIT && state.depthMask) {
-            clear("depth", `${state.clearDepth}`);
+            clearPoint("depth", `${state.clearDepth}`);
         }
         if (mask & gl.STENCIL_BUFFER_BIT && state.stencilMask) {
-            clear("stencil", `${state.clearStencil} with mask ${state.stencilMask}`);
+            clearPoint("stencil", `${state.clearStencil} with mask ${state.stencilMask}`);
         }
     };
-    // a clear of one color attachment
-    const clearBuffer = (_buffer: number, _index: number, values: ArrayLike<number>) => {
-        calls.push(`clear color of ${nameOf(state.framebuffer)}`);
-        if (state.rasterizerDiscard || !state.colorMask) {
+    // a clear of one buffer: of the draw buffer of an index, of the depth or of the stencil (OpenGL ES 3.0, 4.2.3)
+    const clearBuffer = (buffer: number, index: number, values: ArrayLike<number>) => {
+        const what = buffer === gl.COLOR ? "color" : buffer === gl.DEPTH ? "depth" : "stencil";
+        calls.push(`clear ${what} of ${nameOf(state.drawFramebuffer)}`);
+        if (state.rasterizerDiscard || !isComplete("clear of")) {
             return;
         }
-        const target = buffers(state.framebuffer);
-        if (!state.scissor) {
-            target.color.length = 0;
+        const value = Array.from(values).join(",");
+        const point = `color${index || ""}`;
+        if (buffer === gl.COLOR && writesColor() && stateOf(state.drawFramebuffer).drawBuffers.includes(point)) {
+            clearPoint(point, `${value}${colorMask()}`);
+        } else if (buffer === gl.DEPTH && state.depthMask) {
+            clearPoint("depth", value);
+        } else if (buffer === gl.STENCIL && state.stencilMask) {
+            clearPoint("stencil", `${value} with mask ${state.stencilMask}`);
         }
-        target.color.push(`cleared to ${Array.from(values).join(",")}${where()}`);
     };
     gl.clearBufferfv = clearBuffer;
     gl.clearBufferiv = clearBuffer;
     gl.clearBufferuiv = clearBuffer;
-    gl.drawBuffers = (drawBuffers: number[]) => {
-        if (drawBuffers[0] === gl.NONE) {
-            state.noDrawBuffer.add(state.framebuffer);
-        } else {
-            state.noDrawBuffer.delete(state.framebuffer);
-        }
-    };
-    const drawn = () => {
-        calls.push(`draw ${label} into ${nameOf(state.framebuffer)}`);
-        if (state.rasterizerDiscard) {
+    gl.clearBufferfi = (_buffer: number, _index: number, depth: number, stencil: number) => {
+        calls.push(`clear depth and stencil of ${nameOf(state.drawFramebuffer)}`);
+        if (state.rasterizerDiscard || !isComplete("clear of")) {
             return;
         }
-        const target = buffers(state.framebuffer);
-        // what the draw reads of the textures it samples
-        let sampled = "";
-        for (const texture of state.boundTextures) {
-            for (const framebuffer of state.textureFramebuffers.get(texture) ?? []) {
-                sampled += ` sampling ${keyOf(framebuffer)}=${held(framebuffer)}`;
-            }
-        }
-        const what = `draw ${label}${where()} with depth function ${state.depthFunc}${sampled}`;
-        if (state.colorMask && !state.noDrawBuffer.has(state.framebuffer)) {
-            target.color.push(what);
-        }
         if (state.depthMask) {
-            target.depth.push(what);
+            clearPoint("depth", `${depth}`);
         }
         if (state.stencilMask) {
-            target.stencil.push(`${what} with mask ${state.stencilMask}`);
+            clearPoint("stencil", `${stencil} with mask ${state.stencilMask}`);
+        }
+    };
+    // The draw buffers are a state of the bound draw framebuffer: buffer i is NONE, or the color attachment i (BACK for the canvas)
+    gl.drawBuffers = (drawBuffers: number[]) => {
+        const points: string[] = [];
+        drawBuffers.forEach((drawBuffer, index) => {
+            if (drawBuffer !== gl.NONE) {
+                points.push(`color${index || ""}`);
+            }
+        });
+        stateOf(state.drawFramebuffer).drawBuffers = points;
+    };
+    // The textures the units hold, in the order of the units: a draw can sample any of them
+    const boundTextures = (): IGLObject[] =>
+        Array.from(state.boundTextures.keys())
+            .sort()
+            .map((binding) => state.boundTextures.get(binding)!);
+    const drawn = () => {
+        calls.push(`draw ${label} into ${nameOf(state.drawFramebuffer)}`);
+        if (state.rasterizerDiscard || !isComplete("draw into")) {
+            return;
+        }
+        // what the draw reads of the textures it samples: every image of each, where it is kept
+        let sampled = "";
+        for (const texture of new Set(boundTextures())) {
+            sampled += ` sampling ${names.get(texture) ?? `${texture.kind} ${texture.id}`}=${everyImageOf(texture)}`;
+        }
+        const what = `draw ${label}${where()} with depth function ${state.depthFunc}${sampled}`;
+        if (writesColor()) {
+            for (const point of stateOf(state.drawFramebuffer).drawBuffers) {
+                write(point, `${what}${colorMask()}`, false);
+            }
+        }
+        if (state.depthMask) {
+            write("depth", what, false);
+        }
+        if (state.stencilMask) {
+            write("stencil", `${what} with mask ${state.stencilMask}`, false);
         }
     };
     gl.drawElements = drawn;
     gl.drawArrays = drawn;
     gl.drawElementsInstanced = drawn;
     gl.drawArraysInstanced = drawn;
-    gl.bindTexture = (target: number, texture: unknown) => {
-        // one texture unit is enough: the engine binds a texture to sample it, or null
-        state.boundTextures.clear();
+    gl.activeTexture = (unit: number) => (state.activeTexture = unit - gl.TEXTURE0);
+    gl.bindTexture = (target: number, texture: IGLObject | null) => {
+        // each unit has a binding per target
+        const binding = `${String(state.activeTexture).padStart(2, "0")} ${target}`;
         if (texture) {
             // INVALID_OPERATION: a texture keeps the target it was first bound to (OpenGL ES 3.0, 3.8.1)
             const firstTarget = state.textureTargets.get(texture);
@@ -372,21 +517,67 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             } else if (firstTarget !== target) {
                 reads.push(`error: ${names.get(texture) ?? "a texture"} is bound to another target than its own`);
             }
-            state.boundTextures.add(texture);
+            if (deleted.has(texture)) {
+                reads.push(`error: ${names.get(texture) ?? "a texture"} is bound after it was deleted`);
+            }
+            state.boundTextures.set(binding, texture);
+        } else {
+            state.boundTextures.delete(binding);
         }
     };
-    gl.readPixels = () => {
-        reads.push(`${keyOf(state.framebuffer)}: ${held(state.framebuffer)}`);
-    };
-    gl.blitFramebuffer = () => {
-        calls.push("resolve");
-    };
-    gl.generateMipmap = () => {
-        calls.push("generate mipmaps");
-        for (const texture of state.boundTextures) {
-            for (const framebuffer of state.textureFramebuffers.get(texture) ?? []) {
-                reads.push(`mipmaps of ${keyOf(framebuffer)}: ${held(framebuffer)}`);
+    // Allocating the storage of a renderbuffer, or of a level of a texture, leaves its contents undefined: what was written is lost
+    // (OpenGL ES 3.0, 4.4.2.1 and 3.8.3)
+    const allocate = (object: IGLObject | null | undefined, level?: number) => {
+        for (const [image, store] of (object && images.get(object)) || []) {
+            const levelOfImage = Number(/ level (\d+)/.exec(image)?.[1] ?? 0);
+            if (level === undefined || level === levelOfImage) {
+                store.length = 0;
+                store.push("allocated");
             }
+        }
+    };
+    const boundTexture = (target: number): IGLObject | undefined => {
+        const face = target - gl.TEXTURE_CUBE_MAP_POSITIVE_X;
+        return state.boundTextures.get(`${String(state.activeTexture).padStart(2, "0")} ${face >= 0 && face < 6 ? gl.TEXTURE_CUBE_MAP : target}`);
+    };
+    gl.bindRenderbuffer = (_target: number, renderbuffer: IGLObject | null) => (state.renderbuffer = renderbuffer);
+    gl.renderbufferStorage = () => allocate(state.renderbuffer);
+    gl.renderbufferStorageMultisample = () => allocate(state.renderbuffer);
+    gl.texImage2D = (target: number, level: number) => allocate(boundTexture(target), level);
+    gl.texImage3D = (target: number, level: number) => allocate(boundTexture(target), level);
+    gl.texStorage2D = (target: number) => allocate(boundTexture(target));
+    gl.texStorage3D = (target: number) => allocate(boundTexture(target));
+    // a read sees what the read framebuffer holds
+    gl.readPixels = () => {
+        reads.push(`${nameOf(state.readFramebuffer)}: ${JSON.stringify(held(state.readFramebuffer))}`);
+    };
+    // A blit copies what the read framebuffer holds into the draw buffers of the draw framebuffer, and its depth and stencil
+    gl.blitFramebuffer = (...args: number[]) => {
+        calls.push("resolve");
+        const mask = args[8];
+        const source = held(state.readFramebuffer);
+        const copy = (from: string, to: string) => {
+            if (source[from]) {
+                write(to, `copy of ${JSON.stringify(source[from])}${where()}`, !state.scissor);
+            }
+        };
+        if (mask & gl.COLOR_BUFFER_BIT) {
+            for (const point of stateOf(state.drawFramebuffer).drawBuffers) {
+                copy("color", point);
+            }
+        }
+        if (mask & gl.DEPTH_BUFFER_BIT) {
+            copy("depth", "depth");
+        }
+        if (mask & gl.STENCIL_BUFFER_BIT) {
+            copy("stencil", "stencil");
+        }
+    };
+    gl.generateMipmap = (target: number) => {
+        calls.push("generate mipmaps");
+        const texture = boundTexture(target);
+        if (texture) {
+            reads.push(`mipmaps of ${names.get(texture) ?? `${texture.kind} ${texture.id}`}: ${everyImageOf(texture)}`);
         }
     };
 
@@ -396,9 +587,10 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         get: () => canvasWidth,
         set: (value: number) => {
             canvasWidth = value;
-            const target = buffers(null);
-            target.color.length = target.depth.length = target.stencil.length = 0;
-            target.color.push("reset");
+            for (const point of ["color", "depth", "stencil"]) {
+                imageToWrite(drawingBuffer, point).length = 0;
+            }
+            imageToWrite(drawingBuffer, "color").push("reset");
         },
     });
 
@@ -461,6 +653,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     engine.restoreDefaultFramebuffer();
     calls.length = 0;
     reads.length = 0;
+    // what the creation of the render targets left in the images
+    images.clear();
     for (const name in contents) {
         delete contents[name];
     }
@@ -495,6 +689,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         },
         viewsAlias,
         contents,
+        held: (target) => held(target ? (target as any)._framebuffer : null),
         reads,
         calls,
         clearLazily: (color = Blue, depth = true, stencil = true) => {
@@ -518,7 +713,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         },
         aAlias,
         present: () => {
-            reads.push(`presented: ${JSON.stringify(contents["canvas"] ?? null)}`);
+            reads.push(`presented: ${JSON.stringify(held(null))}`);
         },
     };
 }
@@ -1084,22 +1279,54 @@ describe("Lazy clear with WebGL", () => {
 
     it("keeps apart the depth and stencil of two multiview render targets over the same color texture array", () => {
         const name = "is a multiview render target, and uses another multiview render target over the same color texture array first";
+        const kinds = (entries: string[]) => entries.map((entry) => entry.split(" ").slice(0, 2).join(" "));
         for (const lazy of [true, false]) {
             const { contents, calls } = RunScenario(name, lazy);
-            const own = contents["views"];
-            const other = contents["views + depth of views with the same color"];
 
             expect(calls.filter((call) => call.startsWith("clear") || call.startsWith("draw"))).toEqual(["clear views", "draw other into views", "draw mesh into views"]);
-            // both draws go to the shared color, on top of the clear
-            expect(other.color).toBe(own.color);
-            expect(own.color.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw other", "draw mesh"]);
-            // the other render target draws into its own depth and stencil, which the clear does not reach
-            expect(other.depth).not.toBe(own.depth);
-            expect(other.stencil).not.toBe(own.stencil);
-            expect(other.depth.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["draw other"]);
-            expect(other.stencil.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["draw other"]);
-            expect(own.depth.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw mesh"]);
-            expect(own.stencil.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw mesh"]);
+            for (const layer of ["layer 0", "layer 1"]) {
+                // both draws go to the shared color, on top of the clear
+                expect(kinds(contents[`views color ${layer}`])).toEqual(["cleared to", "draw other", "draw mesh"]);
+                // the other render target draws into its own depth and stencil, which the clear does not reach
+                expect(kinds(contents[`views with the same color depth ${layer}`])).toEqual(["draw other"]);
+                expect(kinds(contents[`views with the same color stencil ${layer}`])).toEqual(["draw other"]);
+                expect(kinds(contents[`views depth ${layer}`])).toEqual(["cleared to", "draw mesh"]);
+                expect(kinds(contents[`views stencil ${layer}`])).toEqual(["cleared to", "draw mesh"]);
+            }
+        }
+    });
+
+    // The attachments belong to each framebuffer object, and the contents to each layer of the texture arrays: attaching a depth
+    // texture array to the auxiliary framebuffer changes neither what the camera's framebuffer refers to, nor what it holds.
+    it("shows the clear to a read of the camera's framebuffer after an auxiliary render target over its color texture array is bound, and drawn into", () => {
+        const kinds = (held: unknown) =>
+            Object.fromEntries(Object.entries(held as Record<string, string[]>).map(([layer, entries]) => [layer, entries.map((entry) => entry.split(" ").slice(0, 2).join(" "))]));
+        for (const lazy of [true, false]) {
+            const context = CreateContext(lazy);
+            context.engine.bindMultiviewFramebuffer(context.views);
+            context.clearLazily();
+            context.engine.bindMultiviewFramebuffer(context.sameColorViews);
+
+            // the auxiliary framebuffer holds the cleared color, and a depth and a stencil of its own, which nothing wrote
+            const cleared = { "color layer 0": ["cleared to"], "color layer 1": ["cleared to"] };
+            expect(kinds(context.held(context.sameColorViews).color)).toEqual(cleared);
+            expect(context.held(context.sameColorViews).depth).toEqual({ "depth layer 0": [], "depth layer 1": [] });
+            expect(context.held(context.sameColorViews).stencil).toEqual({ "stencil layer 0": [], "stencil layer 1": [] });
+            // the camera's framebuffer still holds the clear, in each of its attachments
+            expect(kinds(context.held(context.views).color)).toEqual(cleared);
+            expect(kinds(context.held(context.views).depth)).toEqual({ "depth layer 0": ["cleared to"], "depth layer 1": ["cleared to"] });
+            expect(kinds(context.held(context.views).stencil)).toEqual({ "stencil layer 0": ["cleared to"], "stencil layer 1": ["cleared to"] });
+
+            context.draw("other");
+
+            // the draw of the auxiliary render target is on top of the clear in the shared color, and nowhere else in the camera's framebuffer
+            const drawn = { "color layer 0": ["cleared to", "draw other"], "color layer 1": ["cleared to", "draw other"] };
+            expect(kinds(context.held(context.views).color)).toEqual(drawn);
+            expect(kinds(context.held(context.sameColorViews).color)).toEqual(drawn);
+            expect(kinds(context.held(context.views).depth)).toEqual({ "depth layer 0": ["cleared to"], "depth layer 1": ["cleared to"] });
+            expect(kinds(context.held(context.views).stencil)).toEqual({ "stencil layer 0": ["cleared to"], "stencil layer 1": ["cleared to"] });
+            expect(kinds(context.held(context.sameColorViews).depth)).toEqual({ "depth layer 0": ["draw other"], "depth layer 1": ["draw other"] });
+            expect(context.reads).toEqual([]);
         }
     });
 

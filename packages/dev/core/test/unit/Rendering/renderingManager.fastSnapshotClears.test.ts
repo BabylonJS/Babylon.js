@@ -167,7 +167,7 @@ describe("Rendering group clears in fast snapshot rendering", () => {
         target.renderList = meshes;
         // the clears between the groups of a render target are its own
         for (let group = 1; group <= 3; group++) {
-            target.setRenderingAutoClearDepthStencil(group, true, true, true);
+            target.setRenderingAutoClearDepthStencil(group, true);
         }
         return target;
     }
