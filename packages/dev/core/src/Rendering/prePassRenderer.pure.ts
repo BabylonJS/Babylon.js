@@ -971,13 +971,23 @@ export class PrePassRenderer {
         // are prepared once per render, before it draws (TAA prepares the jitter of its geometry), with this target already their input
         const texture = camera ? null : this._currentTarget.renderTargetTexture;
         const prepares = !!texture?._prePassPreparesFrame;
+        let bound = false;
         if (prepares) {
             this._currentTarget._checkSize();
             this._setupOutputForThisPass(this._currentTarget);
             texture!._prePassPreparesFrame = this._scene.postProcessManager._prepareFrame(texture!.getInternalTexture());
+            // The first post-process takes this target as input: preparing it bound this target, which is not bound again (each bind
+            // resolves the bound target when multisampled). Only the viewport it bound with is replaced by the one this bind would set.
+            bound = this._engine._currentRenderTarget === this._currentTarget.renderTarget;
+            const viewport = bound ? this._engine.currentViewport : null;
+            if (viewport) {
+                this._engine.setViewport(viewport);
+            }
         }
 
-        this._bindFrameBuffer();
+        if (!bound) {
+            this._bindFrameBuffer();
+        }
         if (camera) {
             const output = GetCameraOutput(camera);
             const frame = this._scene.getFrameId();

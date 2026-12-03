@@ -15,6 +15,7 @@ import { PrePassTextureBlock } from "core/Materials/Node/Blocks/Input/prePassTex
 import { type NodeMaterial } from "core/Materials/Node/nodeMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
+import { Viewport } from "core/Maths/math.viewport";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
@@ -2395,6 +2396,80 @@ describe("PrePassRenderer targets of the scene", () => {
             expect(watched.drawnInto[0]).not.toBe(texture._prePassRenderTarget!.renderTarget);
             expect(watched.boundAfterDraw[watched.boundAfterDraw.length - 1]).toBe(texture.renderTarget);
         }
+    });
+
+    // Each bind made while a multisampled target is bound resolves that target (WebGL): the binds made while the prepass target of a texture
+    // is bound count as its resolves. A texture rendering the TAA of its camera through its prepass binds that target to clear it, and the
+    // TAA, prepared with it as input before the draw, leaves it bound for the draw: two binds, and one resolve before and one after the draw.
+    // The draw keeps the viewport of the camera (here its left half), as when the target was bound again for it.
+    // (per frame, with the binds of the cameras: 4 with one camera, 5 with two; master and the previous revision bound the prepass target of
+    // the texture 3 times per render, resolving it 3 times, and prepass targets 6 times per frame in both cases)
+    describe.each([
+        [1, 1, 4],
+        [4, 1, 4],
+        [1, 2, 5],
+        [4, 2, 5],
+    ])("a texture rendering the TAA of its camera through a prepass of %i samples, with %i cameras", (samples, cameraCount, perFrame) => {
+        it("binds its prepass target twice per render and resolves it once before its draw and once after", async () => {
+            const main = camera("main", [64, 32]);
+            main.viewport = new Viewport(0, 0, 0.5, 1);
+            const { prePass } = await setup(cameraCount === 1 ? [main] : [main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+            const box = CreateBox("drawn", {}, scene);
+            const texture = auxiliary(main);
+            texture.renderList = [box];
+            scene.customRenderTargets.push(texture);
+            await settle();
+            prePass.samples = samples;
+            texture._prePassRenderTarget!.samples = samples;
+            frames(2);
+            const target = texture._prePassRenderTarget!.renderTarget!;
+            let inside = false;
+            let drawn = false;
+            const counts = { bindsBefore: 0, resolvesBefore: 0, bindsAfter: 0, resolvesAfter: 0 };
+            // per frame: the binds made while any prepass target is bound
+            let frameResolves = 0;
+            texture.onBeforeBindObservable.add(() => {
+                inside = true;
+                drawn = false;
+            });
+            texture.onAfterRenderObservable.add(() => (inside = false));
+            // the viewport set last: by setViewport, or the whole target by a bind forcing it (the null engine only records the former)
+            type ViewportState = Nullable<{ x: number; y: number; width: number; height: number }>;
+            let viewport: ViewportState = null;
+            const viewports: ViewportState[] = [];
+            const setViewport = engine.setViewport.bind(engine);
+            vi.spyOn(engine, "setViewport").mockImplementation((...args: Parameters<NullEngine["setViewport"]>) => {
+                viewport = { x: args[0].x, y: args[0].y, width: args[0].width, height: args[0].height };
+                return setViewport(...args);
+            });
+            box.onBeforeRenderObservable.add(() => {
+                if (inside) {
+                    drawn = true;
+                    viewports.push(viewport);
+                }
+            });
+            const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+            vi.spyOn(engine, "bindFramebuffer").mockImplementation((...args: Parameters<NullEngine["bindFramebuffer"]>) => {
+                if (args[4]) {
+                    viewport = { x: 0, y: 0, width: 1, height: 1 };
+                }
+                frameResolves += engine._currentRenderTarget && alive.has(engine._currentRenderTarget) ? 1 : 0;
+                if (inside) {
+                    counts[drawn ? "bindsAfter" : "bindsBefore"] += args[0] === target ? 1 : 0;
+                    counts[drawn ? "resolvesAfter" : "resolvesBefore"] += engine._currentRenderTarget === target ? 1 : 0;
+                }
+                return bindFramebuffer(...args);
+            });
+            for (let i = 0; i < 3; i++) {
+                Object.assign(counts, { bindsBefore: 0, resolvesBefore: 0, bindsAfter: 0, resolvesAfter: 0 });
+                frameResolves = 0;
+                frame();
+                expect(drawn).toBe(true);
+                expect(viewports.pop()).toEqual({ x: 0, y: 0, width: 0.5, height: 1 });
+                expect(counts).toEqual({ bindsBefore: 2, resolvesBefore: 1, bindsAfter: 0, resolvesAfter: 1 });
+                expect(frameResolves).toBe(perFrame);
+            }
+        });
     });
 
     // A texture rendered by hand, then scheduled: both count, so the camera whose TAA it renders keeps the size of the canvas and its
