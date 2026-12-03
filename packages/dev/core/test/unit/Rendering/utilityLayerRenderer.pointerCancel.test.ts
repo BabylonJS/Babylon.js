@@ -266,4 +266,56 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect(log).toEqual(expected);
         layer.dispose();
     });
+
+    /**
+     * The layer keeps per-pointer state only while a press is on. XR pointer ids grow with every new input source, so a
+     * scene kept across sessions sees many ids: each press below uses a new one, on each kind of layer, pressed on the
+     * layer's mesh or on the main scene's (a depth-tested layer then captures it), or with the pointer captured by the scene.
+     */
+    it.each([
+        ["an overlay layer (the default)", true],
+        ["an overlay layer (the default)", false],
+        ["a keep-depth layer (the default one)", true],
+        ["a depth-tested layer (as GUI3D sets it up)", false],
+    ] as const)("%s (onlyCheckPointerDownEvents %s) keeps no state for pointers whose press has ended", (kind, onlyCheckPointerDownEvents) => {
+        const layer = createLayer(kind);
+        layer.onlyCheckPointerDownEvents = onlyCheckPointerDownEvents;
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+        const onLayer = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+        const onMain = new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100);
+        const endings = ["up", "cancel"] as const;
+        const canceledIds: string[] = [];
+        let pointerId = 1000;
+        for (const ray of [onLayer, onMain]) {
+            for (const ending of endings) {
+                for (const captured of [false, true]) {
+                    const init = { pointerId: pointerId++, pointerType: "xr" };
+                    const downPick = ray === onLayer ? layer.utilityLayerScene.pickWithRay(ray)! : scene.pickWithRay(ray)!;
+                    expect(downPick.pickedMesh).toBe(ray === onLayer ? layerMesh : mainMesh);
+                    scene.simulatePointerDown(downPick, init);
+                    if (captured) {
+                        // The scene captures the pointer for the move (as a drag does): the layer leaves it to the scene.
+                        (scene._inputManager as any)._pointerCaptures[init.pointerId] = true;
+                        scene.simulatePointerMove(downPick, init);
+                        delete (scene._inputManager as any)._pointerCaptures[init.pointerId];
+                    }
+                    if (ending === "up") {
+                        scene.simulatePointerUp(downPick, init);
+                    } else {
+                        scene._inputManager._simulatePointerCancel(new PickingInfo(), init);
+                        canceledIds.push(String(init.pointerId));
+                    }
+                }
+            }
+        }
+
+        expect(Object.keys((layer as any)._pointerCaptures)).toEqual([]);
+        expect([...(layer as any)._overlayPresses]).toEqual([]);
+        // A pointer whose press completed still hovers; one whose press was canceled went away with it.
+        expect(Object.keys((layer as any)._lastPointerEvents).filter((id) => canceledIds.includes(id))).toEqual([]);
+        layer.dispose();
+    });
 });

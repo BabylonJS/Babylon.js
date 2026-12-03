@@ -473,6 +473,10 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         for (const id of keys) {
             // only do this for the selected pointer
             const controllerData = this._controllers[id];
+            if (!controllerData) {
+                // Detached during this frame, by an observer of a far press that an earlier controller's handoff ended
+                continue;
+            }
             const handData = controllerData.xrController?.inputSource.hand;
             // If near interaction is not enabled/available for this controller, skip it
             if (
@@ -606,14 +610,18 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true);
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, true, controllerData.xrController);
+                        if (this._controllers[id] !== controllerData) {
+                            // An observer of the far press this ended detached the controller (or this feature)
+                            continue;
+                        }
                     }
                 } else {
                     controllerData.meshUnderPointer = null;
                     controllerData.pickedPointVisualCue.isVisible = false;
 
                     if (this._farInteractionFeature && this._farInteractionFeature.attached) {
-                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false);
+                        this._farInteractionFeature._setPointerSelectionDisabledByPointerId(controllerData.id, false, controllerData.xrController);
                     }
                 }
             }

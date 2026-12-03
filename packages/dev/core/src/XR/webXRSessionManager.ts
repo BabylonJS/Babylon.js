@@ -446,6 +446,16 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                         }
                     }
                 }
+                // No frame follows the end of the session: a press of one of its inputs whose pointer up was left for the next
+                // frame (e.g. by a feature detached at the end) is canceled now, once every observer has released its own.
+                try {
+                    this.scene._inputManager._cancelSimulatedPresses("xr");
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
                 if (failed) {
                     throw firstError;
                 }

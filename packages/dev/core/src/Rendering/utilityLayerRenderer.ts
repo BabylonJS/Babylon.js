@@ -18,8 +18,8 @@ export class UtilityLayerRenderer implements IDisposable {
     private _pointerCaptures: { [pointerId: number]: boolean } = {};
     private _lastPointerEvents: { [pointerId: number]: boolean } = {};
     // The pointers whose press began with a pointer down this layer received as an overlay (see pickUtilitySceneFirst), until
-    // their pointer up
-    private _overlayPresses: { [pointerId: number]: boolean } = {};
+    // their pointer up: only presses that are on
+    private _overlayPresses = new Set<number>();
     /** @internal */
     public static _DefaultUtilityLayer: Nullable<UtilityLayerRenderer> = null;
     /** @internal */
@@ -206,7 +206,7 @@ export class UtilityLayerRenderer implements IDisposable {
                 this.utilityLayerScene.pointerY = originalScene.pointerY;
                 const pointerEvent = <IPointerEvent>prePointerInfo.event;
                 if (originalScene.isPointerCaptured(pointerEvent.pointerId)) {
-                    this._pointerCaptures[pointerEvent.pointerId] = false;
+                    delete this._pointerCaptures[pointerEvent.pointerId];
                     return;
                 }
 
@@ -270,10 +270,8 @@ export class UtilityLayerRenderer implements IDisposable {
                         );
                     }
                     if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
-                        this._overlayPresses[pointerEvent.pointerId] = false;
-                    }
-                    if (prePointerInfo.type === PointerEventTypes.POINTERUP && this._pointerCaptures[pointerEvent.pointerId]) {
-                        this._pointerCaptures[pointerEvent.pointerId] = false;
+                        this._overlayPresses.delete(pointerEvent.pointerId);
+                        delete this._pointerCaptures[pointerEvent.pointerId];
                     }
                     return;
                 }
@@ -283,7 +281,7 @@ export class UtilityLayerRenderer implements IDisposable {
                     const forwarded = !!utilityScenePick && utilityScenePick.hit;
                     // A canceled pointer up (or one with no target) picks nothing: it ends the press of the layer that received
                     // that press's pointer down, there and only there, so that its control is released.
-                    const endsLayerPress = !forwarded && !!pointerEvent._pressCanceled && !!this._overlayPresses[pointerEvent.pointerId];
+                    const endsLayerPress = !forwarded && !!pointerEvent._pressCanceled && this._overlayPresses.has(pointerEvent.pointerId);
                     if (forwarded || endsLayerPress) {
                         if (!prePointerInfo.skipOnPointerObservable) {
                             this.utilityLayerScene.onPointerObservable.notifyObservers(
@@ -291,13 +289,13 @@ export class UtilityLayerRenderer implements IDisposable {
                                 prePointerInfo.type
                             );
                             if (prePointerInfo.type === PointerEventTypes.POINTERDOWN) {
-                                this._overlayPresses[pointerEvent.pointerId] = true;
+                                this._overlayPresses.add(pointerEvent.pointerId);
                             }
                         }
                         prePointerInfo.skipOnPointerObservable = true;
                     }
                     if (prePointerInfo.type === PointerEventTypes.POINTERUP || (prePointerInfo.type === PointerEventTypes.POINTERDOWN && !forwarded)) {
-                        this._overlayPresses[pointerEvent.pointerId] = false;
+                        this._overlayPresses.delete(pointerEvent.pointerId);
                     }
                 } else {
                     const originalScenePick = getNearPickDataForScene(originalScene);
@@ -348,8 +346,12 @@ export class UtilityLayerRenderer implements IDisposable {
                             }
                         }
 
-                        if (prePointerInfo.type === PointerEventTypes.POINTERUP && this._pointerCaptures[pointerEvent.pointerId]) {
-                            this._pointerCaptures[pointerEvent.pointerId] = false;
+                        if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
+                            delete this._pointerCaptures[pointerEvent.pointerId];
+                            if (pointerEvent._pressCanceled) {
+                                // The pointer of a canceled press goes away with it (Pointer Events: pointercancel, then pointerout)
+                                delete this._lastPointerEvents[pointerEvent.pointerId];
+                            }
                         }
                     }
                 }

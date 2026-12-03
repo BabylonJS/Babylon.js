@@ -2567,6 +2567,202 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(log.slice(3)).toEqual(["xr-near up on nearTarget"]);
             });
 
+            /**
+             * Far selection and near interaction on two inputs, near interaction enabled on both. Near interaction's pointer
+             * ids start at the first input's far pointer id plus `nearIdOffset`: with the default, the first input's near id is
+             * the second input's far id, as after earlier sessions or a feature attached again (the two features number their
+             * pointers independently). `reach` decides, per input, what the near spheres find: nothing, a hover or a touch.
+             * Logged: every pointer down and up the scene delivers, with its pointer type and id.
+             */
+            async function setUpTwoInputsWithNear(path: "gamepad button" | "select events", nearIdOffset = 1) {
+                const hit = setUpHitTarget();
+                const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin, inputCount: 2 });
+                const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
+                nearTarget.position.x = 3;
+                nearTarget.computeWorldMatrix(true);
+                for (const input of setup.inputs) {
+                    if (path === "gamepad button") {
+                        input.inputSource.pointer.rotationQuaternion = Quaternion.Identity();
+                    } else {
+                        input.inputSource.inputSource.hand = new Map();
+                    }
+                }
+                (WebXRNearInteraction as any)._IdCounter = setup.inputs[0].pointerId + nearIdOffset;
+                const near = new WebXRNearInteraction(sessionManager, {
+                    xrInput: setup.xrInput,
+                    farInteractionFeature: setup.feature,
+                    useUtilityLayer: false,
+                    enableNearInteractionOnAllControllers: true,
+                });
+                near.attach();
+                const nearIds: number[] = setup.inputs.map((_, index) => {
+                    const controllerData = (near as any)._controllers[`input-${index}`];
+                    controllerData.touchCollisionMesh.isPickable = false;
+                    return controllerData.id;
+                });
+                const reach: Array<"nothing" | "hover" | "touch"> = setup.inputs.map(() => "nothing");
+                vi.spyOn(near as any, "_pickWithSphere").mockImplementation((...args: unknown[]) => {
+                    const inputReach = reach[nearIds.indexOf((args[0] as { id: number }).id)];
+                    if (inputReach === "touch" || (inputReach === "hover" && (args[1] as number) >= 0.1)) {
+                        const pick = new PickingInfo();
+                        pick.hit = true;
+                        pick.pickedMesh = nearTarget;
+                        pick.pickedPoint = new Vector3(2.5, 0, 0);
+                        pick.distance = 0.01;
+                        return pick;
+                    }
+                    return null;
+                });
+                const log: string[] = [];
+                scene.onPointerObservable.add((pointerInfo) => {
+                    const event = pointerInfo.event as IPointerEvent;
+                    const kind = pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up";
+                    log.push(`${event.pointerType} ${event.pointerId} ${kind}${event._pressCanceled ? " canceled" : ""} on ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}`);
+                }, PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+                return { hit, setup, near, nearIds, reach, log };
+            }
+
+            it.each(["gamepad button", "select events"] as const)(
+                "%s with near interaction: the handoff is matched by XR input source, so a near hover of one input leaves another input's held far press alone, though its near pointer id is that input's far pointer id",
+                async (path) => {
+                    const { hit, setup, nearIds, reach, log } = await setUpTwoInputsWithNear(path);
+                    const farIds = setup.inputs.map((input) => input.pointerId);
+                    expect(nearIds[0]).toBe(farIds[1]);
+                    const farControllers = (setup.feature as any)._controllers;
+                    setup.press(1);
+
+                    reach[0] = "hover";
+                    setup.frame();
+
+                    expect(farControllers["input-0"].disabledByNearInteraction).toBe(true);
+                    expect(farControllers["input-1"].disabledByNearInteraction).toBe(false);
+                    expect(log).toEqual([`xr ${farIds[1]} down on target`]);
+                    setup.release(1);
+                    setup.frame();
+                    expect(log).toEqual([`xr ${farIds[1]} down on target`, `xr ${farIds[1]} up on target`]);
+                    expect(hit.onPick).toHaveBeenCalledTimes(1);
+
+                    // Near interaction owns the first input's pointer, and the second input's far pointer stays its own.
+                    reach[0] = "touch";
+                    setup.frame();
+                    reach[0] = "nothing";
+                    setup.frame();
+                    setup.frame();
+                    expect(log.slice(2)).toEqual([`xr-near ${nearIds[0]} down on nearTarget`, `xr-near ${nearIds[0]} up on nearTarget`]);
+                    expect(farControllers["input-0"].disabledByNearInteraction).toBe(false);
+                    expect(farControllers["input-1"].disabledByNearInteraction).toBe(false);
+                }
+            );
+
+            it.each(["gamepad button", "select events"] as const)(
+                "%s with near interaction on two inputs: an observer of the far cancel that the first handoff sends detaches near interaction, and the frame goes on without it",
+                async (path) => {
+                    const { setup, near, reach, log } = await setUpTwoInputsWithNear(path, 0);
+                    const farId = setup.inputs[0].pointerId;
+                    setup.press(0);
+                    scene.onPointerObservable.add((pointerInfo) => {
+                        if ((pointerInfo.event as IPointerEvent)._pressCanceled) {
+                            near.detach();
+                        }
+                    }, PointerEventTypes.POINTERUP);
+
+                    reach[0] = "hover";
+                    reach[1] = "hover";
+                    expect(() => setup.frame()).not.toThrow();
+                    setup.frame();
+
+                    expect(near.attached).toBe(false);
+                    expect(log).toEqual([`xr ${farId} down on target`, `xr ${farId} up canceled on nothing`]);
+                }
+            );
+
+            /**
+             * A select whose select and selectend arrived before the frame in which near interaction takes the pointer over: the
+             * input completed the press, so it completes, on the far pointer's pick of that frame, and is a click if that pick is
+             * on its target. An aborted action (selectend alone) is canceled, as a press still held is. Also when the takeover
+             * comes while a pointer event of the far feature is being delivered (an observer of its pointer move).
+             */
+            it.each([
+                ["a completed select", false, false, ["xr down on target", "xr up on target"], 1],
+                ["an aborted select", true, false, ["xr down on target", "xr up canceled on nothing"], 0],
+                ["a completed select (the takeover during a far pointer move)", false, true, ["xr down on target", "xr up on target"], 1],
+                ["an aborted select (the takeover during a far pointer move)", true, true, ["xr down on target", "xr up canceled on nothing"], 0],
+            ] as const)(
+                "select events with near interaction: %s, its selectend waiting for the frame in which near interaction takes the pointer over",
+                async (_, aborted, duringMove, expected, clicks) => {
+                    const { hit, setup, log, run } = await setUpFarAndNear("select events");
+                    run("far press");
+                    setup.select("selectend", 0, aborted);
+                    if (duringMove) {
+                        const xrController = setup.inputSource;
+                        setup.onNext(PointerEventTypes.POINTERMOVE, () => setup.feature._setPointerSelectionDisabledByPointerId(setup.pointerId, true, xrController));
+                    }
+
+                    run("near hover");
+                    setup.frame();
+
+                    expect(log).toEqual(expected);
+                    expect(hit.onPick).toHaveBeenCalledTimes(clicks);
+                    expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+                }
+            );
+
+            it("gamepad button with near interaction: a near touch held when the session ends gets one canceled pointer up and leaves no press behind, session after session on the same scene", async () => {
+                const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
+                nearTarget.position.x = 3;
+                nearTarget.computeWorldMatrix(true);
+                const log: string[] = [];
+                scene.onPointerObservable.add((pointerInfo) => {
+                    const event = pointerInfo.event as IPointerEvent;
+                    const kind = pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up";
+                    log.push(`${event.pointerType} ${event.pointerId} ${kind}${event._pressCanceled ? " canceled" : ""}`);
+                }, PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+                const inputManager = scene._inputManager as any;
+
+                for (let session = 0; session < 3; session++) {
+                    const { fireEnd } = await startSession();
+                    const { feature, xrInput } = createAttachedFeature();
+                    const inputSource = createInputSource(`input-${session}`, "right");
+                    inputSource.getWorldPointerRayToRef = vi.fn();
+                    inputSource.pointer.rotationQuaternion = Quaternion.Identity();
+                    const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                    inputSource.motionController = { getComponent: () => null, getMainComponent: () => component };
+                    xrInput.controllers.push(inputSource);
+                    xrInput.onControllerAddedObservable.notifyObservers(inputSource);
+                    const near = new WebXRNearInteraction(sessionManager, { xrInput, farInteractionFeature: feature, useUtilityLayer: false });
+                    near.attach();
+                    const nearId: number = (near as any)._controllers[`input-${session}`].id;
+                    (near as any)._controllers[`input-${session}`].touchCollisionMesh.isPickable = false;
+                    vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+                        const pick = new PickingInfo();
+                        pick.hit = true;
+                        pick.pickedMesh = nearTarget;
+                        pick.pickedPoint = new Vector3(2.5, 0, 0);
+                        pick.distance = 0.01;
+                        return pick;
+                    });
+                    // The features manager detaches the features when the session ends: XR is no longer active by then.
+                    sessionManager.onXRSessionEnded.addOnce(() => {
+                        near.detach();
+                        feature.detach();
+                    });
+                    sessionManager.inXRFrameLoop = true;
+                    sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+                    sessionManager.inXRFrameLoop = false;
+                    expect(log).toEqual([`xr-near ${nearId} down`]);
+                    expect(inputManager._simulatedPressedMeshes.get(nearId)).toBe(nearTarget);
+
+                    fireEnd();
+
+                    expect(log).toEqual([`xr-near ${nearId} down`, `xr-near ${nearId} up canceled`]);
+                    expect(inputManager._simulatedPressedMeshes.size).toBe(0);
+                    expect(inputManager._simulatedPresses.size).toBe(0);
+                    log.length = 0;
+                    near.dispose();
+                    feature.dispose();
+                }
+            });
+
             it("select events: after a reported selectend completed the press on a switch away and back, the next press of the same trigger is an ordinary one", async () => {
                 const { hit, setup } = await holdGamepadWithSecondPad("select events");
                 setup.select("selectend");

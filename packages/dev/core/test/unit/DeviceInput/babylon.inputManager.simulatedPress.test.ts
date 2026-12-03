@@ -399,6 +399,56 @@ describe("InputManager simulated presses", () => {
         expect(pressedMeshes().size).toBe(0);
     });
 
+    /**
+     * The presses of an XR session that is over are canceled, each once, with no target: those of every "xr..." pointer type,
+     * and only those. A press an observer of one of those cancels starts, or ends, is left to it; a throwing observer does not
+     * keep the other presses from being canceled.
+     */
+    it("canceling the presses of a pointer type cancels each of them once, on nothing, and leaves the other presses going", () => {
+        scene.simulatePointerDown(picks.A, { pointerId: 1, pointerType: "xr" });
+        scene.simulatePointerDown(picks.B, { pointerId: 2, pointerType: "xr-near" });
+        scene.simulatePointerDown(picks.A, { pointerId: 3, pointerType: "mouse" });
+        scene.simulatePointerDown(picks.none, { pointerId: 4, pointerType: "xr" });
+        scene.simulatePointerUp(picks.none, { pointerId: 4, pointerType: "xr" });
+        const canceled: string[] = [];
+        scene.onPointerObservable.add((pointerInfo) => {
+            const event = pointerInfo.event as IPointerEvent;
+            canceled.push(`${event.pointerType}#${event.pointerId} on ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}${event._pressCanceled ? " canceled" : ""}`);
+        }, PointerEventTypes.POINTERUP);
+        log.length = 0;
+
+        scene._inputManager._cancelSimulatedPresses("xr");
+
+        expect(canceled).toEqual(["xr#1 on nothing canceled", "xr-near#2 on nothing canceled"]);
+        expect(log).toEqual(["A:out", "up#1", "B:out", "up#2"]);
+        expect([...pressedMeshes().keys()]).toEqual([3]);
+        scene._inputManager._cancelSimulatedPresses("xr");
+        expect(canceled.length).toBe(2);
+    });
+
+    it("canceling the presses of a pointer type: each press even after an observer throws, and not one an observer starts or ends meanwhile", () => {
+        for (const pointerId of [1, 2, 3]) {
+            scene.simulatePointerDown(picks.A, { pointerId, pointerType: "xr" });
+        }
+        const error = new Error("observer");
+        scene.onPointerObservable.add((pointerInfo) => {
+            const pointerId = (pointerInfo.event as IPointerEvent).pointerId;
+            if (pointerId === 1) {
+                // A new press of the canceled pointer, and the end of another pointer's press
+                scene.simulatePointerDown(picks.B, { pointerId: 1, pointerType: "xr" });
+                scene.simulatePointerUp(picks.A, { pointerId: 2, pointerType: "xr" });
+                throw error;
+            }
+        }, PointerEventTypes.POINTERUP);
+        log.length = 0;
+
+        expect(() => scene._inputManager._cancelSimulatedPresses("xr")).toThrow(error);
+
+        // Pointer 1 was canceled once and pressed B again; pointer 2's press ended with its own up; pointer 3 was canceled.
+        expect(log.filter((entry) => entry.startsWith("up#"))).toEqual(["up#1", "up#2", "up#3"]);
+        expect([...pressedMeshes()]).toEqual([[1, meshes.B]]);
+    });
+
     it("pointer moves track nothing", () => {
         for (let i = 0; i < 3; i++) {
             scene.simulatePointerMove(picks.A, { pointerId: 1 });

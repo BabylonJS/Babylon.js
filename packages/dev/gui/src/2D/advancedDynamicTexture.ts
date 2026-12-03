@@ -109,6 +109,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
 
     /** @internal */
     public _capturedPointerIds = new Set<number>();
+    // The pointers whose pointer down this fullscreen texture kept from the scene's pointer observers, until their pointer up
+    private _pointerDownsTakenFromScene = new Set<number>();
 
     /** @internal */
     public _numLayoutCalls = 0;
@@ -1100,7 +1102,24 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                     this._defaultMousePointerId = (pi.event as IPointerEvent).pointerId; // This is required to make sure we have the correct pointer ID for wheel
                 }
             }
+            const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
+            if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
+                // Not picked again at the scene's pointer coordinates, which may be another pointer's by now: the pointer lets
+                // go of this texture without a click, and its pointer up reaches the scene's observers unless this texture
+                // kept the pointer down from them.
+                this._releaseCanceledPointer(pointerId, pi);
+                if (this._pointerDownsTakenFromScene.delete(pointerId)) {
+                    pi.skipOnPointerObservable = true;
+                }
+                return;
+            }
+            const skippedBefore = pi.skipOnPointerObservable;
             this._translateToPicking(scene, tempViewport, pi);
+            if (pi.type === PointerEventTypes.POINTERDOWN && !skippedBefore && pi.skipOnPointerObservable) {
+                this._pointerDownsTakenFromScene.add(pointerId);
+            } else if (pi.type === PointerEventTypes.POINTERUP || pi.type === PointerEventTypes.POINTERDOWN) {
+                this._pointerDownsTakenFromScene.delete(pointerId);
+            }
         });
         this._attachPickingToSceneRender(scene, () => this._translateToPicking(scene, tempViewport, null), false);
         this._attachToOnPointerOut(scene);
@@ -1271,6 +1290,11 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             }
 
             const pointerId = (pi.event as IPointerEvent).pointerId || this._defaultMousePointerId;
+            if (pi.type === PointerEventTypes.POINTERUP && (pi.event as IPointerEvent)._pressCanceled) {
+                // Not picked on the mesh, wherever its ray is: the pointer lets go of this texture without a click
+                this._releaseCanceledPointer(pointerId, pi);
+                return;
+            }
             if (pi.pickInfo && pi.pickInfo.hit && pi.pickInfo.pickedMesh === mesh) {
                 let uv = pi.pickInfo.getTextureCoordinates();
                 if (uv) {
@@ -1289,9 +1313,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             } else if (pi.type === PointerEventTypes.POINTERUP) {
                 if (this._lastControlDown[pointerId]) {
-                    // The pointer up of a canceled press is not a click; the control's observers get its pointer info, as on
-                    // the mesh, so that they can tell it apart too.
-                    this._lastControlDown[pointerId]._forcePointerUp(pointerId, !(pi.event as IPointerEvent)._pressCanceled, pi);
+                    // The control's observers get the pointer info, as on the mesh
+                    this._lastControlDown[pointerId]._forcePointerUp(pointerId, true, pi);
                 }
                 delete this._lastControlDown[pointerId];
                 if (this.focusedControl) {
@@ -1382,6 +1405,33 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             }
         });
     }
+    /**
+     * Lets go of a pointer whose press was canceled (see IPointerEvent._pressCanceled), e.g. an XR input that went away while
+     * it held a control: nothing is picked for its pointer up and nothing is clicked. The control the pointer holds is
+     * released, a control capturing it lets go of it, and the control it is over hears that it left (Pointer Events:
+     * pointercancel, then pointerout). The other pointers keep what they hold.
+     * @param pointerId the pointer
+     * @param pi the pointer info of the canceled pointer up, which the controls' observers get
+     */
+    private _releaseCanceledPointer(pointerId: number, pi: PointerInfoBase): void {
+        const controlDown = this._lastControlDown[pointerId];
+        delete this._lastControlDown[pointerId];
+        if (controlDown) {
+            controlDown._forcePointerUp(pointerId, false, pi);
+        }
+        const capturingControl = this._capturingControl[pointerId];
+        delete this._capturingControl[pointerId];
+        if (capturingControl && capturingControl !== controlDown) {
+            capturingControl._forcePointerUp(pointerId, false, pi);
+        }
+        this._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
+        const controlOver = this._lastControlOver[pointerId];
+        if (controlOver) {
+            delete this._lastControlOver[pointerId];
+            controlOver._onPointerOut(controlOver, pi);
+        }
+    }
+
     private _attachToOnPointerOut(scene: Scene): void {
         this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
             if (this._lastControlOver[pointerEvent.pointerId]) {

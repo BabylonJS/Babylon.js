@@ -223,6 +223,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             id: number;
             tmpRay: Ray;
             disabledByNearInteraction: boolean;
+            // the pointer id near interaction gives this controller's input source (see _setPointerSelectionDisabledByPointerId)
+            nearPointerId?: number;
             // event support
             eventListeners?: { [event in XREventType]?: (event: XRInputSourceEvent) => void };
             screenCoordinates?: { x: number; y: number };
@@ -235,8 +237,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // delivered no pointer down, so its release delivers no pointer up
             buttonPressedDuringNearInteraction?: boolean;
             // set while that switch's pointer up waits for the pointer event being delivered: 1 releases with an empty pick,
-            // 2 ends the press with the last pick and cancels it if the scene did not capture the pointer
+            // 2 ends the press with the last pick and cancels it if the scene did not capture the pointer, 3 completes it with
+            // takeoverPick (a press the input released before near interaction took the pointer over)
             switchEndPending?: number;
+            takeoverPick?: Nullable<PickingInfo>;
             // set when the input itself released the press (a selectend waiting for a frame, a touch or gaze that ended), so
             // a teardown's release completes the press; otherwise that release cancels it
             releasedByInput?: boolean;
@@ -564,41 +568,53 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
+     * Whether near interaction owns the pointer of a controller.
+     * @param id near interaction's pointer id for the controller: the controller whose input source near interaction gave it
+     * (see _setPointerSelectionDisabledByPointerId), or else the one with that pointer id
+     * @returns true if it does, or if there is no such controller
      * @internal
      */
     public _getPointerSelectionDisabledByPointerId(id: number): boolean {
-        const keys = Object.keys(this._controllers);
-
-        for (let i = 0; i < keys.length; ++i) {
-            if (this._controllers[keys[i]].id === id) {
-                return this._controllers[keys[i]].disabledByNearInteraction;
+        let sameId: Nullable<(typeof this._controllers)[string]> = null;
+        for (const key in this._controllers) {
+            const controllerData = this._controllers[key];
+            if (controllerData.nearPointerId === id) {
+                return controllerData.disabledByNearInteraction;
+            }
+            if (controllerData.id === id && controllerData.nearPointerId === undefined) {
+                sameId = controllerData;
             }
         }
-        return true;
+        return sameId ? sameId.disabledByNearInteraction : true;
     }
 
     /**
      * Disables or enables the pointer of a controller while near interaction owns it. Near interaction disables it before it
-     * delivers a pointer down of its own with the same pointer id: a press this feature still holds on it ends there, with no
-     * target, so that each press gets its own pointer up and the near press is not ended by this one's later release.
-     * @param id the pointer id
+     * delivers a pointer down of its own with the same pointer id: a press this feature still holds on it ends there, so
+     * that each press gets its own pointer up and the near press is not ended by this one's later release.
+     * @param id near interaction's pointer id for the controller
      * @param state whether near interaction owns the pointer
+     * @param xrController the controller's input source. The two features number their pointers independently, so the
+     * controller is the one with the same XR input source (WebXR Device API: an XRInputSource is the input's identity), not
+     * the one with the same pointer id; without it, the one with the same pointer id.
      * @internal
      */
-    public _setPointerSelectionDisabledByPointerId(id: number, state: boolean) {
-        const keys = Object.keys(this._controllers);
-
-        for (let i = 0; i < keys.length; ++i) {
-            const controllerData = this._controllers[keys[i]];
-            if (controllerData.id === id) {
+    public _setPointerSelectionDisabledByPointerId(id: number, state: boolean, xrController?: WebXRInputSource) {
+        for (const key in this._controllers) {
+            const controllerData = this._controllers[key];
+            if (xrController ? controllerData.xrController?.inputSource === xrController.inputSource : controllerData.id === id) {
+                if (xrController) {
+                    controllerData.nearPointerId = id;
+                }
                 const takesOver = state && !controllerData.disabledByNearInteraction;
                 controllerData.disabledByNearInteraction = state;
                 if (takesOver) {
                     // From here on the pointer has no pick of this feature, as from its next frame: a button press or select
                     // until then starts no far press on the pick of the frame before.
+                    const pick = controllerData.pick;
                     controllerData.pick = null;
                     if (controllerData.pointerDownTriggered) {
-                        this._endPressOnNearTakeover(controllerData);
+                        this._endPressOnNearTakeover(controllerData, pick);
                     }
                 }
                 return;
@@ -1388,19 +1404,24 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Ends the press a controller holds when near interaction takes its pointer over: the pointer produces no more events of
-     * this feature, so its press is canceled now, with no target (Pointer Events, pointercancel), before the near pointer down
-     * that shares its pointer id. The input's later release of it (trigger up or selectend) is not a second pointer up, even
-     * if the input had already completed it. A detached controller's press is left to its teardown's release.
+     * Ends the press a controller holds when near interaction takes its pointer over, before the near pointer down that shares
+     * its pointer id: the pointer produces no more events of this feature. A press the input already released (a completed
+     * select whose selectend waits for its frame, see releasedByInput) completes now, with the far pointer's last pick, as
+     * that frame would have completed it. A press still held, or an aborted one, is canceled, with no target (Pointer Events,
+     * pointercancel). The input's later release of it (trigger up or selectend) is not a second pointer up. A detached
+     * controller's press is left to its teardown's release.
      * @param controllerData the controller near interaction takes over
+     * @param pick the far pointer's last pick
      */
-    private _endPressOnNearTakeover(controllerData: (typeof this._controllers)[string]): void {
+    private _endPressOnNearTakeover(controllerData: (typeof this._controllers)[string], pick: Nullable<PickingInfo>): void {
         if (controllerData.detached) {
             return;
         }
         controllerData.pressEndedBySwitch = true;
+        const completed = !!controllerData.releasedByInput;
         if (this._pointerDispatchDepth > 0) {
-            controllerData.switchEndPending = 1;
+            controllerData.switchEndPending = completed ? 3 : 1;
+            controllerData.takeoverPick = completed ? pick : null;
             this._deferredReleases.push(controllerData);
             return;
         }
@@ -1411,7 +1432,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pointerType: "xr",
         };
         this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, null, pointerEventInit, true);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, completed ? pick : null, pointerEventInit, !completed);
     }
 
     private _switchCancelsPress(controllerData: (typeof this._controllers)[string], cancelUncaptured: boolean): boolean {
@@ -1447,7 +1468,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      */
     private _releaseHeldPointer(controllerData: (typeof this._controllers)[string]): void {
         const switchEnd = controllerData.switchEndPending;
+        const takeoverPick = controllerData.takeoverPick;
         controllerData.switchEndPending = 0;
+        controllerData.takeoverPick = null;
         if (!controllerData.pointerDownTriggered) {
             return;
         }
@@ -1463,6 +1486,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         };
         this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
         controllerData.pointerDownTriggered = false;
+        if (switchEnd === 3) {
+            // The completion of a press near interaction took over, which waited for a pointer event (see _endPressOnNearTakeover).
+            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, takeoverPick || null, pointerEventInit);
+            return;
+        }
         if (switchEnd) {
             // The pointer up of a switch of selection that waited for a pointer event (see _endPressOnSwitch).
             const pick = this._switchPick(controllerData, switchEnd === 2 ? controllerData.pick : null, switchEnd === 2);
