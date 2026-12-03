@@ -14,6 +14,7 @@ import { type IndicesArray, type Nullable } from "../../types";
 import { Vector3, Quaternion, TmpVectors } from "../../Maths/math.vector.pure";
 import { Ray } from "../../Culling/ray.pure";
 import { PickingInfo } from "../../Collisions/pickingInfo";
+import { PointerEventTypes } from "../../Events/pointerEvents";
 import { WebXRAbstractFeature } from "./WebXRAbstractFeature";
 import { UtilityLayerRenderer } from "../../Rendering/utilityLayerRenderer";
 import { type WebXRAbstractMotionController } from "../motionController/webXRAbstractMotionController";
@@ -52,6 +53,8 @@ type ControllerData = {
     downTriggered: boolean;
     // Set when the controller is detached: code run by a pointer event it sends can detach it
     detached: boolean;
+    // The number of pointer events of the controller being sent: a detach meanwhile sends its release once they return
+    dispatching: number;
     // event support
     eventListeners?: { [event in XREventType]?: (event: XRInputSourceEvent) => void };
     pickedPointVisualCue: AbstractMesh;
@@ -181,6 +184,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             grabInteraction: false,
             downTriggered: false,
             detached: false,
+            dispatching: 0,
             id: WebXRNearInteraction._IdCounter++,
             pickedPointVisualCue: selectionMesh,
         };
@@ -710,17 +714,17 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 return;
             }
             // The press state is updated before each pointer event is sent: code run by the event can detach the controller,
-            // whose detach then sends the pointer up of a press that is still on, and no other; nothing more is sent once it is detached.
+            // whose detach then sends the pointer up of a press that is still on, and no other, once the event has reached every observer;
+            // nothing more is sent once it is detached.
             if (controllerData.nearInteractionTargetMesh && controllerData.nearInteractionTargetMesh.isDisposed()) {
                 // The pressed mesh was disposed (with its utility layer, for example): end its press before anything else is sent,
                 // so that a mesh under the fingertip now gets its own pointer down instead of staying behind the old press.
-                // Like a pointer whose capture target left the document, the pointer up targets no mesh: not the one the fingertip
-                // may have moved onto, which never got a pointer down.
+                // Like a pointer whose capture target left the document, the press ends on no target: its pointer up picks and clicks
+                // nothing, not the mesh the fingertip may have moved onto (which never got a pointer down), nor a sprite or utility mesh.
                 controllerData.downTriggered = false;
                 controllerData.nearInteractionTargetMesh = null;
-                this._scene.simulatePointerUp(new PickingInfo(), pointerEventInit);
                 // Code run by the pointer up can detach the controller or dispose what the fingertip is on now
-                if (controllerData.detached || controllerData.pick?.pickedMesh?.isDisposed()) {
+                if (!this._sendPointerEvent(controllerData, PointerEventTypes.POINTERUP, null, pointerEventInit) || controllerData.pick?.pickedMesh?.isDisposed()) {
                     return;
                 }
             }
@@ -729,8 +733,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
 
             if (controllerData.pick && this._isControllerReadyForNearInteraction(controllerData.id)) {
-                this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
-                if (controllerData.detached) {
+                if (!this._sendPointerEvent(controllerData, PointerEventTypes.POINTERMOVE, controllerData.pick, pointerEventInit)) {
                     return;
                 }
             }
@@ -741,12 +744,12 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 if (!controllerData.nearInteractionTargetMesh && !controllerData.pick.pickedMesh?.isDisposed()) {
                     controllerData.nearInteractionTargetMesh = controllerData.meshUnderPointer;
                     controllerData.downTriggered = true;
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    this._sendPointerEvent(controllerData, PointerEventTypes.POINTERDOWN, controllerData.pick, pointerEventInit);
                 }
             } else if (controllerData.nearInteractionTargetMesh && controllerData.stalePick) {
                 controllerData.downTriggered = false;
                 controllerData.nearInteractionTargetMesh = null;
-                this._scene.simulatePointerUp(controllerData.stalePick, pointerEventInit);
+                this._sendPointerEvent(controllerData, PointerEventTypes.POINTERUP, controllerData.stalePick, pointerEventInit);
             }
         });
 
@@ -763,12 +766,12 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = false;
                     // Before the event: code it runs can detach the controller, which then sends the matching pointer up
                     controllerData.downTriggered = true;
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    this._sendPointerEvent(controllerData, PointerEventTypes.POINTERDOWN, controllerData.pick, pointerEventInit);
                 } else if (!pressed && controllerData.pick && controllerData.grabInteraction) {
                     controllerData.downTriggered = false;
                     controllerData.grabInteraction = false;
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
-                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                    this._sendPointerEvent(controllerData, PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit);
                 }
             } else {
                 if (pressed && !this._options.enableNearInteractionOnAllControllers && !this._options.disableSwitchOnClick) {
@@ -817,7 +820,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.pickedPointVisualCue.isVisible = false;
                     // Before the event: code it runs can detach the controller, which then sends the matching pointer up
                     controllerData.downTriggered = true;
-                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                    this._sendPointerEvent(controllerData, PointerEventTypes.POINTERDOWN, controllerData.pick, pointerEventInit);
                 }
             };
 
@@ -831,7 +834,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                     controllerData.grabInteraction = false;
                     controllerData.pickedPointVisualCue.isVisible = !this.alwaysHideSelectionMesh;
                     controllerData.downTriggered = false;
-                    this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
+                    this._sendPointerEvent(controllerData, PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit);
                 }
             };
 
@@ -843,6 +846,55 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             this._xrSessionManager.session.addEventListener("selectstart", selectStartListener);
             this._xrSessionManager.session.addEventListener("selectend", selectEndListener);
         }
+    }
+
+    /**
+     * Sends a pointer event of a controller. A detach of the controller by code the event runs sends the pointer up of a press
+     * that is still on once the event has returned from its last observer: an observer after the one that detaches still sees
+     * the event before that pointer up.
+     * @param controllerData the controller sending the event
+     * @param type the pointer event type: POINTERMOVE, POINTERDOWN or POINTERUP
+     * @param pick the pick of the event; null for a pointer up that ends the press on no target (nothing picked or clicked)
+     * @param pointerEventInit the pointer event state (pointer id and type)
+     * @returns false if the controller was detached by the event
+     */
+    private _sendPointerEvent(controllerData: ControllerData, type: number, pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit): boolean {
+        controllerData.dispatching++;
+        try {
+            if (!pick) {
+                this._scene._inputManager._simulatePointerCancel(new PickingInfo(), pointerEventInit);
+            } else if (type === PointerEventTypes.POINTERMOVE) {
+                this._scene.simulatePointerMove(pick, pointerEventInit);
+            } else if (type === PointerEventTypes.POINTERDOWN) {
+                this._scene.simulatePointerDown(pick, pointerEventInit);
+            } else {
+                this._scene.simulatePointerUp(pick, pointerEventInit);
+            }
+        } finally {
+            controllerData.dispatching--;
+            if (controllerData.detached && !controllerData.dispatching) {
+                this._endDetachedPress(controllerData);
+            }
+        }
+        return !controllerData.detached;
+    }
+
+    /**
+     * Ends the press of a detached controller, if it is still on, with a pointer up on no target: nothing is picked or clicked.
+     * @param controllerData the detached controller
+     */
+    private _endDetachedPress(controllerData: ControllerData) {
+        if (!controllerData.downTriggered) {
+            return;
+        }
+        controllerData.downTriggered = false;
+        controllerData.nearInteractionTargetMesh = null;
+        controllerData.grabInteraction = false;
+        // Fire a pointerup in case controller was detached before a pointerup event was fired
+        this._scene._inputManager._simulatePointerCancel(new PickingInfo(), {
+            pointerId: controllerData.id,
+            pointerType: "xr-near",
+        });
     }
 
     private _detachController(xrControllerUniqueId: string) {
@@ -876,17 +928,10 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.touchCollisionMesh.dispose();
         controllerData.pickedPointVisualCue.dispose();
 
-        this._xrSessionManager.runInXRFrame(() => {
-            if (!controllerData.downTriggered) {
-                return;
-            }
-            // Fire a pointerup in case controller was detached before a pointerup event was fired
-            const pointerEventInit: PointerEventInit = {
-                pointerId: controllerData.id,
-                pointerType: "xr-near",
-            };
-            this._scene.simulatePointerUp(new PickingInfo(), pointerEventInit);
-        });
+        // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
+        if (!controllerData.dispatching) {
+            this._xrSessionManager.runInXRFrame(() => this._endDetachedPress(controllerData));
+        }
 
         // remove world scale observer
         if (controllerData._worldScaleObserver) {

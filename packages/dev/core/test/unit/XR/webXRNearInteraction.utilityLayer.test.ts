@@ -3,7 +3,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { Ray } from "core/Culling/ray";
+import { type IPointerEvent } from "core/Events/deviceInputEvents";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Quaternion, Vector3 } from "core/Maths/math.vector";
@@ -394,6 +400,10 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             vi.spyOn(scene, "simulatePointerMove").mockImplementation(record("move"));
             vi.spyOn(scene, "simulatePointerDown").mockImplementation(record("down"));
             vi.spyOn(scene, "simulatePointerUp").mockImplementation(record("up"));
+            // A release that ends a press without completing it: no picking, no click
+            vi.spyOn(scene._inputManager, "_simulatePointerCancel").mockImplementation((pick: any) => {
+                events.push("up " + (pick?.pickedMesh?.name ?? "nothing") + " canceled");
+            });
             // Runs a frame and returns the events it sent
             return () => {
                 events.length = 0;
@@ -419,7 +429,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 oldLayer.dispose();
                 b = touching("B", UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene).utilityLayerScene);
             });
-            expect(frame()).toEqual(["up nothing", "move B", "down B"]);
+            expect(frame()).toEqual(["up nothing canceled", "move B", "down B"]);
             expect(frame()).toEqual(["move B"]);
 
             // Pulling away from B ends its touch, once
@@ -429,8 +439,8 @@ describe("WebXRNearInteraction and the default utility layer", () => {
         });
 
         it.each([
-            { name: "another mesh of the scene", other: true, expected: ["up nothing", "move B", "down B"] },
-            { name: "nothing", other: false, expected: ["up nothing"] },
+            { name: "another mesh of the scene", other: true, expected: ["up nothing canceled", "move B", "down B"] },
+            { name: "nothing", other: false, expected: ["up nothing canceled"] },
         ])("ends the touch of a mesh disposed between frames, once, with $name under the fingertip", ({ other, expected }) => {
             const a = touching("A", scene);
             const frame = preparePointerEvents(false);
@@ -470,9 +480,29 @@ describe("WebXRNearInteraction and the default utility layer", () => {
 
             // B never got a pointer down, so it must not get the pointer up of A's press
             a.dispose();
-            expect(frame()).toEqual(["up nothing", "move B", "down B"]);
+            expect(frame()).toEqual(["up nothing canceled", "move B", "down B"]);
             expect(frame()).toEqual(["move B"]);
         });
+
+        // A pointer observer of the app, added now (after the observers already there): the near pointer events it sees, in order.
+        // A pointer up that ends a press without completing it (no picking, no click) is marked "canceled".
+        function recordPointerEvents(withPointerId = false): string[] {
+            const names: { [type: number]: string } = { [PointerEventTypes.POINTERDOWN]: "down", [PointerEventTypes.POINTERUP]: "up", [PointerEventTypes.POINTERMOVE]: "move" };
+            const events: string[] = [];
+            scene.onPointerObservable.add((pointerInfo) => {
+                const event = pointerInfo.event as IPointerEvent;
+                if (names[pointerInfo.type] && event.pointerType === "xr-near") {
+                    events.push(
+                        (withPointerId ? event.pointerId + " " : "") +
+                            names[pointerInfo.type] +
+                            " " +
+                            (pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing") +
+                            (event._pressCanceled ? " canceled" : "")
+                    );
+                }
+            });
+            return events;
+        }
 
         // A feature attached as the features manager attaches it, with one tracked-pointer controller, sending real pointer events
         function prepareAttachedFeature() {
@@ -500,13 +530,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             });
             vi.spyOn(feature as any, "_handleTransitionAnimation").mockImplementation(() => {});
             expect(feature.attach()).toBe(true);
-            const names: { [type: number]: string } = { [PointerEventTypes.POINTERDOWN]: "down", [PointerEventTypes.POINTERUP]: "up", [PointerEventTypes.POINTERMOVE]: "move" };
-            const events: string[] = [];
-            scene.onPointerObservable.add((pointerInfo) => {
-                if (names[pointerInfo.type] && (pointerInfo.event as PointerEvent).pointerType === "xr-near") {
-                    events.push(names[pointerInfo.type] + " " + (pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"));
-                }
-            });
+            const events = recordPointerEvents();
             // Runs an XR frame and returns the pointer events it sent
             const frame = () => {
                 events.length = 0;
@@ -557,7 +581,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             a.dispose();
             touching("B", scene);
             detachOn(PointerEventTypes.POINTERUP, frame.feature, () => detach(frame.feature, frame.xrInput));
-            expect(frame()).toEqual(["up nothing"]);
+            expect(frame()).toEqual(["up nothing canceled"]);
             expect(frame()).toEqual([]);
         });
 
@@ -569,7 +593,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             a.dispose();
             const b = touching("B", scene);
             detachOn(PointerEventTypes.POINTERUP, frame.feature, () => b.dispose());
-            expect(frame()).toEqual(["up nothing"]);
+            expect(frame()).toEqual(["up nothing canceled"]);
             expect(frame()).toEqual([]);
         });
 
@@ -588,7 +612,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             touching("A", scene);
             const frame = prepareAttachedFeature();
             detachOn(PointerEventTypes.POINTERDOWN, frame.feature);
-            expect(frame()).toEqual(["move A", "down A", "up nothing"]);
+            expect(frame()).toEqual(["move A", "down A", "up nothing canceled"]);
             expect(frame()).toEqual([]);
         });
 
@@ -601,7 +625,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
         });
 
         it.each([
-            { name: "pointer down", type: PointerEventTypes.POINTERDOWN, onPress: ["down A", "up nothing"], onRelease: [] },
+            { name: "pointer down", type: PointerEventTypes.POINTERDOWN, onPress: ["down A", "up nothing canceled"], onRelease: [] },
             { name: "pointer up", type: PointerEventTypes.POINTERUP, onPress: ["down A"], onRelease: ["up A"] },
         ])("pairs the grab's pointer down with one pointer up when the observer of the $name detaches the feature", ({ type, onPress, onRelease }) => {
             const a = hoverOnly("A", scene);
@@ -613,6 +637,165 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             expect(frame.squeeze(true)).toEqual(onPress);
             expect(frame.squeeze(false)).toEqual(onRelease);
             expect(frame()).toEqual([]);
+        });
+
+        // Every observer of a pointer event sees it before the release a detach sends from inside it: an app observer added after the
+        // one that detaches sees the event, then one pointer up, never an up ahead of the event it is still being sent.
+        describe("when an earlier observer of an event detaches the feature", () => {
+            const detachAndAttach = (feature: WebXRNearInteraction) => {
+                feature.detach();
+                feature.attach();
+            };
+            it.each([
+                { name: "the touch's pointer down", type: PointerEventTypes.POINTERDOWN, pressFirst: false, expected: ["move A", "down A", "up nothing canceled"] },
+                { name: "a pointer move while touching", type: PointerEventTypes.POINTERMOVE, pressFirst: true, expected: ["move A", "up nothing canceled"] },
+                { name: "a pointer move before touching", type: PointerEventTypes.POINTERMOVE, pressFirst: false, expected: ["move A"] },
+            ])("$name: a later observer sees it, then at most one pointer up", ({ type, pressFirst, expected }) => {
+                const a = touching("A", scene);
+                const frame = prepareAttachedFeature();
+                if (pressFirst) {
+                    expect(frame()).toEqual(["move A", "down A"]);
+                }
+                detachOn(type, frame.feature);
+                const later = recordPointerEvents();
+                frame();
+                expect(later).toEqual(expected);
+                later.length = 0;
+                a.dispose();
+                expect(frame()).toEqual([]);
+                expect(later).toEqual([]);
+            });
+
+            it("the grab's pointer down: a later observer sees it, then one pointer up", () => {
+                hoverOnly("A", scene).isNearGrabbable = true;
+                const frame = prepareAttachedFeature();
+                expect(frame()).toEqual(["move A"]);
+                detachOn(PointerEventTypes.POINTERDOWN, frame.feature);
+                const later = recordPointerEvents();
+                frame.squeeze(true);
+                expect(later).toEqual(["down A", "up nothing canceled"]);
+                frame.squeeze(false);
+                frame();
+                expect(later).toEqual(["down A", "up nothing canceled"]);
+            });
+
+            it.each([
+                { name: "the touch's pointer down", grab: false, type: PointerEventTypes.POINTERDOWN, pressFirst: false },
+                { name: "the grab's pointer down", grab: true, type: PointerEventTypes.POINTERDOWN, pressFirst: false },
+                { name: "a pointer move while touching", grab: false, type: PointerEventTypes.POINTERMOVE, pressFirst: true },
+            ])("detached and attached again from $name: the old pointer's event ends, then its press, before the new pointer presses", ({ grab, type, pressFirst }) => {
+                const a = grab ? hoverOnly("A", scene) : touching("A", scene);
+                a.isNearGrabbable = grab;
+                const frame = prepareAttachedFeature();
+                if (grab || pressFirst) {
+                    frame();
+                }
+                detachOn(type, frame.feature, () => detachAndAttach(frame.feature));
+                const later = recordPointerEvents(true);
+                const oldId = (frame.feature as any)._controllers.right.id;
+                if (grab) {
+                    frame.squeeze(true);
+                } else {
+                    frame();
+                }
+                const newId = (frame.feature as any)._controllers.right.id;
+                expect(newId).not.toBe(oldId);
+                const event = type === PointerEventTypes.POINTERDOWN ? "down A" : "move A";
+                // The new controller sends its own events from the next frame (or the rest of this one), never between the old
+                // pointer's event and the pointer up that ends its press
+                const ended = later.indexOf(`${oldId} up nothing canceled`);
+                expect(later.slice(0, ended + 1).filter((e) => !e.startsWith(`${oldId} move`) || type === PointerEventTypes.POINTERMOVE)).toEqual([
+                    `${oldId} ${event}`,
+                    `${oldId} up nothing canceled`,
+                ]);
+                frame();
+                // After that pointer up, only the new pointer: it presses the touched mesh once (a grab waits for its own squeeze)
+                expect(later.slice(ended + 1).every((e) => e.startsWith(`${newId} `))).toBe(true);
+                expect(later.slice(ended + 1).filter((e) => !e.includes(" move "))).toEqual(grab ? [] : [`${newId} down A`]);
+            });
+        });
+
+        // The release of a press that ends without completing it (its mesh disposed, or its controller detached) picks nothing: not a
+        // sprite or a utility layer mesh at the scene's stored pointer coordinates, where an ordinary pointer up with no mesh picks.
+        describe("a press that ends without completing", () => {
+            function setUpUnrelatedTargets() {
+                new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+                const manager = new SpriteManager("sprites", "", 1, 64, scene);
+                const sprite = new Sprite("unrelated", manager);
+                sprite.isPickable = true;
+                const spriteActions = vi.fn();
+                sprite.actionManager = new ActionManager(scene);
+                sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, spriteActions));
+                sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, spriteActions));
+                vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.pickedSprite = sprite;
+                    return pick;
+                });
+                const layer = new UtilityLayerRenderer(scene);
+                layer.utilityLayerScene.activeCamera = new FreeCamera("layerCamera", new Vector3(0, 0, -10), layer.utilityLayerScene);
+                const layerMesh = MeshBuilder.CreateBox("layerMesh", { size: 1 }, layer.utilityLayerScene);
+                vi.spyOn(layer.utilityLayerScene, "pick").mockImplementation(() => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.distance = 1;
+                    pick.pickedMesh = layerMesh;
+                    return pick;
+                });
+                // What the utility layer picks for the pointer events it is sent
+                const layerEvents = vi.fn();
+                layer.utilityLayerScene.onPointerObservable.add((pointerInfo) => {
+                    if (pointerInfo.pickInfo?.hit) {
+                        layerEvents(pointerInfo.type);
+                    }
+                });
+                return {
+                    expectUntouched: () => {
+                        expect(spriteActions).not.toHaveBeenCalled();
+                        expect(layerEvents).not.toHaveBeenCalled();
+                        layer.dispose();
+                    },
+                };
+            }
+
+            // Detached as an XR frame's code would detach it (inside the frame loop)
+            const detachInFrame = (feature: WebXRNearInteraction) => {
+                sessionManager.inXRFrameLoop = true;
+                try {
+                    feature.detach();
+                } finally {
+                    sessionManager.inXRFrameLoop = false;
+                }
+            };
+
+            it.each([
+                { name: "the touched mesh is disposed", grab: false, end: (_feature: WebXRNearInteraction, a: AbstractMesh) => a.dispose() },
+                { name: "the touching controller is detached", grab: false, end: detachInFrame },
+                { name: "the grabbing controller is detached", grab: true, end: detachInFrame },
+                { name: "an observer of the touch's pointer down detaches the controller", grab: false, end: undefined },
+            ])("when $name: one pointer up reaches the listeners, and no sprite or utility layer target is picked or clicked", ({ grab, end }) => {
+                const a = grab ? hoverOnly("A", scene) : touching("A", scene);
+                a.isNearGrabbable = grab;
+                const frame = prepareAttachedFeature();
+                if (end) {
+                    expect(frame()).toEqual(grab ? ["move A"] : ["move A", "down A"]);
+                    if (grab) {
+                        expect(frame.squeeze(true)).toEqual(["down A"]);
+                    }
+                } else {
+                    detachOn(PointerEventTypes.POINTERDOWN, frame.feature);
+                }
+                const unrelated = setUpUnrelatedTargets();
+                const seen = recordPointerEvents();
+                if (end) {
+                    end(frame.feature, a);
+                }
+                frame();
+                frame();
+                expect(seen.filter((event) => !event.startsWith("move"))).toEqual(end ? ["up nothing canceled"] : ["down A", "up nothing canceled"]);
+                unrelated.expectUntouched();
+            });
         });
 
         it("hands the press to the attached-again controller when the observer of the release detaches and attaches the feature", () => {
@@ -627,7 +810,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 frame.feature.attach();
             });
             // The old controller stops after its release; the new one, attached during that release, presses B on its own, once
-            expect(frame()).toEqual(["up nothing", "move B", "down B"]);
+            expect(frame()).toEqual(["up nothing canceled", "move B", "down B"]);
             expect(frame()).toEqual(["move B"]);
         });
 

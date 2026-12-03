@@ -112,6 +112,14 @@ export class InputManager {
 
     private _pickedDownMesh: Nullable<AbstractMesh>;
     private _pickedUpMesh: Nullable<AbstractMesh>;
+    // What each simulated press began on, by pointer id, from its simulated pointer down until the simulated pointer up or
+    // cancel that ends it: the mesh (null when it began on none) and, for a press that began on a sprite, the sprite's pick.
+    // A canceled press notifies what its own pointer pressed, whatever the other pointers pressed before or since.
+    private _simulatedPressedMeshes = new Map<number, Nullable<AbstractMesh>>();
+    private _simulatedPressedSpritePicks = new Map<number, PickingInfo>();
+    // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
+    // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
+    private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
 
     private _pointerX: number = 0;
     private _pointerY: number = 0;
@@ -413,15 +421,21 @@ export class InputManager {
         const evt = new PointerEvent("pointerdown", pointerEventInit);
         evt.inputIndex = evt.button + 2;
 
+        // A new press of this pointer replaces whatever it pressed before, even if an observer skips this pointer down.
+        this._endSimulatedPress(evt.pointerId);
+
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
             return;
         }
 
-        this._processPointerDown(pickResult, evt);
+        this._processPointerDown(pickResult, evt, true);
     }
 
-    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent): void {
+    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, simulated = false): void {
         const scene = this._scene;
+        if (simulated) {
+            this._simulatedPressedMeshes.set(evt.pointerId, pickResult?.pickedMesh ?? null);
+        }
         if (pickResult?.pickedMesh) {
             this._pickedDownMesh = pickResult.pickedMesh;
             const actionManager = pickResult.pickedMesh._getActionManagerForTrigger();
@@ -484,6 +498,9 @@ export class InputManager {
             for (const step of scene._pointerDownStage) {
                 pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, evt, false);
             }
+            if (simulated && pickResult?.pickedSprite) {
+                this._simulatedPressedSpritePicks.set(evt.pointerId, pickResult);
+            }
         }
 
         let pointerInfo: PointerInfo;
@@ -531,11 +548,104 @@ export class InputManager {
             clickInfo.singleClick = true;
         }
 
+        // The pointer's press ends here, even if an observer skips this pointer up.
+        this._endSimulatedPress(evt.pointerId);
+
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERUP)) {
             return;
         }
 
         this._processPointerUp(pickResult, evt, clickInfo);
+    }
+
+    /**
+     * Ends a simulated press without completing it, e.g. because its input went away while it was still held. Nothing is
+     * picked or clicked (no POINTERPICK, POINTERTAP, OnPickUpTrigger or OnPickTrigger), and what this pointer's press began
+     * on hears that the pointer left it (OnPickOutTrigger): the mesh, or the sprite through the pointer up stage, unless it
+     * was removed from the scene (or the sprite disposed) by then, a pre-pointer observer of this cancel included. Observers
+     * are notified of the pointer up, with the pick; its event is marked (see IPointerEvent._pressCanceled) so that they can
+     * release what the pointer held without treating the pointer up as a click.
+     * @param pickResult the last pick of the pointer, delivered with the pointer up
+     * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
+     * @internal
+     */
+    public _simulatePointerCancel(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        const evt: IPointerEvent = new PointerEvent("pointerup", pointerEventInit);
+        evt.inputIndex = PointerInput.Move;
+        evt._pressCanceled = true;
+
+        // The press ends here, even if an observer skips this pointer up. Only what this pointer pressed is notified.
+        let pressedMesh = this._simulatedPressedMeshes.get(evt.pointerId) ?? null;
+        const pressedSpritePick = this._simulatedPressedSpritePicks.get(evt.pointerId);
+        this._endSimulatedPress(evt.pointerId);
+
+        // A pre-pointer observer can remove the pressed mesh: that removal still drops it from this cancel. A press it starts
+        // for this pointer is a new one, recorded as such, and is left alone.
+        const depth = this._cancelingPressedMeshes.length;
+        this._cancelingPressedMeshes.push(pressedMesh);
+        let skip: boolean;
+        try {
+            skip = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERUP);
+        } finally {
+            pressedMesh = this._cancelingPressedMeshes[depth];
+            this._cancelingPressedMeshes.length = depth;
+        }
+        if (skip) {
+            return;
+        }
+
+        const scene = this._scene;
+        if (pressedMesh) {
+            const actionManager = pressedMesh._getActionManagerForTrigger(Constants.ACTION_OnPickOutTrigger);
+            if (actionManager) {
+                actionManager.processTrigger(Constants.ACTION_OnPickOutTrigger, ActionEvent.CreateNew(pressedMesh, evt));
+            }
+        } else if (pressedSpritePick) {
+            for (const step of scene._pointerUpStage) {
+                step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pressedSpritePick, evt, false, true);
+            }
+        }
+
+        const pi = new PointerInfo(PointerEventTypes.POINTERUP, evt, pickResult);
+        this._setRayOnPointerInfo(pickResult, evt);
+        scene.onPointerObservable.notifyObservers(pi, PointerEventTypes.POINTERUP);
+
+        if (scene.onPointerUp) {
+            scene.onPointerUp(evt, pickResult, PointerEventTypes.POINTERUP);
+        }
+    }
+
+    /**
+     * Forgets what a pointer's simulated press began on.
+     * @param pointerId the pointer
+     */
+    private _endSimulatedPress(pointerId: number): void {
+        this._simulatedPressedMeshes.delete(pointerId);
+        this._simulatedPressedSpritePicks.delete(pointerId);
+    }
+
+    /**
+     * Forgets every simulated press. Called when the scene is disposed.
+     * @internal
+     */
+    public _clearSimulatedPresses(): void {
+        this._simulatedPressedMeshes.clear();
+        this._simulatedPressedSpritePicks.clear();
+    }
+
+    /**
+     * Finds a pointer whose simulated press began on a sprite and has not ended.
+     * @param sprite the sprite
+     * @returns the pointer id, or -1 if no simulated press holds the sprite
+     * @internal
+     */
+    public _getSimulatedPressOnSprite(sprite: PickingInfo["pickedSprite"]): number {
+        for (const [pointerId, pick] of this._simulatedPressedSpritePicks) {
+            if (pick.pickedSprite === sprite) {
+                return pointerId;
+            }
+        }
+        return -1;
     }
 
     private _processPointerUp(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, clickInfo: _ClickInfo): void {
@@ -1257,6 +1367,19 @@ export class InputManager {
         }
         if (this._pickedUpMesh === mesh) {
             this._pickedUpMesh = null;
+        }
+        for (let index = 0; index < this._cancelingPressedMeshes.length; index++) {
+            if (this._cancelingPressedMeshes[index] === mesh) {
+                this._cancelingPressedMeshes[index] = null;
+            }
+        }
+        if (this._simulatedPressedMeshes.size) {
+            // A press on the mesh goes on, on nothing.
+            for (const [pointerId, pressedMesh] of this._simulatedPressedMeshes) {
+                if (pressedMesh === mesh) {
+                    this._simulatedPressedMeshes.set(pointerId, null);
+                }
+            }
         }
         for (const pointerId in this._meshUnderPointerId) {
             if (this._meshUnderPointerId[pointerId] === mesh) {

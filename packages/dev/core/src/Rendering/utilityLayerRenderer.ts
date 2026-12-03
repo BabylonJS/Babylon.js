@@ -216,6 +216,10 @@ export class UtilityLayerRenderer implements IDisposable {
                         }
                     } else if (scene !== this.utilityLayerScene && prePointerInfo.originalPickingInfo) {
                         scenePick = prePointerInfo.originalPickingInfo;
+                    } else if (pointerEvent._pressCanceled && !prePointerInfo.ray) {
+                        // A pointer up that picks nothing (a canceled press, or a release with no target) and has no ray of its
+                        // own: nothing is picked for it at the scene's shared screen coordinates either.
+                        scenePick = new PickingInfo();
                     } else {
                         let previousActiveCamera: Nullable<Camera> = null;
                         // If a camera is set for rendering with this layer
