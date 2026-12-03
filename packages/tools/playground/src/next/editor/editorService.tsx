@@ -157,7 +157,7 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
 
 const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+)/m;
 
-function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string) {
+function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string, currentLanguage?: string) {
     if (ExtFromPath(path) !== "fx") {
         return MonacoLanguageFor(path, fallback);
     }
@@ -167,9 +167,9 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
         return "glsl";
     }
 
-    // Babylon WGSL also uses #define. Only retry a balanced scan if it consumed all shader code and left a define.
-    const onlyDirectives = nestedBlock === "balanced" && /^[ \t]*#[ \t]*define\b/m.test(source) && !source.replace(/^[ \t]*#[^\r\n]*/gm, "").trim();
-    if ((nestedBlock === "unclosed" || onlyDirectives) && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
+    // A non-nesting scan may expose commented-out GLSL. When nesting is balanced, it can only retain an existing GLSL mode.
+    const tryNonNesting = nestedBlock === "unclosed" || (nestedBlock === "balanced" && currentLanguage === "glsl");
+    if (tryNonNesting && !/\bfn\s+\w+\s*\(|@\w+\s*\(/.test(source)) {
         const { source: glslSource } = StripShaderComments(content, false);
         // A stray closer means the GLSL scan exposed text from a nested comment.
         if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {
@@ -345,7 +345,8 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                     continue;
                 }
 
-                const language = GetModelLanguage(path, fallback, content);
+                const currentLanguage = existing?.model.getLanguageId();
+                const language = GetModelLanguage(path, fallback, content, currentLanguage);
                 if (language === "glsl") {
                     RegisterGlsl();
                 }
@@ -354,7 +355,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
                         existing.model.setValue(content);
                     }
                     existing.content = content;
-                    if (existing.model.getLanguageId() !== language) {
+                    if (currentLanguage !== language) {
                         monaco.editor.setModelLanguage(existing.model, language);
                     }
                     continue;

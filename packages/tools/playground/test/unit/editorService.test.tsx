@@ -261,17 +261,18 @@ describe("PlaygroundEditorService", () => {
                 "effect.fx": "// GLSL equivalent: void main()\nfn main() {}",
                 "nested.fx": "/* outer /* nested */ void main() {} // */\nfn main() {}",
                 "nestedLibrary.fx": "#define ENABLE_COLOR\n/* outer /* nested */ void main() {} // */\nconst Color = vec4f(0);",
+                "nestedDirectives.fx": "#define ENABLE_COLOR\n#include<atmosphereFunctions>\n/* Porting notes /* old GLSL */ void main() {} // */",
                 "nonNesting.fx": "/* Example block opener: /* */\nvoid main() {}",
                 "directive.fx": "/*\nHeader\n*/\n\t# version 300 es\nuniform sampler2D textureSampler;",
             },
         });
         const service = new PlaygroundEditorService(documentService);
-        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl", "wgsl", "wgsl", "glsl", "glsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["typescript", "javascript", "wgsl", "wgsl", "wgsl", "wgsl", "wgsl", "glsl", "glsl"]);
 
         documentService.updateDocument({ ...documentService.document, language: "JS" });
         models[3].setValue("uniform sampler2D textureSampler;\nvoid /* caveat */ main() { gl_FragColor = texture2D(textureSampler, vec2(0.0)); }");
 
-        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl", "wgsl", "glsl", "glsl"]);
+        expect(models.map(({ language }) => language)).toEqual(["javascript", "javascript", "wgsl", "glsl", "wgsl", "wgsl", "wgsl", "glsl", "glsl"]);
         expect(registerLanguage).toHaveBeenCalledWith(expect.objectContaining({ id: "glsl" }));
         service.dispose();
     });
@@ -285,6 +286,9 @@ describe("PlaygroundEditorService", () => {
         expect(models[0].language).toBe("glsl");
         models[0].setValue(`${shader}\n// Literal closer: */`);
         expect(models[0].language).toBe("glsl");
+
+        models[0].setValue("/* Porting notes /* old GLSL */ void main() {} // */\nfn main() {}");
+        expect(models[0].language).toBe("wgsl");
 
         service.dispose();
     });
