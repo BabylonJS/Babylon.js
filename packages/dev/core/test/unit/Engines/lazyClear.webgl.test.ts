@@ -1366,7 +1366,7 @@ describe("Lazy clear with WebGL", () => {
             "bind b",
             "draw other into b",
             "bind views",
-            "attach views",
+            // (the arrays are attached already: attaching them again would discard the depth the clear left, see bindMultiviewFramebuffer)
             "draw mesh into views",
         ]);
         expect(lazy.reads).toEqual([]);
