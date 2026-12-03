@@ -84,8 +84,10 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private readonly _nextFrameCallbacks = new Observable<XRFrame>();
     private _nextFrameObserver: Nullable<Observer<XRFrame>> = null;
     private readonly _runNextFrameCallbacks = (frame: XRFrame) => {
-        this._nextFrameObserver = null;
+        // If a callback throws, the ones after it run on the next frame, as each did when it was a frame observer of its own
         this._nextFrameCallbacks.notifyObservers(frame);
+        this.onXRFrameObservable.remove(this._nextFrameObserver);
+        this._nextFrameObserver = null;
     };
     /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
@@ -785,7 +787,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             callback();
         } else if (this.inXRSession && ignoreIfNotInSession) {
             this._nextFrameCallbacks.addOnce(callback);
-            this._nextFrameObserver ||= this.onXRFrameObservable.addOnce(this._runNextFrameCallbacks);
+            this._nextFrameObserver ||= this.onXRFrameObservable.add(this._runNextFrameCallbacks);
         } else if (this.inXRSession || !ignoreIfNotInSession) {
             this.onXRFrameObservable.addOnce(callback);
         }
