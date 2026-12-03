@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach, expect, vi } from "vitest";
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { Mesh } from "core/Meshes/mesh";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { ImportMeshAsync } from "core/Loading";
@@ -56,6 +57,20 @@ function buildTransmissionGltf(): string {
  */
 function getTransmissionHelper(scene: Scene): any {
     return (scene as any)._transmissionHelper;
+}
+
+/**
+ * Returns an opaque mesh with geometry. The opaque cache also holds meshes without a material, like the glTF root.
+ */
+function getOpaqueMesh(helper: any): Mesh {
+    return helper._opaqueMeshesCache.find((mesh: Mesh) => mesh.getTotalVertices() > 0);
+}
+
+/**
+ * Waits for the SetImmediate callbacks queued so far.
+ */
+async function nextTick(): Promise<void> {
+    await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
 }
 
 describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => {
@@ -149,19 +164,69 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(scene.isReady()).toBe(true);
 
         const helper = getTransmissionHelper(scene);
-        const clone = (helper._opaqueMeshesCache[0] as Mesh).clone("clone")!;
+        const clone = getOpaqueMesh(helper).clone("clone")!;
 
         // The helper is notified of the new mesh on the next SetImmediate tick, and classifies it on the tick after that.
         // Until then the mesh isn't in the opaque render target, so the scene must not be ready.
-        expect(scene.isReady()).toBe(false);
-
-        await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+        await nextTick();
         expect(helper._opaqueMeshesCache).not.toContain(clone);
         expect(scene.isReady()).toBe(false);
 
-        await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+        await nextTick();
         expect(helper._opaqueMeshesCache).toContain(clone);
         expect(scene.isReady()).toBe(true);
+    });
+
+    it("should classify a new mesh whose mesh-added notification is stopped by an earlier observer", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.onNewMeshAddedObservable.add(
+            (_, eventState) => {
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        const clone = getOpaqueMesh(helper).clone("clone")!;
+        await nextTick();
+        await nextTick();
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(clone);
+    });
+
+    it("should neither wait for nor render a mesh removed before it is classified", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const clone = getOpaqueMesh(helper).clone("clone")!;
+        await nextTick();
+        expect(scene.isReady()).toBe(false);
+
+        scene.removeMesh(clone);
+        expect(scene.isReady()).toBe(true);
+        await nextTick();
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+
+        // Added again, the mesh is classified once, by its new request.
+        scene.addMesh(clone);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache.filter((mesh: Mesh) => mesh === clone)).toHaveLength(1);
+    });
+
+    it("should render a mesh without a material, drawn with the default material, into the opaque target", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const box = CreateBox("box", {}, scene);
+        expect(box.material).toBeNull();
+
+        await scene.whenReadyAsync();
+        expect(getTransmissionHelper(scene)._opaqueMeshesCache).toContain(box);
     });
 
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {
@@ -282,7 +347,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         // even though a renderList is provided.
         expect(opaqueRenderTarget.forceLayerMaskCheck).toBe(true);
 
-        const opaqueMesh = helper._opaqueMeshesCache[0] as Mesh;
+        const opaqueMesh = getOpaqueMesh(helper);
         expect(opaqueMesh).toBeDefined();
 
         const camera = scene.activeCamera!;

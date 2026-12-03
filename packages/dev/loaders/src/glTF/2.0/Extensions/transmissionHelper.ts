@@ -102,15 +102,17 @@ export class TransmissionHelper {
     private _opaqueRenderTarget: Nullable<RenderTargetTexture> = null;
     private _opaqueMeshesCache: AbstractMesh[] = [];
     private _transparentMeshesCache: AbstractMesh[] = [];
-    private _materialObservers: { [id: string]: Nullable<Observer<AbstractMesh>> } = {};
+    // Tracked meshes, with the observer of their material changes.
+    private _materialObservers = new Map<AbstractMesh, Nullable<Observer<AbstractMesh>>>();
     private _newMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _removedMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _disposed = false;
 
     // A mesh added to the scene is classified two SetImmediate ticks later: Scene.addMesh defers onNewMeshAddedObservable,
     // and _addMesh defers the classification again. Until then the mesh is in neither cache, so the scene must not report
-    // ready: the opaque render target would be rendered without it.
-    private _pendingClassifications = 0;
+    // ready: the opaque render target would be rendered without it. Each pending mesh maps to the token of its latest
+    // request; removing the mesh drops the token, so a stale deferred classification does nothing.
+    private _pendingClassifications = new Map<AbstractMesh, object>();
     private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
 
     // Material implementations registered by loaders. Each entry maps a material class
@@ -303,54 +305,75 @@ export class TransmissionHelper {
     }
 
     private _addMesh(mesh: AbstractMesh): void {
-        this._materialObservers[mesh.uniqueId] = mesh.onMaterialChangedObservable.add(this._onMeshMaterialChanged.bind(this));
+        // _reconcileMeshes can track a mesh before its onNewMeshAddedObservable notification arrives.
+        if (this._materialObservers.has(mesh)) {
+            return;
+        }
+        this._materialObservers.set(mesh, mesh.onMaterialChangedObservable.add(this._onMeshMaterialChanged.bind(this)));
 
         // we need to defer the processing because _addMesh may be called as part as an instance mesh creation, in which case some
         // internal properties are not setup yet, like _sourceMesh (needed when doing mesh.material below)
-        this._pendingClassifications++;
+        const token = {};
+        this._pendingClassifications.set(mesh, token);
         Tools.SetImmediate(() => {
-            this._pendingClassifications--;
             // Guard: skip if the helper was disposed before this deferred callback fires.
             // Without this, a disposed helper with a null _opaqueRenderTarget would stamp
             // null onto transmission materials, overriding any texture already assigned by
             // an active frame graph or other external code.
-            if (this._disposed) {
+            // Also skip if the mesh was removed since, even if it was added again: that addition has its own request.
+            if (this._disposed || this._pendingClassifications.get(mesh) !== token) {
                 return;
             }
-            if (mesh.material) {
-                const classification = this._classifyMeshMaterials(mesh);
-                if (classification === "transparent") {
-                    if (this._transparentMeshesCache.indexOf(mesh) === -1) {
-                        this._transparentMeshesCache.push(mesh);
-                    }
-                } else {
-                    // Both 'opaque' and 'mixed' go in the opaque cache.
-                    // For 'mixed', the translucent submeshes are temporarily
-                    // excluded during the opaque render target render.
-                    if (this._opaqueMeshesCache.indexOf(mesh) === -1) {
-                        this._opaqueMeshesCache.push(mesh);
-                    }
+            this._pendingClassifications.delete(mesh);
+            // A mesh without a material is drawn with the scene's default material, so it is classified as opaque.
+            const classification = this._classifyMeshMaterials(mesh);
+            if (classification === "transparent") {
+                if (this._transparentMeshesCache.indexOf(mesh) === -1) {
+                    this._transparentMeshesCache.push(mesh);
+                }
+            } else {
+                // Both 'opaque' and 'mixed' go in the opaque cache.
+                // For 'mixed', the translucent submeshes are temporarily
+                // excluded during the opaque render target render.
+                if (this._opaqueMeshesCache.indexOf(mesh) === -1) {
+                    this._opaqueMeshesCache.push(mesh);
                 }
             }
         });
     }
 
     private _areAllMeshesClassified(): boolean {
-        if (this._pendingClassifications > 0) {
+        if (this._pendingClassifications.size > 0) {
             return false;
         }
-        // Meshes whose onNewMeshAddedObservable notification hasn't fired yet haven't reached _addMesh.
-        for (const mesh of this._scene.meshes) {
-            if (this._materialObservers[mesh.uniqueId] === undefined) {
-                return false;
+        // Every scene mesh is tracked unless the counts differ, so an unchanged scene isn't scanned.
+        if (this._materialObservers.size !== this._scene.meshes.length) {
+            this._reconcileMeshes();
+        }
+        return this._pendingClassifications.size === 0;
+    }
+
+    // Tracks exactly the scene's meshes without relying on onNewMeshAddedObservable and onMeshRemovedObservable,
+    // whose notifications can arrive later or be stopped by an earlier observer.
+    private _reconcileMeshes(): void {
+        const meshes = this._scene.meshes;
+        for (const mesh of meshes) {
+            this._addMesh(mesh);
+        }
+        if (this._materialObservers.size > meshes.length) {
+            const sceneMeshes = new Set(meshes);
+            for (const mesh of Array.from(this._materialObservers.keys())) {
+                if (!sceneMeshes.has(mesh)) {
+                    this._removeMesh(mesh);
+                }
             }
         }
-        return true;
     }
 
     private _removeMesh(mesh: AbstractMesh): void {
-        mesh.onMaterialChangedObservable.remove(this._materialObservers[mesh.uniqueId]);
-        delete this._materialObservers[mesh.uniqueId];
+        mesh.onMaterialChangedObservable.remove(this._materialObservers.get(mesh) ?? null);
+        this._materialObservers.delete(mesh);
+        this._pendingClassifications.delete(mesh);
         let idx = this._transparentMeshesCache.indexOf(mesh);
         if (idx !== -1) {
             this._transparentMeshesCache.splice(idx, 1);
@@ -508,27 +531,10 @@ export class TransmissionHelper {
         this._newMeshObserver = null;
         this._removedMeshObserver = null;
 
-        // Remove per-mesh material-change observers for all tracked meshes.
-        const allTracked = [...this._transparentMeshesCache, ...this._opaqueMeshesCache];
-        for (const mesh of allTracked) {
-            const observer = this._materialObservers[mesh.uniqueId];
-            if (observer) {
-                observer.remove();
-                delete this._materialObservers[mesh.uniqueId];
-            }
-        }
-
-        // Also remove any remaining observers that were registered before deferred
-        // classification added their meshes to the caches.
-        for (const mesh of this._scene.meshes) {
-            const observer = this._materialObservers[mesh.uniqueId];
-            if (observer) {
-                observer.remove();
-                delete this._materialObservers[mesh.uniqueId];
-            }
-        }
-
-        this._materialObservers = {};
+        // Remove the material-change observers of all tracked meshes, including those still waiting for classification.
+        this._materialObservers.forEach((observer) => observer?.remove());
+        this._materialObservers.clear();
+        this._pendingClassifications.clear();
 
         this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;
