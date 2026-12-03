@@ -585,10 +585,16 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 if (controllerData.hoverInteraction) {
                     let utilitySceneNearPick = null;
                     const radius = (handData ? this._pickRadius : this._controllerPickRadius) * this._xrSessionManager.worldScalingFactor;
-                    if (utilityScene) {
-                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, utilityScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    // Read again: the hover picks can compute world matrices, whose observers can dispose or replace the utility layer
+                    const touchUtilityScene = this._options.useUtilityLayer ? this._existingUtilityLayerScene : null;
+                    if (touchUtilityScene) {
+                        utilitySceneNearPick = this._pickWithSphere(controllerData, radius, touchUtilityScene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
                     }
                     const originalSceneNearPick = this._pickWithSphere(controllerData, radius, this._scene, (mesh: AbstractMesh) => this._nearPickPredicate(mesh));
+                    if (touchUtilityScene && touchUtilityScene.isDisposed) {
+                        // Disposed during the picks above: only the scene's pick counts
+                        utilitySceneNearPick = null;
+                    }
                     const pickInfo = accuratePickInfo(originalSceneNearPick, utilitySceneNearPick);
                     const nearPick = populateNearInteractionInfo(pickInfo);
                     if (nearPick.hit) {
@@ -596,6 +602,13 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                         pick = nearPick;
                         controllerData.nearInteraction = true;
                     }
+                }
+
+                if (pick && pick.pickedMesh && pick.pickedMesh.isDisposed()) {
+                    // Disposed by a later pick of this frame (with its utility layer, for example)
+                    pick = null;
+                    controllerData.hoverInteraction = false;
+                    controllerData.nearInteraction = false;
                 }
 
                 controllerData.stalePick = controllerData.pick;
