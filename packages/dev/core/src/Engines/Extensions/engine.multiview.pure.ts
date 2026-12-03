@@ -87,6 +87,27 @@ export function RegisterEngineMultiview(): void {
         this.bindFramebuffer(multiviewTexture, undefined, undefined, undefined, true);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, multiviewTexture._framebuffer);
         if (multiviewTexture._colorTextureArray && multiviewTexture._depthStencilTextureArray) {
+            // The arrays are attached again only when they change: attaching discards what the implicit multisample buffers of
+            // OCULUS_multiview hold, and the depth is not loaded back from the texture. The camera binds the target again after
+            // rendering its render targets (shadow maps, a refraction background), after the depth was cleared for the frame.
+            const attached = multiviewTexture._attachedMultiviewTextures;
+            if (
+                attached &&
+                attached.framebuffer === multiviewTexture._framebuffer &&
+                attached.color === multiviewTexture._colorTextureArray &&
+                attached.depthStencil === multiviewTexture._depthStencilTextureArray &&
+                attached.samples === multiviewTexture.samples &&
+                attached.colors === multiviewTexture._colorTextureArrays
+            ) {
+                return;
+            }
+            multiviewTexture._attachedMultiviewTextures = {
+                framebuffer: multiviewTexture._framebuffer,
+                color: multiviewTexture._colorTextureArray,
+                depthStencil: multiviewTexture._depthStencilTextureArray,
+                samples: multiviewTexture.samples,
+                colors: multiviewTexture._colorTextureArrays,
+            };
             // the attachments after the first one, of a multiview render target with several attachments
             const colorTextureArrays = multiviewTexture._colorTextureArrays;
             if (colorTextureArrays) {

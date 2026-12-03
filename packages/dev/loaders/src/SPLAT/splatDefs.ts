@@ -16,8 +16,8 @@ export const enum Mode {
  */
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export interface ISogTexturePack {
-    /** SOG file version (1 or 2). */
-    version: 1 | 2;
+    /** SOG file version (1, 2 or 3). */
+    version: 1 | 2 | 3;
     /** Number of splats. */
     splatCount: number;
     /** SH degree (0..3+). */
@@ -32,7 +32,7 @@ export interface ISogTexturePack {
     shCentroidsTexture?: BaseTexture;
     shLabelsTexture?: BaseTexture;
 
-    /** Optional codebook (v2) packed into a 1D R32F texture. Encoding:
+    /** Optional codebook (v2 and above) packed into a 1D R32F texture. Encoding:
      *  - texels [0..255]   : scales codebook
      *  - texels [256..511] : sh0 codebook
      *  - texels [512..767] : shN codebook
@@ -75,4 +75,6 @@ export interface IParsedSplat {
     chirality?: "LeftHanded" | "RightHanded";
     /** When set, the splats are to be uploaded as raw SOG textures and dequantized in the shader. */
     sogTextures?: ISogTexturePack;
+    /** When set, the stored alpha bytes are relative to this maximum opacity (SOG v3 CPU path): the mesh multiplies its alpha by it. */
+    opacityScale?: number;
 }
