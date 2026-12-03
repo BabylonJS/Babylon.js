@@ -143,6 +143,27 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(transparentMesh).toBeDefined();
     });
 
+    it("should keep the scene not ready until a new mesh has been classified", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+        expect(scene.isReady()).toBe(true);
+
+        const helper = getTransmissionHelper(scene);
+        const clone = (helper._opaqueMeshesCache[0] as Mesh).clone("clone")!;
+
+        // The helper is notified of the new mesh on the next SetImmediate tick, and classifies it on the tick after that.
+        // Until then the mesh isn't in the opaque render target, so the scene must not be ready.
+        expect(scene.isReady()).toBe(false);
+
+        await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+        expect(helper._opaqueMeshesCache).not.toContain(clone);
+        expect(scene.isReady()).toBe(false);
+
+        await new Promise<void>((resolve) => TimingTools.SetImmediate(resolve));
+        expect(helper._opaqueMeshesCache).toContain(clone);
+        expect(scene.isReady()).toBe(true);
+    });
+
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {
         const gltf = buildTransmissionGltf();
         const result = await ImportMeshAsync(`data:${gltf}`, scene);

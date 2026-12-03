@@ -107,6 +107,12 @@ export class TransmissionHelper {
     private _removedMeshObserver: Nullable<Observer<AbstractMesh>> = null;
     private _disposed = false;
 
+    // A mesh added to the scene is classified two SetImmediate ticks later: Scene.addMesh defers onNewMeshAddedObservable,
+    // and _addMesh defers the classification again. Until then the mesh is in neither cache, so the scene must not report
+    // ready: the opaque render target would be rendered without it.
+    private _pendingClassifications = 0;
+    private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
+
     // Material implementations registered by loaders. Each entry maps a material class
     // to its adapter class so the helper can classify and interact with materials
     // independently of whichever loader originally created them.
@@ -144,6 +150,7 @@ export class TransmissionHelper {
         this._scene.onDisposeObservable.addOnce(() => {
             this.dispose();
         });
+        this._scene.addIsReadyCheck(this._readyCheck);
 
         this._parseScene();
         this._setupRenderTargets();
@@ -300,7 +307,9 @@ export class TransmissionHelper {
 
         // we need to defer the processing because _addMesh may be called as part as an instance mesh creation, in which case some
         // internal properties are not setup yet, like _sourceMesh (needed when doing mesh.material below)
+        this._pendingClassifications++;
         Tools.SetImmediate(() => {
+            this._pendingClassifications--;
             // Guard: skip if the helper was disposed before this deferred callback fires.
             // Without this, a disposed helper with a null _opaqueRenderTarget would stamp
             // null onto transmission materials, overriding any texture already assigned by
@@ -324,6 +333,19 @@ export class TransmissionHelper {
                 }
             }
         });
+    }
+
+    private _areAllMeshesClassified(): boolean {
+        if (this._pendingClassifications > 0) {
+            return false;
+        }
+        // Meshes whose onNewMeshAddedObservable notification hasn't fired yet haven't reached _addMesh.
+        for (const mesh of this._scene.meshes) {
+            if (this._materialObservers[mesh.uniqueId] === undefined) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private _removeMesh(mesh: AbstractMesh): void {
@@ -508,6 +530,7 @@ export class TransmissionHelper {
 
         this._materialObservers = {};
 
+        this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;
         if (this._opaqueRenderTarget) {
             this._opaqueRenderTarget.dispose();
