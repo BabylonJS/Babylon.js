@@ -536,7 +536,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // capture nothing: those got no pointer up here and stayed held. They are canceled, so that nothing is picked
             // or tapped, as before, and nothing stays held. A press the input already released (see releasedByInput) is
             // left to the frame that release waits for.
-            this._endPressOnSwitch(prevControllerData, prevControllerData.pick || new PickingInfo(), pointerEventInit, true);
+            this._endPressOnSwitch(prevControllerData, prevControllerData.pick, pointerEventInit, true);
         }
 
         this._attachedController = targetUniqueId;
@@ -893,15 +893,22 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                                 }
                                 this._setSelectionColors(controllerData, pressed);
                             }
+                        } else if (!pressed) {
+                            // The trigger's release of a press held while the controller has no pick (near interaction took
+                            // over): the press is still released, with no target, as a selectend's is.
+                            if (!endedBySwitch && controllerData.pointerDownTriggered) {
+                                this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                                this._pointerUp(controllerData, null, pointerEventInit);
+                            }
                         } else {
-                            if (pressed && !this._options.enablePointerSelectionOnAllControllers && !this._options.disableSwitchOnClick) {
+                            if (!this._options.enablePointerSelectionOnAllControllers && !this._options.disableSwitchOnClick) {
                                 // force a pointer up if switching controllers
                                 // get the controller that was attached before
                                 const prevController = this._controllers[this._attachedController];
                                 if (prevController && prevController.pointerDownTriggered && !prevController.finalPointerUpTriggered) {
                                     this._augmentPointerInit(pointerEventInit, prevController.id, prevController.screenCoordinates);
                                     prevController.finalPointerUpTriggered = true;
-                                    this._endPressOnSwitch(prevController, new PickingInfo(), {
+                                    this._endPressOnSwitch(prevController, null, {
                                         pointerId: prevController.id,
                                         pointerType: "xr",
                                     });
@@ -937,18 +944,25 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // no such selectend (the trigger is still held) cancels the press.
             // Only a primary action that completed releases the press: the input source then sends select before selectend.
             // A selectend without it ends an action that was aborted (e.g. the source went away mid-press), and cancels.
-            let completedSelectCount = 0;
-            let selectReceived = false;
+            // Each action's outcome is carried on that action, from its selectstart to its selectend (WebXR Device API, 10.1:
+            // selectstart when the primary action begins; select then selectend, in one task, when it ends; selectend alone
+            // when it is cancelled). A press is released by the input only when the action it was pressed for completed, so
+            // a later action of the same source that completes before the next frame does not release an earlier held press.
+            type SelectAction = { completed: boolean; ended: boolean };
+            let currentAction: Nullable<SelectAction> = null;
+            // the action whose pointer down was delivered last; it is held while pointerDownTriggered is set
+            let pressedAction: Nullable<SelectAction> = null;
             const selectStartListener = (event: XRInputSourceEvent) => {
                 if (event.inputSource !== xrController.inputSource) {
                     return;
                 }
-                selectReceived = false;
-                const completedBefore = completedSelectCount;
+                const action: SelectAction = { completed: false, ended: false };
+                currentAction = action;
                 onNextFrame(() => {
                     if (controllerData.pick) {
                         this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                        controllerData.releasedByInput = completedSelectCount > completedBefore;
+                        controllerData.releasedByInput = action.ended && action.completed;
+                        pressedAction = action;
                         this._pointerDown(controllerData, controllerData.pick, pointerEventInit);
                         this._setSelectionColors(controllerData, true);
                     }
@@ -957,7 +971,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
             const selectListener = (event: XRInputSourceEvent) => {
                 if (event.inputSource === xrController.inputSource) {
-                    selectReceived = true;
+                    // A select whose selectstart came before this controller was attached starts no press, as before.
+                    (currentAction ||= { completed: false, ended: false }).completed = true;
                 }
             };
 
@@ -965,10 +980,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 if (event.inputSource !== xrController.inputSource) {
                     return;
                 }
-                const completed = selectReceived;
-                selectReceived = false;
-                if (completed) {
-                    completedSelectCount++;
+                const action = currentAction || { completed: false, ended: false };
+                const completed = action.completed;
+                action.ended = true;
+                currentAction = null;
+                if (completed && controllerData.pointerDownTriggered && pressedAction === action) {
                     controllerData.releasedByInput = true;
                 }
                 onNextFrame(() => {
@@ -976,16 +992,18 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     const endedBySwitch = !!controllerData.pressEndedBySwitch;
                     controllerData.pressEndedBySwitch = false;
                     // The pick of this frame. A controller that selection has switched away from has none: its held press
-                    // is still released, on nothing.
+                    // is still released, with no target (see _dispatchPointerEvent).
                     const pick = controllerData.pick;
+                    const held = controllerData.pointerDownTriggered && pressedAction === action;
                     if (!endedBySwitch) {
-                        if (completed && (pick || controllerData.pointerDownTriggered)) {
+                        // A completed action releases its own press; with nothing held, it delivers its pointer up on the pick, as before.
+                        if (completed && (held || (pick && !controllerData.pointerDownTriggered))) {
                             this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                            this._pointerUp(controllerData, pick || new PickingInfo(), pointerEventInit);
-                        } else if (!completed && controllerData.pointerDownTriggered) {
+                            this._pointerUp(controllerData, pick, pointerEventInit);
+                        } else if (!completed && held) {
                             this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                             controllerData.pointerDownTriggered = false;
-                            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick || new PickingInfo(), pointerEventInit, true);
+                            this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, true);
                         }
                     }
                     if (pick) {
@@ -1205,26 +1223,29 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * the input source or dispose XR from inside it; a release that teardown asks for waits until the outermost event this
      * feature is delivering has finished, so that it never arrives nested inside another pointer event. If the observer
      * throws, the waiting releases are still delivered and its error surfaces afterwards.
+     * A pointer up without a pick has no target (e.g. the controller selection switched away from points at nothing): it
+     * is delivered as the scene's unpicked pointer up (see InputManager._simulatePointerCancel), so that nothing is picked
+     * for it, neither a mesh nor a sprite at the scene's screen coordinates, and nothing is tapped or clicked.
      * @param type the pointer event type (down, up or move)
-     * @param pick the pick to deliver the event with
+     * @param pick the pick to deliver the event with; a pointer down or move always has one
      * @param pointerEventInit the event's init
      * @param canceled for a pointer up: the press was canceled rather than completed, so nothing is picked or clicked
      */
-    private _dispatchPointerEvent(type: number, pick: PickingInfo, pointerEventInit: PointerEventInit, canceled = false): void {
+    private _dispatchPointerEvent(type: number, pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit, canceled = false): void {
         this._pointerDispatchDepth++;
         let failed = false;
         let firstError: unknown;
         try {
             if (type === PointerEventTypes.POINTERDOWN) {
-                this._scene.simulatePointerDown(pick, pointerEventInit);
+                this._scene.simulatePointerDown(pick!, pointerEventInit);
             } else if (type === PointerEventTypes.POINTERUP) {
-                if (canceled) {
-                    this._scene._inputManager._simulatePointerCancel(pick, pointerEventInit);
+                if (canceled || !pick) {
+                    this._scene._inputManager._simulatePointerCancel(pick || new PickingInfo(), pointerEventInit);
                 } else {
                     this._scene.simulatePointerUp(pick, pointerEventInit);
                 }
             } else {
-                this._scene.simulatePointerMove(pick, pointerEventInit);
+                this._scene.simulatePointerMove(pick!, pointerEventInit);
             }
         } catch (error) {
             failed = true;
@@ -1303,7 +1324,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param pick the pick to deliver the event with
      * @param pointerEventInit the event's init
      */
-    private _pointerUp(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+    private _pointerUp(controllerData: (typeof this._controllers)[string], pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit): void {
         controllerData.pointerDownTriggered = false;
         this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit);
     }
@@ -1318,11 +1339,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * During a pointer event this feature is delivering (an observer of it switched selection), the pointer up waits for
      * that event to finish, like any other release: the press may be the one whose pointer down is being delivered.
      * @param controllerData the controller selection switches away from
-     * @param pick the pick to deliver the event with
+     * @param pick the pick to deliver the event with; none for a pointer up with no target
      * @param pointerEventInit the event's init
      * @param cancelUncaptured cancels a tracked pointer's press too, unless the scene captured the pointer
      */
-    private _endPressOnSwitch(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit, cancelUncaptured = false): void {
+    private _endPressOnSwitch(controllerData: (typeof this._controllers)[string], pick: Nullable<PickingInfo>, pointerEventInit: PointerEventInit, cancelUncaptured = false): void {
         if (controllerData.releasedByInput || controllerData.detached) {
             return;
         }
@@ -1333,11 +1354,28 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             return;
         }
         controllerData.pointerDownTriggered = false;
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, this._switchCancelsPress(controllerData, cancelUncaptured));
+        this._dispatchPointerEvent(
+            PointerEventTypes.POINTERUP,
+            this._switchPick(controllerData, pick, cancelUncaptured),
+            pointerEventInit,
+            this._switchCancelsPress(controllerData, cancelUncaptured)
+        );
     }
 
     private _switchCancelsPress(controllerData: (typeof this._controllers)[string], cancelUncaptured: boolean): boolean {
         return !!controllerData.releaseAtOnce || (cancelUncaptured && !this._scene.isPointerCaptured(controllerData.id));
+    }
+
+    /**
+     * The pick a switch's pointer up is delivered with. A pointer the scene captured (setAttachedController releases it) is
+     * released as before, on an empty pick if it has none; any other pointer without a pick is released with no target.
+     * @param controllerData the controller selection switches away from
+     * @param pick its pick
+     * @param cancelUncaptured whether the switch is setAttachedController's
+     * @returns the pick, or null for a pointer up with no target
+     */
+    private _switchPick(controllerData: (typeof this._controllers)[string], pick: Nullable<PickingInfo>, cancelUncaptured: boolean): Nullable<PickingInfo> {
+        return pick || (cancelUncaptured && !controllerData.releaseAtOnce && this._scene.isPointerCaptured(controllerData.id) ? new PickingInfo() : null);
     }
 
     private _setSelectionColors(controllerData: (typeof this._controllers)[string], selected: boolean): void {
@@ -1375,11 +1413,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         controllerData.pointerDownTriggered = false;
         if (switchEnd) {
             // The pointer up of a switch of selection that waited for a pointer event (see _endPressOnSwitch).
-            const pick = (switchEnd === 2 && controllerData.pick) || new PickingInfo();
+            const pick = this._switchPick(controllerData, switchEnd === 2 ? controllerData.pick : null, switchEnd === 2);
             this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, this._switchCancelsPress(controllerData, switchEnd === 2));
             return;
         }
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick || new PickingInfo(), pointerEventInit, !controllerData.releasedByInput);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, controllerData.pick, pointerEventInit, !controllerData.releasedByInput);
     }
 
     /**

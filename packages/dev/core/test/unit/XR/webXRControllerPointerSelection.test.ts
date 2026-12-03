@@ -18,6 +18,10 @@ import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection, WebXRSessionManager, type IWebXRControllerPointerSelectionOptions } from "core/XR";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
+import "core/Sprites/spriteSceneComponent";
 
 // jsdom does not provide PointerEvent; polyfill it for simulatePointerUp
 if (typeof PointerEvent === "undefined") {
@@ -1779,7 +1783,7 @@ describe("WebXRControllerPointerSelection", () => {
                 [
                     "by an end observer of the session, before the feature is detached",
                     (setup) => {
-                        sessionManager.onXRSessionEnded.addOnce(() => setup.removeInput(), undefined, true);
+                        sessionManager.onXRSessionEnded.add(() => setup.removeInput(), undefined, true, undefined, true);
                         setup.fireEnd();
                     },
                     () => "canceled",
@@ -2131,6 +2135,9 @@ describe("WebXRControllerPointerSelection", () => {
                 async (_, back, moveTarget, kind) => {
                     const { hit, setup } = await holdGamepadWithSecondPad("select events");
                     expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
+                    // A controller that selection stays switched away from has no pick: its release has no target, and picks
+                    // nothing at the scene's screen coordinates either.
+                    const unrelated = back ? null : setUpUnrelatedTargets();
 
                     // The input completes the action (select, then selectend); the release waits for the next frame.
                     setup.select("selectend");
@@ -2152,6 +2159,10 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
                     expect(hit.onPick).toHaveBeenCalledTimes(clicks);
                     expect(hit.picks).toHaveBeenCalledTimes(clicks);
+                    if (unrelated) {
+                        expect(hit.taps).not.toHaveBeenCalled();
+                        unrelated.expectUntouched();
+                    }
                     expect(scenePressHeld(setup.pointerId)).toBe(false);
                     expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
                     setup.frame();
@@ -2201,6 +2212,183 @@ describe("WebXRControllerPointerSelection", () => {
                     finish(setup);
 
                     expectEndedOnce(hit, setup, "canceled");
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                }
+            );
+
+            /**
+             * Presses or releases the second controller's trigger (see holdGamepadWithSecondPad): pressed while it has no pick,
+             * the click switches selection to it. Its own release afterwards is that controller's ordinary pointer up.
+             */
+            function clickPad(setup: Setup, pressed: boolean) {
+                const pad = (setup.feature as any)._options.xrInput.controllers.find((controller: any) => controller.uniqueId === "pad");
+                const component = pad.motionController.getMainComponent();
+                sessionManager.inXRFrameLoop = true;
+                try {
+                    component.changes = { pressed: { current: pressed, previous: !pressed } };
+                    component.onButtonStateChangedObservable.notifyObservers(component);
+                } finally {
+                    sessionManager.inXRFrameLoop = false;
+                }
+            }
+
+            /**
+             * Two primary actions of the same source before the next frame: A, held, is aborted (selectend alone), then B starts
+             * and completes (selectstart, select, selectend). B's completion is B's: it does not release A, which is still held.
+             */
+            const abortedThenCompleted: Array<[string, (setup: Setup) => void]> = [
+                [
+                    "setAttachedController switches away",
+                    (setup) => {
+                        expect(setup.feature.setAttachedController("pad")).toBe(true);
+                        expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                        setup.frame();
+                    },
+                ],
+                [
+                    "another controller's click switches selection",
+                    (setup) => {
+                        clickPad(setup, true);
+                        expect(setup.feature.attachedControllerId).toBe("pad");
+                        expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                        setup.frame();
+                    },
+                ],
+                [
+                    "the feature is detached",
+                    (setup) => {
+                        setup.feature.detach();
+                        setup.frame();
+                    },
+                ],
+                [
+                    "the input source is disposed without a removal notification",
+                    (setup) => {
+                        setup.disposeInputs();
+                        setup.frame();
+                    },
+                ],
+                ["the session ends", (setup) => setup.fireEnd()],
+            ];
+
+            it.each(abortedThenCompleted)(
+                "select events: when a held action is aborted and a second action of the same source completes before the next frame, and then %s, the held press is canceled once and nothing is clicked",
+                async (_, finish) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad("select events");
+
+                    setup.select("selectend", 0, true);
+                    setup.select("selectstart");
+                    setup.select("selectend");
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                    finish(setup);
+
+                    expectEndedOnce(hit, setup, "canceled");
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                }
+            );
+
+            it("select events: when a held action is aborted and a second action completes before the next frame, that frame cancels the first press and delivers the second as an ordinary click", async () => {
+                const { hit, setup } = await holdGamepadWithSecondPad("select events");
+                const ups: boolean[] = [];
+                scene.onPointerObservable.add((pointerInfo) => ups.push(!!(pointerInfo.event as any)._pressCanceled), PointerEventTypes.POINTERUP);
+
+                setup.select("selectend", 0, true);
+                setup.select("selectstart");
+                setup.select("selectend");
+                setup.frame();
+
+                // The first press is canceled, then the second is pressed and released on the target.
+                expect(ups).toEqual([true, false]);
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(2);
+                expect(hit.onPick).toHaveBeenCalledTimes(1);
+                expect(hit.picks).toHaveBeenCalledTimes(1);
+                expect(scenePressHeld(setup.pointerId)).toBe(false);
+                setup.frame();
+                setup.fireEnd();
+                expect(ups).toEqual([true, false]);
+            });
+
+            /** Ways a held press can end before the next frame while its completed release waits for that frame. */
+            const switchesOnClick: Array<[string, (setup: Setup) => void, "completed" | "aborted"]> = [
+                ["a completed select", (setup) => setup.select("selectend"), "completed"],
+                ["an aborted select", (setup) => setup.select("selectend", 0, true), "aborted"],
+            ];
+
+            it.each(switchesOnClick)(
+                "select events: when %s's release is waiting for its frame and another controller's click switches selection, the press ends once and nothing is clicked or picked",
+                async (_, end, kind) => {
+                    const { hit, setup } = await holdGamepadWithSecondPad("select events");
+                    const unrelated = setUpUnrelatedTargets();
+
+                    end(setup);
+                    clickPad(setup, true);
+                    expect(setup.feature.attachedControllerId).toBe("pad");
+                    // A completed release stays its frame's; a press still held (aborted, not yet applied) is ended by the switch.
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(kind === "completed" ? 0 : 1);
+                    setup.frame();
+
+                    expectEndedOnce(hit, setup, "canceled");
+                    unrelated.expectUntouched();
+                }
+            );
+
+            /**
+             * Targets the switched-away pointer's release must not reach: a sprite and a utility layer mesh, both under the
+             * scene's screen coordinates, where an ordinary pointer up without a mesh picks.
+             */
+            function setUpUnrelatedTargets() {
+                const manager = new SpriteManager("sprites", "", 1, 64, scene);
+                const sprite = new Sprite("unrelated", manager);
+                const spriteActions = vi.fn();
+                sprite.actionManager = new ActionManager(scene);
+                sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, spriteActions));
+                sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickTrigger, spriteActions));
+                vi.spyOn(scene, "pickSprite").mockImplementation(() => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.pickedSprite = sprite;
+                    return pick;
+                });
+                const layer = new UtilityLayerRenderer(scene);
+                layer.utilityLayerScene.activeCamera = new FreeCamera("layerCamera", new Vector3(0, 0, -10), layer.utilityLayerScene);
+                const layerMesh = MeshBuilder.CreateBox("layerMesh", { size: 1 }, layer.utilityLayerScene);
+                vi.spyOn(layer.utilityLayerScene, "pick").mockImplementation(() => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.distance = 1;
+                    pick.pickedMesh = layerMesh;
+                    return pick;
+                });
+                const layerHits = vi.fn();
+                layer.utilityLayerScene.onPointerObservable.add((pointerInfo) => {
+                    if (pointerInfo.pickInfo?.hit) {
+                        layerHits(pointerInfo.type);
+                    }
+                });
+                return {
+                    expectUntouched: () => {
+                        expect(spriteActions).not.toHaveBeenCalled();
+                        expect(layerHits).not.toHaveBeenCalled();
+                        layer.dispose();
+                    },
+                };
+            }
+
+            it.each(["gamepad button", "select events"] as const)(
+                "%s: when near interaction takes over a held pointer and the input then releases it, the press ends once on no target: nothing is clicked or picked",
+                async (path) => {
+                    const { hit, setup } = await holdOnHit(path);
+                    const unrelated = setUpUnrelatedTargets();
+                    setup.feature._setPointerSelectionDisabledByPointerId(setup.pointerId, true);
+                    setup.frame();
+                    expect((setup.feature as any)._controllers["input-0"].pick).toBeNull();
+
+                    setup.release();
+
+                    expectEndedOnce(hit, setup, "canceled");
+                    unrelated.expectUntouched();
                     setup.fireEnd();
                     expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
                 }

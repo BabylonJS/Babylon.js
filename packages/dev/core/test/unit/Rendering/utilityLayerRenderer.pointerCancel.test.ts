@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { type PickingInfo } from "core/Collisions/pickingInfo";
+import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
@@ -179,5 +179,38 @@ describe("UtilityLayerRenderer and a canceled press", () => {
 
     it.each(completed)("%s, pointer moved %s while held: nothing is marked as canceled", (kind, landing, expected) => {
         expect(endPress(kind, landing, "move")).toEqual(expected.map((notification) => (notification === "up" ? "move" : notification)));
+    });
+
+    /**
+     * A pointer up with an empty pick and no ray, the layer's mesh at the scene's screen coordinates. An ordinary one is
+     * picked there, as before; an unpicked one (a canceled press, or a release with no target) picks nothing.
+     */
+    it.each([
+        ["an ordinary pointer up", "up", ["up on layerMesh"]],
+        ["an unpicked pointer up", "cancel", ["up canceled on nothing"]],
+    ] as const)("%s without a ray, the layer's mesh under the screen coordinates: %j", (_, ending, expected) => {
+        const layer = createLayer("an overlay layer (the default)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        layer.utilityLayerScene.activeCamera = scene.activeCamera;
+        const log: string[] = [];
+        layer.utilityLayerScene.onPointerObservable.add((pointerInfo) => {
+            const canceled = (pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : "";
+            log.push(`up${canceled} on ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}`);
+        }, PointerEventTypes.POINTERUP);
+        // The camera looks along +z through the mesh: the center of the screen is on it.
+        scene.pointerX = engine.getRenderWidth() / 2;
+        scene.pointerY = engine.getRenderHeight() / 2;
+        expect(scene.pick(scene.pointerX, scene.pointerY).pickedMesh).toBeNull();
+        expect(layer.utilityLayerScene.pick(scene.pointerX, scene.pointerY).pickedMesh).toBe(layerMesh);
+
+        const empty = new PickingInfo();
+        if (ending === "up") {
+            scene.simulatePointerUp(empty, pointerEventInit);
+        } else {
+            scene._inputManager._simulatePointerCancel(empty, pointerEventInit);
+        }
+
+        expect(log).toEqual(expected);
+        layer.dispose();
     });
 });
