@@ -505,10 +505,24 @@ describe("WebXRNearInteraction and the default utility layer", () => {
         }
 
         // A feature attached as the features manager attaches it, with one tracked-pointer controller, sending real pointer events
-        function prepareAttachedFeature() {
+        // With `hand`, a tracked hand instead: its index fingertip is the touch point, and its pinch sends the session's select events
+        function prepareAttachedFeature(hand = false) {
+            const inputSource: any = hand
+                ? { handedness: "right", targetRayMode: "tracked-pointer", hand: new Map([["index-finger-tip", {}]]) }
+                : { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} };
+            const sessionListeners: { [type: string]: (event: any) => void } = {};
+            if (hand) {
+                sessionManager.session = {
+                    addEventListener: (type: string, listener: (event: any) => void) => (sessionListeners[type] = listener),
+                    removeEventListener: (type: string) => delete sessionListeners[type],
+                } as any;
+            }
+            const xrFrame: any = {
+                getJointPose: () => ({ transform: { position: { x: fingertip.x, y: fingertip.y, z: fingertip.z }, orientation: { x: 0, y: 0, z: 0, w: 1 } } }),
+            };
             const xrController: any = {
                 uniqueId: "right",
-                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                inputSource,
                 pointer: { position: fingertip.clone(), rotationQuaternion: Quaternion.Identity() },
                 onMotionControllerInitObservable: new Observable(),
                 // The grip button, as the motion controller reports its changes during the XR frame
@@ -536,10 +550,16 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 events.length = 0;
                 sessionManager.inXRFrameLoop = true;
                 try {
-                    sessionManager.onXRFrameObservable.notifyObservers({} as any);
+                    sessionManager.onXRFrameObservable.notifyObservers(xrFrame);
                 } finally {
                     sessionManager.inXRFrameLoop = false;
                 }
+                return events.slice();
+            };
+            // The hand's pinch: the session's select event of that type ("selectstart" or "selectend"), sent between XR frames
+            frame.select = (type: string) => {
+                events.length = 0;
+                sessionListeners[type]?.({ inputSource });
                 return events.slice();
             };
             frame.squeeze = (pressed: boolean) => {
@@ -796,6 +816,27 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 expect(seen.filter((event) => !event.startsWith("move"))).toEqual(end ? ["up nothing canceled"] : ["down A", "up nothing canceled"]);
                 unrelated.expectUntouched();
             });
+        });
+
+        // A hand's pinch ends only the grab it began: a pinch while touching a mesh that cannot be grabbed sends no pointer up, so the
+        // touch's press keeps its single pointer up for when the fingertip pulls away.
+        it.each([
+            { name: "while touching a mesh that cannot be grabbed", grabbable: false, start: [], end: [] },
+            { name: "on a grabbable mesh", grabbable: true, start: ["down A"], end: ["up A"] },
+        ])("sends one pointer up for each pointer down when a hand pinches $name", ({ grabbable, start, end }) => {
+            // within a hand's touch radius (0.02)
+            const a = grabbable ? hoverOnly("A", scene) : box("A", scene, 0.01, 0.05);
+            a.isNearGrabbable = grabbable;
+            const frame = prepareAttachedFeature(true);
+            expect(frame()).toEqual(grabbable ? ["move A"] : ["move A", "down A"]);
+            expect(frame.select("selectstart")).toEqual(start);
+            expect(frame()).toEqual(["move A"]);
+            expect(frame.select("selectend")).toEqual(end);
+            // pulling away ends a touch's press, once
+            a.isNearPickable = false;
+            a.isPickable = false;
+            const after = [...frame(), ...frame()].filter((event) => event.startsWith("up"));
+            expect(after).toEqual(grabbable ? [] : ["up A"]);
         });
 
         it("hands the press to the attached-again controller when the observer of the release detaches and attaches the feature", () => {

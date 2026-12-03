@@ -825,7 +825,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             };
 
             const selectEndListener = (event: XRInputSourceEvent) => {
+                // Ends the grab its select start began, and nothing else: a touch's press ends when the touch does (one pointer up per down)
                 if (
+                    controllerData.grabInteraction &&
                     controllerData.xrController &&
                     event.inputSource === controllerData.xrController.inputSource &&
                     controllerData.pick &&
