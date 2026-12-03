@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { init, parse } from "es-module-lexer";
+import { parse as parseModule } from "acorn";
 import postcss from "postcss";
 import postcssModules from "postcss-modules";
 import * as sass from "sass";
@@ -96,6 +96,14 @@ function resolveArgument(name, fallback) {
     return resolve(process.cwd(), value);
 }
 
+function resolveExtraPublicModules(packageName) {
+    const prefix = `${packageName}=`;
+    return process.argv
+        .flatMap((argument, index) => (argument === "--extra-public-module" ? [process.argv[index + 1]] : []))
+        .filter((argument) => argument?.startsWith(prefix))
+        .map((argument) => resolve(process.cwd(), argument.slice(prefix.length)));
+}
+
 async function listFiles(directory, predicate) {
     const entries = await readdir(directory, { withFileTypes: true });
     const files = [];
@@ -181,15 +189,71 @@ function setsAreEqual(left, right) {
     return left.size === right.size && [...left].every((value) => right.has(value));
 }
 
-function stripComments(source) {
-    return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, " ");
+function syntaxName(node) {
+    return node.type === "Identifier" ? node.name : String(node.value);
 }
 
-function parseNamedBindings(declaration) {
-    return stripComments(declaration)
-        .split(",")
-        .map((part) => part.trim().split(/\s+as\s+/))
-        .filter(([name]) => name);
+function collectPatternNames(pattern, names = []) {
+    if (pattern.type === "Identifier") {
+        names.push(pattern.name);
+    } else if (pattern.type === "ObjectPattern") {
+        for (const property of pattern.properties) {
+            collectPatternNames(property.type === "RestElement" ? property.argument : property.value, names);
+        }
+    } else if (pattern.type === "ArrayPattern") {
+        for (const element of pattern.elements) {
+            if (element) {
+                collectPatternNames(element, names);
+            }
+        }
+    } else if (pattern.type === "RestElement") {
+        collectPatternNames(pattern.argument, names);
+    } else if (pattern.type === "AssignmentPattern") {
+        collectPatternNames(pattern.left, names);
+    }
+    return names;
+}
+
+function declarationNames(declaration) {
+    if (!declaration) {
+        return [];
+    }
+    if (declaration.type === "VariableDeclaration") {
+        return declaration.declarations.flatMap(({ id }) => collectPatternNames(id));
+    }
+    return declaration.id ? [declaration.id.name] : ["default"];
+}
+
+function exportedNamesFromSource(source) {
+    const program = parseModule(source, { ecmaVersion: "latest", sourceType: "module" });
+    const names = [];
+    for (const statement of program.body) {
+        if (statement.type === "ExportDefaultDeclaration") {
+            names.push("default");
+        } else if (statement.type === "ExportNamedDeclaration") {
+            names.push(...declarationNames(statement.declaration));
+            names.push(...statement.specifiers.map((specifier) => syntaxName(specifier.exported)));
+        } else if (statement.type === "ExportAllDeclaration" && statement.exported) {
+            names.push(syntaxName(statement.exported));
+        }
+    }
+    return names;
+}
+
+function isWithinDirectory(directory, file) {
+    const path = relative(directory, file);
+    return path === "" || (!path.startsWith(`..${sep}`) && path !== "..");
+}
+
+function bindingForEmission(binding, file, exportedName, distDirectory) {
+    return isWithinDirectory(distDirectory, binding.origin) ? binding : { ...binding, emissionOrigin: file, sourceName: exportedName };
+}
+
+function importedBinding(resolver, file, exportedName, importedName, targetFile) {
+    if (importedName === "*") {
+        return { origin: targetFile, identityName: "*", sourceName: exportedName, emissionOrigin: file };
+    }
+    return resolver.modules.get(targetFile)?.exports.get(importedName);
 }
 
 function findWorkspacePackage(specifier) {
@@ -257,66 +321,69 @@ async function loadExportModule(file, resolver) {
     resolver.modules.set(file, module);
     const source = await readFile(file, "utf8");
     resolver.parseCounts.set(file, (resolver.parseCounts.get(file) ?? 0) + 1);
-    const [imports, exports] = parse(source);
-    const reexportFor = (exported) =>
-        imports.find((imported) => imported.n && exported.s >= imported.ss && exported.e <= imported.se && source.slice(imported.ss, imported.se).match(/^export\s+\{/));
-    const localExportNames = new Set(
-        exports
-            .filter((exported) => !reexportFor(exported))
-            .map((exported) => exported.ln)
-            .filter(Boolean)
-    );
+    const program = parseModule(source, { ecmaVersion: "latest", sourceType: "module" });
+    const localExportNames = new Set();
 
-    for (const imported of imports) {
-        if (!imported.n) {
-            continue;
-        }
-        const targetFile = await resolveModuleFile(file, imported.n);
-        if (!targetFile) {
-            continue;
-        }
-        const declaration = stripComments(source.slice(imported.ss, imported.se)).match(/^import\s+\{([^}]+)\}\s+from\b/)?.[1];
-        if (!declaration) {
-            continue;
-        }
-        for (const [importedName, localName = importedName] of parseNamedBindings(declaration)) {
-            if (!localExportNames.has(localName)) {
+    for (const statement of program.body) {
+        if (statement.type === "ExportNamedDeclaration") {
+            if (statement.declaration) {
+                for (const name of declarationNames(statement.declaration)) {
+                    module.explicitExportNames.add(name);
+                    localExportNames.add(name);
+                    module.localExports.push({ exportedName: name, localName: name });
+                }
+            }
+            for (const specifier of statement.specifiers) {
+                const exportedName = syntaxName(specifier.exported);
+                module.explicitExportNames.add(exportedName);
+                if (statement.source) {
+                    const targetFile = await resolveModuleFile(file, statement.source.value);
+                    if (targetFile) {
+                        module.namedReexports.push({ exportedName, importedName: syntaxName(specifier.local), targetFile });
+                        await loadExportModule(targetFile, resolver);
+                    }
+                } else {
+                    const localName = syntaxName(specifier.local);
+                    localExportNames.add(localName);
+                    module.localExports.push({ exportedName, localName });
+                }
+            }
+        } else if (statement.type === "ExportDefaultDeclaration") {
+            module.explicitExportNames.add("default");
+            const localName = statement.declaration.id?.name ?? "default";
+            localExportNames.add(localName);
+            module.localExports.push({ exportedName: "default", localName });
+        } else if (statement.type === "ExportAllDeclaration") {
+            const targetFile = await resolveModuleFile(file, statement.source.value);
+            if (!targetFile) {
                 continue;
             }
-            module.importedBindings.set(localName, { importedName, targetFile });
+            if (statement.exported) {
+                const exportedName = syntaxName(statement.exported);
+                module.explicitExportNames.add(exportedName);
+                module.namedReexports.push({ exportedName, importedName: "*", targetFile });
+            } else {
+                module.starTargets.push(targetFile);
+            }
+            await loadExportModule(targetFile, resolver);
         }
-        await loadExportModule(targetFile, resolver);
     }
 
-    for (const exported of exports) {
-        module.explicitExportNames.add(exported.n);
-        const reexport = reexportFor(exported);
-        if (!reexport?.n) {
-            module.localExports.push({ exportedName: exported.n, localName: exported.ln ?? exported.n });
+    for (const statement of program.body) {
+        if (statement.type !== "ImportDeclaration") {
             continue;
         }
-        const targetFile = await resolveModuleFile(file, reexport.n);
+        const targetFile = await resolveModuleFile(file, statement.source.value);
         if (!targetFile) {
             continue;
         }
-        const statement = stripComments(source.slice(reexport.ss, reexport.se));
-        const declaration = statement.match(/\{([^}]+)\}/)?.[1];
-        const importedName =
-            parseNamedBindings(declaration ?? "").find(([candidateImportedName, candidateExportedName]) => (candidateExportedName ?? candidateImportedName) === exported.n)?.[0] ??
-            exported.n;
-        module.namedReexports.push({ exportedName: exported.n, importedName, targetFile });
-        await loadExportModule(targetFile, resolver);
-    }
-
-    for (const imported of imports) {
-        if (!imported.n || !source.slice(imported.ss, imported.se).match(/^export\s+\*\s+from\b/)) {
-            continue;
+        for (const specifier of statement.specifiers) {
+            if (!localExportNames.has(specifier.local.name)) {
+                continue;
+            }
+            const importedName = specifier.type === "ImportSpecifier" ? syntaxName(specifier.imported) : specifier.type === "ImportDefaultSpecifier" ? "default" : "*";
+            module.importedBindings.set(specifier.local.name, { importedName, targetFile });
         }
-        const targetFile = await resolveModuleFile(file, imported.n);
-        if (!targetFile) {
-            continue;
-        }
-        module.starTargets.push(targetFile);
         await loadExportModule(targetFile, resolver);
     }
 
@@ -335,14 +402,14 @@ function resolveExportGraph(resolver) {
             for (const { exportedName, localName } of module.localExports) {
                 const imported = module.importedBindings.get(localName);
                 const binding = imported
-                    ? resolver.modules.get(imported.targetFile)?.exports.get(imported.importedName)
+                    ? importedBinding(resolver, file, exportedName, imported.importedName, imported.targetFile)
                     : { origin: file, identityName: localName, sourceName: exportedName };
                 if (binding) {
                     result.set(exportedName, binding);
                 }
             }
             for (const { exportedName, importedName, targetFile } of module.namedReexports) {
-                const binding = resolver.modules.get(targetFile)?.exports.get(importedName);
+                const binding = importedBinding(resolver, file, exportedName, importedName, targetFile);
                 if (binding) {
                     result.set(exportedName, binding);
                 }
@@ -403,7 +470,10 @@ async function createEntry(bundle) {
         throw new Error(`Missing ${bundle.dist}. Run 'npm run build:dev' before building Playground ESM bundles.`);
     }
 
-    const publicFiles = bundle.publicEntries?.map((entry) => resolve(distDirectory, entry)) ?? (await listCurrentCompiledFiles(bundle));
+    const publicFiles = [
+        ...(bundle.publicEntries?.map((entry) => resolve(distDirectory, entry)) ?? (await listCurrentCompiledFiles(bundle))),
+        ...resolveExtraPublicModules(bundle.packageName),
+    ];
     const exportResolver = createExportResolver();
     const rootFile = resolve(distDirectory, bundle.publicEntries?.[0] ?? "index.js");
     const supportedFiles = bundle.supportedExports?.map((declaration) => resolve(distDirectory, declaration.module)) ?? [];
@@ -413,9 +483,9 @@ async function createEntry(bundle) {
     resolveExportGraph(exportResolver);
     const exportsByName = new Map();
     const exportsByFile = new Map();
-    const rootExports = exportResolver.modules.get(rootFile).exports;
+    const rootExports = new Map([...exportResolver.modules.get(rootFile).exports].map(([name, binding]) => [name, bindingForEmission(binding, rootFile, name, distDirectory)]));
     for (const file of publicFiles) {
-        const moduleExports = exportResolver.modules.get(file).exports;
+        const moduleExports = new Map([...exportResolver.modules.get(file).exports].map(([name, binding]) => [name, bindingForEmission(binding, file, name, distDirectory)]));
         exportsByFile.set(file, moduleExports);
         for (const [name, binding] of moduleExports) {
             const candidates = exportsByName.get(name) ?? new Map();
@@ -447,7 +517,7 @@ async function createEntry(bundle) {
         const rootTable = Object.create(null);
         for (const declaration of bundle.supportedExports) {
             const origin = resolve(distDirectory, declaration.module);
-            const available = exportResolver.modules.get(origin).exports;
+            const available = new Map([...exportResolver.modules.get(origin).exports].map(([name, binding]) => [name, bindingForEmission(binding, origin, name, distDirectory)]));
             for (const name of declaration.names) {
                 if (!available.has(name)) {
                     throw new Error(`${bundle.packageName} no longer exports ${name} from ${declaration.module}.`);
@@ -525,9 +595,10 @@ async function createEntry(bundle) {
 
     const exportsByOrigin = new Map();
     for (const [bundleExportName, binding] of exportBindings) {
-        const bindings = exportsByOrigin.get(binding.origin) ?? [];
+        const emissionOrigin = binding.emissionOrigin ?? binding.origin;
+        const bindings = exportsByOrigin.get(emissionOrigin) ?? [];
         bindings.push({ sourceName: binding.sourceName, bundleExportName });
-        exportsByOrigin.set(binding.origin, bindings);
+        exportsByOrigin.set(emissionOrigin, bindings);
     }
 
     const lines = publicFiles.map((file) => `import ${JSON.stringify(moduleSpecifier(distDirectory, file))};`);
@@ -628,7 +699,6 @@ function formatBytes(bytes) {
     return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-await init;
 const inspectModuleIndex = process.argv.indexOf("--inspect-module-exports");
 if (inspectModuleIndex !== -1) {
     const modulePath = process.argv[inspectModuleIndex + 1];
@@ -718,8 +788,7 @@ try {
         });
 
         const outputSource = await readFile(outfile, "utf8");
-        const [, outputExports] = parse(outputSource);
-        const actualExports = new Set(outputExports.map((outputExport) => outputExport.n));
+        const actualExports = new Set(exportedNamesFromSource(outputSource));
         const missingExports = entry.expectedExports.filter((name) => !actualExports.has(name));
         if (missingExports.length) {
             throw new Error(`${bundle.packageName} is missing ${missingExports.length} supported exports in ${bundle.file}:\n${missingExports.join("\n")}`);

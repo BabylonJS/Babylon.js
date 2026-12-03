@@ -9,13 +9,17 @@ import { promisify } from "node:util";
 const baseUrl = "http://127.0.0.1:1374/esm/";
 const buildScript = resolve(__dirname, "../scripts/build-esm-bundles.mjs");
 const serverScript = resolve(__dirname, "../scripts/serve-esm-bundles.mjs");
+const frameworkExternalFixture = resolve(__dirname, "fixtures/esm-framework-external/public.js");
 const execFileAsync = promisify(execFile);
 let server: ChildProcess | undefined;
 let testRoot: string | undefined;
 
 test.beforeAll(async () => {
     testRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-test-"));
-    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot], { cwd: process.cwd(), timeout: 45_000 });
+    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot, "--extra-public-module", `@babylonjs/gui=${frameworkExternalFixture}`], {
+        cwd: process.cwd(),
+        timeout: 45_000,
+    });
     const child = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -89,6 +93,7 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     const commentedExports = JSON.parse(commentedStdout);
     expect(commentedExports.CommentedFoo).toEqual(barrelExports.Foo);
     expect(commentedExports.BraceCommentedFoo).toEqual(barrelExports.Foo);
+    expect(commentedExports.QuotedFoo).toEqual(barrelExports.Foo);
     for (const ambiguityFile of ambiguityFiles) {
         const { stdout: ambiguityStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", ambiguityFile], {
             cwd: process.cwd(),
@@ -166,6 +171,8 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 coreExports: Object.keys(core).length,
                 explicitIndexSceneUsesRootBinding: core[sceneExport] === core.Scene,
                 guiUsesCoreDynamicTexture: Object.getPrototypeOf(gui.AdvancedDynamicTexture.prototype) === core.DynamicTexture.prototype,
+                guiReexportUsesCoreObservable: gui.FixtureObservable === core.Observable,
+                guiQuotedImportIsPreserved: gui.FixtureQuotedFoo === gui.FixtureFoo,
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
                 gltfLoaderAliasesAreFunctions: typeof gltf1Loader === "function" && typeof gltf2Loader === "function",
@@ -183,6 +190,8 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.coreExports).toBeGreaterThan(0);
     expect(result.explicitIndexSceneUsesRootBinding).toBe(true);
     expect(result.guiUsesCoreDynamicTexture).toBe(true);
+    expect(result.guiReexportUsesCoreObservable).toBe(true);
+    expect(result.guiQuotedImportIsPreserved).toBe(true);
     expect(result.materialUsesCorePushMaterial).toBe(true);
     expect(result.gltfRegistered).toBe(true);
     expect(result.gltfLoaderAliasesAreFunctions).toBe(true);
