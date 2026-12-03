@@ -277,7 +277,7 @@ describe("PlaygroundEditorService", () => {
         service.dispose();
     });
 
-    test("keeps a GLSL FX model in GLSL when a line comment contains a block closer", () => {
+    test.each(["fn main() {}", "var<private> counter: u32;", "var<storage, read> data: array<u32>;"])("keeps ambiguous FX edits in GLSL but switches for %s", (wgsl) => {
         const documentService = createDocumentService();
         const shader = "#define LIGHT 1.0\n/* Example opener: /* */\nprecision mediump float;\nvoid main() { gl_FragColor = vec4(LIGHT); }";
         documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": shader } });
@@ -287,7 +287,7 @@ describe("PlaygroundEditorService", () => {
         models[0].setValue(`${shader}\n// Literal closer: */`);
         expect(models[0].language).toBe("glsl");
 
-        models[0].setValue("/* Porting notes /* old GLSL */ void main() {} // */\nfn main() {}");
+        models[0].setValue(`/* Porting notes /* old GLSL */ void main() {} // */\n${wgsl}`);
         expect(models[0].language).toBe("wgsl");
 
         service.dispose();
