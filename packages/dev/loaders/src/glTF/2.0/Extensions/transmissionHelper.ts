@@ -228,6 +228,22 @@ export class TransmissionHelper {
     }
 
     /**
+     * Get the material a mesh is drawn with.
+     * @param mesh - The mesh
+     * @returns The mesh's material or, like SubMesh.getMaterial, the scene's default material for a mesh without one
+     */
+    private _getEffectiveMaterial(mesh: AbstractMesh): Nullable<Material> {
+        if (mesh.material) {
+            return mesh.material;
+        }
+        // The default material is created on first use, so it isn't requested for a mesh that draws nothing.
+        if (!mesh.subMeshes?.length || !this._scene._hasDefaultMaterial) {
+            return null;
+        }
+        return this._scene.defaultMaterial;
+    }
+
+    /**
      * Classify a mesh's materials as transparent, opaque, or mixed.
      * Sets the refraction background texture on any translucent materials found.
      * For mixed MultiMaterial meshes, populates _translucentMaterialIndices so
@@ -236,7 +252,7 @@ export class TransmissionHelper {
      * @returns 'transparent' if all materials are translucent, 'opaque' if none are, 'mixed' if both
      */
     private _classifyMeshMaterials(mesh: AbstractMesh): "transparent" | "opaque" | "mixed" {
-        const material = mesh.material;
+        const material = this._getEffectiveMaterial(mesh);
         if (!material) {
             return "opaque";
         }
@@ -325,7 +341,7 @@ export class TransmissionHelper {
                 return;
             }
             this._pendingClassifications.delete(mesh);
-            // A mesh without a material is drawn with the scene's default material, so it is classified as opaque.
+            // A mesh without a material is classified by the scene's default material, which it is drawn with.
             const classification = this._classifyMeshMaterials(mesh);
             if (classification === "transparent") {
                 if (this._transparentMeshesCache.indexOf(mesh) === -1) {
@@ -346,8 +362,14 @@ export class TransmissionHelper {
         if (this._pendingClassifications.size > 0) {
             return false;
         }
-        // Every scene mesh is tracked unless the counts differ, so an unchanged scene isn't scanned.
-        if (this._materialObservers.size !== this._scene.meshes.length) {
+        // Compare the tracked meshes with the scene's by identity: if every scene mesh is tracked and the counts match,
+        // the sets are equal. Otherwise a notification is late or was stopped, and the mesh lists are reconciled.
+        const meshes = this._scene.meshes;
+        let reconcile = this._materialObservers.size !== meshes.length;
+        for (let i = 0; !reconcile && i < meshes.length; i++) {
+            reconcile = !this._materialObservers.has(meshes[i]);
+        }
+        if (reconcile) {
             this._reconcileMeshes();
         }
         return this._pendingClassifications.size === 0;

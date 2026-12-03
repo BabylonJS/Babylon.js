@@ -218,6 +218,32 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(helper._opaqueMeshesCache.filter((mesh: Mesh) => mesh === clone)).toHaveLength(1);
     });
 
+    it("should replace a mesh whose removal notification is stopped by a mesh added in the same turn", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const original = getOpaqueMesh(helper);
+        const meshCount = scene.meshes.length;
+        const stopRemoval = scene.onMeshRemovedObservable.add(
+            (_, eventState) => {
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        scene.removeMesh(original);
+        stopRemoval.remove();
+        const replacement = original.clone("replacement", null, true)!;
+        expect(scene.meshes.length).toBe(meshCount);
+
+        // The replacement isn't classified yet, and the removed mesh must leave the opaque render target.
+        expect(scene.isReady()).toBe(false);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toContain(replacement);
+        expect(helper._opaqueMeshesCache).not.toContain(original);
+    });
+
     it("should render a mesh without a material, drawn with the default material, into the opaque target", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
@@ -227,6 +253,21 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
 
         await scene.whenReadyAsync();
         expect(getTransmissionHelper(scene)._opaqueMeshesCache).toContain(box);
+    });
+
+    it("should keep a mesh without a material out of the opaque target when the default material is transmissive", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const transmissiveMaterial = helper._transparentMeshesCache[0].material;
+        expect(transmissiveMaterial).toBeTruthy();
+        scene.defaultMaterial = transmissiveMaterial;
+
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(box);
+        expect(helper._transparentMeshesCache).toContain(box);
     });
 
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {
