@@ -563,18 +563,24 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         const helper = getTransmissionHelper(scene);
         const glass = helper._transparentMeshesCache[0].material;
         const source = CreateBox("source", {}, scene);
-        const instance = source.createInstance("instance");
+        const instances = [source.createInstance("first"), source.createInstance("second")];
         await scene.whenReadyAsync();
-        expect(helper._opaqueMeshesCache).toContain(instance);
+        for (const instance of instances) {
+            expect(helper._opaqueMeshesCache).toContain(instance);
+        }
 
         // An instance is drawn with the material of its source, which alone notifies the change.
         source.material = glass;
-        expect(helper._opaqueMeshesCache).not.toContain(instance);
-        expect(helper._transparentMeshesCache).toContain(instance);
+        for (const instance of instances) {
+            expect(helper._opaqueMeshesCache).not.toContain(instance);
+            expect(helper._transparentMeshesCache).toContain(instance);
+        }
 
         source.material = new PBRMaterial("plain", scene);
-        expect(helper._transparentMeshesCache).not.toContain(instance);
-        expect(helper._opaqueMeshesCache).toContain(instance);
+        for (const instance of instances) {
+            expect(helper._transparentMeshesCache).not.toContain(instance);
+            expect(helper._opaqueMeshesCache).toContain(instance);
+        }
     });
 
     it("should clean up tracking when merged mesh is disposed", async () => {

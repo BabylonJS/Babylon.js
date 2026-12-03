@@ -292,7 +292,7 @@ export class TransmissionHelper {
      * the meshes queued since they got submeshes. The scene notifies neither: the default material is compared, and the meshes
      * are queued by the opaque target (see _isMeshReadyForCapture). This is checked before a mesh is classified or its cache
      * indices are read, by the ready check, and before and after each capture, and costs a comparison and a queue size unless
-     * something changed. The caches are updated in place, in one pass: the opaque one is the target's render list.
+     * something changed (see _reclassifyCachedMeshes otherwise).
      */
     private _refreshMeshesWithoutMaterial(): void {
         // The default material is checked only once it is used, so that the check doesn't create it.
@@ -309,7 +309,15 @@ export class TransmissionHelper {
             this._meshesWithNewSubMeshes = new Set();
         }
         const needsClassification = (mesh: AbstractMesh) => (defaultMaterialChanged && !mesh.material) || meshesWithNewSubMeshes.has(mesh);
+        this._reclassifyCachedMeshes(needsClassification);
+    }
 
+    /**
+     * Reclassify the cached meshes that need it, and move those whose classification changed to the end of the other cache.
+     * The caches are updated in place, in one pass over each: the opaque one is the target's render list.
+     * @param needsClassification - Whether a cached mesh needs to be classified again
+     */
+    private _reclassifyCachedMeshes(needsClassification: (mesh: AbstractMesh) => boolean): void {
         const opaqueMeshes = this._opaqueMeshesCache;
         const transparentMeshes = this._transparentMeshesCache;
         const toTransparent: AbstractMesh[] = [];
@@ -543,21 +551,6 @@ export class TransmissionHelper {
     private _onMeshMaterialChanged(mesh: AbstractMesh) {
         // Reclassify the meshes using a changed default material first: that moves this mesh too if it has no material any more.
         this._refreshMeshesWithoutMaterial();
-        this._moveMesh(mesh);
-        // The instances of a mesh are drawn with its material, but only the mesh notifies the change. An instance still pending is
-        // classified with the current material when its classification runs.
-        const instances = (mesh as { instances?: AbstractMesh[] }).instances;
-        if (instances) {
-            for (const instance of instances) {
-                if (this._materialObservers.has(instance) && !this._pendingClassifications.has(instance)) {
-                    this._moveMesh(instance);
-                }
-            }
-        }
-    }
-
-    // Put a mesh in the cache of its current classification.
-    private _moveMesh(mesh: AbstractMesh) {
         const transparentIdx = this._transparentMeshesCache.indexOf(mesh);
         const opaqueIdx = this._opaqueMeshesCache.indexOf(mesh);
 
@@ -579,6 +572,22 @@ export class TransmissionHelper {
                 this._opaqueMeshesCache.push(mesh);
             } else if (opaqueIdx === -1) {
                 this._opaqueMeshesCache.push(mesh);
+            }
+        }
+
+        // The instances of a mesh are drawn with its material, but only the mesh notifies the change. The tracked ones are moved
+        // with it, in one pass over the caches however many there are. An instance still pending is classified with the current
+        // material when its classification runs.
+        const instances = (mesh as { instances?: AbstractMesh[] }).instances;
+        if (instances?.length) {
+            const classifiedInstances = new Set<AbstractMesh>();
+            for (const instance of instances) {
+                if (this._materialObservers.has(instance) && !this._pendingClassifications.has(instance)) {
+                    classifiedInstances.add(instance);
+                }
+            }
+            if (classifiedInstances.size) {
+                this._reclassifyCachedMeshes((cached) => classifiedInstances.has(cached));
             }
         }
     }
