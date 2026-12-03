@@ -353,6 +353,11 @@ describe("PrePassRenderer targets of the scene", () => {
         return found;
     };
 
+    // the paths to a camera that were not there before (heldReferences of the same camera, taken in a frame before the texture of the
+    // test existed): what the prepass renderer holds of a camera for a texture, apart from what it holds of the cameras of the frame
+    const heldBeyond = (prePass: PrePassRenderer, held: Camera, before: Map<Camera, string[]>) => heldReferences(prePass, held).filter((path) => !before.get(held)!.includes(path));
+    const heldBefore = (prePass: PrePassRenderer, cameras: Camera[]) => new Map(cameras.map((held) => [held, heldReferences(prePass, held)]));
+
     const setCanvasSize = (width: number, height: number) => {
         const options = (engine as unknown as { _options: { renderWidth: number; renderHeight: number } })._options;
         options.renderWidth = width;
@@ -1796,6 +1801,7 @@ describe("PrePassRenderer targets of the scene", () => {
                 ]);
                 const spectator = camera("spectator", [48, 80]);
                 const { prePass } = await setup([xr, spectator]);
+                const before = heldBefore(prePass, [xr, ...xr._rigCameras, spectator]);
                 const eye = xr._rigCameras[0];
                 const texture = new RenderTargetTexture("kept", { width: 40, height: 24 }, scene);
                 texture.renderList = [];
@@ -1820,14 +1826,14 @@ describe("PrePassRenderer targets of the scene", () => {
                 const scheduler = owner === "a camera" ? spectator : owner === "a rig camera" ? xr : eye;
                 if (owner !== "the scene") {
                     // (while it is scheduled, the camera scheduling it is part of the plan)
-                    expect(heldReferences(prePass, scheduler)).not.toEqual([]);
+                    expect(heldBeyond(prePass, scheduler, before)).not.toEqual([]);
                 }
 
                 unschedule();
                 frames(2);
                 expect(prePass.renderTargets).toContain(texture._prePassRenderTarget);
                 for (const held of [xr, ...xr._rigCameras, spectator]) {
-                    expect(heldReferences(prePass, held)).toEqual([]);
+                    expect(heldBeyond(prePass, held, before)).toEqual([]);
                 }
             });
         }
@@ -1874,10 +1880,11 @@ describe("PrePassRenderer targets of the scene", () => {
     it("holds no camera when a frame graph renders the scene, and renders a listed texture with its camera", async () => {
         const main = camera("main", [64, 32]);
         const { prePass } = await setup([main, camera("other", [48, 80])]);
+        const before = heldBefore(prePass, [main]);
         const texture = auxiliary(main);
         main.customRenderTargets.push(texture);
         frames(2);
-        expect(heldReferences(prePass, main)).not.toEqual([]);
+        expect(heldBeyond(prePass, main, before)).not.toEqual([]);
 
         const frameGraph = new FrameGraph(scene);
         await frameGraph.buildAsync();
@@ -1894,7 +1901,7 @@ describe("PrePassRenderer targets of the scene", () => {
         frames(3);
         expect(renders.map((render) => render.camera)).toEqual(["main", "main", "main"]);
         expect(renders.every((render) => render.chain.length > 0 && render.chain.every((postProcess) => main._postProcesses.includes(postProcess)))).toBe(true);
-        expect(heldReferences(prePass, main)).toEqual([]);
+        expect(heldBeyond(prePass, main, before)).toEqual([]);
         scene.frameGraph = null;
         frameGraph.dispose();
     });
