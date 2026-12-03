@@ -1,4 +1,5 @@
 import { DecodeBase64ToString } from "./parseDataSnippetResponse";
+import { IsProjectRelativePath } from "./projectRelativePath";
 import { type ISnippetMetadata, type ISnippetServerResponse, type IV2Manifest } from "./types";
 
 /** A manifest tagged by the Babylon Lite Playground. */
@@ -50,10 +51,28 @@ function IsStringMap(value: unknown): value is Record<string, string> {
  */
 export function ParseBabylonLiteSnippetResponse(response: ISnippetServerResponse): IBabylonLiteSnippet | null {
     const payload = TryParseObject(response.jsonPayload ?? response.payload);
-    const code = typeof payload?.unicode === "string" && payload.unicode ? DecodeBase64ToString(payload.unicode) : payload?.code;
+    let code = payload?.code;
+    let unicodeError: Error | undefined;
+    if (payload?.unicode !== undefined) {
+        if (typeof payload.unicode !== "string") {
+            unicodeError = new Error("Babylon Lite Playground payload unicode must be a Base64-encoded UTF-8 string.");
+        } else {
+            try {
+                code = DecodeBase64ToString(payload.unicode);
+            } catch (error) {
+                if (!(error instanceof DOMException) || error.name !== "InvalidCharacterError") {
+                    throw error;
+                }
+                unicodeError = new Error("Babylon Lite Playground payload unicode must be a Base64-encoded UTF-8 string.", { cause: error });
+            }
+        }
+    }
     const manifest = TryParseObject(typeof code === "string" ? code : undefined);
     if (manifest?.kind !== "babylon-lite") {
         return null;
+    }
+    if (unicodeError) {
+        throw unicodeError;
     }
 
     const { v, kind, language, entry, files, imports, cdnBase } = manifest;
@@ -65,6 +84,7 @@ export function ParseBabylonLiteSnippetResponse(response: ISnippetServerResponse
         typeof entry !== "string" ||
         !entry ||
         !IsStringMap(files) ||
+        !Object.keys(files).every(IsProjectRelativePath) ||
         !Object.prototype.hasOwnProperty.call(files, entry) ||
         !IsStringMap(imports) ||
         (cdnBase !== undefined && typeof cdnBase !== "string")

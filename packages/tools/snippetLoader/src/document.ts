@@ -1,4 +1,5 @@
 import { DecodeBase64ToStringStrict } from "./parseDataSnippetResponse";
+import { IsProjectRelativePath } from "./projectRelativePath";
 import { type IPlaygroundPayload, type ISnippetMetadata, type ISnippetServerResponse } from "./types";
 import { EncodeUnicode } from "./unicode";
 
@@ -156,10 +157,6 @@ function IsResolutionSnapshot(value: unknown): value is IResolutionSnapshot {
             IsAbsoluteUrl(dependency.url) &&
             typeof dependency.immutable === "boolean"
     );
-}
-
-function IsProjectRelativePath(path: string): boolean {
-    return !/[:\\]/.test(path) && path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
 function AssertPlaygroundDocument(value: unknown): asserts value is IPlaygroundDocument {
