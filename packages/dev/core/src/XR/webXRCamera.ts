@@ -258,7 +258,8 @@ export class WebXRCamera extends FreeCamera {
         const transform = pose.transform;
         if (transform) {
             const orientation = transform.orientation;
-            if (orientation.x === undefined) {
+            const orientationX = orientation.x;
+            if (orientationX === undefined) {
                 // Babylon native polyfill can return an undefined orientation value
                 // When not initialized
                 return;
@@ -266,7 +267,7 @@ export class WebXRCamera extends FreeCamera {
             const pos = transform.position;
             this._referencedPosition.set(pos.x, pos.y, pos.z).scaleInPlace(this._xrSessionManager.worldScalingFactor);
 
-            this._referenceQuaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
+            this._referenceQuaternion.set(orientationX, orientation.y, orientation.z, orientation.w);
             if (!this._scene.useRightHandedSystem) {
                 this._referencedPosition.z *= -1;
                 this._referenceQuaternion.z *= -1;
@@ -291,6 +292,8 @@ export class WebXRCamera extends FreeCamera {
 
         // Update camera rigs
         const views = pose.views;
+        // The frame's active near plane, read from the render state at most once per update (it only changes between frames)
+        let activeNear: number | undefined;
         if (this.rigCameras.length !== views.length) {
             this._updateNumberOfRigCameras(views.length);
         }
@@ -339,7 +342,7 @@ export class WebXRCamera extends FreeCamera {
             // while a [0, 1] projection maps it to ~= 0. Both mappings assume the runtime's standard depth ordering.
             if (this._scene.getEngine().isNDCHalfZRange) {
                 // updateRenderState applies camera minZ changes starting on the next XR frame.
-                const near = this._xrSessionManager.session.renderState.depthNear;
+                const near = (activeNear ??= this._xrSessionManager.session.renderState.depthNear);
                 let needsHalfZConversion: boolean;
                 if (near > 0) {
                     const ndc = Vector3.TransformCoordinatesFromFloatsToRef(0, 0, -near, currentRig._projectionMatrix, TmpVectors.Vector3[0]);
@@ -380,7 +383,7 @@ export class WebXRCamera extends FreeCamera {
                 this._xrSessionManager.trySetViewportForView(currentRig.viewport, view);
 
                 // Set cameras to render to the session's render target
-                currentRig.outputRenderTarget = renderTargetTexture || this._xrSessionManager.getRenderTargetTextureForView(view);
+                currentRig.outputRenderTarget = renderTargetTexture;
             }
 
             // Replicate parent rig camera behavior

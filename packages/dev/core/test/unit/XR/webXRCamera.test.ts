@@ -5,6 +5,7 @@
 import { NullEngine } from "core/Engines";
 import { Scene } from "core/scene";
 import { WebXRCamera } from "core/XR/webXRCamera";
+import { WebXRTrackingState } from "core/XR/webXRTypes";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { Vector3, Quaternion, Matrix } from "core/Maths/math.vector";
 import { FreeCamera } from "core/Cameras/freeCamera";
@@ -200,9 +201,14 @@ describe("WebXRCamera", () => {
             return xrCamera.rigCameras[0].getProjectionMatrix();
         }
 
-        it("reads each view transform and projection once and uses the next frame's values", () => {
+        it("reads the pose, each view, the render state and each view's target once per update and uses the next frame's values", () => {
             scene.useRightHandedSystem = true;
+            const getRenderState = vi.fn(() => renderState);
+            sessionManager.session = Object.defineProperty({ updateRenderState }, "renderState", { get: getRenderState }) as unknown as XRSession;
+            const getRenderTarget = vi.spyOn(sessionManager, "getRenderTargetTextureForView");
             for (const displacement of [0, 2]) {
+                getRenderState.mockClear();
+                getRenderTarget.mockClear();
                 const inputs = (["left", "right"] as const).map((eye, index) => {
                     const projection = buildXRProjection(true);
                     projection[5] = 1 + displacement + index;
@@ -214,7 +220,9 @@ describe("WebXRCamera", () => {
                 });
                 const views = inputs.map(({ view }) => view);
                 const getViews = vi.fn(() => views);
-                const getOrientation = vi.fn(() => Quaternion.Identity());
+                const getOrientationX = vi.fn(() => 0);
+                const orientation = Object.defineProperty({ y: 0, z: 0, w: 1 }, "x", { get: getOrientationX });
+                const getOrientation = vi.fn(() => orientation);
                 const head = Object.defineProperty({ position: Vector3.Zero() }, "orientation", { get: getOrientation });
                 const getHead = vi.fn(() => head);
                 const pose = Object.defineProperties({ emulatedPosition: false }, { views: { get: getViews }, transform: { get: getHead } });
@@ -223,7 +231,10 @@ describe("WebXRCamera", () => {
                 sessionManager.onXRFrameObservable.notifyObservers(frame);
                 expect(getHead).toHaveBeenCalledTimes(1);
                 expect(getOrientation).toHaveBeenCalledTimes(1);
+                expect(getOrientationX).toHaveBeenCalledTimes(1);
                 expect(getViews).toHaveBeenCalledTimes(1);
+                expect(getRenderState).toHaveBeenCalledTimes(1);
+                expect(getRenderTarget).toHaveBeenCalledTimes(2);
                 inputs.forEach(({ getTransform, getProjection }, index) => {
                     expect(getTransform).toHaveBeenCalledTimes(1);
                     expect(getProjection).toHaveBeenCalledTimes(1);
@@ -231,6 +242,19 @@ describe("WebXRCamera", () => {
                     expect(xrCamera.rigCameras[index].fov).toBeCloseTo(2 * Math.atan2(1, 1 + displacement + index));
                 });
             }
+        });
+
+        it("still skips the update while a native runtime reports no orientation yet", () => {
+            const projectionMatrix = buildXRProjection(true);
+            const view = { eye: "left", transform: { position: { x: 1, y: 2, z: 3 }, orientation: { x: 0, y: 0, z: 0, w: 1 } }, projectionMatrix };
+            const pose = { emulatedPosition: false, transform: { position: { x: 4, y: 5, z: 6 }, orientation: {} }, views: [view] };
+            const frame = { getViewerPose: () => pose } as unknown as XRFrame;
+            const rigPosition = xrCamera.rigCameras[0].position.clone();
+            sessionManager.currentFrame = frame;
+            sessionManager.onXRFrameObservable.notifyObservers(frame);
+            expect(xrCamera.trackingState).toBe(WebXRTrackingState.TRACKING);
+            expect(xrCamera.position.asArray()).toEqual([0, 0, 0]);
+            expect(xrCamera.rigCameras[0].position.asArray()).toEqual(rigPosition.asArray());
         });
 
         // NDC z of the right-handed view-space point (0, 0, z) after the perspective divide.
