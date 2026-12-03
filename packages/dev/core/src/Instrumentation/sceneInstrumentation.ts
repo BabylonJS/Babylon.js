@@ -53,6 +53,12 @@ export class SceneInstrumentation implements IDisposable {
     private _cameraClearStarted = false;
     private _onBeforeRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
     private _onAfterRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
+    // The camera's clear that a LOD level selection callback brings into a render target's pass is left out of its time
+    private _onCameraClearInRenderTargetsObserver: Nullable<Observer<boolean>> = null;
+    private _renderTargetClearStartTime = 0;
+    private _renderTargetClearTime = 0;
+    private _renderTargetStarted = false;
+    private _renderTargetClearStarted = false;
 
     private _onAfterRenderObserver: Nullable<Observer<Scene>> = null;
 
@@ -174,25 +180,36 @@ export class SceneInstrumentation implements IDisposable {
             for (const objectRenderer of this.scene.objectRenderers) {
                 const onInitRenderingObserver = objectRenderer.onInitRenderingObservable.add(() => {
                     Tools.StartPerformanceCounter("Render targets rendering");
+                    this._renderTargetClearTime = 0;
+                    this._renderTargetClearStarted = false;
+                    this._renderTargetStarted = true;
                     this._renderTargetsRenderTime.beginMonitoring();
                 });
                 const onFinishRenderingObserver = objectRenderer.onFinishRenderingObservable.add(() => {
                     Tools.EndPerformanceCounter("Render targets rendering");
+                    this._renderTargetStarted = false;
                     this._renderTargetsRenderTime.endMonitoring(false);
+                    if (this._renderTargetClearTime !== 0) {
+                        this._renderTargetsRenderTime.addCount(-this._renderTargetClearTime, false);
+                        this._renderTargetClearTime = 0;
+                    }
                 });
                 this.scene._observersDrawingIntoCameraTarget.set(onInitRenderingObserver, () => false);
                 this.scene._observersDrawingIntoCameraTarget.set(onFinishRenderingObserver, () => false);
                 this._onBeforeRenderTargetsRenderObserver.push(onInitRenderingObserver);
                 this._onAfterRenderTargetsRenderObserver.push(onFinishRenderingObserver);
             }
+            this._onCameraClearInRenderTargetsObserver = this.scene._onCameraClearInRenderTargetsObservable.add((starts) => {
+                if (starts) {
+                    this._renderTargetClearStartTime = PrecisionDate.Now;
+                    this._renderTargetClearStarted = this._renderTargetStarted;
+                } else if (this._renderTargetClearStarted) {
+                    this._renderTargetClearStarted = false;
+                    this._renderTargetClearTime += PrecisionDate.Now - this._renderTargetClearStartTime;
+                }
+            });
         } else {
-            for (let i = 0; i < this.scene.objectRenderers.length; ++i) {
-                const objectRenderer = this.scene.objectRenderers[i];
-                objectRenderer.onInitRenderingObservable.remove(this._onBeforeRenderTargetsRenderObserver[i]);
-                objectRenderer.onFinishRenderingObservable.remove(this._onAfterRenderTargetsRenderObserver[i]);
-            }
-            this._onBeforeRenderTargetsRenderObserver.length = 0;
-            this._onAfterRenderTargetsRenderObserver.length = 0;
+            this._removeRenderTargetsObservers();
         }
     }
 
@@ -447,18 +464,19 @@ export class SceneInstrumentation implements IDisposable {
                 })
             );
             for (const objectRenderer of this.scene.objectRenderers) {
-                this._onBeforeDrawPhaseObserver.push(
-                    objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => {
-                        this._renderTime.beginMonitoring();
-                        Tools.StartPerformanceCounter("Main render");
-                    })
-                );
-                this._onAfterDrawPhaseObserver.push(
-                    objectRenderer.onAfterRenderingManagerRenderObservable.add(() => {
-                        this._renderTime.endMonitoring(false);
-                        Tools.EndPerformanceCounter("Main render");
-                    })
-                );
+                const onBeforeDrawPhaseObserver = objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => {
+                    this._renderTime.beginMonitoring();
+                    Tools.StartPerformanceCounter("Main render");
+                });
+                const onAfterDrawPhaseObserver = objectRenderer.onAfterRenderingManagerRenderObservable.add(() => {
+                    this._renderTime.endMonitoring(false);
+                    Tools.EndPerformanceCounter("Main render");
+                });
+                // time the passes and do not draw into the camera's target
+                this.scene._observersDrawingIntoCameraTarget.set(onBeforeDrawPhaseObserver, () => false);
+                this.scene._observersDrawingIntoCameraTarget.set(onAfterDrawPhaseObserver, () => false);
+                this._onBeforeDrawPhaseObserver.push(onBeforeDrawPhaseObserver);
+                this._onAfterDrawPhaseObserver.push(onAfterDrawPhaseObserver);
             }
         } else {
             this._removeRenderTimeObservers();
@@ -613,6 +631,8 @@ export class SceneInstrumentation implements IDisposable {
         }
         this._onBeforeRenderTargetsRenderObserver.length = 0;
         this._onAfterRenderTargetsRenderObserver.length = 0;
+        this.scene._onCameraClearInRenderTargetsObservable.remove(this._onCameraClearInRenderTargetsObserver);
+        this._onCameraClearInRenderTargetsObserver = null;
     }
 
     private _removeRenderTimeObservers() {

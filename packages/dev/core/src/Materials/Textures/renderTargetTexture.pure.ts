@@ -792,6 +792,10 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
             }
         });
 
+        // the render target's own clear, stages and post processes, into its target
+        scene._observersDrawingIntoCameraTarget.set(this._onBeforeRenderingManagerRenderObserver, () => false);
+        scene._observersDrawingIntoCameraTarget.set(this._onAfterRenderingManagerRenderObserver, () => false);
+
         this._resizeObserver = engine.onResizeObservable.add(() => {});
 
         this._generateMipMaps = generateMipMaps ? true : false;

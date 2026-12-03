@@ -5362,8 +5362,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @internal
      * Whether the observers a render target notifies while it is not bound may draw into the camera's target: its bind observers,
      * its object renderer's init observers and the matrix observers of its own camera, which run before it binds, and its unbind
-     * observers and its object renderer's finish observers, which run after it unbinds. Whatever target is bound when they run, an
-     * observer not known not to draw may bind the camera's target itself (EffectRenderer lets it select the camera's output).
+     * observers and its object renderer's finish observers, which run after it unbinds, and the observers of its pass, which run
+     * while its target is bound (before and after the render, the clear, before and after the rendering manager's draws). Whatever
+     * target is bound when they run, an observer not known not to draw may bind the camera's target itself (EffectRenderer lets it
+     * select the camera's output), and set a state of the pass (a scissor) that the camera's clear must not find.
      * @param camera the camera
      * @param renderTarget the render target about to render
      * @returns true if an observer may draw into the camera's target
@@ -5375,6 +5377,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._mayDrawIntoCameraTarget(renderTarget.onBeforeBindObservable) ||
             this._mayDrawIntoCameraTarget(renderer.onInitRenderingObservable) ||
             (!!ownCamera && ownCamera !== camera && this._cameraMatrixObserversMayDraw(ownCamera)) ||
+            this._mayDrawIntoCameraTarget(renderer.onBeforeRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onBeforeRenderingManagerRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderTarget.onClearObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onAfterRenderingManagerRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onAfterRenderObservable) ||
             this._mayDrawIntoCameraTarget(renderTarget.onAfterUnbindObservable) ||
             this._mayDrawIntoCameraTarget(renderer.onFinishRenderingObservable)
         );
@@ -5405,6 +5412,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _pendingClearTargetsRendered = false;
     /** The render target about to render, or rendering, for that camera: the one to bind again after a clear in its pass */
     private _pendingClearRenderTarget: Nullable<RenderTargetTexture> = null;
+    /** The camera's scene UBO and view-history pass when that render target started: its clear in the pass binds them again */
+    private _pendingClearSceneUbo: Nullable<UniformBuffer> = null;
+    private _pendingClearViewPassId = 0;
 
     /**
      * @internal
@@ -5456,6 +5466,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._clearPendingCameraFrameBuffer(camera, this._pendingClearTargetsRendered || targetsRendered, true);
             } else {
                 this._pendingClearRenderTarget = renderTarget;
+                this._pendingClearSceneUbo = this._sceneUbo;
+                this._pendingClearViewPassId = this._viewPassId;
             }
         }
     }
@@ -5471,8 +5483,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _renderRenderTargetBeforeCameraClear(camera: Camera, renderTarget: RenderTargetTexture, useCameraPostProcess: boolean): boolean {
         const pendingClearCamera = this._pendingClearCamera;
         const pendingClearRenderTarget = this._pendingClearRenderTarget;
+        const pendingClearSceneUbo = this._pendingClearSceneUbo;
+        const pendingClearViewPassId = this._pendingClearViewPassId;
         this._pendingClearCamera = camera;
         this._pendingClearRenderTarget = renderTarget;
+        this._pendingClearSceneUbo = this._sceneUbo;
+        this._pendingClearViewPassId = this._viewPassId;
         try {
             renderTarget.render(useCameraPostProcess, this.dumpNextRenderTargets);
             return this._pendingClearCamera === camera;
@@ -5480,6 +5496,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // also when the rendering throws: no request outlives it
             this._pendingClearCamera = pendingClearCamera;
             this._pendingClearRenderTarget = pendingClearRenderTarget;
+            this._pendingClearSceneUbo = pendingClearSceneUbo;
+            this._pendingClearViewPassId = pendingClearViewPassId;
         }
     }
 
@@ -5487,12 +5505,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * Clears the camera's target, whose clear was deferred, in the pass of a render target (before a callback of a mesh the pass
      * selects the LOD of, which runs before the pass clears or draws): with the camera's state, as between two render targets, then
      * with the pass's state back, and its target bound again as the pass bound it. The callback finds what it found when the
-     * camera's target was cleared before the render targets. A target with layers or faces that the scene did not render itself
-     * (bound by an observer, or the input of a post process) is bound again by its first one: the engine does not track them.
+     * camera's target was cleared before the render targets: the camera, its viewport, render pass id, transform, scene UBO and
+     * view-history pass for the clear, and no eye position forced or mirrored by the pass. The observers of the pass that ran before
+     * are known not to draw into the camera's target (else it was cleared before the render target), so the target bound is the
+     * render target's (or the input of its post process, a 2D texture). The render targets' time leaves out the whole switch.
      * @param camera the camera
      */
     private _clearPendingCameraFrameBufferInPass(camera: Camera): void {
         const engine = this._engine;
+        const observable = this._onCameraClearInRenderTargetsObservable;
+        const timed = observable.hasObservers();
+        if (timed) {
+            observable.notifyObservers(true);
+        }
         const boundTarget = engine._currentRenderTarget;
         const passCamera = this._activeCamera;
         const viewport = engine.currentViewport;
@@ -5500,13 +5525,22 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const transformIsStereo = this._transformIsStereo;
         const view = this._viewMatrix;
         const projection = this._projectionMatrix;
+        const forcedViewPosition = this._forcedViewPosition;
+        const mirroredCameraPosition = this._mirroredCameraPosition;
+        const renderTarget = this._pendingClearRenderTarget;
 
         this._activeCamera = camera;
+        this._forcedViewPosition = null;
+        this._mirroredCameraPosition = null;
         engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
         engine.setViewport(camera.viewport);
-        this._clearPendingCameraFrameBuffer(camera, true, true);
+        this._clearPendingCameraFrameBuffer(camera, true, false, renderTarget ? this._pendingClearSceneUbo : null, this._pendingClearViewPassId);
 
         this._activeCamera = passCamera;
+        this._mirroredCameraPosition = mirroredCameraPosition;
+        if (forcedViewPosition) {
+            this._forcedViewPosition = forcedViewPosition;
+        }
         engine.currentRenderPassId = renderPassId;
         if (this._transformIsStereo !== transformIsStereo) {
             // the views of a multiview camera, set for its clear: the pass draws a single view (or the reverse)
@@ -5521,12 +5555,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             engine.setViewport(viewport);
         }
         if (boundTarget) {
-            const renderTarget = this._pendingClearRenderTarget;
             if (renderTarget && renderTarget.renderTarget === boundTarget) {
                 renderTarget._bindFrameBuffer(renderTarget._currentFaceIndex, renderTarget._currentLayer);
             } else {
                 engine.bindFramebuffer(boundTarget);
             }
+        }
+        if (timed) {
+            observable.notifyObservers(false);
         }
     }
 
@@ -5541,9 +5577,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @param camera the camera
      * @param targetsRendered whether a render target rendered already
      * @param inRenderTargets whether the camera's render targets are rendering (the clear is left out of their time)
+     * @param cameraSceneUbo in the pass of a render target, the camera's scene UBO, bound for the clear only (with its view-history pass)
+     * @param cameraViewPassId the camera's view-history pass
      * @returns true if the default framebuffer is bound again: the camera's target must be bound before the camera draws
      */
-    private _clearPendingCameraFrameBuffer(camera: Camera, targetsRendered: boolean, inRenderTargets: boolean): boolean {
+    private _clearPendingCameraFrameBuffer(
+        camera: Camera,
+        targetsRendered: boolean,
+        inRenderTargets: boolean,
+        cameraSceneUbo: Nullable<UniformBuffer> = null,
+        cameraViewPassId = 0
+    ): boolean {
         const engine = this._engine;
         const timed = inRenderTargets && this._onCameraClearInRenderTargetsObservable.hasObservers();
         if (timed) {
@@ -5568,6 +5612,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             (this._projectionMatrixBeforeClear ??= new Matrix()).copyFrom(projection);
             (this._eyePositionBeforeClear ??= new Vector3()).copyFrom(camera.globalPosition);
         }
+        // The pass's UBO, which the camera's transform must not be written into (setSceneUniformBuffer has it written again)
+        const passSceneUbo = this._sceneUbo;
+        const passViewPassId = this._viewPassId;
+        const swapSceneUbo = !!cameraSceneUbo && cameraSceneUbo !== passSceneUbo;
+        if (swapSceneUbo) {
+            this.getSceneUniformBuffer().unbindEffect();
+            this.setSceneUniformBuffer(cameraSceneUbo);
+        }
+        if (cameraSceneUbo) {
+            this._viewPassId = cameraViewPassId;
+        }
         if (targetsRendered) {
             this.updateTransformMatrix();
         }
@@ -5575,6 +5630,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._intermediateRendering = false;
         this._bindAndClearCameraFrameBuffer(camera, false);
         this._intermediateRendering = intermediateRendering;
+        if (swapSceneUbo) {
+            this.getSceneUniformBuffer().unbindEffect();
+            this.setSceneUniformBuffer(passSceneUbo);
+        }
+        if (cameraSceneUbo) {
+            this._viewPassId = passViewPassId;
+        }
         const restoreDefaultFrameBuffer = defaultFrameBufferWasBound && !!engine._currentRenderTarget;
         if (restoreDefaultFrameBuffer) {
             engine.restoreDefaultFramebuffer();
@@ -5835,6 +5897,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 const pendingClearCamera = this._pendingClearCamera;
                 const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
                 const pendingClearRenderTarget = this._pendingClearRenderTarget;
+                const pendingClearSceneUbo = this._pendingClearSceneUbo;
+                const pendingClearViewPassId = this._pendingClearViewPassId;
                 try {
                     for (const step of this._cameraDrawRenderTargetStage) {
                         this._pendingClearCamera = clearPending ? camera : null;
@@ -5847,6 +5911,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     this._pendingClearCamera = pendingClearCamera;
                     this._pendingClearTargetsRendered = pendingClearTargetsRendered;
                     this._pendingClearRenderTarget = pendingClearRenderTarget;
+                    this._pendingClearSceneUbo = pendingClearSceneUbo;
+                    this._pendingClearViewPassId = pendingClearViewPassId;
                 }
 
                 if (boundingBoxRenderer && currentBoundingBoxMeshList) {

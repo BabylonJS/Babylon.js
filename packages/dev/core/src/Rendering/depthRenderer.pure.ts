@@ -233,9 +233,11 @@ export class DepthRenderer {
         this._depthMap.useCameraPostProcesses = false;
 
         // set default depth value to 1.0 (far away)
-        this._depthMap.onClearObservable.add((engine) => {
+        const onClearObserver = this._depthMap.onClearObservable.add((engine) => {
             engine.clear(this.clearColor, true, true, true);
         });
+        // clears the depth map
+        this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
 
         this._depthMap.customIsReadyFunction = (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean) => {
             if ((preWarm || refreshRate === 0) && mesh.subMeshes) {

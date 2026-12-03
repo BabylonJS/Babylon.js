@@ -1001,7 +1001,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         this._shadowMap.onBeforeBindObservable.clear();
         this._shadowMap.onBeforeRenderObservable.clear();
 
-        this._shadowMap.onBeforeRenderObservable.add((layer: number) => {
+        const onBeforeRenderObserver = this._shadowMap.onBeforeRenderObservable.add((layer: number) => {
             if (this._sceneUBOs) {
                 this._scene.setSceneUniformBuffer(this._sceneUBOs[layer]);
             }
@@ -1016,6 +1016,8 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 this._scene.finalizeSceneUbo();
             }
         });
+        // sets the cascade's transform and UBO for the pass, and does not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
 
         const onBeforeBindObserver = this._shadowMap.onBeforeBindObservable.add(() => {
             this._currentSceneUBO = this._scene.getSceneUniformBuffer();

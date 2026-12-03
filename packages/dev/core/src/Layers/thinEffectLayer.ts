@@ -437,14 +437,18 @@ export class ThinEffectLayer {
 
         let boundingBoxRendererEnabled = false;
         if (hasBoundingBoxRenderer) {
-            this._objectRenderer.onBeforeRenderObservable.add(() => {
+            const onBeforeRenderObserver = this._objectRenderer.onBeforeRenderObservable.add(() => {
                 boundingBoxRendererEnabled = this._scene.getBoundingBoxRenderer().enabled;
                 this._scene.getBoundingBoxRenderer().enabled = !this.disableBoundingBoxesFromEffectLayer && boundingBoxRendererEnabled;
             });
 
-            this._objectRenderer.onAfterRenderObservable.add(() => {
+            const onAfterRenderObserver = this._objectRenderer.onAfterRenderObservable.add(() => {
                 this._scene.getBoundingBoxRenderer().enabled = boundingBoxRendererEnabled;
             });
+
+            // set and restore a flag, and do not draw into the camera's target
+            this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
+            this._scene._observersDrawingIntoCameraTarget.set(onAfterRenderObserver, () => false);
         }
 
         this._objectRenderer.customIsReadyFunction = (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean) => {

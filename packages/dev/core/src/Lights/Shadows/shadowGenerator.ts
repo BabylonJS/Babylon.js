@@ -1171,7 +1171,7 @@ export class ShadowGenerator implements IShadowGenerator {
         this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
 
         // Record Face Index before render.
-        this._shadowMap.onBeforeRenderObservable.add((faceIndex: number) => {
+        const onBeforeRenderObserver = this._shadowMap.onBeforeRenderObservable.add((faceIndex: number) => {
             if (this._sceneUBOs) {
                 this._scene.setSceneUniformBuffer(this._sceneUBOs[0]);
             }
@@ -1187,6 +1187,8 @@ export class ShadowGenerator implements IShadowGenerator {
                 this._scene.finalizeSceneUbo();
             }
         });
+        // sets the light's transform and UBO for the pass, and does not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
 
         // Blur if required after render.
         const onAfterUnbindObserver = this._shadowMap.onAfterUnbindObservable.add(() => {
@@ -1220,7 +1222,7 @@ export class ShadowGenerator implements IShadowGenerator {
         // Clear according to the chosen filter.
         const clearZero = new Color4(0, 0, 0, 0);
         const clearOne = new Color4(1.0, 1.0, 1.0, 1.0);
-        this._shadowMap.onClearObservable.add((engine) => {
+        const onClearObserver = this._shadowMap.onClearObservable.add((engine) => {
             if (this._filter === ShadowGenerator.FILTER_PCF) {
                 engine.clear(clearOne, false, true, false);
             } else if (this.useExponentialShadowMap || this.useBlurExponentialShadowMap) {
@@ -1229,6 +1231,8 @@ export class ShadowGenerator implements IShadowGenerator {
                 engine.clear(clearOne, true, true, false);
             }
         });
+        // clears the shadow map
+        this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
 
         // Recreate on resize.
         this._shadowMap.onResizeObservable.add((rtt) => {

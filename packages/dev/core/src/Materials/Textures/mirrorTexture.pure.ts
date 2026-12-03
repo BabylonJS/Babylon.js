@@ -198,7 +198,7 @@ export class MirrorTexture extends RenderTargetTexture {
 
         let saveClipPlane: Nullable<Plane>;
 
-        this.onBeforeRenderObservable.add(() => {
+        const onBeforeRenderObserver = this.onBeforeRenderObservable.add(() => {
             if (this._sceneUBO) {
                 this._currentSceneUBO = scene.getSceneUniformBuffer();
                 scene.setSceneUniformBuffer(this._sceneUBO);
@@ -218,7 +218,7 @@ export class MirrorTexture extends RenderTargetTexture {
             scene._forcedViewPosition = eyePos; // More performant to set 2 properties here than to check both mirroredCameraPos and forcedViewPos within eye binding (which happens on critical rendering path)
         });
 
-        this.onAfterRenderObservable.add(() => {
+        const onAfterRenderObserver = this.onAfterRenderObservable.add(() => {
             if (this._sceneUBO) {
                 scene.setSceneUniformBuffer(this._currentSceneUBO);
             }
@@ -228,6 +228,9 @@ export class MirrorTexture extends RenderTargetTexture {
 
             scene.clipPlane = saveClipPlane;
         });
+        // set and restore the mirrored view, and do not draw into the camera's target
+        scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
+        scene._observersDrawingIntoCameraTarget.set(onAfterRenderObserver, () => false);
     }
 
     private _preparePostProcesses(): void {
