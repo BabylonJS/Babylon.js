@@ -124,6 +124,37 @@ describe("Playground next workspace actions", () => {
         expect(toastService.showToast).toHaveBeenCalledWith(expect.stringContaining("Choose New again"), { intent: "warning" });
     });
 
+    it("cancels a queued rerun without stopping the previous preview twice", async () => {
+        const { actions, resolverService, runService, toastService } = CreateWorkspace();
+        await actions.runAsync();
+        const resolve = vi.spyOn(resolverService, "createSnapshotAsync");
+        const run = vi.spyOn(runService, "runAsync");
+        const stop = runService.stopAsync;
+        const pending = Promise.withResolvers<void>();
+        const stopPreview = vi.spyOn(runService, "stopAsync").mockImplementationOnce(async () => {
+            await pending.promise;
+            await stop();
+        });
+
+        const rerun = actions.runAsync();
+        const canStopDuringTeardown = actions.canStop;
+        await actions.stopAsync();
+        const canRunDuringTeardown = actions.canRun;
+        const canStopAfterCancellation = actions.canStop;
+        pending.resolve();
+        await rerun;
+
+        expect(canStopDuringTeardown).toBe(true);
+        expect(canRunDuringTeardown).toBe(false);
+        expect(canStopAfterCancellation).toBe(false);
+        expect(stopPreview).toHaveBeenCalledOnce();
+        expect(resolve).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(actions.runState).toBe("stopped");
+        expect(actions.canRun).toBe(true);
+        expect(toastService.showToast).not.toHaveBeenCalled();
+    });
+
     it("stops the previous preview before publishing preparation or failure of a rerun", async () => {
         const { actions, resolverService, runService, toastService } = CreateWorkspace();
         const run = vi.spyOn(runService, "runAsync");

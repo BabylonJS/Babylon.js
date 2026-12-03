@@ -45,6 +45,20 @@ export function MakeWorkspaceActions(
         }
     };
 
+    const stopPreviewAsync = async () => {
+        isStopping = true;
+        try {
+            onChanged.notifyObservers();
+            await runService.stopAsync();
+            return true;
+        } catch (error) {
+            reportError("Could not stop the preview", error);
+            return false;
+        } finally {
+            isStopping = false;
+        }
+    };
+
     const actions = {
         onChanged,
         availability,
@@ -67,21 +81,25 @@ export function MakeWorkspaceActions(
             return availability.run && !disposed && !activeRun && !isStopping && runService.state !== "preparing";
         },
         get canStop() {
-            return availability.run && !disposed && !isStopping && (!!activeRun || runService.state === "preparing" || runService.state === "running");
+            return (
+                availability.run &&
+                !disposed &&
+                ((activeRun !== undefined && !activeRun.signal.aborted) || (!isStopping && (runService.state === "preparing" || runService.state === "running")))
+            );
         },
         runAsync: async () => {
             if (!actions.canRun) {
                 return;
             }
-            if (runService.state === "running" && (!(await actions.stopAsync()) || !actions.canRun)) {
-                return;
-            }
             const request = new AbortController();
             activeRun = request;
-            runStateOverride = "preparing";
-            frameworkVersion = undefined;
-            onChanged.notifyObservers();
             try {
+                if (runService.state === "running" && (!(await stopPreviewAsync()) || request.signal.aborted)) {
+                    return;
+                }
+                runStateOverride = "preparing";
+                frameworkVersion = undefined;
+                onChanged.notifyObservers();
                 const snapshot = await resolverService.createSnapshotAsync(documentService.document, request.signal);
                 if (request.signal.aborted) {
                     return;
@@ -107,19 +125,17 @@ export function MakeWorkspaceActions(
             if (!actions.canStop) {
                 return true;
             }
-            isStopping = true;
             activeRun?.abort();
+            if (isStopping) {
+                // The old preview is already stopping; cancel only the queued launch.
+                onChanged.notifyObservers();
+                return true;
+            }
             activeRun = undefined;
             runStateOverride = undefined;
-            onChanged.notifyObservers();
             try {
-                await runService.stopAsync();
-                return true;
-            } catch (error) {
-                reportError("Could not stop the preview", error);
-                return false;
+                return await stopPreviewAsync();
             } finally {
-                isStopping = false;
                 onChanged.notifyObservers();
             }
         },
