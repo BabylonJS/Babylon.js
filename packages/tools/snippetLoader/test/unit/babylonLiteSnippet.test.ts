@@ -61,6 +61,24 @@ describe("ParseBabylonLiteSnippetResponse", () => {
         expect(() => ParseBabylonLiteSnippetResponse(response)).toThrow("payload unicode must be a Base64-encoded UTF-8 string.");
     });
 
+    it("rejects malformed UTF-8 without changing legacy decoding", async () => {
+        const bytes = Buffer.from(JSON.stringify(manifest), "utf8");
+        bytes[bytes.indexOf("caf")] = 0xff;
+        const response = MakeResponse(manifest);
+        response.jsonPayload = JSON.stringify({ code: JSON.stringify(manifest), unicode: bytes.toString("base64") });
+
+        expect(() => ParseBabylonLiteSnippetResponse(response)).toThrow("payload unicode must be a Base64-encoded UTF-8 string.");
+
+        const legacy = await ParseSnippetResponse(response, "LITE#0", { transpile: (source) => source });
+        expect(legacy).toMatchObject({ files: { "scene.ts": "export const message = '\ufffdaf\u00e9';" } });
+    });
+
+    it("returns null for malformed UTF-8 without a plain Lite marker", () => {
+        const response = MakeResponse(manifest);
+        response.jsonPayload = JSON.stringify({ code: "classic source", unicode: "/w==" });
+        expect(ParseBabylonLiteSnippetResponse(response)).toBeNull();
+    });
+
     it("rejects a tagged Lite manifest whose entry is missing", () => {
         expect(() => ParseBabylonLiteSnippetResponse(MakeResponse({ ...manifest, entry: "missing.ts" }))).toThrow("Invalid Babylon Lite Playground manifest.");
     });

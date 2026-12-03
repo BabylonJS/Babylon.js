@@ -1,4 +1,4 @@
-import { DecodeBase64ToString } from "./parseDataSnippetResponse";
+import { DecodeBase64ToStringStrict } from "./parseDataSnippetResponse";
 import { IsProjectRelativePath } from "./projectRelativePath";
 import { type ISnippetMetadata, type ISnippetServerResponse, type IV2Manifest } from "./types";
 
@@ -58,9 +58,9 @@ export function ParseBabylonLiteSnippetResponse(response: ISnippetServerResponse
             unicodeError = new Error("Babylon Lite Playground payload unicode must be a Base64-encoded UTF-8 string.");
         } else {
             try {
-                code = DecodeBase64ToString(payload.unicode);
+                code = DecodeBase64ToStringStrict(payload.unicode);
             } catch (error) {
-                if (!(error instanceof DOMException) || error.name !== "InvalidCharacterError") {
+                if (!(error instanceof TypeError) && (!(error instanceof DOMException) || error.name !== "InvalidCharacterError")) {
                     throw error;
                 }
                 unicodeError = new Error("Babylon Lite Playground payload unicode must be a Base64-encoded UTF-8 string.", { cause: error });
