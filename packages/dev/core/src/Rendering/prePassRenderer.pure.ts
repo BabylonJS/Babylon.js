@@ -16,6 +16,15 @@ import { type SubMesh } from "../Meshes/subMesh.pure";
 import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type SmartArrayNoDuplicate } from "../Misc/smartArray";
+import {
+    type IPrePassTexturePlan,
+    CollectPlannedPostProcesses,
+    CreatePrePassTexturePlan,
+    GetPlannedPostProcesses,
+    KeepsSizedState,
+    PlanPrePassTexture,
+    ReleasePrePassTextures,
+} from "./prePassTexturePlan";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
@@ -24,114 +33,6 @@ function GetCameraOutput(camera: Nullable<Camera>): Nullable<RenderTargetTexture
     // The composition shader is single-view. A multiview attachment requires a view-aware pass.
     const output = camera?.outputRenderTarget;
     return !camera?._multiviewTexture && output?.getViewCount() === 1 && output.renderTarget ? output : null;
-}
-
-/**
- * The prepass targets of render target textures that the scene schedules in a render, each with the camera scheduling it (null: the
- * render targets of the scene); a texture scheduled by two cameras is in it twice. The arrays are reused from render to render, and
- * clearing the list releases its entries: no camera is held past the renders it scheduled textures in.
- */
-class ScheduledTargets {
-    /** The prepass targets (null: released) */
-    public readonly targets: Nullable<PrePassRenderTarget>[] = [];
-    /** The camera scheduling each of them (null: the scene) */
-    public readonly cameras: Nullable<Camera>[] = [];
-    /** The number of entries */
-    public count = 0;
-    // True if the entries differ from the ones the list had before begin() (in content or order)
-    public changed = false;
-    private _previousCount = 0;
-
-    // Starts the entries of a new render, written over the previous ones: an unchanged schedule is detected without allocating
-    public begin(): void {
-        this._previousCount = this.count;
-        this.count = 0;
-        this.changed = false;
-    }
-
-    /**
-     * Adds an entry
-     * @param target the prepass target of a scheduled texture
-     * @param camera the camera scheduling it (null: the scene)
-     */
-    public push(target: PrePassRenderTarget, camera: Nullable<Camera>): void {
-        const index = this.count++;
-        if (this.targets[index] !== target || this.cameras[index] !== camera) {
-            this.targets[index] = target;
-            this.cameras[index] = camera;
-            this.changed = true;
-        }
-    }
-
-    // Ends the entries of the render started by begin(): releases the previous entries past them
-    public end(): void {
-        for (let i = this.count; i < this._previousCount; i++) {
-            this.targets[i] = null;
-            this.cameras[i] = null;
-        }
-        if (this.count !== this._previousCount) {
-            this.changed = true;
-        }
-        this._previousCount = this.count;
-    }
-
-    /**
-     * @param target the prepass target of a texture
-     * @param camera a camera (null: the scene)
-     * @returns true if the list has this entry
-     */
-    public has(target: PrePassRenderTarget, camera: Nullable<Camera>): boolean {
-        for (let i = 0; i < this.count; i++) {
-            if (this.targets[i] === target && this.cameras[i] === camera) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // (a disposed target)
-    public remove(target: PrePassRenderTarget): void {
-        for (let i = 0; i < this.count; i++) {
-            if (this.targets[i] === target) {
-                this.targets[i] = null;
-                this.cameras[i] = null;
-            }
-        }
-    }
-
-    /**
-     * Removes the entries of a camera that scheduled textures again
-     * @param camera the camera
-     * @param targets the targets it schedules now
-     * @param first the index of the first of them in targets
-     * @param count how many they are
-     * @returns true if the camera scheduled other targets
-     */
-    public replace(camera: Camera, targets: Nullable<PrePassRenderTarget>[], first: number, count: number): boolean {
-        let removed = 0;
-        let changed = false;
-        for (let i = 0; i < this.count; i++) {
-            if (this.cameras[i] === camera) {
-                const index = targets.indexOf(this.targets[i], first);
-                if (index === -1 || index >= first + count) {
-                    changed = true;
-                }
-                this.targets[i] = null;
-                this.cameras[i] = null;
-                removed++;
-            }
-        }
-        return changed || removed !== count;
-    }
-
-    /** Releases every entry */
-    public clear(): void {
-        for (let i = 0; i < this.count; i++) {
-            this.targets[i] = null;
-            this.cameras[i] = null;
-        }
-        this.count = 0;
-    }
 }
 
 /**
@@ -174,11 +75,9 @@ export class PrePassRenderer {
     private _mrtFormats: number[] = [];
     private _mrtLayout: number[] = [];
     private _mrtNames: string[] = [];
-    // The textures that the prepass targets were last given (see _enable)
-    private _targetLayout: number[] = [];
-    private _targetTypes: number[] = [];
-    private _targetFormats: number[] = [];
     private _textureIndices: number[] = [];
+    // The textures the targets were last given (purposes, types and formats, in order), see _enable
+    private _installedLayout = "";
 
     private _multiRenderAttachments: number[];
     private _defaultAttachments: number[];
@@ -219,7 +118,6 @@ export class PrePassRenderer {
     }
 
     public set samples(n: number) {
-        this.defaultRT.samples = n;
         for (let i = 0; i < this._sceneTargets.length; i++) {
             this._sceneTargets[i].samples = n;
         }
@@ -337,24 +235,17 @@ export class PrePassRenderer {
      */
     public defaultRT: PrePassRenderTarget;
 
-    /**
-     * The number of renders of the scene during which a target of the scene that no camera renders through is kept, before it is
-     * released. Like the texture cache of a post-process, it lets a camera that is not rendered in every frame find its target again.
-     */
+    // The renders of the scene during which a target of the scene that no camera renders through is kept before it is released: like the
+    // texture cache of a post-process, it lets a camera that is not rendered in every frame find its target again
     private static readonly _UnusedSceneTargetRenders = 100;
 
-    // The targets of the scene besides the default one: one per size of camera output that no other target of the scene has.
-    // Empty unless cameras render the scene to outputs of different sizes.
+    // The targets of the scene, the default one first: one per size of camera output
     private readonly _sceneTargets: PrePassRenderTarget[] = [];
     private _sceneRenderId = 0;
     // The target of the scene that a camera rendered through last (null: the default one)
     private _lastSceneTarget: Nullable<PrePassRenderTarget> = null;
-    // What the scene schedules in its current render: the render targets of the scene and of the cameras about to be rendered, known before
-    // any camera draws, and the other textures scheduled for each camera as it is rendered (through the materials of its meshes, ...). The
-    // latter are kept for one more render, for the cameras drawn before the camera scheduling them (see _gatherRenderTargets).
-    private readonly _listedTargets = new ScheduledTargets();
-    private _gatheredTargets = new ScheduledTargets();
-    private _previousGatheredTargets = new ScheduledTargets();
+    // The render target textures with a prepass that the scene schedules, created with the first of them
+    private _plan: Nullable<IPrePassTexturePlan> = null;
 
     /**
      * Configuration for prepass effects
@@ -380,54 +271,20 @@ export class PrePassRenderer {
     public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>, camera?: Camera): void {
         if (prePassRenderTarget) {
             this._currentTarget = prePassRenderTarget;
-            prePassRenderTarget._renderedFrameId = this._scene.getFrameId();
-            if (this._scene.frameGraph) {
-                // (the frame graph renders the cameras: the scene schedules nothing for them, and the textures are not planned)
-                this._clearSchedule();
-            }
-            // A texture rendered without the scene scheduling it (texture.render() from an observer): its first render tells that it takes
-            // part in the frames (see _cameraRequiresCanvasSize). The render targets of the scene are rendered before _scheduleRenderTargets
-            // stamps them: the list is searched in the first frame a texture is in it.
-            if (
-                !prePassRenderTarget._renderedByHand &&
-                prePassRenderTarget._scheduledRenderId !== this._sceneRenderId &&
-                prePassRenderTarget._gatheredRenderId !== this._sceneRenderId &&
-                !(this._scene.renderTargetsEnabled && this._scene.customRenderTargets.indexOf(prePassRenderTarget.renderTargetTexture!) !== -1)
-            ) {
-                prePassRenderTarget._renderedByHand = true;
+            if (prePassRenderTarget.renderTargetTexture && this._plan) {
+                this._onTextureRender(prePassRenderTarget, this._plan);
             }
         } else if (camera) {
             this._engine.currentRenderPassId = camera.renderPassId;
-            // The target is selected for the up to date state of the prepass (_beforeDraw would only update it afterwards)
+            // (the target is selected for the up to date state of the prepass)
             if (this._isDirty) {
                 this._update();
             }
-            if (this._enabled && this.defaultRT.enabled) {
-                this._currentTarget = this._getSceneTarget(camera);
-                this._lastSceneTarget = this._currentTarget;
-            } else {
-                this._currentTarget = this.defaultRT;
-            }
+            this._currentTarget = this._enabled && this.defaultRT.enabled ? (this._lastSceneTarget = this._getSceneTarget(camera)) : this.defaultRT;
         } else {
             this._sceneRenderId++;
-            // (what the cameras scheduled in the previous render is kept for one more render, see _gatherRenderTargets)
-            const previous = this._previousGatheredTargets;
-            previous.clear();
-            this._previousGatheredTargets = this._gatheredTargets;
-            this._gatheredTargets = previous;
-            this._listedTargets.begin();
-            this._forgetDisposedOutputs(this.defaultRT);
-            if (this._sceneTargets.length) {
-                for (let i = 0; i < this._sceneTargets.length; i++) {
-                    this._forgetDisposedOutputs(this._sceneTargets[i]);
-                }
-                this._releaseUnusedSceneTargets();
-            }
-            if (this._scene.renderTargetsEnabled) {
-                this._scheduleRenderTargets();
-            } else {
-                this._listedTargets.end();
-            }
+            this._sweepSceneTargets();
+            this._planRenderTargets();
             this._currentTarget = this.defaultRT;
             this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
         }
@@ -451,7 +308,7 @@ export class PrePassRenderer {
     }
 
     // True if every pass renders the prepass at the size of the canvas: the geometry buffer and depth peeling renderers share textures of
-    // the prepass with buffers they create at the size of the canvas (or of the bound target, which then must keep that size).
+    // the prepass with buffers they create at the size of the canvas (or of the bound target, which then must keep that size)
     private get _keepsCanvasSize(): boolean {
         return !!this._geometryBuffer || (this._scene.useOrderIndependentTransparency && !!this._scene._depthPeelingRenderer);
     }
@@ -459,275 +316,120 @@ export class PrePassRenderer {
     /**
      * @internal
      * @param target the prepass target of a render target texture
-     * @returns true if that prepass is rendered at the size of the canvas, as before, rather than at the size of the texture
+     * @returns true if that prepass keeps the size of the canvas rather than taking the size of the texture: renderers share its textures
+     * (see _keepsCanvasSize), or a post-process it renders, with its camera or with a camera scheduling it, keeps state sized from its input
      */
     public _keepsCanvasSizeFor(target: PrePassRenderTarget): boolean {
-        if (this._keepsCanvasSize || this._requiresCanvasSize(this._getPostProcessesSource(target), false)) {
+        if (this._keepsCanvasSize || KeepsSizedState(this._getPostProcessesSource(target))) {
             return true;
         }
-        // A texture rendering the post-processes of the camera drawing it, scheduled by several cameras: its prepass keeps one size in all
-        // its renders, the size of the canvas if one of them needs it
-        const texture = target.renderTargetTexture!;
-        return (
-            texture.useCameraPostProcesses &&
-            !texture.activeCamera &&
-            (this._isScheduledByCanvasSizedCamera(this._listedTargets, target) ||
-                this._isScheduledByCanvasSizedCamera(this._gatheredTargets, target) ||
-                this._isScheduledByCanvasSizedCamera(this._previousGatheredTargets, target))
-        );
+        const plan = this._plan;
+        for (let i = 0; plan && i < plan.count; i++) {
+            if (plan.targets[i] === target && plan.last[i] >= this._sceneRenderId && KeepsSizedState(GetPlannedPostProcesses(plan, i, this._scene.activeCamera))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * The render targets of the scene and of the cameras about to be rendered are known before any camera draws: their prepass targets
-     * exist from then on (the layout of the prepass, which the post-processes they render can change, is established before the first
-     * camera draws rather than at their first render, between two cameras), and they are stamped, so that the size of a camera is decided
-     * with them from the first frame they are listed in, and without them from the first frame they no longer are.
-     * Once per render of the scene: one loop over these lists (empty for most cameras), which allocates nothing once the targets exist.
+     * Plans the render targets of the scene and of the cameras about to be rendered, known before any camera draws: their prepass targets
+     * exist from then on (the layout they add is in place before the first camera draws), and they count in exactly the renders they are
+     * listed in. Once per render of the scene: loops over these lists (empty for most cameras), allocating nothing once the targets exist.
      */
-    private _scheduleRenderTargets(): void {
+    private _planRenderTargets(): void {
         const scene = this._scene;
-        let created = this._scheduleRenderTargetList(scene.customRenderTargets, null);
-        const cameras = scene.activeCameras;
-        if (cameras && cameras.length > 0) {
-            for (let i = 0; i < cameras.length; i++) {
-                created = this._scheduleCameraRenderTargets(cameras[i]) || created;
+        if (scene.frameGraph) {
+            // (the frame graph renders the cameras: the scene schedules nothing for them)
+            if (this._plan) {
+                ReleasePrePassTextures(this._plan, Infinity);
             }
-        } else if (scene.activeCamera) {
-            created = this._scheduleCameraRenderTargets(scene.activeCamera) || created;
+            return;
         }
-        this._listedTargets.end();
-        if ((created || this._listedTargets.changed) && this._enabled) {
-            // A texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it: once
-            // these cameras are known, when they change (not in steady frames)
+        if (scene.renderTargetsEnabled) {
+            this._planRenderTargetList(scene.customRenderTargets, null);
+            const cameras = scene.activeCameras;
+            const count = cameras?.length || (scene.activeCamera ? 1 : 0);
+            for (let i = 0; i < count; i++) {
+                const camera = cameras?.length ? cameras[i] : scene.activeCamera!;
+                // (the render targets of a rig camera are rendered with each of its eyes)
+                this._planRenderTargetList(camera.customRenderTargets, camera);
+                for (let j = 0; j < camera._rigCameras.length; j++) {
+                    this._planRenderTargetList(camera._rigCameras[j].customRenderTargets, camera._rigCameras[j]);
+                }
+            }
+        }
+        if (this._plan) {
+            ReleasePrePassTextures(this._plan, this._sceneRenderId);
+            this._updateForPlan();
+        }
+    }
+
+    private _planRenderTargetList(textures: RenderTargetTexture[], camera: Nullable<Camera>): void {
+        for (let i = 0; i < textures.length; i++) {
+            this._planTexture(textures[i], camera, this._sceneRenderId, false);
+        }
+    }
+
+    // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it: updated
+    // when they change, not in steady frames)
+    private _updateForPlan(): void {
+        if (this._plan!.changed && this._enabled) {
             this._update();
         }
-    }
-
-    private _scheduleCameraRenderTargets(camera: Camera): boolean {
-        // (the render targets of a rig camera are rendered with each of its eyes)
-        let created = this._scheduleRenderTargetList(camera.customRenderTargets, camera);
-        const eyes = camera._rigCameras;
-        for (let i = 0; i < eyes.length; i++) {
-            created = this._scheduleRenderTargetList(eyes[i].customRenderTargets, eyes[i]) || created;
-        }
-        return created;
-    }
-
-    /**
-     * @param textures a list of render target textures
-     * @param camera the camera whose render targets they are (null: the render targets of the scene)
-     * @returns true if a prepass target was created for one of them
-     */
-    private _scheduleRenderTargetList(textures: Nullable<RenderTargetTexture[]>, camera: Nullable<Camera>): boolean {
-        if (!textures) {
-            return false;
-        }
-        let created = false;
-        for (let i = 0; i < textures.length; i++) {
-            const texture = textures[i];
-            if (texture.noPrePassRenderer) {
-                continue;
-            }
-            let target = texture._prePassRenderTarget;
-            if (!target) {
-                target = this._createScheduledTarget(texture);
-                created = true;
-            } else if (this._hasRenderedOnce(texture, target)) {
-                continue;
-            }
-            target._scheduledRenderId = this._sceneRenderId;
-            this._listedTargets.push(target, camera);
-        }
-        return created;
     }
 
     /**
      * @internal
-     * Takes into account the render target textures that the scene schedules for a camera, besides the listed ones (through the materials of
-     * the meshes it sees, its environment texture, scene components): called with the list the scene renders for the camera, before they
-     * render and before the camera draws, whether or not they render in this frame (refresh rate). They replace the ones this camera
-     * scheduled in the previous render, which the cameras drawn before it in this render use instead (they are known to it only now).
+     * Plans the render target textures that the scene schedules for a camera besides the listed ones (through the materials of the meshes
+     * it sees, its environment texture, scene components): called with the list the scene renders for the camera, before they render and
+     * before the camera draws, whether or not they render in this frame (refresh rate). They replace the ones this camera scheduled in the
+     * previous render, which the cameras drawn before it in this render still count (they are known only now).
      * @param camera the camera being rendered
      * @param renderTargets the render target textures the scene renders for this camera
      */
     public _gatherRenderTargets(camera: Camera, renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>): void {
-        const gathered = this._gatheredTargets;
-        const first = gathered.count;
-        const renderId = this._sceneRenderId;
-        const listed = this._listedTargets;
-        let created = false;
+        const rigParent = camera.rigParent;
         for (let i = 0; this._scene.renderTargetsEnabled && i < renderTargets.length; i++) {
             const texture = renderTargets.data[i];
-            if (texture.noPrePassRenderer) {
-                continue;
+            // (a listed texture counts in exactly the renders it is listed in, see _planRenderTargets)
+            if (camera.customRenderTargets.indexOf(texture) === -1 && (!rigParent || rigParent.customRenderTargets.indexOf(texture) === -1)) {
+                this._planTexture(texture, camera, this._sceneRenderId + 1, true);
             }
-            let target = texture._prePassRenderTarget;
-            if (!target) {
-                target = this._createScheduledTarget(texture);
-                created = true;
-            } else if (this._hasRenderedOnce(texture, target)) {
-                continue;
-            }
-            target._gatheredRenderId = renderId;
-            // (a texture listed by this camera, or by its rig camera, is planned already)
-            if (target._scheduledRenderId === renderId && (listed.has(target, camera) || (!!camera.rigParent && listed.has(target, camera.rigParent)))) {
-                continue;
-            }
-            gathered.push(target, camera);
         }
-        // (the layout of the prepass follows the cameras scheduling a texture, see _scheduleRenderTargets)
-        const changed = this._previousGatheredTargets.replace(camera, gathered.targets, first, gathered.count - first);
-        if ((created || changed) && this._enabled) {
-            this._update();
+        if (this._plan) {
+            ReleasePrePassTextures(this._plan, this._sceneRenderId + 1, camera);
+            this._updateForPlan();
         }
     }
 
-    // (as the scene component creates it when the texture is first rendered, but before, with the cameras the texture renders with)
-    private _createScheduledTarget(texture: RenderTargetTexture): PrePassRenderTarget {
-        const target = this._newRenderTarget(texture.name + "_prePassRTT", texture, this._engine.getRenderWidth(), this._engine.getRenderHeight());
-        texture._prePassRenderTarget = target;
-        return target;
-    }
-
-    /**
-     * A texture rendered once (REFRESHRATE_RENDER_ONCE) that has rendered keeps its result without rendering again, until its refresh counter
-     * is reset: it no longer takes part in the frames, except the one it rendered in (the render targets of the scene are rendered before
-     * they are scheduled). Under snapshot rendering, the recorded frame renders it in every frame. Read without advancing the scheduler of
-     * the texture.
-     * @param texture a render target texture scheduled by the scene
-     * @param target its prepass target
-     * @returns true if the texture no longer takes part in the frames
-     */
-    private _hasRenderedOnce(texture: RenderTargetTexture, target: PrePassRenderTarget): boolean {
-        return texture.refreshRate === 0 && texture.currentRefreshId !== -1 && target._renderedFrameId !== this._scene.getFrameId() && !this._engine.snapshotRendering;
-    }
-
-    /**
-     * @param target the prepass target of a render target texture
-     * @returns for a texture rendering the post-processes of the camera drawing it, scheduled in this render: the post-processes of every
-     * camera scheduling it (null otherwise), whose layout its prepass takes
-     */
-    private _getScheduledPostProcesses(target: PrePassRenderTarget): Nullable<Nullable<PostProcess>[]> {
-        const texture = target.renderTargetTexture!;
-        if (!texture.useCameraPostProcesses || texture.activeCamera) {
-            return null;
+    private _planTexture(texture: RenderTargetTexture, camera: Nullable<Camera>, last: number, gathered: boolean): void {
+        if (texture.noPrePassRenderer) {
+            return;
         }
-        const postProcesses = this._scheduledPostProcesses;
-        postProcesses.length = 0;
-        let scheduled = this._addScheduledPostProcesses(this._listedTargets, target, postProcesses);
-        scheduled = this._addScheduledPostProcesses(this._gatheredTargets, target, postProcesses) || scheduled;
-        scheduled = this._addScheduledPostProcesses(this._previousGatheredTargets, target, postProcesses) || scheduled;
-        return scheduled ? postProcesses : null;
+        let target = texture._prePassRenderTarget;
+        if (!target) {
+            // (as the scene component creates it at the first render of the texture, but before it, with the cameras scheduling it)
+            target = texture._prePassRenderTarget = this._newRenderTarget(texture.name + "_prePassRTT", texture);
+            this._plan!.changed = true;
+        } else if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && !this._engine.snapshotRendering) {
+            // A texture rendered once that has rendered keeps its result without rendering again until its refresh counter is reset: it no
+            // longer takes part (read without advancing its scheduler). Under snapshot rendering, the recorded frame renders it every frame.
+            return;
+        }
+        PlanPrePassTexture(this._plan!, target, camera, last, gathered);
     }
 
-    private _addScheduledPostProcesses(scheduled: ScheduledTargets, target: PrePassRenderTarget, postProcesses: Nullable<PostProcess>[]): boolean {
-        let found = false;
-        for (let i = 0; i < scheduled.count; i++) {
-            if (scheduled.targets[i] !== target) {
-                continue;
-            }
-            found = true;
-            // (the scene renders its render targets with its active camera, a rig camera renders its render targets with each eye)
-            const scheduler = scheduled.cameras[i] ?? this._scene.activeCamera;
-            if (!scheduler) {
-                continue;
-            }
-            const eyes = scheduler._rigCameras;
-            for (let j = 0; j < Math.max(1, eyes.length); j++) {
-                const source = eyes.length ? eyes[j]._postProcesses : scheduler._postProcesses;
-                for (let k = 0; k < source.length; k++) {
-                    if (postProcesses.indexOf(source[k]) === -1) {
-                        postProcesses.push(source[k]);
-                    }
-                }
-            }
+    // The render targets of the scene render before the render of the scene starts (see _setRenderTarget): they count in it from their
+    // render, as a texture rendered once does only then. A texture rendered without the scene scheduling it (texture.render() from an
+    // observer) counts from its first render until it is disposed, however sparse its renders are.
+    private _onTextureRender(target: PrePassRenderTarget, plan: IPrePassTexturePlan): void {
+        const scene = this._scene;
+        if (scene.renderTargetsEnabled && scene.customRenderTargets.indexOf(target.renderTargetTexture!) !== -1) {
+            PlanPrePassTexture(plan, target, null, this._sceneRenderId + 1, false);
+        } else if (target._renderId < this._sceneRenderId) {
+            PlanPrePassTexture(plan, target, null, Infinity, false);
         }
-        return found;
-    }
-
-    private _clearSchedule(): void {
-        this._listedTargets.clear();
-        this._gatheredTargets.clear();
-        this._previousGatheredTargets.clear();
-    }
-
-    /**
-     * @param texture a render target texture
-     * @param scheduler the camera scheduling it (null: the scene)
-     * @param camera the camera being rendered, or evaluated
-     * @returns the camera whose post-processes the texture renders when they are the ones of its camera: its own camera, else the camera
-     * scheduling it (the camera given, when it is one of the eyes of that camera, or when the scene schedules it), else the camera given
-     */
-    private _getTextureCamera(texture: RenderTargetTexture, scheduler: Nullable<Camera>, camera: Nullable<Camera>): Nullable<Camera> {
-        if (texture.activeCamera) {
-            return texture.activeCamera;
-        }
-        if (!scheduler || scheduler === camera || (camera && camera.rigParent === scheduler)) {
-            return camera;
-        }
-        return scheduler._rigCameras.length > 0 ? scheduler._rigCameras[0] : scheduler;
-    }
-
-    /**
-     * @param scheduled textures scheduled in this render, with the cameras scheduling them
-     * @param camera the camera evaluated
-     * @param postProcesses its post-processes
-     * @returns true if one of these textures renders one of these post-processes that needs a prepass of the size of the canvas
-     */
-    private _schedulesCanvasSizedPostProcess(scheduled: ScheduledTargets, camera: Camera, postProcesses: Nullable<PostProcess>[]): boolean {
-        for (let i = 0; i < scheduled.count; i++) {
-            const texture = scheduled.targets[i]?.renderTargetTexture;
-            if (!texture || texture.noPrePassRenderer) {
-                continue;
-            }
-            const source = texture.useCameraPostProcesses ? this._getTextureCamera(texture, scheduled.cameras[i], camera)!._postProcesses : texture.postProcesses;
-            if (source && this._sharesCanvasSizedPostProcess(postProcesses, source)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private _sharesCanvasSizedPostProcess(postProcesses: Nullable<PostProcess>[], source: Nullable<PostProcess>[]): boolean {
-        for (let j = 0; j < postProcesses.length; j++) {
-            const postProcess = postProcesses[j];
-            if (postProcess && postProcess._requiresCanvasSizedPrePass && source.indexOf(postProcess) !== -1) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * @param scheduled textures scheduled in this render, with the cameras scheduling them
-     * @param target the prepass target of a texture rendering the post-processes of the camera drawing it
-     * @returns true if a camera scheduling it in this render has post-processes needing a prepass of the size of the canvas
-     */
-    private _isScheduledByCanvasSizedCamera(scheduled: ScheduledTargets, target: PrePassRenderTarget): boolean {
-        for (let i = 0; i < scheduled.count; i++) {
-            if (scheduled.targets[i] !== target) {
-                continue;
-            }
-            // (the scene renders its render targets with its active camera)
-            const scheduler = scheduled.cameras[i] ?? this._scene.activeCamera;
-            if (!scheduler) {
-                continue;
-            }
-            const eyes = scheduler._rigCameras;
-            if (eyes.length === 0 ? this._requiresCanvasSize(scheduler._postProcesses, false) : this._eyesRequireCanvasSize(eyes)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private _eyesRequireCanvasSize(eyes: Camera[]): boolean {
-        for (let i = 0; i < eyes.length; i++) {
-            if (this._requiresCanvasSize(eyes[i]._postProcesses, false)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private _geometryBuffer: Nullable<GeometryBufferRenderer>;
@@ -774,7 +476,7 @@ export class PrePassRenderer {
     private readonly _postProcessesSourceForThisPass: PostProcess[] = [];
     private readonly _postProcessChainForThisPass: PostProcess[] = [];
     private readonly _postProcessesForUpdate: PostProcess[] = [];
-    private readonly _scheduledPostProcesses: Nullable<PostProcess>[] = [];
+    private readonly _plannedPostProcesses: Nullable<PostProcess>[] = [];
 
     /**
      * Indicates if the prepass is enabled
@@ -824,6 +526,7 @@ export class PrePassRenderer {
         RegisterGeometryBufferRendererSceneComponent(GeometryBufferRenderer);
         PrePassRenderer._SceneComponentInitialization(this._scene);
         this.defaultRT = this._createRenderTarget("sceneprePassRT", null);
+        this._sceneTargets.push(this.defaultRT);
         this._currentTarget = this.defaultRT;
     }
 
@@ -836,7 +539,7 @@ export class PrePassRenderer {
      * @internal
      */
     public _createRenderTarget(name: string, renderTargetTexture: Nullable<RenderTargetTexture>): PrePassRenderTarget {
-        const rt = this._newRenderTarget(name, renderTargetTexture, this._engine.getRenderWidth(), this._engine.getRenderHeight());
+        const rt = this._newRenderTarget(name, renderTargetTexture);
 
         if (this._enabled) {
             // The pre-pass renderer is already enabled, so make sure we create the render target with the correct number of textures
@@ -846,7 +549,7 @@ export class PrePassRenderer {
         return rt;
     }
 
-    private _newRenderTarget(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, width: number, height: number): PrePassRenderTarget {
+    private _newRenderTarget(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, width = this._engine.getRenderWidth(), height = this._engine.getRenderHeight()) {
         const rt = new PrePassRenderTarget(name, renderTargetTexture, { width, height }, 0, this._scene, {
             generateMipMaps: false,
             generateStencilBuffer: this._engine.isStencilEnable,
@@ -856,13 +559,16 @@ export class PrePassRenderer {
         });
 
         this.renderTargets.push(rt);
+        if (renderTargetTexture) {
+            this._plan ??= CreatePrePassTexturePlan();
+        }
 
         return rt;
     }
 
     /**
-     * Gets the target of the scene for a camera: the one that has the size of the camera's output. Cameras whose outputs have
-     * different sizes each keep their target from frame to frame, instead of resizing (reallocating) a shared one at each camera.
+     * Gets the target of the scene for a camera: the one that has the size of the camera's output. Cameras whose outputs have different
+     * sizes each keep their target from frame to frame, instead of resizing (reallocating) a shared one at each camera.
      * @param camera the camera about to render the scene
      * @returns the target the scene renders this camera in
      */
@@ -873,10 +579,8 @@ export class PrePassRenderer {
         if (this._keepsCanvasSize) {
             // The geometry buffer or depth peeling renderer shares textures of the default target: the scene keeps that single target, at
             // the size of the canvas, for every camera, as it always did
-            this._useSceneTarget(defaultRT, null, defaultRT.getRenderWidth() !== canvasWidth || defaultRT.getRenderHeight() !== canvasHeight);
-            return defaultRT;
+            return this._useSceneTarget(defaultRT, null, defaultRT.getRenderWidth() !== canvasWidth || defaultRT.getRenderHeight() !== canvasHeight);
         }
-
         const last = this._lastSceneTarget;
         if (
             last &&
@@ -886,10 +590,8 @@ export class PrePassRenderer {
             (GetCameraOutput(camera)?.uniqueId ?? -1) === this._lastCameraOutputId
         ) {
             // This camera overlays its image on the one the previous camera drew to the same output in this frame, whose color _beforeDraw
-            // does not clear: it renders through the same target, whatever changed since that camera selected it (a render target texture
-            // rendering the post-processes of this camera, first rendered from an observer or a material after the previous camera drew:
-            // nothing tells about it before, unlike the listed ones, see _scheduleRenderTargets)
-            last._sceneRenderId = this._sceneRenderId;
+            // does not clear: it renders through the same target, whatever changed since (a texture first rendered between the two cameras)
+            last._renderId = this._sceneRenderId;
             return last;
         }
 
@@ -902,73 +604,137 @@ export class PrePassRenderer {
                 ((wrapper.width !== canvasWidth || wrapper.height !== canvasHeight) && this._outputRequiresCanvasSize(output!, camera)))
         ) {
             // Both eyes at once (not a draw that a target of the scene, single view, receives), or post-processes keeping state sized from
-            // their input across cameras, on a camera drawing to this output: a target of the size of the canvas, as before
+            // their input on a camera drawing to this output: a target of the size of the canvas, as before
             output = null;
             wrapper = null;
         }
         const width = wrapper ? wrapper.width : canvasWidth;
         const height = wrapper ? wrapper.height : canvasHeight;
-        if (defaultRT.getRenderWidth() === width && defaultRT.getRenderHeight() === height) {
-            this._useSceneTarget(defaultRT, output, false);
-            return defaultRT;
-        }
-        return this._findSceneTarget(output, width, height);
-    }
-
-    /**
-     * @param postProcesses the post-processes of a camera
-     * @param sceneCamera true for the post-processes of a camera rendering the scene, false for those a render target texture renders
-     * @returns true if one of them keeps state sized from its input that the cameras it processes share. A post-process keeping that state
-     * per camera (a TAA history) does not share it between the cameras rendering the scene, but does with a render target texture
-     * rendering the post-processes of its camera (the same camera, at another size)
-     */
-    private _requiresCanvasSize(postProcesses: Nullable<PostProcess>[], sceneCamera: boolean): boolean {
-        for (let i = 0; i < postProcesses.length; i++) {
-            const postProcess = postProcesses[i];
-            if (postProcess && postProcess._requiresCanvasSizedPrePass && !(sceneCamera && postProcess._keepsSizedStatePerCamera)) {
-                return true;
+        const targets = this._sceneTargets;
+        for (let i = 0; i < targets.length; i++) {
+            if (targets[i].getRenderWidth() === width && targets[i].getRenderHeight() === height) {
+                return this._useSceneTarget(targets[i], output, false);
             }
         }
-        return false;
+        // No target has this size. A target whose outputs were all resized away from its size or disposed follows them: the one this output
+        // rendered through first (like the eyes of an XR camera, resized together), the default one first (it takes the size of the first
+        // output of the scene), then any other. A target that an output still has the size of is kept, even when no camera rendered through
+        // it lately (cameras rendered in turn): _sweepSceneTargets releases it once no camera renders through it anymore.
+        let free: Nullable<PrePassRenderTarget> = null;
+        for (let i = 0; i < targets.length; i++) {
+            const left = this._outputsLeft(targets[i], canvasWidth, canvasHeight);
+            if (left && (targets[i]._renderId < 0 || targets[i]._outputs.indexOf(output) !== -1)) {
+                free = targets[i];
+                break;
+            }
+            free ??= left ? targets[i] : null;
+        }
+        return this._useSceneTarget(free ?? this._createSceneTarget(width, height), output, true);
+    }
+
+    // True if the outputs a target of the scene rendered for (null: the canvas) all have another size now, or were disposed
+    private _outputsLeft(target: PrePassRenderTarget, canvasWidth: number, canvasHeight: number): boolean {
+        const outputs = target._outputs;
+        for (let i = 0; i < outputs.length; i++) {
+            const wrapper = outputs[i]?.renderTarget;
+            if ((wrapper || !outputs[i]) && (wrapper?.width ?? canvasWidth) === target.getRenderWidth() && (wrapper?.height ?? canvasHeight) === target.getRenderHeight()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Records that a camera renders the scene through a target, for an output (null: the canvas) whose size the target has (or takes when
+    // it is bound, see PrePassRenderTarget._checkSize). A claimed target is given to this output: the outputs it rendered for no longer follow it.
+    private _useSceneTarget(target: PrePassRenderTarget, output: Nullable<RenderTargetTexture>, claim: boolean): PrePassRenderTarget {
+        if (claim) {
+            target._outputs.length = 0;
+        }
+        if (target._outputs.indexOf(output) === -1) {
+            target._outputs.push(output);
+        }
+        target._output = output;
+        target._renderId = this._sceneRenderId;
+        return target;
+    }
+
+    private _createSceneTarget(width: number, height: number): PrePassRenderTarget {
+        const defaultRT = this.defaultRT;
+        const rt = this._newRenderTarget(defaultRT.name, null, width, height);
+        this._sceneTargets.push(rt);
+        // The textures, samples, post-processes and state that _enable gave the default target
+        rt.updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
+        if (rt.samples !== defaultRT.samples) {
+            rt.samples = defaultRT.samples;
+        }
+        rt._beforeCompositionPostProcesses.push(...defaultRT._beforeCompositionPostProcesses);
+        rt.enabled = defaultRT.enabled;
+        return rt;
+    }
+
+    // Once per render of the scene: forgets the disposed outputs of the targets of the scene (an XR session creates new ones), and releases
+    // the targets no camera rendered through for _UnusedSceneTargetRenders renders (their output was resized or disposed, or its camera is
+    // no longer rendered). The default target is kept: when idle, it replaces the target cameras rendered through last.
+    private _sweepSceneTargets(): void {
+        const targets = this._sceneTargets;
+        const defaultRT = this.defaultRT;
+        const oldest = this._sceneRenderId - PrePassRenderer._UnusedSceneTargetRenders;
+        let latest: Nullable<PrePassRenderTarget> = null;
+        for (let i = targets.length - 1; i >= 0; i--) {
+            const target = targets[i];
+            const outputs = target._outputs;
+            for (let j = outputs.length - 1; j >= 0; j--) {
+                if (outputs[j] && !outputs[j]!.renderTarget) {
+                    outputs.splice(j, 1);
+                }
+            }
+            if (target._output && !target._output.renderTarget) {
+                target._output = null;
+            }
+            if (target !== defaultRT && target._renderId < oldest) {
+                // (removes itself from the list)
+                target.dispose();
+            } else if (target !== defaultRT && (!latest || target._renderId >= latest._renderId)) {
+                latest = target;
+            }
+        }
+        if (latest && defaultRT._renderId < oldest) {
+            // (released first, to hold less memory)
+            defaultRT._output = latest._output;
+            defaultRT._outputs.length = 0;
+            defaultRT._outputs.push(...latest._outputs);
+            defaultRT._renderId = latest._renderId;
+            const size = { width: latest.getRenderWidth(), height: latest.getRenderHeight() };
+            latest.dispose();
+            defaultRT.resize(size);
+            defaultRT._internalTextureDirty = true;
+        }
     }
 
     /**
      * @param camera a camera rendering the scene
      * @returns true if the camera renders the scene in a target of the size of the canvas, whatever the size of its output: one of its
-     * post-processes keeps state sized from its input that cameras share, or keeps it per camera while a render target texture renders
-     * that post-process too. The prepass of that texture has the size of the canvas (see _keepsCanvasSizeFor), and the post-process is
-     * activated for the texture with the input it was last given: fed at two sizes, the state would be created again at every pass.
-     * Only the textures taking part in the frames count, not those that keep a prepass they no longer render: the textures that the scene
-     * schedules (listed in the render targets of the scene or of a rendered camera, or scheduled for a camera through the materials of its
-     * meshes...), for as long as it schedules them, whatever their refresh rate, except a texture rendered once that has rendered (see
-     * _hasRenderedOnce), with the cameras scheduling them, and a texture rendered by hand (texture.render() from an observer) from its first
-     * render until it is disposed, however sparse its renders are.
+     * post-processes keeps state sized from its input that the cameras share, or keeps it per camera while a texture taking part in this
+     * render renders it too (its prepass has the size of the canvas, and the post-process is activated for it with the input it was last
+     * given: fed at two sizes, the state would be created again at every pass). Only the planned textures count (see prePassTexturePlan).
      */
     private _cameraRequiresCanvasSize(camera: Camera): boolean {
         const postProcesses = camera._postProcesses;
-        if (this._requiresCanvasSize(postProcesses, true)) {
+        if (KeepsSizedState(postProcesses, "shared")) {
             return true;
         }
-        if (!this._requiresCanvasSize(postProcesses, false)) {
+        const plan = this._plan;
+        if (!plan || !KeepsSizedState(postProcesses, "perCamera")) {
             return false;
         }
-        if (
-            this._schedulesCanvasSizedPostProcess(this._listedTargets, camera, postProcesses) ||
-            this._schedulesCanvasSizedPostProcess(this._gatheredTargets, camera, postProcesses) ||
-            this._schedulesCanvasSizedPostProcess(this._previousGatheredTargets, camera, postProcesses)
-        ) {
-            return true;
-        }
-        const renderTargets = this.renderTargets;
-        const renderId = this._sceneRenderId;
-        for (let i = 0; i < renderTargets.length; i++) {
-            const target = renderTargets[i];
-            const texture = target.renderTargetTexture;
-            if (!texture || texture.noPrePassRenderer || !target._renderedByHand || target._scheduledRenderId === renderId || target._gatheredRenderId === renderId) {
-                continue;
-            }
-            const source = texture.useCameraPostProcesses ? this._getTextureCamera(texture, null, camera)!._postProcesses : texture.postProcesses;
-            if (source && this._sharesCanvasSizedPostProcess(postProcesses, source)) {
+        for (let i = 0; i < plan.count; i++) {
+            const texture = plan.targets[i]?.renderTargetTexture;
+            if (
+                texture &&
+                !texture.noPrePassRenderer &&
+                plan.last[i] >= this._sceneRenderId &&
+                KeepsSizedState(postProcesses, "perCamera", GetPlannedPostProcesses(plan, i, camera))
+            ) {
                 return true;
             }
         }
@@ -987,188 +753,15 @@ export class PrePassRenderer {
             return true;
         }
         const cameras = this._scene.activeCameras;
-        if (!cameras) {
-            return false;
-        }
-        for (let i = 0; i < cameras.length; i++) {
-            const other = cameras[i];
-            if (other !== camera && other.outputRenderTarget === output && this._cameraRequiresCanvasSize(other)) {
-                return true;
-            }
-            const eyes = other._rigCameras;
-            for (let j = 0; j < eyes.length; j++) {
-                if (eyes[j] !== camera && eyes[j].outputRenderTarget === output && this._cameraRequiresCanvasSize(eyes[j])) {
+        for (let i = 0; cameras && i < cameras.length; i++) {
+            for (let j = -1; j < cameras[i]._rigCameras.length; j++) {
+                const other = j < 0 ? cameras[i] : cameras[i]._rigCameras[j];
+                if (other !== camera && other.outputRenderTarget === output && this._cameraRequiresCanvasSize(other)) {
                     return true;
                 }
             }
         }
         return false;
-    }
-
-    private _findSceneTarget(output: Nullable<RenderTargetTexture>, width: number, height: number): PrePassRenderTarget {
-        const defaultRT = this.defaultRT;
-        const targets = this._sceneTargets;
-        let target: Nullable<PrePassRenderTarget> = null;
-        for (let i = 0; i < targets.length; i++) {
-            if (targets[i].getRenderWidth() === width && targets[i].getRenderHeight() === height) {
-                this._useSceneTarget(targets[i], output, false);
-                return targets[i];
-            }
-        }
-
-        // No target has this size. A target whose outputs were all resized away from its size or disposed follows them: the one this output
-        // rendered through first (like the eyes of an XR camera, resized together, as the default target follows the canvas: _checkSize
-        // resizes it when it is bound), then any other (an XR session creates its outputs again). The default target takes the size of the
-        // first output of the scene. A target that an output still has the size of is kept, even when no camera rendered through it lately
-        // (cameras rendered in turn, one per frame): _releaseUnusedSceneTargets releases it once no camera renders through it anymore.
-        if (defaultRT._sceneRenderId < 0 || this._outputsLeft(defaultRT, output, true)) {
-            target = defaultRT;
-        }
-        for (let i = 0; !target && i < targets.length; i++) {
-            if (this._outputsLeft(targets[i], output, true)) {
-                target = targets[i];
-            }
-        }
-        if (!target && this._outputsLeft(defaultRT, output, false)) {
-            target = defaultRT;
-        }
-        for (let i = 0; !target && i < targets.length; i++) {
-            if (this._outputsLeft(targets[i], output, false)) {
-                target = targets[i];
-            }
-        }
-
-        target ??= this._createSceneTarget(width, height);
-        this._useSceneTarget(target, output, true);
-        return target;
-    }
-
-    /**
-     * @returns true if the outputs of the target (the canvas included) all have another size now, or were disposed
-     * @param target a target of the scene
-     * @param output the output (null: the canvas)
-     * @param own true to only take a target that was rendered through for this output
-     */
-    private _outputsLeft(target: PrePassRenderTarget, output: Nullable<RenderTargetTexture>, own: boolean): boolean {
-        const outputs = target._outputs;
-        if (own && outputs.indexOf(output) === -1) {
-            return false;
-        }
-        const width = target.getRenderWidth();
-        const height = target.getRenderHeight();
-        for (let i = 0; i < outputs.length; i++) {
-            const wrapper = outputs[i] ? outputs[i]!.renderTarget : null;
-            if (outputs[i] && !wrapper) {
-                // disposed
-                continue;
-            }
-            const outputWidth = wrapper ? wrapper.width : this._engine.getRenderWidth(true);
-            const outputHeight = wrapper ? wrapper.height : this._engine.getRenderHeight(true);
-            if (outputWidth === width && outputHeight === height) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Records that a camera renders the scene through a target
-     * @param target the target of the scene
-     * @param output the output of the camera (null: the canvas), whose size the target has (or takes when it is bound)
-     * @param claim true if the target is given to this output with another size: the outputs it rendered for no longer follow it
-     */
-    private _useSceneTarget(target: PrePassRenderTarget, output: Nullable<RenderTargetTexture>, claim: boolean): void {
-        if (claim) {
-            target._outputs.length = 0;
-        }
-        const outputs = target._outputs;
-        if (outputs.indexOf(output) === -1) {
-            outputs.push(output);
-        }
-        target._output = output;
-        target._sceneRenderId = this._sceneRenderId;
-    }
-
-    /**
-     * Forgets the disposed outputs of a target (an XR session creates new ones), rather than holding them and scanning them for every
-     * camera: once per render of the scene, whether or not cameras keep rendering through the target
-     * @param target a target of the scene
-     */
-    private _forgetDisposedOutputs(target: PrePassRenderTarget): void {
-        const outputs = target._outputs;
-        for (let i = outputs.length - 1; i >= 0; i--) {
-            if (outputs[i] && !outputs[i]!.renderTarget) {
-                outputs.splice(i, 1);
-            }
-        }
-        if (target._output && !target._output.renderTarget) {
-            target._output = null;
-        }
-    }
-
-    private _createSceneTarget(width: number, height: number): PrePassRenderTarget {
-        const defaultRT = this.defaultRT;
-        const rt = this._newRenderTarget(defaultRT.name, null, width, height);
-        this._sceneTargets.push(rt);
-
-        // The textures, samples, post-processes and state that _enable gave the default target
-        rt.updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
-        if (rt.samples !== defaultRT.samples) {
-            rt.samples = defaultRT.samples;
-        }
-        for (let i = 0; i < defaultRT._beforeCompositionPostProcesses.length; i++) {
-            rt._beforeCompositionPostProcesses.push(defaultRT._beforeCompositionPostProcesses[i]);
-        }
-        rt.enabled = defaultRT.enabled;
-        // Only the default target is linked with the geometry buffer renderer
-        rt._internalTextureDirty = false;
-
-        return rt;
-    }
-
-    /**
-     * Releases the targets of the scene that no camera rendered through for _UnusedSceneTargetRenders renders of the scene: the output
-     * they had the size of was resized or disposed, or its camera is no longer rendered (it was disposed, deactivated, its XR session ended).
-     */
-    private _releaseUnusedSceneTargets(): void {
-        const targets = this._sceneTargets;
-        const oldest = this._sceneRenderId - PrePassRenderer._UnusedSceneTargetRenders;
-        for (let i = targets.length - 1; i >= 0; i--) {
-            if (targets[i]._sceneRenderId < oldest) {
-                // removes itself from the list
-                targets[i].dispose();
-            }
-        }
-
-        const defaultRT = this.defaultRT;
-        if (targets.length && defaultRT._sceneRenderId < oldest) {
-            // No camera renders at the size of the default target anymore. It replaces the target that cameras last rendered through
-            // (released first, to hold less memory), to remain where the scene is rendered instead of holding textures that nothing renders into.
-            let target = targets[0];
-            for (let i = 1; i < targets.length; i++) {
-                if (targets[i]._sceneRenderId > target._sceneRenderId) {
-                    target = targets[i];
-                }
-            }
-            const width = target.getRenderWidth();
-            const height = target.getRenderHeight();
-            defaultRT._output = target._output;
-            defaultRT._outputs.length = 0;
-            for (let i = 0; i < target._outputs.length; i++) {
-                defaultRT._outputs.push(target._outputs[i]);
-            }
-            defaultRT._sceneRenderId = target._sceneRenderId;
-            target.dispose();
-            defaultRT.resize({ width, height });
-            defaultRT._internalTextureDirty = true;
-        }
-    }
-
-    private _releaseSceneTargets(): void {
-        const targets = this._sceneTargets;
-        for (let i = targets.length - 1; i >= 0; i--) {
-            targets[i].dispose();
-        }
     }
 
     /**
@@ -1187,10 +780,8 @@ export class PrePassRenderer {
         if (this._lastSceneTarget === renderTarget) {
             this._lastSceneTarget = null;
         }
-        if (renderTarget.renderTargetTexture) {
-            this._listedTargets.remove(renderTarget);
-            this._gatheredTargets.remove(renderTarget);
-            this._previousGatheredTargets.remove(renderTarget);
+        if (renderTarget.renderTargetTexture && this._plan) {
+            ReleasePrePassTextures(this._plan, Infinity, undefined, renderTarget);
         }
     }
 
@@ -1539,18 +1130,12 @@ export class PrePassRenderer {
             }
         }
 
-        // A target that already has these textures (the same purposes, types and formats, in the same order) keeps them, and what was
-        // drawn into them in this frame. They are compared with what the targets were last given, not with the previous layout: the
-        // types of TextureFormats can be changed, and the prepass disabled in between.
-        let layoutChanged = this._targetLayout.length !== this._mrtLayout.length;
-        for (let i = 0; !layoutChanged && i < this._mrtLayout.length; i++) {
-            layoutChanged = this._targetLayout[i] !== this._mrtLayout[i] || this._targetTypes[i] !== this._mrtTypes[i] || this._targetFormats[i] !== this._mrtFormats[i];
-        }
+        // The targets keep the textures they were given, and what was drawn into them in this frame, when the purposes, types and formats
+        // are unchanged, in order (TextureFormats can be changed, and the prepass disabled in between). Only built when the prepass updates.
+        const layout = `${this._mrtLayout}|${this._mrtTypes}|${this._mrtFormats}`;
+        const layoutChanged = layout !== this._installedLayout;
         if (layoutChanged) {
-            // (_resetLayout creates new arrays at each update)
-            this._targetLayout = this._mrtLayout;
-            this._targetTypes = this._mrtTypes;
-            this._targetFormats = this._mrtFormats;
+            this._installedLayout = layout;
             // The targets no longer hold what the previous camera of the frame drew: the next one does not overlay it (see _beforeDraw)
             this._lastCameraFrame = -1;
         }
@@ -1669,7 +1254,7 @@ export class PrePassRenderer {
         }
 
         if (prePassRenderTarget._internalTextureDirty) {
-            // The geometry buffer renderer is linked with the default target: the other targets of the scene do not refresh the link
+            // (the geometry buffer renderer is linked with the default target: the other targets of the scene do not refresh the link)
             if (prePassRenderTarget === this.defaultRT || prePassRenderTarget.renderTargetTexture) {
                 this._updateGeometryBufferLayout();
             }
@@ -1782,18 +1367,18 @@ export class PrePassRenderer {
             }
         }
 
-        if (enablePrePass) {
-            this._setRenderTargetEnabled(this.defaultRT, true);
-            for (let i = 0; i < this._sceneTargets.length; i++) {
-                this._setRenderTargetEnabled(this._sceneTargets[i], true);
-            }
+        for (let i = 0; enablePrePass && i < this._sceneTargets.length; i++) {
+            this._setRenderTargetEnabled(this._sceneTargets[i], true);
         }
 
         let postProcesses;
+        const planned = this._plannedPostProcesses;
 
         for (let i = 0; i < this.renderTargets.length; i++) {
             if (this.renderTargets[i].renderTargetTexture) {
-                postProcesses = this._getScheduledPostProcesses(this.renderTargets[i]) ?? this._getPostProcessesSource(this.renderTargets[i]);
+                // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it)
+                const isPlanned = !!this._plan && CollectPlannedPostProcesses(this._plan, this.renderTargets[i], this._scene.activeCamera, planned);
+                postProcesses = isPlanned ? planned : this._getPostProcessesSource(this.renderTargets[i]);
             } else {
                 // When there are multiple active cameras, we have to choose one. We assume it's the first one and not scene.activeCamera, because in a number of cases,
                 // _update() will be called from an async method, meaning the active camera will be the last one in the list of active cameras,
@@ -1834,12 +1419,14 @@ export class PrePassRenderer {
             }
         }
 
-        // (holds no post-process, nor its camera, past the update)
-        this._scheduledPostProcesses.length = 0;
-
-        if (this._sceneTargets.length && !this.defaultRT.enabled) {
-            // The scene no longer renders a prepass (a render target texture still can)
-            this._releaseSceneTargets();
+        // (holds no post-process past the update)
+        planned.length = 0;
+        if (this._plan) {
+            this._plan.changed = false;
+        }
+        // The scene no longer renders a prepass (a render target texture still can): only the default target is kept
+        for (let i = this._sceneTargets.length - 1; i > 0 && !this.defaultRT.enabled; i--) {
+            this._sceneTargets[i].dispose();
         }
 
         this._markAllMaterialsAsPrePassDirty();
@@ -1866,7 +1453,7 @@ export class PrePassRenderer {
         for (let i = this.renderTargets.length - 1; i >= 0; i--) {
             this.renderTargets[i].dispose();
         }
-        this._clearSchedule();
+        this._plan = null;
 
         for (let i = 0; i < this._effectConfigurations.length; i++) {
             if (this._effectConfigurations[i].dispose) {

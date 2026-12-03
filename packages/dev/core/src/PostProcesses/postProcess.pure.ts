@@ -326,18 +326,12 @@ export class PostProcess {
     public _prePassEffectConfiguration: PrePassEffectConfiguration;
 
     /**
-     * True if this post process keeps, across the cameras it is attached to, state sized from its input (a history, a depth map): the
-     * prepass renderer then renders these cameras in a target of the size of the canvas, so the input of the post process keeps that size.
+     * Set if this post process keeps state sized from its input (a depth map, a history): "shared" by the cameras it processes, which the
+     * prepass renderer then renders at the size of the canvas, or kept "perCamera", which a render target texture rendering it shares with
+     * its camera (that camera then renders at the size of the canvas too, like the prepass of the texture)
      * @internal
      */
-    public _requiresCanvasSizedPrePass = false;
-
-    /**
-     * True if the state of this post process sized from its input is kept per camera (see _requiresCanvasSizedPrePass): the cameras rendering
-     * the scene at different sizes do not share it, but a render target texture rendering the post-processes of its camera does.
-     * @internal
-     */
-    public _keepsSizedStatePerCamera = false;
+    public _prePassSizedState?: "shared" | "perCamera";
 
     /**
      * Returns the fragment url or shader name used in the post process.

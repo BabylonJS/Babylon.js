@@ -1972,13 +1972,12 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(passes.map((pass) => pass.camera)).toEqual(["xr_L", "xr_R", "spectator"]);
         expect(texture._prePassRenderTarget).toBeTruthy();
         const createRenderTarget = vi.spyOn(prePass, "_createRenderTarget");
-        const schedule = vi.spyOn(prePass as unknown as { _scheduleRenderTargets: () => void }, "_scheduleRenderTargets");
+        const schedule = vi.spyOn(prePass as unknown as { _planRenderTargets: () => void }, "_planRenderTargets");
         const gather = vi.spyOn(prePass, "_gatherRenderTargets");
         const update = vi.spyOn(prePass as unknown as { _update: () => void }, "_update");
-        // the arrays of the scheduled textures, reused from render to render
-        type Scheduled = { targets: unknown[]; cameras: unknown[] };
-        const lists = prePass as unknown as Record<"_listedTargets" | "_gatheredTargets" | "_previousGatheredTargets", Scheduled>;
-        const scheduledArrays = () => new Set([lists._listedTargets, lists._gatheredTargets, lists._previousGatheredTargets].flatMap((list) => [list.targets, list.cameras]));
+        // the arrays of the planned textures, reused from render to render
+        const plan = (prePass as unknown as { _plan: Record<"targets" | "cameras" | "last" | "gathered", unknown[]> })._plan;
+        const scheduledArrays = () => new Set([plan.targets, plan.cameras, plan.last, plan.gathered]);
         const arraysBefore = scheduledArrays();
         const capacities = () => [...scheduledArrays()].map((array) => array.length).sort();
         const capacitiesBefore = capacities();

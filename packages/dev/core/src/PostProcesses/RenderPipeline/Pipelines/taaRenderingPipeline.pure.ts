@@ -508,8 +508,7 @@ export class TAARenderingPipeline extends PostProcessRenderPipeline {
         }
         // Each camera has its own history, recreated when the size of the post process changes for that camera: cameras rendering the scene
         // at different sizes keep theirs, but a render target texture rendering the post-processes of its camera needs the size of the canvas
-        this._taaPostProcess._requiresCanvasSizedPrePass = true;
-        this._taaPostProcess._keepsSizedStatePerCamera = true;
+        this._taaPostProcess._prePassSizedState = "perCamera";
 
         this._taaPostProcess.samples = this._msaaSamples;
 

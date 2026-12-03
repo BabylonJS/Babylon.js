@@ -71,37 +71,11 @@ export class PrePassRenderTarget extends MultiRenderTarget {
     public readonly _outputs: Nullable<RenderTargetTexture>[] = [];
 
     /**
-     * The render of the scene (counted by the prepass renderer) in which a camera last rendered through this target (-1: none did yet)
+     * The last render of the scene (counted by the prepass renderer) this target is used in (-1: none yet): a camera rendered the scene
+     * through it, or the scene schedules its `renderTargetTexture` (Infinity: rendered by hand, see prePassTexturePlan)
      * @internal
      */
-    public _sceneRenderId = -1;
-
-    /**
-     * The render of the scene (counted by the prepass renderer) for which the `renderTargetTexture` of this target was last found in the
-     * render targets of the scene or of a rendered camera (-1: never)
-     * @internal
-     */
-    public _scheduledRenderId = -1;
-
-    /**
-     * The render of the scene (counted by the prepass renderer) for which the scene last scheduled the `renderTargetTexture` of this target
-     * for a camera otherwise (through the materials of its meshes, ...) (-1: never)
-     * @internal
-     */
-    public _gatheredRenderId = -1;
-
-    /**
-     * The frame in which the `renderTargetTexture` of this target last rendered its prepass (-1: never)
-     * @internal
-     */
-    public _renderedFrameId = -1;
-
-    /**
-     * True once the `renderTargetTexture` of this target rendered its prepass without the scene scheduling it (texture.render() from an
-     * observer): it then takes part in the frames until it is disposed, however sparse its renders are.
-     * @internal
-     */
-    public _renderedByHand = false;
+    public _renderId = -1;
 
     public constructor(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, size: any, count: number, scene?: Scene, options?: IMultiRenderTargetOptions) {
         super(name, size, count, scene, options);
