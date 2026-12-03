@@ -819,6 +819,22 @@ const plugin: IPlugin = {
                 };
             },
         },
+        "no-inner-html": {
+            meta: {
+                type: "problem",
+                schema: [],
+                messages: {
+                    useDomApis: "Use DOM APIs such as textContent or replaceChildren() instead of innerHTML.",
+                },
+            },
+            create(context: eslint.Rule.RuleContext) {
+                return {
+                    "MemberExpression[property.name=innerHTML]"(node: ESTree.MemberExpression) {
+                        context.report({ node: node.property, messageId: "useDomApis" });
+                    },
+                };
+            },
+        },
         "no-super-in-accessor": {
             meta: {
                 type: "problem",

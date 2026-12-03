@@ -246,7 +246,7 @@ export default defineConfig(
         files: LintSourceFiles,
         ignores: testSourceFiles,
         rules: {
-            "github/no-inner-html": "error",
+            "babylonjs/no-inner-html": "error",
 
             // No console except allowed methods
             "no-console": ["error", { allow: ["time", "timeEnd", "trace"] }],

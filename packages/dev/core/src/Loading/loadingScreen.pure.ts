@@ -107,7 +107,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         loadingDiv.appendChild(this._loadingTextDiv);
 
         //set the predefined text
-        // eslint-disable-next-line github/no-inner-html -- Preserve markup support in the loading screen constructor.
+        // eslint-disable-next-line babylonjs/no-inner-html -- Preserve markup support in the loading screen constructor.
         this._loadingTextDiv.innerHTML = this._loadingText;
 
         // Generating keyframes
@@ -272,7 +272,7 @@ export class DefaultLoadingScreen implements ILoadingScreen {
         if (this._loadingTextDiv) {
             this._loadingDivToRenderingCanvasMap.forEach((_, loadingDiv) => {
                 // set loadingTextDiv of current loadingDiv
-                // eslint-disable-next-line github/no-inner-html -- Preserve markup support for existing loadingUIText callers.
+                // eslint-disable-next-line babylonjs/no-inner-html -- Preserve markup support for existing loadingUIText callers.
                 loadingDiv.children[0].innerHTML = this._loadingText;
             });
         }
