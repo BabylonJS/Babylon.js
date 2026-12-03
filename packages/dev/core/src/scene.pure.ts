@@ -5659,6 +5659,31 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
     }
 
+    /**
+     * Makes a camera the scene's selection: the camera that the last of the prepass checks after the render targets prepared, when observers of
+     * those checks still switch cameras after it. With active cameras, it comes first and each camera stays once in them: it moves to the front if
+     * they list it, or takes the place of the first one otherwise. They are replaced by a new array, as the observers may keep the arrays they set.
+     * @param camera The camera prepared by the last check
+     */
+    private _selectPreparedCamera(camera: Camera): void {
+        const activeCameras = this.activeCameras;
+        if (!activeCameras?.length) {
+            this.activeCamera = camera;
+            return;
+        }
+
+        const cameras = [camera];
+        for (let index = activeCameras.indexOf(camera) === -1 ? 1 : 0; index < activeCameras.length; index++) {
+            const activeCamera = activeCameras[index];
+            if (activeCamera !== camera) {
+                cameras.push(activeCamera);
+                // It may not have been active at the start of the frame, when the output render targets are prepared.
+                this._checkCameraRenderTarget(activeCamera);
+            }
+        }
+        this.activeCameras = cameras;
+    }
+
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
         if (camera.cameraRigMode === Constants.RIG_MODE_NONE || camera._renderingMultiview) {
             if (camera._renderingMultiview && !this._multiviewSceneUbo) {
@@ -6160,13 +6185,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
             // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first, or
             // disable the prepass, so the check runs again for that camera with the scene's current prepass renderer. It runs four times at most so
-            // that observers switching cameras back and forth cannot loop: if they still switch cameras after the fourth check, the camera drawn may
-            // use the prepass state of the last camera checked for that frame.
+            // that observers switching cameras back and forth cannot loop: if they still switch cameras after the fourth check, the camera that check
+            // prepared becomes the scene's selection, and is bound, cleared and drawn first.
             let drawCamera = firstCamera;
-            for (let check = 0; check < 4; check++) {
+            for (let check = 1; check <= 4; check++) {
                 this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
                 const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
                 if (selectedCamera === drawCamera) {
+                    break;
+                }
+                // A camera that an observer disposed or removed from the scene meanwhile does not draw: the camera selected then draws instead.
+                if (check === 4 && drawCamera && this.prePassRenderer && this.cameras.indexOf(drawCamera) !== -1) {
+                    this._selectPreparedCamera(drawCamera);
                     break;
                 }
                 drawCamera = selectedCamera;
