@@ -78,14 +78,17 @@ describe("Inspector Bridge", () => {
     let bridge: IBridgeHandle;
 
     // Generous timeouts keep slow CI agents from dropping live sessions; tests that need a timeout to expire restart with a short one.
+    // A sessions request can wait for registration and then for getInfo, so both together must stay below sendAndReceive's 5 s deadline.
+    const liveTimeoutMs = 2000;
+
     async function restartBridgeAsync(timeouts: { sessionWaitTimeoutMs?: number; infoTimeoutMs?: number }) {
         bridge.shutdown();
-        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: 4000, infoTimeoutMs: 4000, ...timeouts });
+        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: liveTimeoutMs, infoTimeoutMs: liveTimeoutMs, ...timeouts });
     }
 
     beforeEach(async () => {
         vi.spyOn(console, "log").mockImplementation(() => {});
-        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: 4000, infoTimeoutMs: 4000 });
+        bridge = await StartBridge({ browserPort: 0, cliPort: 0, sessionWaitTimeoutMs: liveTimeoutMs, infoTimeoutMs: liveTimeoutMs });
     });
 
     afterEach(() => {
