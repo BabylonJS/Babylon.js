@@ -533,7 +533,16 @@ it.each(SortedQueues.flatMap((queue) => SubMeshRestorations.map((restoration) =>
             const others = [...keptDraws, "keyed 0+18", "keyed 18+18"];
             expect(render()).toEqual([...others, "victim 0+36"].sort());
             expect(kept.subMeshes.every((sub) => sub._isDisposed === disposed)).toBe(true);
-            expect(compacted).toEqual([]);
+            // A queue sorted by a comparer of the application is read once before the comparer when the geometry change released dispatched
+            // submeshes after the queues were filled: the restored entries stay in it. No other queue is read.
+            const builtIn = [null, RenderingGroup.frontToBackSortCompare, RenderingGroup.backToFrontSortCompare, RenderingGroup.defaultTransparentSortCompare];
+            const before = compacted.length;
+            expect(before).toBeLessThanOrEqual(builtIn.includes(compare) ? 0 : 1);
+            for (const queue of compacted) {
+                for (const sub of [...kept.subMeshes, ...keyed.subMeshes, ...victim.subMeshes]) {
+                    expect(queue).toContain(sub);
+                }
+            }
 
             // Retired after the dispatch: the queue holds the entry of the victim, next to the disposed and restored ones.
             const retired = victim.subMeshes[0];
@@ -541,15 +550,15 @@ it.each(SortedQueues.flatMap((queue) => SubMeshRestorations.map((restoration) =>
             expect(render()).toEqual(others.slice().sort());
             expect(rendered).not.toContain(retired);
             // The retired entry was removed from its queue, once; the restored entries and the ones without bounds are still in it.
-            expect(compacted.length).toBe(1);
-            expect(compacted[0]).not.toContain(retired);
+            expect(compacted.length).toBe(before + 1);
+            expect(compacted[before]).not.toContain(retired);
             for (const sub of [...kept.subMeshes, ...keyed.subMeshes]) {
-                expect(compacted[0]).toContain(sub);
+                expect(compacted[before]).toContain(sub);
             }
 
             // The next frame queues the replacement, with nothing to remove.
             expect(render()).toEqual([...others, "victim 0+3"].sort());
-            expect(compacted.length).toBe(1);
+            expect(compacted.length).toBe(before + 1);
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
@@ -1134,82 +1143,87 @@ const FrozenReplacements = [
 
 it.each(
     FrozenQueues.flatMap((queue) =>
-        FrozenReplacements.flatMap((replacement) => [
-            { ...queue, ...replacement, when: "between two frames", duringRender: false },
-            { ...queue, ...replacement, when: "after the queues are filled, in the frame", duringRender: true },
-        ])
+        FrozenReplacements.flatMap((replacement) =>
+            [false, true].flatMap((freezeMeshes) => [
+                { ...queue, ...replacement, freezeMeshes, when: "between two frames", duringRender: false },
+                { ...queue, ...replacement, freezeMeshes, when: "after the queues are filled, in the frame", duringRender: true },
+            ])
+        )
     )
-)("keeps drawing a mesh of frozen active meshes that receives $change $when ($queue)", async ({ mode, compare, replace, expected, duringRender }) => {
-    const { engine, scene, material } = CreateSortedScene(mode, compare);
-    try {
-        const draws: string[] = [];
-        const rendered: SubMesh[] = [];
-        let drawing = "";
-        const record = (_fillMode: number, start: number, count: number) => {
-            draws.push(`${drawing} ${start}+${count}`);
-        };
-        vi.spyOn(engine, "drawElementsType").mockImplementation(record);
-        vi.spyOn(engine, "drawArraysType").mockImplementation(record);
-        const originalRender = SubMesh.prototype.render;
-        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
-            drawing = this.getMesh().name;
-            rendered.push(this);
-            return originalRender.call(this, enableAlphaMode);
-        });
-        let evaluations = 0;
-        scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
-        const lookups = vi.spyOn(SubMesh.prototype, "_isRetired");
-        const [, changed] = [3, 0, -3].map((x) => {
-            const mesh = CreateBox(x === 0 ? "changed" : x < 0 ? "near" : "far", {}, scene);
-            mesh.material = material;
-            mesh.position.x = x;
-            return mesh;
-        });
-        const render = () => {
-            draws.length = 0;
-            rendered.length = 0;
-            scene.render();
-            return draws.slice().sort();
-        };
-        render();
-        await scene.whenReadyAsync();
-        // The list of active meshes is frozen, not the draw state of each mesh (freezeMeshes): a mesh frozen that way draws no submesh
-        // created afterwards, whatever queues it.
-        scene.freezeActiveMeshes(false, undefined, undefined, false);
-        expect(scene._activeMeshesFrozen).toBe(true);
-        expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
-        evaluations = 0;
-        expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
-        expect(evaluations).toBe(0);
+)(
+    "keeps drawing a mesh of frozen active meshes that receives $change $when ($queue, freezeMeshes: $freezeMeshes)",
+    async ({ mode, compare, replace, expected, duringRender, freezeMeshes }) => {
+        const { engine, scene, material } = CreateSortedScene(mode, compare);
+        try {
+            const draws: string[] = [];
+            const rendered: SubMesh[] = [];
+            let drawing = "";
+            const record = (_fillMode: number, start: number, count: number) => {
+                draws.push(`${drawing} ${start}+${count}`);
+            };
+            vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+            vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+            const originalRender = SubMesh.prototype.render;
+            vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+                drawing = this.getMesh().name;
+                rendered.push(this);
+                return originalRender.call(this, enableAlphaMode);
+            });
+            let evaluations = 0;
+            scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
+            const lookups = vi.spyOn(SubMesh.prototype, "_isRetired");
+            const [, changed] = [3, 0, -3].map((x) => {
+                const mesh = CreateBox(x === 0 ? "changed" : x < 0 ? "near" : "far", {}, scene);
+                mesh.material = material;
+                mesh.position.x = x;
+                return mesh;
+            });
+            const render = () => {
+                draws.length = 0;
+                rendered.length = 0;
+                scene.render();
+                return draws.slice().sort();
+            };
+            render();
+            await scene.whenReadyAsync();
+            // With freezeMeshes (the default) the draw state of each mesh is frozen too: such a mesh draws only the submeshes that were ready
+            // when it was frozen, so the one whose submesh is released is unfrozen (the others and the list stay frozen).
+            scene.freezeActiveMeshes(false, undefined, undefined, freezeMeshes);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
+            evaluations = 0;
+            expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
+            expect(evaluations).toBe(0);
 
-        const retired = changed.subMeshes[0];
-        const others = ["far 0+36", "near 0+36"];
-        if (duringRender) {
-            // The frozen queues hold the released entry for this frame: it is not drawn, and the others are.
-            scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
-            expect(render()).toEqual(others);
-        } else {
-            replace(changed);
-        }
-        expect(retired._isDisposed).toBe(true);
-
-        // The replacement draws on the first frame that follows, and on the next ones, from frozen queues again.
-        lookups.mockClear();
-        evaluations = 0;
-        for (let frame = 0; frame < 4; frame++) {
-            expect(render()).toEqual([...expected, ...others].sort());
-            expect(rendered).not.toContain(retired);
-            for (const sub of changed.subMeshes) {
-                expect(rendered).toContain(sub);
+            const retired = changed.subMeshes[0];
+            const others = ["far 0+36", "near 0+36"];
+            if (duringRender) {
+                // The frozen queues hold the released entry for this frame: it is not drawn, and the others are.
+                scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
+                expect(render()).toEqual(others);
+            } else {
+                replace(changed);
             }
+            expect(retired._isDisposed).toBe(true);
+
+            // The replacement draws on the first frame that follows, and on the next ones, from frozen queues again.
+            lookups.mockClear();
+            evaluations = 0;
+            for (let frame = 0; frame < 4; frame++) {
+                expect(render()).toEqual([...expected, ...others].sort());
+                expect(rendered).not.toContain(retired);
+                for (const sub of changed.subMeshes) {
+                    expect(rendered).toContain(sub);
+                }
+            }
+            // One evaluation queued the replacement; the active meshes stay frozen and the frames after it look up no entry.
+            expect(evaluations).toBe(1);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            expect(lookups).not.toHaveBeenCalled();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
         }
-        // One evaluation queued the replacement; the active meshes stay frozen and the frames after it look up no entry.
-        expect(evaluations).toBe(1);
-        expect(scene._activeMeshesFrozen).toBe(true);
-        expect(lookups).not.toHaveBeenCalled();
-    } finally {
-        vi.restoreAllMocks();
-        scene.dispose();
-        engine.dispose();
     }
-});
+);

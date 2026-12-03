@@ -507,7 +507,12 @@ export class SubMesh implements ICullable {
      * @returns true if the submesh must not be drawn
      */
     public _isRetired(): boolean {
-        return this._isDisposed && this._mesh.subMeshes.indexOf(this) === -1;
+        if (!this._isDisposed) {
+            return false;
+        }
+        // A submesh restored at the place it had (optimizeIndices) is found there; the search is for the arrays reordered since.
+        const subMeshes = this._mesh.subMeshes;
+        return subMeshes[this._id] !== this && subMeshes.indexOf(this) === -1;
     }
 
     /**
@@ -814,11 +819,17 @@ export class SubMesh implements ICullable {
     public dispose(immediate = false): void {
         this._isDisposed = true;
         if (this._wasDispatched) {
-            // It may be an entry of the rendering queues. Those of frozen active meshes are not filled again: as when a mesh is disposed, the
-            // scene evaluates its active meshes once more, which queues the submeshes that replace this one, and keeps them frozen.
+            // It may be an entry of the rendering queues. Those of frozen active meshes are not filled again, so the count tells their
+            // owners to fill them once more, each at its own next start: the scene evaluates its active meshes (Scene._evaluateActiveMeshes),
+            // a frozen frame graph object renderer dispatches its list (ObjectRenderer._prepareRenderingManager), and both stay frozen.
+            // Nothing is cleared here: this can run while a list is read (an observer of a world matrix, of a draw). The rendering groups
+            // that hand their queues to code of the application before they draw them compare the count too (RenderingGroup).
             const scene = this._mesh.getScene();
+            scene._releasedSubMeshCount++;
             if (scene._activeMeshesFrozen) {
-                scene.freeActiveMeshes();
+                // A mesh frozen with the active meshes (freezeMeshes) draws only the submeshes that were ready when it was frozen: it
+                // would draw none of those that replace this one. It checks its submeshes at each draw again, as an unfrozen mesh does.
+                this._mesh._unFreeze();
             }
         }
 

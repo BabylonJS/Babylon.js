@@ -442,8 +442,17 @@ export class ThinDepthPeelingRenderer {
             this._engine.setViewport(this._scene.activeCamera.viewport);
         }
 
+        let retired = 0;
         for (let i = 0; i < transparentSubMeshes.length; i++) {
             const subMesh = transparentSubMeshes.data[i];
+            if (subMesh._isDisposed && subMesh._isRetired()) {
+                // released by its mesh after it was queued: it leaves the queue, which may be kept from frame to frame (maintainStateBetweenFrames)
+                retired++;
+                continue;
+            }
+            if (retired) {
+                transparentSubMeshes.data[i - retired] = subMesh;
+            }
             const material = subMesh.getMaterial();
             const fillMode = material && subMesh.getRenderingMesh()._getRenderingFillMode(material.fillMode);
 
@@ -456,6 +465,9 @@ export class ThinDepthPeelingRenderer {
             } else {
                 this._excludedSubMeshes.push(subMesh);
             }
+        }
+        if (retired) {
+            transparentSubMeshes.length -= retired;
         }
 
         if (!this._candidateSubMeshes.length) {

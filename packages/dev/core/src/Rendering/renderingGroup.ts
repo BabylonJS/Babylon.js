@@ -33,6 +33,10 @@ export class RenderingGroup {
     private _alphaTestSortCompareFn: Nullable<(a: SubMesh, b: SubMesh) => number>;
     private _transparentSortCompareFn: (a: SubMesh, b: SubMesh) => number;
 
+    // scene._releasedSubMeshCount when each queue (opaque, alpha test, transparent, depth only) was emptied, or last checked before code
+    // of the application read it, and when the four were checked for a custom render function
+    private _releasedSubMeshCounts: number[];
+
     private _renderOpaque: (subMeshes: SmartArray<SubMesh>) => void;
     private _renderAlphaTest: (subMeshes: SmartArray<SubMesh>) => void;
     /** @internal */
@@ -103,6 +107,8 @@ export class RenderingGroup {
         transparentSortCompareFn: Nullable<(a: SubMesh, b: SubMesh) => number> = null
     ) {
         this._scene = scene;
+        const released = scene._releasedSubMeshCount;
+        this._releasedSubMeshCounts = [released, released, released, released, released];
 
         this.opaqueSortCompareFn = opaqueSortCompareFn;
         this.alphaTestSortCompareFn = alphaTestSortCompareFn;
@@ -140,6 +146,17 @@ export class RenderingGroup {
         customRenderTransparentSubMeshes?: (transparentSubMeshes: SmartArray<SubMesh>, renderingGroup?: RenderingGroup) => void
     ): void {
         if (customRenderFunction) {
+            // The function reads the queues itself: the entries released by their mesh since the queues were last checked leave them first.
+            // Nothing is read from a queue unless a dispatched submesh of the scene was released since.
+            const released = this._scene._releasedSubMeshCount;
+            const counts = this._releasedSubMeshCounts;
+            if (counts[4] !== released) {
+                counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = released;
+                RenderingGroup._RemoveRetired(this._opaqueSubMeshes);
+                RenderingGroup._RemoveRetired(this._alphaTestSubMeshes);
+                RenderingGroup._RemoveRetired(this._transparentSubMeshes);
+                RenderingGroup._RemoveRetired(this._depthOnlySubMeshes);
+            }
             customRenderFunction(this._opaqueSubMeshes, this._alphaTestSubMeshes, this._transparentSubMeshes, this._depthOnlySubMeshes);
             return;
         }
@@ -222,7 +239,7 @@ export class RenderingGroup {
      * @param subMeshes The submeshes to render
      */
     private _renderOpaqueSorted(subMeshes: SmartArray<SubMesh>): void {
-        RenderingGroup._RenderSorted(subMeshes, this._opaqueSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass);
+        RenderingGroup._RenderSorted(subMeshes, this._opaqueSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass, this);
     }
 
     /**
@@ -230,7 +247,7 @@ export class RenderingGroup {
      * @param subMeshes The submeshes to render
      */
     private _renderAlphaTestSorted(subMeshes: SmartArray<SubMesh>): void {
-        RenderingGroup._RenderSorted(subMeshes, this._alphaTestSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass);
+        RenderingGroup._RenderSorted(subMeshes, this._alphaTestSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass, this);
     }
 
     /**
@@ -238,7 +255,7 @@ export class RenderingGroup {
      * @param subMeshes The submeshes to render
      */
     private _renderTransparentSorted(subMeshes: SmartArray<SubMesh>): void {
-        RenderingGroup._RenderSorted(subMeshes, this._transparentSortCompareFn, this._scene.activeCamera, true, this.disableDepthPrePass);
+        RenderingGroup._RenderSorted(subMeshes, this._transparentSortCompareFn, this._scene.activeCamera, true, this.disableDepthPrePass, this);
     }
 
     /**
@@ -248,13 +265,15 @@ export class RenderingGroup {
      * @param camera The camera position use to preprocess the submeshes to help sorting
      * @param transparent Specifies to activate blending if true
      * @param disableDepthPrePass Specifies to disable depth pre-pass if true (default: false)
+     * @param group The rendering group of the queue
      */
     private static _RenderSorted(
         subMeshes: SmartArray<SubMesh>,
         sortCompareFn: Nullable<(a: SubMesh, b: SubMesh) => number>,
         camera: Nullable<Camera>,
         transparent: boolean,
-        disableDepthPrePass?: boolean
+        disableDepthPrePass?: boolean,
+        group?: RenderingGroup
     ): void {
         let subIndex = 0;
         let subMesh: SubMesh;
@@ -287,6 +306,21 @@ export class RenderingGroup {
             }
             if (subMeshes.length === 0) {
                 // an observer disposed a mesh, which frees the rendering groups
+                return;
+            }
+        }
+
+        if (
+            sortCompareFn !== RenderingGroup.PainterSortCompare &&
+            sortCompareFn !== RenderingGroup.defaultTransparentSortCompare &&
+            sortCompareFn !== RenderingGroup.frontToBackSortCompare &&
+            sortCompareFn !== RenderingGroup.backToFrontSortCompare &&
+            sortCompareFn &&
+            group
+        ) {
+            // A comparer of the application reads the entries before the loop below checks them: see _removeReleased.
+            group._removeReleased(subMeshes);
+            if (subMeshes.length === 0) {
                 return;
             }
         }
@@ -331,6 +365,30 @@ export class RenderingGroup {
 
         if (hasRetired) {
             // Only on a render that met one: a queue kept across frames (maintainStateBetweenFrames, frozen active meshes) does not meet it again.
+            RenderingGroup._RemoveRetired(subMeshes);
+        }
+    }
+
+    // Before a comparer of the application sorts a queue: the entries released by their mesh since the queue was last checked leave it, so
+    // the comparer is given live submeshes only. Each queue of the group has its own count and is read at its own turn, and only if a
+    // dispatched submesh of the scene was released since. A list that is not a queue of the group (the one depth peeling excludes, built
+    // again for each render) has no count: it is read each time.
+    private _removeReleased(subMeshes: SmartArray<SubMesh>): void {
+        const queue =
+            subMeshes === this._opaqueSubMeshes
+                ? 0
+                : subMeshes === this._alphaTestSubMeshes
+                  ? 1
+                  : subMeshes === this._transparentSubMeshes
+                    ? 2
+                    : subMeshes === this._depthOnlySubMeshes
+                      ? 3
+                      : -1;
+        const released = this._scene._releasedSubMeshCount;
+        if (queue === -1) {
+            RenderingGroup._RemoveRetired(subMeshes);
+        } else if (this._releasedSubMeshCounts[queue] !== released) {
+            this._releasedSubMeshCounts[queue] = released;
             RenderingGroup._RemoveRetired(subMeshes);
         }
     }
@@ -447,6 +505,9 @@ export class RenderingGroup {
         this.prepareSprites();
         this._edgesRenderers.reset();
         this._empty = true;
+        // the queues are empty: only a submesh released from now on can be a retired entry of them
+        const counts = this._releasedSubMeshCounts;
+        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCount;
     }
 
     /**
