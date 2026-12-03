@@ -117,6 +117,8 @@ export class InputManager {
     // A canceled press notifies what its own pointer pressed, whatever the other pointers pressed before or since.
     private _simulatedPressedMeshes = new Map<number, Nullable<AbstractMesh>>();
     private _simulatedPressedSpritePicks = new Map<number, PickingInfo>();
+    // The pointer type of each of those presses, in a record of its own (see _cancelSimulatedPresses)
+    private _simulatedPresses = new Map<number, { pointerType: string }>();
     // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
     // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
     private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
@@ -435,6 +437,7 @@ export class InputManager {
         const scene = this._scene;
         if (simulated) {
             this._simulatedPressedMeshes.set(evt.pointerId, pickResult?.pickedMesh ?? null);
+            this._simulatedPresses.set(evt.pointerId, { pointerType: evt.pointerType });
         }
         if (pickResult?.pickedMesh) {
             this._pickedDownMesh = pickResult.pickedMesh;
@@ -622,6 +625,7 @@ export class InputManager {
     private _endSimulatedPress(pointerId: number): void {
         this._simulatedPressedMeshes.delete(pointerId);
         this._simulatedPressedSpritePicks.delete(pointerId);
+        this._simulatedPresses.delete(pointerId);
     }
 
     /**
@@ -631,6 +635,40 @@ export class InputManager {
     public _clearSimulatedPresses(): void {
         this._simulatedPressedMeshes.clear();
         this._simulatedPressedSpritePicks.clear();
+        this._simulatedPresses.clear();
+    }
+
+    /**
+     * Cancels (see _simulatePointerCancel) every simulated press whose pointer type starts with the given prefix and that has
+     * not ended, e.g. those of the inputs of an XR session that is over: a press whose input would have released it on its
+     * next frame gets no such frame. Other presses go on. Each press is canceled even if an observer of an earlier one throws;
+     * the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
+     * @param pointerTypePrefix the start of the pointer types to cancel, e.g. "xr"
+     * @internal
+     */
+    public _cancelSimulatedPresses(pointerTypePrefix: string): void {
+        if (!this._simulatedPresses.size) {
+            return;
+        }
+        const presses = Array.from(this._simulatedPresses);
+        let failed = false;
+        let firstError: unknown;
+        for (const [pointerId, press] of presses) {
+            if (this._simulatedPresses.get(pointerId) !== press || !press.pointerType.startsWith(pointerTypePrefix)) {
+                continue;
+            }
+            try {
+                this._simulatePointerCancel(new PickingInfo(), { pointerId, pointerType: press.pointerType });
+            } catch (error) {
+                if (!failed) {
+                    failed = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
+        }
     }
 
     /**

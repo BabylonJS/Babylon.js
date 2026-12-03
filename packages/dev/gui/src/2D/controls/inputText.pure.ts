@@ -1116,10 +1116,10 @@ export class InputText extends Control {
         super._onPointerMove(target, coordinates, pointerId, pi);
     }
 
-    public override _onPointerUp(target: Control, coordinates: Vector2, pointerId: number, buttonIndex: number, notifyClick: boolean): void {
+    public override _onPointerUp(target: Control, coordinates: Vector2, pointerId: number, buttonIndex: number, notifyClick: boolean, pi?: Nullable<PointerInfoBase>): void {
         this._isPointerDown = false;
         delete this._host._capturingControl[pointerId];
-        super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);
+        super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick, pi);
     }
 
     protected _beforeRenderText(textWrapper: TextWrapper): TextWrapper {

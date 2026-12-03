@@ -445,9 +445,23 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     }
 
     /**
+     * Releases the control for a pointer whose press was canceled. The release is not a click. Only that pointer lets go:
+     * the control stays down, without a pointer up, for as long as another pointer holds it.
+     * @param pointerId the pointer whose press was canceled
      * @internal
      */
-    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number): boolean {
+    public _cancelPointerDown(pointerId: number) {
+        // A pointer the control no longer counts as down (e.g. forcePointerUp() released it) has nothing to let go: releasing
+        // it anyway would take a press away from another pointer.
+        while (this._downPointerIds[pointerId] > 0) {
+            this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
+        }
+    }
+
+    /**
+     * @internal
+     */
+    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number, notifyClick = true): boolean {
         if (this._isTouchButton3D(this) && originMeshPosition) {
             type = this._generatePointerEventType(type, originMeshPosition, this._downCount);
         }
@@ -477,7 +491,7 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
 
         if (type === PointerEventTypes.POINTERUP || type === PointerEventTypes.POINTERDOUBLETAP) {
             if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, true);
+                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, notifyClick);
             }
             delete this._host._lastControlDown[pointerId];
             return true;

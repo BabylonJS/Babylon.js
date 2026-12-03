@@ -6,6 +6,7 @@ import { ValueAndUnit } from "../../valueAndUnit";
 import { type PointerInfoBase } from "core/Events/pointerEvents";
 import { serialize } from "core/Misc/decorators";
 import { Logger } from "core/Misc/logger";
+import { type Nullable } from "core/types";
 
 /**
  * Class used to create slider controls
@@ -327,11 +328,11 @@ export class BaseSlider extends Control {
         super._onPointerMove(target, coordinates, pointerId, pi);
     }
 
-    public override _onPointerUp(target: Control, coordinates: Vector2, pointerId: number, buttonIndex: number, notifyClick: boolean): void {
+    public override _onPointerUp(target: Control, coordinates: Vector2, pointerId: number, buttonIndex: number, notifyClick: boolean, pi?: Nullable<PointerInfoBase>): void {
         this._pointerIsDown = false;
 
         delete this._host._capturingControl[pointerId];
-        super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);
+        super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick, pi);
     }
 
     public override _onCanvasBlur(): void {

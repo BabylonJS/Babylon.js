@@ -931,8 +931,22 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.pickedPointVisualCue.dispose();
 
         // Detached by code run by one of its pointer events: the event first reaches its remaining observers (see _sendPointerEvent)
-        if (!controllerData.dispatching) {
-            this._xrSessionManager.runInXRFrame(() => this._endDetachedPress(controllerData));
+        if (!controllerData.dispatching && controllerData.downTriggered) {
+            const sessionManager = this._xrSessionManager;
+            if (sessionManager.inXRFrameLoop || !sessionManager.inXRSession) {
+                // In a frame, or with no frame to come: the session's end detaches the features once XR is no longer active
+                this._endDetachedPress(controllerData);
+            } else {
+                // On the next frame, or when the session ends first: no frame follows the end of a session
+                const endObserver = sessionManager.onXRSessionEnded.addOnce(() => {
+                    sessionManager.onXRFrameObservable.remove(frameObserver);
+                    this._endDetachedPress(controllerData);
+                });
+                const frameObserver = sessionManager.onXRFrameObservable.addOnce(() => {
+                    sessionManager.onXRSessionEnded.remove(endObserver);
+                    this._endDetachedPress(controllerData);
+                });
+            }
         }
 
         // remove world scale observer

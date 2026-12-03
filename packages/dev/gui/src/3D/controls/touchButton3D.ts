@@ -9,6 +9,7 @@ import { type Scene } from "core/scene";
 import { Observable } from "core/Misc/observable";
 
 import { Button3D } from "./button3D";
+import { type Control3D } from "./control3D";
 
 /**
  * Class used to create a touchable button in 3D
@@ -23,8 +24,12 @@ export class TouchButton3D extends Button3D {
 
     private _isToggleButton = false;
     private _toggleState = false;
+    // false while a pointer up that is not a click (its press was canceled) is notified: that release does not toggle
+    private _pointerUpToggles = true;
     private _toggleButtonCallback = () => {
-        this._onToggle(!this._toggleState);
+        if (this._pointerUpToggles) {
+            this._onToggle(!this._toggleState);
+        }
     };
 
     /**
@@ -217,6 +222,18 @@ export class TouchButton3D extends Button3D {
         }
 
         return providedType;
+    }
+
+    /**
+     * @internal
+     */
+    public override _onPointerUp(target: Control3D, coordinates: Vector3, pointerId: number, buttonIndex: number, notifyClick: boolean): void {
+        this._pointerUpToggles = notifyClick;
+        try {
+            super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);
+        } finally {
+            this._pointerUpToggles = true;
+        }
     }
 
     protected override _getTypeName(): string {

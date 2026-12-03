@@ -26,7 +26,7 @@ import { PointerEventTypes } from "core/Events/pointerEvents";
 import { Observable } from "core/Misc/observable";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
-import { WebXRNearControllerMode, WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
+import { type IWebXRNearInteractionOptions, WebXRNearControllerMode, WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 
 // Near picking looks for utility content in the layer that exists; only what renders into the default layer creates it.
@@ -509,7 +509,8 @@ describe("WebXRNearInteraction and the default utility layer", () => {
 
         // A feature attached as the features manager attaches it, with one tracked-pointer controller, sending real pointer events
         // With `hand`, a tracked hand instead: its index fingertip is the touch point, and its pinch sends the session's select events
-        function prepareAttachedFeature(hand = false) {
+        // `options` adds to or overrides the feature's options
+        function prepareAttachedFeature(hand = false, options: Partial<IWebXRNearInteractionOptions> = {}) {
             const inputSource: any = hand
                 ? { handedness: "right", targetRayMode: "tracked-pointer", hand: new Map([["index-finger-tip", {}]]) }
                 : { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} };
@@ -544,6 +545,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 enableNearInteractionOnAllControllers: true,
                 nearInteractionControllerMode: WebXRNearControllerMode.CENTERED_ON_CONTROLLER,
                 motionControllerOrbMaterial: new StandardMaterial("orb", scene),
+                ...options,
             });
             vi.spyOn(feature as any, "_handleTransitionAnimation").mockImplementation(() => {});
             expect(feature.attach()).toBe(true);
@@ -840,6 +842,94 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             a.isPickable = false;
             const after = [...frame(), ...frame()].filter((event) => event.startsWith("up"));
             expect(after).toEqual(grabbable ? [] : ["up A"]);
+        });
+
+        // An overlay layer that forwards only the pointer events that hit it (onlyCheckPointerDownEvents off) receives the near pointer
+        // down of its mesh; the press's canceled pointer up, which picks nothing, still reaches that layer (and only that layer).
+        it.each([
+            { name: "the touched mesh is disposed", end: (_feature: WebXRNearInteraction, mesh: AbstractMesh) => mesh.dispose() },
+            { name: "the touching controller is detached", end: (feature: WebXRNearInteraction) => feature.detach() },
+        ])("delivers the canceled pointer up of a near press to the overlay layer that received its pointer down when $name", ({ end }) => {
+            new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+            const layer = new UtilityLayerRenderer(scene);
+            layer.onlyCheckPointerDownEvents = false;
+            layer.utilityLayerScene.activeCamera = new FreeCamera("layerCamera", new Vector3(0, 0, -10), layer.utilityLayerScene);
+            const layerEvents: string[] = [];
+            layer.utilityLayerScene.onPointerObservable.add((pointerInfo) => {
+                const event = pointerInfo.event as IPointerEvent;
+                const kind = pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up";
+                layerEvents.push(`${event.pointerId} ${kind} ${pointerInfo.pickInfo?.pickedMesh?.name ?? "nothing"}${event._pressCanceled ? " canceled" : ""}`);
+            }, PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+            const mainEvents = recordPointerEvents();
+            const onLayer = touching("L", layer.utilityLayerScene);
+            const frame = prepareAttachedFeature(false, { useUtilityLayer: true, customUtilityLayerScene: layer.utilityLayerScene });
+            const pointerId: number = (frame.feature as any)._controllers.right.id;
+            frame();
+            expect(layerEvents).toEqual([`${pointerId} down L`]);
+
+            sessionManager.inXRFrameLoop = true;
+            try {
+                end(frame.feature, onLayer);
+            } finally {
+                sessionManager.inXRFrameLoop = false;
+            }
+            frame();
+
+            expect(layerEvents).toEqual([`${pointerId} down L`, `${pointerId} up nothing canceled`]);
+            // The main scene's observers got neither event of the layer's press
+            expect(mainEvents.filter((event) => !event.startsWith("move"))).toEqual([]);
+            expect([...(layer as any)._overlayPresses]).toEqual([]);
+            layer.dispose();
+        });
+
+        // The session's end marks XR inactive, then the features manager detaches the features: no frame comes after that. A press still
+        // on ends then, on no target, once; another pointer's press goes on. On the same scene, the next session presses again.
+        describe("when the session ends during a press", () => {
+            function startSession(frame: ReturnType<typeof prepareAttachedFeature>) {
+                sessionManager.inXRSession = true;
+                frame.feature.attach();
+            }
+            function endSession() {
+                sessionManager.inXRSession = false;
+                sessionManager.onXRSessionEnded.notifyObservers(null);
+            }
+            const pressedMeshes = () => (scene._inputManager as any)._simulatedPressedMeshes as Map<number, unknown>;
+
+            it.each([
+                { name: "the controller stays until the session ends", removeFirst: false },
+                { name: "the controller is removed between frames, and the session ends before the next frame", removeFirst: true },
+            ])("ends the press once, on no target, session after session ($name)", ({ removeFirst }) => {
+                const a = touching("A", scene);
+                // Another pointer's press, not one of the session's
+                scene.simulatePointerDown(scene.pickWithRay(new Ray(new Vector3(0, 1, -5), new Vector3(0, 0, 1)))!, { pointerId: 999, pointerType: "mouse" });
+                sessionManager.inXRSession = true;
+                const frame = prepareAttachedFeature();
+                // The features manager detaches the features at the session's end
+                sessionManager.onXRSessionEnded.add(() => frame.feature.detach());
+                const seen = recordPointerEvents(true);
+                for (let session = 0; session < 3; session++) {
+                    if (session > 0) {
+                        startSession(frame);
+                    }
+                    const pointerId: number = (frame.feature as any)._controllers.right.id;
+                    frame();
+                    expect(seen.filter((event) => !event.includes("move"))).toEqual([`${pointerId} down A`]);
+                    expect(pressedMeshes().get(pointerId)).toBe(a);
+
+                    if (removeFirst) {
+                        frame.xrInput.onControllerRemovedObservable.notifyObservers(frame.xrInput.controllers[0]);
+                    }
+                    endSession();
+
+                    expect(seen.filter((event) => !event.includes("move"))).toEqual([`${pointerId} down A`, `${pointerId} up nothing canceled`]);
+                    expect([...pressedMeshes().keys()]).toEqual([999]);
+                    seen.length = 0;
+                    // A frame of the next session sends nothing more for this pointer
+                    sessionManager.onXRFrameObservable.notifyObservers({} as any);
+                    expect(seen.filter((event) => event.startsWith(`${pointerId} `))).toEqual([]);
+                    seen.length = 0;
+                }
+            });
         });
 
         it("hands the press to the attached-again controller when the observer of the release detaches and attaches the feature", () => {
