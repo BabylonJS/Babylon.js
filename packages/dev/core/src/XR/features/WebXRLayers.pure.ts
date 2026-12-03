@@ -1382,7 +1382,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         stillAdds?: () => boolean
     ): void {
         const sessionManager = this._xrSessionManager;
-        sessionManager._editRenderStateLayers((layers) => {
+        const edit = (layers: readonly XRLayer[]): Nullable<XRLayer[]> => {
             let changed = false;
             const kept: XRLayer[] = [];
             for (const layer of layers) {
@@ -1401,7 +1401,8 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 return added;
             }
             return changed ? kept : null;
-        }, onSettled);
+        };
+        sessionManager._editRenderStateLayers(edit, onSettled, add ?? null, stillAdds);
     }
 
     /**
@@ -1512,9 +1513,12 @@ export class WebXRLayers extends WebXRAbstractFeature {
     }
 
     /**
-     * Whether the render state that adds a layer is in effect in the current XR frame: the session accepted it in an
-     * earlier frame, and the render state in effect holds the layer (see WebXRSessionManager._isLayerInEffect). From then
-     * on the layer is rendered like any other.
+     * Whether a layer whose latest addition was not in effect yet is in effect in the current XR frame.
+     * Once the session accepted the latest addition in an earlier frame and the render state in effect holds the layer (see
+     * WebXRSessionManager._isLayerInEffect), the layer is rendered like any other from then on.
+     * Until then (the addition is queued, pending, or accepted in this frame, or a later edit of the layer is), an earlier
+     * addition can be in effect: a runtime that reports the layers it composes (`session.renderState` is the active render
+     * state, WebXR Device API, 4.1 "XRSession") tells for this frame. Without that report, the layer waits.
      * @param wrappedLayer a layer whose addition was not in effect yet
      * @returns whether the layer is in effect in this frame
      */
@@ -1523,14 +1527,15 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const sessionManager = this._xrSessionManager;
         // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
         if (
-            !accepted ||
-            (accepted.frame === sessionManager.currentFrame && accepted.timestamp === sessionManager.currentTimestamp) ||
-            !sessionManager._isLayerInEffect(wrappedLayer.layer)
+            accepted &&
+            (accepted.frame !== sessionManager.currentFrame || accepted.timestamp !== sessionManager.currentTimestamp) &&
+            sessionManager._isLayerInEffect(wrappedLayer.layer)
         ) {
-            return false;
+            this._additionsNotInEffect.delete(wrappedLayer);
+            return true;
         }
-        this._additionsNotInEffect.delete(wrappedLayer);
-        return true;
+        // In effect in this frame only: a removal still unsettled can take it out from the next frame on.
+        return !!sessionManager.session?.renderState?.layers?.includes(wrappedLayer.layer);
     }
 
     protected _onXRFrame(_xrFrame: XRFrame): void {

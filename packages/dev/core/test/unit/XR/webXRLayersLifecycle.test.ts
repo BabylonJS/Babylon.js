@@ -2128,6 +2128,7 @@ describe("WebXRLayers lifecycle", () => {
                 quadLayers.push(quad.layer as unknown as MockLayer);
             };
             const wrapper = () => quad as unknown as WebXRLayerWrapper<WebXRSupportedLayerType>;
+            const quadSubImages = () => harness.binding.getSubImage.mock.calls.filter((call) => call[0] === quadLayers[0]).length;
             const settleOne = async (frameAfter: boolean) => {
                 const index = harness.requests.length - held.length;
                 const next = held.shift()!;
@@ -2139,10 +2140,18 @@ describe("WebXRLayers lifecycle", () => {
                 }
                 await flush();
                 if (frameAfter) {
+                    const before = quadSubImages();
+                    const trackedInFrame = ((feature as any)._existingLayers as unknown[]).includes(quad);
                     harness.frame();
                     // In every frame: no sub-image of a layer that is not in effect, no layer destroyed while in use.
                     expect(harness.rejectedSubImages).toEqual([]);
                     expect(harness.destroyedInUse).toEqual([]);
+                    if (reportsLayers) {
+                        // A runtime that reports its layers says whether the quad is in effect in this frame, however many of
+                        // its edits are still unsettled: a quad the feature tracks is rendered into exactly when it is.
+                        const composedInFrame = harness.renderState.layers.includes(quadLayers[0]);
+                        expect({ renderedInto: quadSubImages() > before }).toEqual({ renderedInto: trackedInFrame && composedInFrame });
+                    }
                     await flush();
                 }
             };
@@ -2198,13 +2207,22 @@ describe("WebXRLayers lifecycle", () => {
             const composed = harness.renderState.layers.includes(quadLayer);
             expect({ composed, renderedInto: subImages() > rendered }).toEqual({ composed: tracked, renderedInto: tracked });
             const expected = editSequences[sequence];
+            // Whether a request the session accepted held the quad, from the harness's own record of the requests.
+            const everAccepted = harness.requests.some((request) => request.state === "accepted" && !!request.layers?.includes(quadLayer));
+            if (sequence.endsWith("detached") || sequence.endsWith("disabled")) {
+                // The quad's addition was still queued when the feature was released: no request ever held it.
+                expect(everAccepted).toBe(false);
+                expect(harness.requests.some((request) => !!request.layers?.includes(quadLayer))).toBe(false);
+            }
             if (rejection === "none") {
                 // A runtime that does not report its layers may compose a layer that no accepted request held: such a layer
-                // is destroyed when the session ends.
+                // is destroyed only when the session ends.
                 expect({ tracked, destroyed: quadLayer.destroy.mock.calls.length }).toEqual({
                     tracked: expected.tracked,
-                    destroyed: reportsLayers ? expected.destroyed : Math.min(expected.destroyed, quadLayer.destroy.mock.calls.length),
+                    destroyed: reportsLayers || everAccepted ? expected.destroyed : 0,
                 });
+            } else if (!reportsLayers && !everAccepted) {
+                expect(quadLayer.destroy).not.toHaveBeenCalled();
             }
             expect(harness.rejectedSubImages).toEqual([]);
             expect(harness.destroyedInUse).toEqual([]);
@@ -2214,12 +2232,156 @@ describe("WebXRLayers lifecycle", () => {
             await sessionManager.exitXRAsync();
             await flush();
             // Babylon created the quad: it is released once, unless the app took it over (removed without disposal last).
-            if (rejection === "none") {
+            if (rejection === "none" || sequence.endsWith("detached") || sequence.endsWith("disabled")) {
+                // A quad released by the detach is Babylon's to destroy whichever request the session rejected.
                 expect(quadLayer.destroy).toHaveBeenCalledTimes(expected.tracked || expected.destroyed ? 1 : 0);
             }
             expect(quadLayer.destroy.mock.calls.length).toBeLessThanOrEqual(1);
             expect(harness.submittedDestroyed).toEqual([]);
             expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+        }
+    );
+
+    // While a later edit of a quad is unsettled, an earlier addition of it can take effect: the session renders it, and its
+    // sub-image is valid (WebXR Layers, getSubImage(): only a layer outside the render state in effect is rejected). A
+    // runtime that reports its layers (`session.renderState.layers`, the active render state: WebXR Device API, 4.1
+    // "XRSession") says so in every frame; without that, the quad waits for its latest addition to be in effect.
+    const unsettledSequences = {
+        "added, removed without disposal and added again": ["add", "remove", "add"],
+        "added, removed without disposal, added again, removed and added again": ["add", "remove", "add", "remove", "add"],
+        "added behind an earlier request, removed without disposal and added again": ["app", "add", "remove", "add"],
+    } as const;
+    const unsettledCases = backends.flatMap((backend) =>
+        (Object.keys(unsettledSequences) as Array<keyof typeof unsettledSequences>).flatMap((sequence) =>
+            [true, false].map((reportsLayers) => ({ backend, sequence, reportsLayers }))
+        )
+    );
+
+    it.each(unsettledCases)(
+        "$backend, promise host: a quad $sequence, one request settled per frame, is rendered into in exactly the frames it is in effect (reports layers: $reportsLayers)",
+        async ({ backend, sequence, reportsLayers }) => {
+            const { harness, feature } = await startSession(backend, "promise", reportsLayers);
+            const held = harness.holdEveryRequest();
+            let quad: Nullable<ReturnType<WebXRLayers["createQuadLayer"]>> = null;
+            const steps = unsettledSequences[sequence];
+            for (const step of steps) {
+                if (step === "app") {
+                    sessionManager.updateRenderStateAsync({ layers: [...harness.renderState.layers, harness.createLayer("app")] } as unknown as XRRenderState).catch(() => {});
+                } else if (step === "remove") {
+                    expect(feature.removeLayer(quad!, false)).toBe(true);
+                } else if (quad) {
+                    feature.addXRSessionLayer(quad as unknown as WebXRLayerWrapper<WebXRSupportedLayerType>);
+                } else {
+                    quad = feature.createQuadLayer()!;
+                }
+            }
+            const quadLayer = quad!.layer as unknown as MockLayer & { transform?: unknown };
+            const subImages = () => harness.binding.getSubImage.mock.calls.filter((call) => call[0] === quadLayer).length;
+            const composed: boolean[] = [];
+            const renderedInto: boolean[] = [];
+            for (let guard = 0; held.length && guard < 10; guard++) {
+                held.shift()!.resolve();
+                await flush();
+                const before = subImages();
+                harness.frame();
+                expect(harness.rejectedSubImages).toEqual([]);
+                composed.push(harness.renderState.layers.includes(quadLayer));
+                renderedInto.push(subImages() > before);
+            }
+            // One frame per request: the quad is in effect after each of its additions, and out of it after each removal.
+            expect(composed).toEqual(steps.map((step) => step === "add"));
+            // The latest addition is in effect in the last frame: rendered into whether or not the runtime reports its layers.
+            // Before that, only a runtime that reports its layers can confirm that an earlier addition is in effect.
+            expect(renderedInto).toEqual(composed.map((inEffect, index) => inEffect && (reportsLayers || index === composed.length - 1)));
+            expect(quadLayer.transform).toBeDefined();
+            expect(((feature as any)._additionsNotInEffect as Map<unknown, unknown>).size).toBe(0);
+
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            expect(quadLayer.destroy).toHaveBeenCalledTimes(1);
+            expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.rejectedSubImages).toEqual([]);
+        }
+    );
+
+    // The start of every XR frame checks the retired layers while requests are pending: that check must not replay the queued
+    // edits (each builds a new layer list) nor rebuild the projected render state. With nothing pending, retirement observes
+    // no frame at all.
+    it.each(backends.flatMap((backend) => [true, false].map((reportsLayers) => ({ backend, reportsLayers }))))(
+        "$backend, promise host: XR frames replay no queued edit while requests are pending, and observe nothing once none is (reports layers: $reportsLayers)",
+        async ({ backend, reportsLayers }) => {
+            const { harness, featuresManager, feature } = await startSession(backend, "promise", reportsLayers);
+            let editRuns = 0;
+            const editRenderStateLayers = sessionManager._editRenderStateLayers.bind(sessionManager);
+            vi.spyOn(sessionManager, "_editRenderStateLayers").mockImplementation((edit, ...rest: any[]) =>
+                (editRenderStateLayers as (...args: any[]) => void)(
+                    (layers: readonly XRLayer[]) => {
+                        editRuns++;
+                        return edit(layers);
+                    },
+                    ...rest
+                )
+            );
+            const projected = vi.spyOn(sessionManager, "_projectedRenderStateLayers", "get");
+            const quad = feature.createQuadLayer()!;
+            const quadLayer = quad.layer as unknown as MockLayer;
+            for (let frame = 0; frame < 2; frame++) {
+                await flush();
+                harness.frame();
+            }
+            expect(harness.renderState.layers).toContain(quadLayer);
+
+            // Steady frames, nothing pending: no edit, no projection, no retirement observer.
+            const frameObservers = sessionManager.onXRFrameObservable.observers.length;
+            editRuns = 0;
+            projected.mockClear();
+            for (let frame = 0; frame < 5; frame++) {
+                harness.frame();
+                await flush();
+            }
+            expect({ editRuns, projected: projected.mock.calls.length, retirementObserved: !!(sessionManager as any)._removeRetirementObservers }).toEqual({
+                editRuns: 0,
+                projected: 0,
+                retirementObserved: false,
+            });
+            expect(sessionManager.onXRFrameObservable.observers.length).toBe(frameObservers);
+
+            // An app request held pending; the feature is detached (retiring the quad, still in effect), attached again (its
+            // new projection layer's addition queued) and detached again: the new projection layer is retired, and the
+            // queued addition can still install it, so it stays alive while the app's request is pending.
+            const earlier = harness.holdNextRequest();
+            sessionManager.updateRenderState({ layers: [...harness.renderState.layers, harness.createLayer("app")] as unknown as XRLayer[] });
+            featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+            featuresManager.attachFeature(WebXRFeatureName.LAYERS);
+            const queuedProjection = harness.binding.createProjectionLayer.mock.results.at(-1)!.value as MockLayer;
+            featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+            const retired = () => ((sessionManager as any)._retiredLayers as Array<{ wrappedLayer: { layer: unknown } }>).map((entry) => entry.wrappedLayer.layer);
+            expect(retired()).toEqual(expect.arrayContaining([quadLayer, queuedProjection]));
+            editRuns = 0;
+            projected.mockClear();
+            for (let frame = 0; frame < 5; frame++) {
+                harness.frame();
+                await flush();
+                expect(retired()).toContain(queuedProjection);
+            }
+            expect({ editRuns, projected: projected.mock.calls.length }).toEqual({ editRuns: 0, projected: 0 });
+
+            earlier.resolve();
+            for (let frame = 0; frame < 3; frame++) {
+                await flush();
+                harness.frame();
+            }
+            harness.markEnded();
+            await sessionManager.exitXRAsync();
+            await flush();
+            expect(harness.destroyedInUse).toEqual([]);
+            expect(harness.submittedDestroyed).toEqual([]);
+            expect(quadLayer.destroy).toHaveBeenCalledTimes(1);
+            // The queued addition installed the retired projection layer, and the camera rendered through it until the end.
+            expect(harness.requests.at(-1)!.layers).toContain(queuedProjection);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
         }
     );
 

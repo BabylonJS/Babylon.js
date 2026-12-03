@@ -57,8 +57,16 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         pending: Array<{ layers: XRLayer[]; id: number }>;
         /** Settles once every pending request has settled. */
         settled: Nullable<Promise<void>>;
-        /** Layer edits waiting for the pending requests to settle, oldest first. */
-        queued: Array<{ edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>; onSettled?: (accepted: boolean) => void }>;
+        /**
+         * Layer edits waiting for the pending requests to settle, oldest first, with the layer each can add (recorded when it
+         * is queued, so that checking a layer in an XR frame replays no edit, see {@link _isLayerInUse}).
+         */
+        queued: Array<{
+            edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>;
+            onSettled?: (accepted: boolean) => void;
+            adds: Nullable<XRLayer>;
+            stillAdds?: () => boolean;
+        }>;
     }> = null;
     /**
      * The base layer to switch to once the render state that holds it is in effect, with the XR frame (and its timestamp)
@@ -743,15 +751,23 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * must not have side effects, see {@link _projectedRenderStateLayers}
      * @param onSettled called with true once the session accepted the edit (or the edit left the render state as it was),
      * or with false once the session rejected it or ended before it applied. Not called outside a session.
+     * @param adds the only layer the edit can put in the render state, if any: every other layer of its result is in the
+     * layers it receives
+     * @param stillAdds whether the edit still adds `adds` when it runs (it can wait for earlier requests to settle)
      * @internal
      */
-    public _editRenderStateLayers(edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>, onSettled?: (accepted: boolean) => void): void {
+    public _editRenderStateLayers(
+        edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>,
+        onSettled?: (accepted: boolean) => void,
+        adds: Nullable<XRLayer> = null,
+        stillAdds?: () => boolean
+    ): void {
         if (!this.session || !this.inXRSession) {
             return;
         }
         const requests = this._layerRequests;
         if (requests && requests.session === this.session && (requests.settled || requests.queued.length)) {
-            requests.queued.push({ edit, onSettled });
+            requests.queued.push({ edit, onSettled, adds, stillAdds });
             return;
         }
         this._runLayerEdit(edit, onSettled);
@@ -858,8 +874,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
 
     /**
      * Whether the session may still use a layer: it is the base layer, in the render state in effect, in the last
-     * accepted request, in a request the session has not settled yet, or in the render state an edit waiting for those
-     * requests makes (see {@link _editRenderStateLayers}).
+     * accepted request, in a request the session has not settled yet, or added by an edit waiting for those requests
+     * (see {@link _editRenderStateLayers}).
      * A runtime that does not report the layers it composes (no `session.renderState.layers`) may compose a layer that the
      * app put in the render state on the XRSession directly, which cannot be seen. A layer that no request accepted through
      * this session manager in this session included is therefore in use until the session ends; once one did, the last
@@ -888,9 +904,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 }
             }
             // An edit waiting for the pending requests to settle can still put the layer in the render state: destroyed
-            // before that, the request would hold a destroyed layer.
-            if (recorded.queued.length && this._projectedRenderStateLayers.includes(layer)) {
-                return true;
+            // before that, the request would hold a destroyed layer. Each queued edit recorded the layer it can add, so this
+            // runs every XR frame without replaying the edits (an edit otherwise only keeps or takes out layers).
+            for (const queued of recorded.queued) {
+                if (queued.adds === layer && (!queued.stillAdds || queued.stillAdds())) {
+                    return true;
+                }
             }
         }
         return false;
