@@ -9,6 +9,7 @@ import { WebXRInputSource } from "core/XR/webXRInputSource";
 import { Quaternion } from "core/Maths/math.vector";
 import { WebXRGenericTriggerMotionController } from "core/XR/motionController/webXRGenericMotionController";
 import { WebXRMotionControllerManager } from "core/XR/motionController/webXRMotionControllerManager";
+import { type IMinimalMotionControllerObject } from "core/XR/motionController/webXRAbstractMotionController";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 
 /**
@@ -269,7 +270,8 @@ describe("WebXRInputSource", () => {
          */
         async function createSourceWithPendingModel() {
             const gamepad = createMockGamepad();
-            const motionController = new WebXRGenericTriggerMotionController(scene, gamepad, "right");
+            // The DOM Gamepad type (readonly axes, haptics typed differently) is not the minimal controller object this mock stands in for.
+            const motionController = new WebXRGenericTriggerMotionController(scene, gamepad as unknown as IMinimalMotionControllerObject, "right");
             let modelLoaded!: (success: boolean) => void;
             vi.spyOn(motionController, "loadModel").mockReturnValue(new Promise<boolean>((resolve) => (modelLoaded = resolve)));
             vi.spyOn(WebXRMotionControllerManager, "GetMotionControllerWithXRInput").mockResolvedValue(motionController);

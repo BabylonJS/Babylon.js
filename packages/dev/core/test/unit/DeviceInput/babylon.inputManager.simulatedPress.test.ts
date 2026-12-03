@@ -15,6 +15,7 @@ import { Scene } from "core/scene";
 import { Sprite } from "core/Sprites/sprite";
 import { SpriteManager } from "core/Sprites/spriteManager";
 import "core/Sprites/spriteSceneComponent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // jsdom does not provide PointerEvent; polyfill it for the simulated pointer events
 if (typeof PointerEvent === "undefined") {
@@ -612,10 +613,17 @@ describe("InputManager simulated presses", () => {
 
         it.each(disposals)("a sprite press is not told of its cancel when a pre-pointer observer of that cancel finds %s", (_, dispose) => {
             runSpriteSteps(["over", ["down", 1, "none", ["S:down"]], "off"]);
-            scene.onPrePointerObservable.addOnce(dispose, PointerEventTypes.POINTERUP);
+            // Disposes during the pre-pointer notification of the cancel's pointer up (and of nothing else), once.
+            let disposeCount = 0;
+            const observer = scene.onPrePointerObservable.add(() => {
+                scene.onPrePointerObservable.remove(observer);
+                disposeCount++;
+                dispose();
+            }, PointerEventTypes.POINTERUP);
 
             runSpriteSteps([["cancel", 1, "none", ["up#1"]]]);
 
+            expect(disposeCount).toBe(1);
             expect(pressedSpritePicks().size).toBe(0);
         });
     });

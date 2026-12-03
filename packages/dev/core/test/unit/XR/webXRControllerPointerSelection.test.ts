@@ -22,6 +22,9 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { Sprite } from "core/Sprites/sprite";
 import { SpriteManager } from "core/Sprites/spriteManager";
 import "core/Sprites/spriteSceneComponent";
+// The sprite renderer imports its shaders when it is created: loaded here, they are not loaded after a test that creates one ends
+import "core/Shaders/sprites.vertex";
+import "core/Shaders/sprites.fragment";
 
 // jsdom does not provide PointerEvent; polyfill it for simulatePointerUp
 if (typeof PointerEvent === "undefined") {
@@ -1267,7 +1270,7 @@ describe("WebXRControllerPointerSelection", () => {
                         const warn = vi.spyOn(Logger, "Warn");
                         sessionManager.dispose();
                         await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
-                        return warn.mock.calls.some(([message]) => message === "Could not end XR session.") ? applicationError : undefined;
+                        return warn.mock.calls.some(([message]: unknown[]) => message === "Could not end XR session.") ? applicationError : undefined;
                     },
                     { tornDown: [0, 1] },
                 ],
@@ -1278,7 +1281,7 @@ describe("WebXRControllerPointerSelection", () => {
                         sessionManager.dispose();
                         setup.disposeInputs();
                         await vi.waitFor(() => expect(sessionManager.inXRSession).toBe(false));
-                        return warn.mock.calls.some(([message]) => message === "Could not end XR session.") ? applicationError : undefined;
+                        return warn.mock.calls.some(([message]: unknown[]) => message === "Could not end XR session.") ? applicationError : undefined;
                     },
                     { tornDown: [0, 1] },
                 ],

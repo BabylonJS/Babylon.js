@@ -314,6 +314,8 @@ describe("WebXRInput", () => {
             const featuresManager = new WebXRFeaturesManager(sessionManager);
             const pointerSelection = featuresManager.enableFeature(WebXRFeatureName.POINTER_SELECTION, "latest", {
                 xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
                 disableScenePointerVectorUpdate: true,
                 enablePointerSelectionOnAllControllers: true,
             }) as WebXRControllerPointerSelection;
