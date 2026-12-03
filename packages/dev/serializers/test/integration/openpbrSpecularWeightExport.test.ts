@@ -1840,6 +1840,173 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.warnings).toEqual([expect.stringContaining("specular weight texture referenced weight of referenced is not bound to the material")]);
     });
 
+    // A material loaded from glTF that a KHR_interactivity graph sets the metallic factor of, used by the loaded
+    // triangle and by two boxes, one with TEXCOORD_1 and one without it. Its weight map, read from red, has no image
+    // when the export starts, and a callback moves it to another UV set when it loads, before it is repacked: from
+    // TEXCOORD_1 to TEXCOORD_0, which every primitive has, or the other way around.
+    for (const move of ["toEveryPrimitive", "toSomePrimitives"] as const) {
+        test(`binds a specular map whose UV set changes as it loads by the UV set it is exported with (${move})`, async () => {
+            const result = await page.evaluate(
+                async ({ move, weightTexels }) => {
+                    const scene = window.scene!;
+                    // Positions, then TEXCOORD_0, of the triangle.
+                    const data = new Uint8Array(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1]).buffer);
+                    const gltf = {
+                        asset: { version: "2.0" },
+                        extensionsUsed: ["KHR_interactivity"],
+                        buffers: [{ byteLength: data.length, uri: `data:application/octet-stream;base64,${btoa(String.fromCharCode(...data))}` }],
+                        bufferViews: [
+                            { buffer: 0, byteLength: 36 },
+                            { buffer: 0, byteOffset: 36, byteLength: 24 },
+                        ],
+                        accessors: [
+                            { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
+                            { bufferView: 1, componentType: 5126, count: 3, type: "VEC2" },
+                        ],
+                        materials: [{ name: "referenced", pbrMetallicRoughness: { metallicFactor: 1 } }],
+                        meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+                        nodes: [{ name: "triangle", mesh: 0 }],
+                        scenes: [{ nodes: [0] }],
+                        scene: 0,
+                        extensions: {
+                            KHR_interactivity: {
+                                graphs: [
+                                    {
+                                        types: [{ signature: "float" }],
+                                        declarations: [{ op: "event/onStart" }, { op: "pointer/set" }],
+                                        nodes: [
+                                            { declaration: 0, flows: { out: { node: 1 } } },
+                                            {
+                                                declaration: 1,
+                                                configuration: { pointer: { value: ["/materials/0/pbrMetallicRoughness/metallicFactor"] }, type: { value: [0] } },
+                                                values: { value: { type: 0, value: [0.25] } },
+                                            },
+                                        ],
+                                    },
+                                ],
+                                graph: 0,
+                            },
+                        },
+                    };
+                    await BABYLON.AppendSceneAsync(`data:${JSON.stringify(gltf)}`, scene, {
+                        pluginExtension: ".gltf",
+                        pluginOptions: { gltf: { useOpenPBR: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
+                    });
+                    const material = scene.materials.find((m) => m.name === "referenced") as InstanceType<typeof BABYLON.OpenPBRMaterial>;
+                    material.specularWeight = 0.5;
+                    for (const uv2 of [true, false]) {
+                        const box = BABYLON.MeshBuilder.CreateBox(uv2 ? "withUV2" : "withoutUV2", { size: 1 }, scene);
+                        if (uv2) {
+                            box.setVerticesData(BABYLON.VertexBuffer.UV2Kind, box.getVerticesData(BABYLON.VertexBuffer.UVKind)!);
+                        }
+                        box.material = material;
+                    }
+                    const held = new BABYLON.Texture(null, scene, { noMipmap: true, invertY: false, samplingMode: BABYLON.Texture.BILINEAR_SAMPLINGMODE });
+                    held.name = "held";
+                    held.isBlocking = false;
+                    held.coordinatesIndex = move === "toEveryPrimitive" ? 1 : 0;
+                    material.specularWeightTexture = held;
+                    // Added before the export waits for the map, so it runs before the export goes on to repack it.
+                    held.onLoadObservable.addOnce(() => (held.coordinatesIndex = move === "toEveryPrimitive" ? 0 : 1));
+                    const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
+                    const opaque = weightTexels.map((texel) => [...texel.slice(0, 3), 255]);
+                    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(opaque.flat()), 2, 2), 0, 0);
+                    const png = new Uint8Array(await (await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"))).arrayBuffer());
+
+                    const extensions = (BABYLON as unknown as { GLTF2: { Loader: { Extensions: Record<string, (...args: unknown[]) => any> } } }).GLTF2.Loader.Extensions;
+                    const imported = extensions.GetKHRInteractivityImportResult(scene);
+                    const plan = extensions.CreateKHRInteractivityExportPlan(
+                        imported.graphs.map((graph: { flowGraph: unknown }) => graph.flowGraph),
+                        { document: imported.document, sourceGLTF: imported.glTF, defaultGraphIndex: imported.document.defaultGraphIndex, required: false }
+                    );
+                    const warnings: string[] = [];
+                    const warn = BABYLON.Logger.Warn;
+                    // Resolved once the export warns that it waits for the map, which it does once it has read the
+                    // material's textures.
+                    let onWaiting!: () => void;
+                    const waiting = new Promise<void>((resolve) => (onWaiting = resolve));
+                    BABYLON.Logger.Warn = (message, limit) => {
+                        warnings.push(String(message));
+                        if (String(message).includes("held of referenced has no image yet")) {
+                            onWaiting();
+                        }
+                        warn(message, limit);
+                    };
+                    let json;
+                    try {
+                        const exportPromise = BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { khrInteractivity: plan });
+                        // Give the map its image only once the export waits for it, so that the load callback moves the
+                        // map after the export has read it.
+                        const waited = await Promise.race([
+                            waiting.then(() => true),
+                            exportPromise.then(
+                                () => false,
+                                () => false
+                            ),
+                            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+                        ]);
+                        if (!waited) {
+                            throw new Error("the export did not wait for the map");
+                        }
+                        held.updateURL("data:held", png);
+                        const exported = await exportPromise;
+                        json = JSON.parse(exported.files["rt.gltf"] as string);
+                    } catch (e) {
+                        return { error: String(e) };
+                    } finally {
+                        BABYLON.Logger.Warn = warn;
+                    }
+                    // The texCoord of every texture a material references, which its primitive must have.
+                    const texCoords = (value: unknown, key = ""): number[] =>
+                        typeof value !== "object" || value === null
+                            ? []
+                            : key.endsWith("Texture") && "index" in value
+                              ? [((value as { texCoord?: number }).texCoord ?? 0) as number]
+                              : Object.entries(value).flatMap(([k, v]) => texCoords(v, k));
+                    const primitives: Record<string, { material: number; specularTexture: boolean; missingTexCoords: number[] }> = {};
+                    for (const node of json.nodes as { name: string; mesh?: number }[]) {
+                        if (node.mesh !== undefined) {
+                            const primitive = json.meshes[node.mesh].primitives[0];
+                            const exportedMaterial = json.materials[primitive.material];
+                            primitives[node.name] = {
+                                material: primitive.material,
+                                specularTexture: !!exportedMaterial.extensions?.KHR_materials_specular?.specularTexture,
+                                missingTexCoords: texCoords(exportedMaterial).filter((texCoord) => !(`TEXCOORD_${texCoord}` in primitive.attributes)),
+                            };
+                        }
+                    }
+                    return {
+                        error: null,
+                        pointer: json.extensions.KHR_interactivity.graphs[0].nodes[1].configuration.pointer.value[0] as string,
+                        materialNames: json.materials.map((m: { name: string }) => m.name) as string[],
+                        specularTexture: (json.materials[0].extensions?.KHR_materials_specular?.specularTexture ?? null) as { index: number; texCoord?: number } | null,
+                        primitives,
+                        notBound: warnings.filter((warning) => warning.includes("is not bound to the material")),
+                    };
+                },
+                { move, weightTexels: WeightTexels }
+            );
+
+            expect(result.error).toBeNull();
+            // The graph sets the one glTF material that the triangle and both boxes use.
+            expect(result.pointer).toBe("/materials/0/pbrMetallicRoughness/metallicFactor");
+            expect(result.materialNames).toEqual(["referenced"]);
+            if (move === "toEveryPrimitive") {
+                // The map is repacked on TEXCOORD_0, which every primitive can sample, so it is bound to the material.
+                expect(result.specularTexture).not.toBeNull();
+                expect(result.specularTexture!.texCoord ?? 0).toBe(0);
+                expect(result.notBound).toEqual([]);
+            } else {
+                // The map is repacked on TEXCOORD_1, which only one box can sample, so it is not bound.
+                expect(result.specularTexture).toBeNull();
+                expect(result.notBound).toEqual([expect.stringContaining("the specular weight texture held of referenced")]);
+            }
+            for (const name of ["triangle", "withUV2", "withoutUV2"]) {
+                expect(result.primitives![name], name).toEqual({ material: 0, specularTexture: move === "toEveryPrimitive", missingTexCoords: [] });
+            }
+        });
+    }
+
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or
     // while the export waits. The first source fails right away; the last one only once its response arrives.
     for (const when of ["before", "during"] as const) {

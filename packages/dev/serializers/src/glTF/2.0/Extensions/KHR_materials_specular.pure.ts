@@ -177,7 +177,16 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     private _encodedSpecularColorTextures = new Map<string, ProceduralTexture>();
 
     /** The textures exported as the glTF specular color and specular textures of each OpenPBR material */
-    private _openPBRSpecularTextures = new Map<Material, { colorTexture: Nullable<BaseTexture>; specularTexture: Nullable<BaseTexture>; hasTextures: boolean }>();
+    private _openPBRSpecularTextures = new Map<
+        Material,
+        {
+            colorTexture: Nullable<BaseTexture>;
+            specularTexture: Nullable<BaseTexture>;
+            /** The names of the specular textures of the material, for warnings */
+            sourceNames: { color?: string; weight?: string };
+            hasTextures: boolean;
+        }
+    >();
 
     /** Aborted when the extension is disposed, which happens before the bakes and waits in flight finish when an export fails */
     private readonly _disposal = new AbortController();
@@ -238,35 +247,25 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             // Read the textures before exporting any, so that a change to the material while they export cannot pair the
             // weight with another color texture. Which textures are exported, and which are bound to the material, also
             // depends on which of the primitives using the material have the UV set of each:
-            // - Without a KHR_interactivity graph, a texture that none of them can sample is left out rather than waited
-            //   for, baked and exported. One that only some of them can sample is bound to the material, and the others
-            //   get a copy of it without the texture (see GLTFExporter._getOpenPBRSpecularMaterialForPrimitive).
+            // - Without a KHR_interactivity graph, a texture that none of them can sample with the UV set it has now is
+            //   left out rather than waited for, baked and exported, so nothing of it is exported. Another texture is
+            //   bound to the material, and the primitives that cannot sample it with the UV set it is exported with get a
+            //   copy of the material without it (see GLTFExporter._getOpenPBRSpecularMaterialForPrimitive).
             // - With a graph, which can reference a texture itself, every texture is exported. The graph references a
             //   material through its one glTF material, which every primitive using it must share, so a texture that not
-            //   all of them can sample is not bound to a material the graph references, with a warning.
+            //   all of them can sample with the UV set it is exported with is not bound to a material the graph
+            //   references, with a warning (see postExportMaterialAsync). A texture can change its UV set while the export
+            //   waits for it to load, so this is decided from the exported texture info.
             const hasGraph = this._exporter._hasInteractivityGraph();
-            const select = (texture: Nullable<BaseTexture>, slot: "color" | "weight") => {
-                if (!texture) {
-                    return { exported: false, bound: false };
-                }
-                const primitives = this._exporter._getPrimitivesWithUVSet(babylonMaterial, texture.coordinatesIndex);
-                if (!hasGraph) {
-                    return { exported: primitives !== "none", bound: primitives !== "none" };
-                }
-                if (primitives !== "all" && this._exporter._isReferencedByInteractivityGraph(babylonMaterial)) {
-                    Logger.Warn(
-                        `${NAME}: the specular ${slot} texture ${texture.name} of ${babylonMaterial.name} is not bound to the material, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.`
-                    );
-                    return { exported: true, bound: false };
-                }
-                return { exported: true, bound: true };
-            };
-            const color = select(babylonMaterial.specularColorTexture, "color");
-            const colorSource = color.exported ? babylonMaterial.specularColorTexture : null;
+            const isExported = (texture: Nullable<BaseTexture>): texture is BaseTexture =>
+                !!texture && (hasGraph || this._exporter._getPrimitivesWithUVSet(babylonMaterial, texture.coordinatesIndex) !== "none");
+            const colorSource = isExported(babylonMaterial.specularColorTexture) ? babylonMaterial.specularColorTexture : null;
             const weight = GetOpenPBRSpecularWeightSource(babylonMaterial);
-            // A weight in the specular color texture is selected with it.
-            const weightSelection = weight?.texture === babylonMaterial.specularColorTexture ? color : select(weight?.texture ?? null, "weight");
-            const weightSource = weightSelection.exported ? weight : null;
+            // A weight in the specular color texture is exported with it.
+            const isWeightExported = weight?.texture === babylonMaterial.specularColorTexture ? !!colorSource : isExported(weight?.texture ?? null);
+            const weightSource = isWeightExported ? weight : null;
+            const sourceNames = { color: babylonMaterial.specularColorTexture?.name, weight: weight?.texture.name };
+            const hasTextures = !!(babylonMaterial.specularColorTexture || weight);
             // Note the textures disposed from now on, as a disposed texture never gets ready.
             const disposalObservers = [colorSource, weightSource?.texture].map(
                 (texture) => texture && { texture, observer: texture.onDisposeObservable.add(() => this._disposedSources.add(texture)) }
@@ -282,11 +281,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 }
             }
             // Keep the textures to bind for postExportMaterialAsync, as the source sampling can change while textures export.
-            this._openPBRSpecularTextures.set(babylonMaterial, {
-                colorTexture: color.bound ? colorTexture : null,
-                specularTexture: weightSelection.bound ? specularTexture : null,
-                hasTextures: !!(babylonMaterial.specularColorTexture || weight),
-            });
+            this._openPBRSpecularTextures.set(babylonMaterial, { colorTexture, specularTexture, sourceNames, hasTextures });
             if (colorTexture) {
                 additionalTextures.push(colorTexture);
             }
@@ -637,8 +632,27 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 node.extensions = node.extensions || {};
 
                 const exportedTextures = this._openPBRSpecularTextures.get(babylonMaterial);
-                const specularWeightTexture = this._exporter._materialExporter.getTextureInfo(exportedTextures?.specularTexture ?? null) ?? undefined;
-                const specularColorTexture = this._exporter._materialExporter.getTextureInfo(exportedTextures?.colorTexture ?? null) ?? undefined;
+                // The texture info of an exported texture, unless a KHR_interactivity graph references the material and
+                // not all of its primitives can sample the texture with the UV set it was exported with.
+                const bind = (texture: Nullable<BaseTexture> | undefined, slot: "color" | "weight") => {
+                    const info = this._exporter._materialExporter.getTextureInfo(texture ?? null);
+                    if (
+                        !info ||
+                        !this._exporter._hasInteractivityGraph() ||
+                        this._exporter._canEveryPrimitiveSample(babylonMaterial, info) ||
+                        !this._exporter._isReferencedByInteractivityGraph(babylonMaterial)
+                    ) {
+                        return info ?? undefined;
+                    }
+                    Logger.Warn(
+                        `${NAME}: the specular ${slot} texture ${exportedTextures!.sourceNames[slot]} of ${babylonMaterial.name} is not bound to the material, as KHR_interactivity references the material and some of its primitives lack the UV set of the texture.`
+                    );
+                    return undefined;
+                };
+                const specularColorTexture = bind(exportedTextures?.colorTexture, "color");
+                // A weight packed in the specular color texture is bound with it.
+                const specularWeightTexture =
+                    exportedTextures?.specularTexture === exportedTextures?.colorTexture ? specularColorTexture : bind(exportedTextures?.specularTexture, "weight");
                 const specularWeight = babylonMaterial.specularWeight == 1.0 ? undefined : babylonMaterial.specularWeight;
                 const specularColor = babylonMaterial.specularColor.equalsFloats(1.0, 1.0, 1.0) ? undefined : babylonMaterial.specularColor.asArray();
 

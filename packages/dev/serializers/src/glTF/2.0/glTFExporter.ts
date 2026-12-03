@@ -85,6 +85,16 @@ import { type AnimationGroup } from "core/Animations/animationGroup";
 // The vertex buffer kinds of the UV sets, by texCoord
 const UVKinds = [VertexBuffer.UVKind, VertexBuffer.UV2Kind, VertexBuffer.UV3Kind, VertexBuffer.UV4Kind, VertexBuffer.UV5Kind, VertexBuffer.UV6Kind];
 
+/**
+ * Gets the UV sets a texture info samples: its own, and the one KHR_texture_transform names instead, if any.
+ * @param info The texture info
+ * @returns The texCoords of the UV sets
+ */
+function GetTextureInfoTexCoords(info: ITextureInfo): number[] {
+    const transform = info.extensions?.["KHR_texture_transform"] as { texCoord?: number } | undefined;
+    return [info.texCoord ?? 0, transform?.texCoord ?? info.texCoord ?? 0];
+}
+
 class ExporterState {
     // Babylon indices array, start, count, offset, flip -> glTF accessor index
     private _indicesAccessorMap = new Map<Nullable<IndicesArray>, Map<number, Map<number, Map<number, Map<boolean, number>>>>>();
@@ -1137,6 +1147,18 @@ export class GLTFExporter {
     }
 
     /**
+     * Gets whether every exported primitive that uses a material can sample a texture of the material with the UV sets
+     * its texture info names.
+     * @param material The material
+     * @param info The texture info
+     * @returns Whether every primitive that uses the material has those UV sets, or true when no exported mesh uses it
+     * @internal
+     */
+    public _canEveryPrimitiveSample(material: Material, info: ITextureInfo): boolean {
+        return GetTextureInfoTexCoords(info).every((texCoord) => this._getPrimitivesWithUVSet(material, texCoord) === "all");
+    }
+
+    /**
      * Gets whether the export writes a KHR_interactivity graph: whether the extension is registered and enabled, as it
      * is with a graph provider.
      * @returns Whether the export writes a KHR_interactivity graph
@@ -1733,15 +1755,7 @@ export class GLTFExporter {
         if (!specular) {
             return materialIndex;
         }
-        const hasUVSet = (texCoord: number | undefined) => !!vertexBuffers?.[UVKinds[texCoord ?? 0]];
-        const isSampled = (info: ITextureInfo | undefined) => {
-            if (!info) {
-                return true;
-            }
-            // KHR_texture_transform can name another UV set than the texture info's own.
-            const transform = info.extensions?.["KHR_texture_transform"] as { texCoord?: number } | undefined;
-            return hasUVSet(info.texCoord) && hasUVSet(transform?.texCoord ?? info.texCoord);
-        };
+        const isSampled = (info: ITextureInfo | undefined) => !info || GetTextureInfoTexCoords(info).every((texCoord) => !!vertexBuffers?.[UVKinds[texCoord]]);
         const unsampled = (["specularTexture", "specularColorTexture"] as const).filter((slot) => !isSampled(specular[slot]));
         if (unsampled.length === 0) {
             return materialIndex;
