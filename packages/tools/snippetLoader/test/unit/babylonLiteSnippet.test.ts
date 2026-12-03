@@ -9,10 +9,10 @@ const manifest: IBabylonLiteManifest = {
     files: { "scene.ts": "export const message = 'caf\u00e9';", "helper.ts": "export const helper = true;" },
 };
 
-function MakeResponse(source: unknown): ISnippetServerResponse {
-    const code = JSON.stringify(source);
+function MakeResponse(source: unknown, code?: string): ISnippetServerResponse {
+    const authoredCode = JSON.stringify(source);
     return {
-        jsonPayload: JSON.stringify({ code, unicode: Buffer.from(code, "utf8").toString("base64"), engine: "WebGPU-Lite", version: 2 }),
+        jsonPayload: JSON.stringify({ code: code ?? authoredCode, unicode: Buffer.from(authoredCode, "utf8").toString("base64"), engine: "WebGPU-Lite", version: 2 }),
         name: "Lite sample",
         description: "Multiple files",
         tags: "lite",
@@ -20,8 +20,17 @@ function MakeResponse(source: unknown): ISnippetServerResponse {
 }
 
 describe("ParseBabylonLiteSnippetResponse", () => {
+    it("preserves authored import mappings from an unencoded Lite snippet", () => {
+        const imports = { "@babylonjs/lite": "https://example.com/lite.js" };
+        const source = { ...manifest, imports, files: { "scene.ts": "import '@babylonjs/lite';" } };
+        const response = { jsonPayload: JSON.stringify({ code: JSON.stringify(source), engine: "WebGPU-Lite", version: 2 }) };
+
+        expect(ParseBabylonLiteSnippetResponse(response)).toEqual({ manifest: source, metadata: { name: "", description: "", tags: "" } });
+    });
+
     it("reads a tagged, Unicode-encoded Lite manifest without transpiling", () => {
-        expect(ParseBabylonLiteSnippetResponse(MakeResponse(manifest))).toEqual({
+        const code = JSON.stringify({ ...manifest, files: { "scene.ts": "const message = 'caf';" } });
+        expect(ParseBabylonLiteSnippetResponse(MakeResponse(manifest, code))).toEqual({
             manifest,
             metadata: { name: "Lite sample", description: "Multiple files", tags: "lite" },
         });
