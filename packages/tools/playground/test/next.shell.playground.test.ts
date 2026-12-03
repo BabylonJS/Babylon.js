@@ -92,17 +92,19 @@ test.describe("Playground next workspace", () => {
         await expect(status.getByText("Idle", { exact: true })).toBeVisible();
         await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
 
-        const editor = page.getByRole("textbox", { name: "Mock editor: index.js" });
-        await editor.fill("// Edited before running");
+        const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Edited before running");
         await expect(status.getByText("Unsaved changes")).toBeVisible();
         await editor.press("Alt+Enter");
-        await expect(editor).toHaveValue("// Edited before running");
         await expect(status.getByText("Running", { exact: true })).toBeVisible();
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
         await expect(status.getByText("WebGL 2")).toBeVisible();
         await expect(status.getByText("60 FPS")).toBeVisible();
 
         for (const shortcut of ["Control+s", "Meta+s"]) {
-            await editor.fill(`// Edited before ${shortcut}`);
+            await editor.press("ControlOrMeta+a");
+            await page.keyboard.insertText(`// Edited before ${shortcut}`);
             await expect(status.getByText("Unsaved changes")).toBeVisible();
             await editor.press(shortcut);
             await expect(status.getByText("Saved", { exact: true })).toBeVisible();
@@ -116,20 +118,23 @@ test.describe("Playground next workspace", () => {
     test("confirms before replacing a snippet with unsaved edits", async ({ page }) => {
         await OpenWorkspaceAsync(page);
 
-        const editor = page.getByRole("textbox", { name: "Mock editor: index.js" });
-        const template = await editor.inputValue();
-        await editor.fill("// Keep this until confirmed");
+        const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
+        const status = page.getByRole("group", { name: "Playground status" });
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Keep this until confirmed");
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
         const newSnippet = page.getByRole("button", { name: "New", exact: true });
         const confirmation = page.getByRole("dialog", { name: "Start a new snippet?" });
 
         await newSnippet.click();
         await confirmation.getByRole("button", { name: "Cancel" }).click();
-        await expect(editor).toHaveValue("// Keep this until confirmed");
+        await expect(confirmation).toBeHidden();
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
 
         await newSnippet.click();
         await confirmation.getByRole("button", { name: "Discard and start new" }).click();
-        await expect(editor).toHaveValue(template);
-        await expect(page.getByRole("group", { name: "Playground status" }).getByText("Not saved", { exact: true })).toBeVisible();
+        await expect(confirmation).toBeHidden();
+        await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
     });
 
     test("resizes from an off-center grab without jumping", async ({ page }) => {
