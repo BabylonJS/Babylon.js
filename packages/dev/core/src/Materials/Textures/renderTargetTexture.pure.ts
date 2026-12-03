@@ -1371,7 +1371,11 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
         this._currentUseCameraPostProcess = useCameraPostProcess;
         this._currentDumpForDebug = dumpForDebug;
 
-        this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
+        // With a prepass, the prepass renderer prepares the frame of the post-processes of the camera once the texture is drawn: preparing
+        // it here too would activate them twice per render, the first time with whatever framebuffer is bound (like its own post-processes)
+        if (!useCameraPostProcess || this._postProcessManager || !this._prePassEnabled) {
+            this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
+        }
 
         this._objectRenderer.render(passIndex, true); // only faceIndex or layer (if any) will be different from 0 (we don't support array of cubes), so it's safe to add them to get the pass index
 

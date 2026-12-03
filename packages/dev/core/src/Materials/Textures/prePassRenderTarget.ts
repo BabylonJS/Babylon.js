@@ -2,7 +2,6 @@ import { type IMultiRenderTargetOptions, MultiRenderTarget } from "./multiRender
 import { type Engine } from "../../Engines/engine";
 import { type RenderTargetTexture } from "./renderTargetTexture";
 import { type Scene } from "../../scene";
-import { type Camera } from "../../Cameras/camera.pure";
 import { type PostProcess } from "../../PostProcesses/postProcess";
 import { ImageProcessingPostProcess } from "../../PostProcesses/imageProcessingPostProcess";
 import { type Nullable } from "../../types";
@@ -85,11 +84,11 @@ export class PrePassRenderTarget extends MultiRenderTarget {
     public _scheduledRenderId = -1;
 
     /**
-     * The camera whose render targets list the `renderTargetTexture` of this target, for the render of the scene `_scheduledRenderId`
-     * (null: the render targets of the scene): the camera the texture renders with when it has none of its own
+     * The render of the scene (counted by the prepass renderer) for which the scene last scheduled the `renderTargetTexture` of this target
+     * for a camera otherwise (through the materials of its meshes, ...) (-1: never)
      * @internal
      */
-    public _camera: Nullable<Camera> = null;
+    public _gatheredRenderId = -1;
 
     /**
      * The frame in which the `renderTargetTexture` of this target last rendered its prepass (-1: never)
@@ -98,8 +97,8 @@ export class PrePassRenderTarget extends MultiRenderTarget {
     public _renderedFrameId = -1;
 
     /**
-     * True once the `renderTargetTexture` of this target rendered its prepass without being in these lists (from an observer, a
-     * material): it then takes part in the frames until it is disposed, however sparse its renders are.
+     * True once the `renderTargetTexture` of this target rendered its prepass without the scene scheduling it (texture.render() from an
+     * observer): it then takes part in the frames until it is disposed, however sparse its renders are.
      * @internal
      */
     public _renderedByHand = false;
@@ -181,7 +180,6 @@ export class PrePassRenderTarget extends MultiRenderTarget {
         }
 
         this._output = null;
-        this._camera = null;
         // (undefined when the base constructor disposes an unsupported target)
         if (this._outputs) {
             this._outputs.length = 0;

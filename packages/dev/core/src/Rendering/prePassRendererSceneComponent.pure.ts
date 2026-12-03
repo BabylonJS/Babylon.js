@@ -10,6 +10,7 @@ import { type Effect } from "../Materials/effect.pure";
 import { type Camera } from "../Cameras/camera.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
 import { type Nullable } from "../types";
+import { type SmartArrayNoDuplicate } from "../Misc/smartArray";
 import { Logger } from "../Misc/logger";
 import { type PrePassRenderer } from "./prePassRenderer.pure";
 
@@ -50,6 +51,18 @@ export class PrePassRendererSceneComponent implements ISceneComponent {
 
         this.scene._beforeRenderingMeshStage.registerStep(SceneComponentConstants.STEP_BEFORERENDERINGMESH_PREPASS, this, this._beforeRenderingMeshStage);
         this.scene._afterRenderingMeshStage.registerStep(SceneComponentConstants.STEP_AFTERRENDERINGMESH_PREPASS, this, this._afterRenderingMeshStage);
+
+        this.scene._gatherActiveCameraRenderTargetsStage.registerStep(
+            SceneComponentConstants.STEP_GATHERACTIVECAMERARENDERTARGETS_PREPASSRENDERER,
+            this,
+            this._gatherActiveCameraRenderTargets
+        );
+    }
+
+    private _gatherActiveCameraRenderTargets(renderTargets: SmartArrayNoDuplicate<RenderTargetTexture>) {
+        if (this.scene.prePassRenderer && this.scene.activeCamera) {
+            this.scene.prePassRenderer._gatherRenderTargets(this.scene.activeCamera, renderTargets);
+        }
     }
 
     private _beforeRenderTargetDraw(renderTarget: RenderTargetTexture, faceIndex?: number, layer?: number) {
