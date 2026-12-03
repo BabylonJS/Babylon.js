@@ -123,7 +123,21 @@ export class FrameGraphRenderContext extends FrameGraphContext {
      */
     public clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue = 0): void {
         this._applyRenderTarget();
+        const enableDepthWrite = this._enableDepthWriteForClear(depth);
         this._engine.clear(color, backBuffer, depth, stencil, stencilClearValue);
+        if (enableDepthWrite) {
+            this._engine.setDepthWrite(false);
+        }
+    }
+
+    // A clear of the depth clears it whatever depth write state the previous pass left: a WebGL clear applies the depth mask (OpenGL ES 3.0
+    // §4.2.3), a WebGPU clear (load operation) does not. Returns true when the depth write was enabled for the clear, to disable it again.
+    private _enableDepthWriteForClear(depth: boolean): boolean {
+        if (!depth || this._engine.getDepthWrite()) {
+            return false;
+        }
+        this._engine.setDepthWrite(true);
+        return true;
     }
 
     /**
@@ -149,7 +163,11 @@ export class FrameGraphRenderContext extends FrameGraphContext {
      */
     public clearAttachments(color: Nullable<IColor4Like>, attachments: number[], backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue = 0): void {
         this._applyRenderTarget();
+        const enableDepthWrite = this._enableDepthWriteForClear(depth);
         this._engine.clearAttachments(color, attachments, backBuffer, depth, stencil, stencilClearValue);
+        if (enableDepthWrite) {
+            this._engine.setDepthWrite(false);
+        }
     }
 
     /**

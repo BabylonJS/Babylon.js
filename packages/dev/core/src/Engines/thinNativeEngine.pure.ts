@@ -1473,6 +1473,14 @@ export class ThinNativeEngine extends ThinEngine {
 
     public override setViewport(viewport: IViewportLike, requiredWidth?: number, requiredHeight?: number): void {
         this._cachedViewport = viewport;
+        // The viewport in pixels of the bound framebuffer, as the native side sets it from these fractions: the shaders get their fragment
+        // coordinates from the bottom of the whole framebuffer, as in WebGL (see _getViewportInFragmentCoordinates)
+        const width = this.getRenderWidth();
+        const height = this.getRenderHeight();
+        this._viewportCached.x = (viewport.x || 0) * width;
+        this._viewportCached.y = (viewport.y || 0) * height;
+        this._viewportCached.z = viewport.width * width;
+        this._viewportCached.w = viewport.height * height;
         this._commandBufferEncoder.startEncodingCommand(_native.Engine.COMMAND_SETVIEWPORT);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(viewport.x);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(viewport.y);
