@@ -49,11 +49,14 @@ export class DrawWrapper {
 
     /**
      * @internal
-     * The effect the material (or material and submesh) of the wrapper last requested from the engine cache with callbacks: the handle of
-     * the request, whose callbacks are not called by the compilation of the effect once this changes (like when the wrapper or its material
-     * is disposed, also while the material uses shader hot swapping and the wrapper holds the previous effect). See Effect._getFromCache
+     * The effect the material (or material and submesh) of the wrapper last looked up in the engine cache: the handle of the request,
+     * whose callbacks are not called by the compilation of the effect once this changes (like when the wrapper or its material is disposed,
+     * also while the material uses shader hot swapping and the wrapper holds the previous effect). See Effect._getFromCache
      */
     public _pendingEffect?: Nullable<Effect>;
+
+    /** @internal The lookup in the engine cache that last set _pendingEffect, which can undo its change only while it still owns it (see Effect._getFromCache) */
+    public _pendingLookup?: number;
 
     /** @internal What the draw last recorded by a snapshot was rendered with: the draw is encoded again while they did not change */
     public _recordedMaterial: Nullable<object> = null;

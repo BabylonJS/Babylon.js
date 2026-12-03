@@ -442,6 +442,23 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(fourthOnCompiled).not.toHaveBeenCalled();
     });
 
+    it("does not call a request whose requester goes back to a ready effect it created before the effect of the request is compiled", async () => {
+        const onCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const created = createWithOptions({ defines: "#define CREATED", onCompiled, requester });
+        await vi.waitFor(() => expect(created.isReady()).toBe(true));
+
+        // Like a material that switches to a variant another material is compiling, then back to its own: the effect it goes back to calls
+        // the callbacks it was created with itself, so that lookup requests no callback
+        const replacement = createWithOptions({ defines: "#define REPLACEMENT" });
+        createWithOptions({ defines: "#define REPLACEMENT", onCompiled, requester });
+        expect(createWithOptions({ defines: "#define CREATED", onCompiled, requester })).toBe(created);
+        expect(replacement.isReady()).toBe(false);
+        await vi.waitFor(() => expect(replacement.isReady()).toBe(true));
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(created);
+    });
+
     it("does not call a request that an earlier one cancels while the readiness check of its lookup completes the compilation", async () => {
         const compilation = useParallelCompilation();
         try {
@@ -708,6 +725,72 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(lastOnCompiled).toHaveBeenCalledExactlyOnceWith(last);
     });
 
+    it("does not keep the pending request of a requester whose lookup throws after a nested lookup of the same effect for the requester succeeded", async () => {
+        const failure = new Error("Callback failure");
+        const cancelledOnCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const ready = createWithOptions({ defines: "#define READY" });
+        await vi.waitFor(() => expect(ready.isReady()).toBe(true));
+
+        const compiling = createWithOptions({ defines: "#define COMPILING" });
+        createWithOptions({ defines: "#define COMPILING", onCompiled: cancelledOnCompiled, requester });
+        let nested: Effect | undefined;
+        expect(() =>
+            createWithOptions({
+                defines: "#define READY",
+                onCompiled: () => {
+                    // The handle then belongs to the nested lookup, although it refers to the same effect
+                    nested = createWithOptions({ defines: "#define READY", onCompiled: vi.fn(), requester });
+                    throw failure;
+                },
+                requester,
+            })
+        ).toThrow(failure);
+        expect(nested).toBe(ready);
+        expect(compiling.isReady()).toBe(false);
+        await vi.waitFor(() => expect(compiling.isReady()).toBe(true));
+
+        expect(cancelledOnCompiled).not.toHaveBeenCalled();
+        expect(requester._pendingEffect).toBe(ready);
+        expect(ready._refCount).toBe(2);
+    });
+
+    it("keeps the pending request of a requester whose lookup throws after a nested lookup for the requester threw", async () => {
+        const failure = new Error("Callback failure");
+        const nestedFailure = new Error("Nested callback failure");
+        const onCompiled = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const ready = createWithOptions({ defines: "#define READY" });
+        const other = createWithOptions({ defines: "#define OTHER" });
+        await vi.waitFor(() => expect(ready.isReady() && other.isReady()).toBe(true));
+
+        const compiling = createWithOptions({ defines: "#define COMPILING" });
+        createWithOptions({ defines: "#define COMPILING", onCompiled, requester });
+        const lookUpOther = () =>
+            createWithOptions({
+                defines: "#define OTHER",
+                onCompiled: () => {
+                    throw nestedFailure;
+                },
+                requester,
+            });
+        expect(() =>
+            createWithOptions({
+                defines: "#define READY",
+                onCompiled: () => {
+                    // The nested lookup is undone: the handle belongs to this lookup again
+                    expect(lookUpOther).toThrow(nestedFailure);
+                    throw failure;
+                },
+                requester,
+            })
+        ).toThrow(failure);
+        expect(compiling.isReady()).toBe(false);
+        await vi.waitFor(() => expect(compiling.isReady()).toBe(true));
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(compiling);
+    });
+
     it("reuses the record of a waiting request when its requester looks the effect up again", async () => {
         const onCompiled = vi.fn();
         const onError = vi.fn();
@@ -773,6 +856,65 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         } finally {
             compilation.restore();
         }
+    });
+
+    it("calls the waiting request of a requester once when an earlier waiter looks the effect up for the requester with a callback that throws", async () => {
+        const failure = new Error("Callback failure");
+        const originalOnCompiled = vi.fn();
+        const replacementOnCompiled = vi.fn(() => {
+            throw failure;
+        });
+        const requester = new DrawWrapper(engine);
+        let thrown: unknown;
+
+        const first = createWithOptions();
+        // Called before the request of the requester, which still waits when the earlier waiter looks the effect up
+        createWithOptions({
+            onCompiled: () => {
+                try {
+                    createWithOptions({ onCompiled: replacementOnCompiled, requester });
+                } catch (e) {
+                    thrown = e;
+                }
+            },
+        });
+        createWithOptions({ onCompiled: originalOnCompiled, requester });
+        expect(first.isReady()).toBe(false);
+        await vi.waitFor(() => expect(first.isReady()).toBe(true));
+
+        expect(thrown).toBe(failure);
+        expect(replacementOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        expect(originalOnCompiled).toHaveBeenCalledExactlyOnceWith(first);
+    });
+
+    it("reports the compilation error to the waiting request of a requester once when an earlier waiter looks the effect up for the requester with a callback that throws", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const failure = new Error("Callback failure");
+        const originalOnError = vi.fn();
+        const replacementOnError = vi.fn(() => {
+            throw failure;
+        });
+        const requester = new DrawWrapper(engine);
+        let thrown: unknown;
+
+        const first = createWithOptions();
+        createWithOptions({
+            onError: () => {
+                try {
+                    createWithOptions({ onError: replacementOnError, requester });
+                } catch (e) {
+                    thrown = e;
+                }
+            },
+        });
+        createWithOptions({ onError: originalOnError, requester });
+        await vi.waitFor(() => expect(first.allFallbacksProcessed()).toBe(true));
+
+        expect(thrown).toBe(failure);
+        expect(replacementOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
+        expect(originalOnError).toHaveBeenCalledExactlyOnceWith(first, first.getCompilationError());
     });
 
     it("keeps a record for each waiting lookup without requester", async () => {
@@ -1216,13 +1358,17 @@ describe("Material.onCompiled with an effect from the engine cache", () => {
         });
 
         // Gets a material whose effect is ready to look up the effect of another variant while another material (its owner) compiles it.
-        // Returns that effect, and the function that compiles it
-        const lookUpVariantCompiledByOwner = async (ownerOnCompiled: () => void, materialOnCompiled: () => void) => {
+        // Returns that effect, the previous effect of the material, and the function that compiles that effect. The material is given its
+        // callback before it creates its previous effect if createdWithCallback is true, else after
+        const lookUpVariantCompiledByOwner = async (ownerOnCompiled: () => void, materialOnCompiled: () => void, createdWithCallback = false) => {
             new FreeCamera("camera", new Vector3(0, 0, -5), scene);
             mesh = CreateBox("mesh", {}, scene);
             ownerMesh = CreateBox("ownerMesh", {}, scene);
             material = new StandardMaterial("material", scene);
             owner = new StandardMaterial("owner", scene);
+            if (createdWithCallback) {
+                material.onCompiled = materialOnCompiled;
+            }
             mesh.material = material;
             ownerMesh.material = owner;
             await vi.waitFor(() => expect(isMaterialReadyInFrame()).toBe(true));
@@ -1247,7 +1393,7 @@ describe("Material.onCompiled with an effect from the engine cache", () => {
             expect(effect._refCount).toBe(2);
             expect(mesh.subMeshes[0].effect).toBe(previousEffect);
             expect(effect).not.toBe(previousEffect);
-            return { effect, compile: () => compile!() };
+            return { effect, previousEffect, compile: () => compile!() };
         };
 
         it("is called once for a material that looks the effect up again in every frame until it is compiled", async () => {
@@ -1277,6 +1423,25 @@ describe("Material.onCompiled with an effect from the engine cache", () => {
 
             expect(ownerOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
             expect(materialOnCompiled).not.toHaveBeenCalled();
+        });
+
+        it("is not called with the effect that replaces its effect for a material that goes back to its effect before that one is compiled", async () => {
+            const ownerOnCompiled = vi.fn();
+            const materialOnCompiled = vi.fn();
+            const { effect, previousEffect, compile } = await lookUpVariantCompiledByOwner(ownerOnCompiled, materialOnCompiled, true);
+            expect(materialOnCompiled).toHaveBeenCalledExactlyOnceWith(previousEffect);
+
+            // The previous effect calls the callback the material created it with itself, so going back to it requests no callback
+            material.pointsCloud = false;
+            expect(isMaterialReadyInFrame()).toBe(true);
+            expect(mesh.subMeshes[0].effect).toBe(previousEffect);
+            compile();
+            await vi.waitFor(() => expect(isOwnerReadyInFrame()).toBe(true));
+
+            expect(ownerOnCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            expect(materialOnCompiled).toHaveBeenCalledExactlyOnceWith(previousEffect);
+            expect(isMaterialReadyInFrame()).toBe(true);
+            expect(mesh.subMeshes[0].effect).toBe(previousEffect);
         });
     });
 });

@@ -152,6 +152,9 @@ export interface IEffectCreationOptions {
 // The callbacks of a request of a caller that got an effect from the engine cache (see Effect._getFromCache)
 type CacheHitCallbacks = [Nullable<(effect: Effect) => void> | undefined, Nullable<(effect: Effect, errors: string) => void> | undefined];
 
+// The number of the last lookup of a requester in the engine cache: identifies the lookup that owns the handle of a requester (see Effect._getFromCache)
+let LastCacheLookup = 0;
+
 /**
  * Effect containing vertex and fragment shader that can be executed on an object.
  */
@@ -680,9 +683,10 @@ export class Effect implements IDisposable {
      * The lookups with the same requester are retries of one request (like a material that looks the effect up again in every frame until
      * it is compiled), which gets the result of a compilation once, with the callbacks of its last lookup. Each lookup without requester is
      * a request of its own. The effect calls the callbacks it was created with itself, so they are not requested again by its creator.
+     * A lookup with a requester cancels the request of the requester for another effect, also when it requests no callback.
      * Like for any synchronous callback, if reading the callbacks from the options or a callback called right away throws, the lookup is
-     * undone (the reference of the caller is given back, its requester waits again for the effect it waited for before, and a retry calls
-     * the callback again) and the exception is thrown to the caller.
+     * undone (the reference of the caller is given back, its requester waits again for the effect it waited for before unless the callback
+     * looked an effect up for it, and a retry calls the callback again) and the exception is thrown to the caller.
      * The callbacks of the waiting requests are called by the compilation once its result is set (see _notifyCacheHitWaiters).
      * @param options defines the creation options of the caller, if the caller gave options
      * @param onCompiled defines the function to call when the effect is compiled, if the caller did not give options
@@ -699,6 +703,8 @@ export class Effect implements IDisposable {
         this._refCount++;
         let requester: DrawWrapper | undefined;
         let previousPendingEffect: Nullable<Effect> | undefined;
+        let previousLookup: number | undefined;
+        let lookup: number | undefined;
         try {
             if (options) {
                 // Like the constructor, the callbacks come from the options when the caller gave options
@@ -710,19 +716,22 @@ export class Effect implements IDisposable {
                     onCompiled = onCompiled === this.onCompiled ? null : onCompiled;
                     onError = onError === this.onError ? null : onError;
                 }
-                // A retry uses the record of the waiting request
+                // The handle of the request: a requester waits for one effect at a time, and changes it to cancel the request (see
+                // DrawWrapper._pendingEffect). Every lookup changes it, also one that requests no callback (like a material that goes back to an
+                // effect it created). The handle records this lookup apart from the effect: a nested lookup of the same effect then owns it
+                previousPendingEffect = requester._pendingEffect;
+                previousLookup = requester._pendingLookup;
+                requester._pendingEffect = this;
+                requester._pendingLookup = lookup = ++LastCacheLookup;
+                // A retry uses the record of the waiting request. Once the result is set, the record is left as it is dispatched: a lookup
+                // made by a callback called with the result calls its own callbacks right away
                 const request = this._cacheHits?.get(requester);
-                if (request && (request[0] !== onCompiled || request[1] !== onError)) {
+                if (request && !this._isReady && !(this._allFallbacksProcessed && this._compilationError) && (request[0] !== onCompiled || request[1] !== onError)) {
                     request[0] = onCompiled;
                     request[1] = onError;
                 }
             }
             if (onCompiled || onError) {
-                if (requester) {
-                    // The handle of the request: a requester waits for one effect at a time, and changes it to cancel the request (see DrawWrapper._pendingEffect)
-                    previousPendingEffect = requester._pendingEffect;
-                    requester._pendingEffect = this;
-                }
                 // isReady() can complete a parallel compilation (WebGL): it returns false if a callback of the effect then throws, but the result is set
                 const compiled = this.isReady() || this._isReady;
                 if (compiled || (this._allFallbacksProcessed && this._compilationError)) {
@@ -738,9 +747,10 @@ export class Effect implements IDisposable {
             // reference is given back without disposing the effect
             if (requester) {
                 this._calledCacheHits?.delete(requester);
-                if (requester._pendingEffect === this) {
+                if (requester._pendingLookup === lookup && requester._pendingEffect === this) {
                     // The handle is still the one of this lookup: the request it replaced waits again
                     requester._pendingEffect = previousPendingEffect;
+                    requester._pendingLookup = previousLookup;
                 }
             }
             if (Effect.PersistentMode) {
