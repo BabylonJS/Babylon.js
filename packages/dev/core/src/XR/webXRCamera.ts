@@ -255,14 +255,15 @@ export class WebXRCamera extends FreeCamera {
             this._updateDepthNearFar();
         }
 
-        if (pose.transform) {
-            const orientation = pose.transform.orientation;
-            if (pose.transform.orientation.x === undefined) {
+        const transform = pose.transform;
+        if (transform) {
+            const orientation = transform.orientation;
+            if (orientation.x === undefined) {
                 // Babylon native polyfill can return an undefined orientation value
                 // When not initialized
                 return;
             }
-            const pos = pose.transform.position;
+            const pos = transform.position;
             this._referencedPosition.set(pos.x, pos.y, pos.z).scaleInPlace(this._xrSessionManager.worldScalingFactor);
 
             this._referenceQuaternion.set(orientation.x, orientation.y, orientation.z, orientation.w);
@@ -289,12 +290,13 @@ export class WebXRCamera extends FreeCamera {
         }
 
         // Update camera rigs
-        if (this.rigCameras.length !== pose.views.length) {
-            this._updateNumberOfRigCameras(pose.views.length);
+        const views = pose.views;
+        if (this.rigCameras.length !== views.length) {
+            this._updateNumberOfRigCameras(views.length);
         }
 
-        for (let i = 0; i < pose.views.length; i++) {
-            const view = pose.views[i];
+        for (let i = 0; i < views.length; i++) {
+            const view = views[i];
             const currentRig = <TargetCamera>this.rigCameras[i];
             // update right and left, where applicable
             if (!currentRig.isLeftCamera && !currentRig.isRightCamera) {
@@ -315,8 +317,9 @@ export class WebXRCamera extends FreeCamera {
                 }
             }
             // Update view/projection matrix
-            const pos = view.transform.position;
-            const orientation = view.transform.orientation;
+            const viewTransform = view.transform;
+            const pos = viewTransform.position;
+            const orientation = viewTransform.orientation;
 
             currentRig.parent = this.parent;
 
@@ -327,7 +330,8 @@ export class WebXRCamera extends FreeCamera {
                 currentRig.rotationQuaternion.z *= -1;
                 currentRig.rotationQuaternion.w *= -1;
             }
-            Matrix.FromFloat32ArrayToRefScaled(view.projectionMatrix, 0, 1, currentRig._projectionMatrix);
+            const projection = view.projectionMatrix;
+            Matrix.FromFloat32ArrayToRefScaled(projection, 0, 1, currentRig._projectionMatrix);
 
             // XR rig cameras use the runtime's projection matrix instead of the engine's projection builder.
             // When the engine clips at [0, 1], probe the runtime's matrix at the near plane before changing handedness.
@@ -354,7 +358,7 @@ export class WebXRCamera extends FreeCamera {
             }
 
             // fov
-            const fov = Math.atan2(1, view.projectionMatrix[5]) * 2;
+            const fov = Math.atan2(1, projection[5]) * 2;
             currentRig.fov = fov;
             // first camera?
             if (i === 0) {

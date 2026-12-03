@@ -200,6 +200,39 @@ describe("WebXRCamera", () => {
             return xrCamera.rigCameras[0].getProjectionMatrix();
         }
 
+        it("reads each view transform and projection once and uses the next frame's values", () => {
+            scene.useRightHandedSystem = true;
+            for (const displacement of [0, 2]) {
+                const inputs = (["left", "right"] as const).map((eye, index) => {
+                    const projection = buildXRProjection(true);
+                    projection[5] = 1 + displacement + index;
+                    const transform = { position: { x: displacement + index, y: 0, z: 0 }, orientation: Quaternion.Identity() };
+                    const getTransform = vi.fn(() => transform);
+                    const getProjection = vi.fn(() => projection);
+                    const view = Object.defineProperties({ eye }, { transform: { get: getTransform }, projectionMatrix: { get: getProjection } });
+                    return { view, getTransform, getProjection };
+                });
+                const views = inputs.map(({ view }) => view);
+                const getViews = vi.fn(() => views);
+                const getOrientation = vi.fn(() => Quaternion.Identity());
+                const head = Object.defineProperty({ position: Vector3.Zero() }, "orientation", { get: getOrientation });
+                const getHead = vi.fn(() => head);
+                const pose = Object.defineProperties({ emulatedPosition: false }, { views: { get: getViews }, transform: { get: getHead } });
+                const frame = { getViewerPose: () => pose } as unknown as XRFrame;
+                sessionManager.currentFrame = frame;
+                sessionManager.onXRFrameObservable.notifyObservers(frame);
+                expect(getHead).toHaveBeenCalledTimes(1);
+                expect(getOrientation).toHaveBeenCalledTimes(1);
+                expect(getViews).toHaveBeenCalledTimes(1);
+                inputs.forEach(({ getTransform, getProjection }, index) => {
+                    expect(getTransform).toHaveBeenCalledTimes(1);
+                    expect(getProjection).toHaveBeenCalledTimes(1);
+                    expect(xrCamera.rigCameras[index].position.x).toBe(displacement + index);
+                    expect(xrCamera.rigCameras[index].fov).toBeCloseTo(2 * Math.atan2(1, 1 + displacement + index));
+                });
+            }
+        });
+
         // NDC z of the right-handed view-space point (0, 0, z) after the perspective divide.
         function ndcZ(matrix: Matrix, z: number): number {
             return Vector3.TransformCoordinatesFromFloatsToRef(0, 0, z, matrix, new Vector3()).z;
