@@ -930,6 +930,51 @@ describe("Clear of a camera's target", () => {
             }
         });
 
+        // A mirror or a refraction texture sets a clip plane for its pass: the camera's clear that a LOD level selection callback brings
+        // into that pass finds none (a clear observer that draws would be clipped), and the pass's draws after it find the pass's plane.
+        it.each([
+            {
+                pass: "a mirror",
+                arrange: () => {
+                    const mirror = new MirrorTexture("mirror", 32, scene);
+                    return { renderTarget: mirror as RenderTargetTexture, plane: () => mirror.mirrorPlane };
+                },
+            },
+            {
+                pass: "a refraction texture",
+                arrange: () => {
+                    const refraction = new RefractionTexture("refraction", 32, scene);
+                    return { renderTarget: refraction as RenderTargetTexture, plane: () => refraction.refractionPlane };
+                },
+            },
+        ])("clears the camera's target with no clip plane in the pass of $pass, and gives the pass its plane back", ({ arrange }) => {
+            const { renderTarget, plane } = arrange();
+            Name(renderTarget, "clipped");
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(1000, null);
+            scene.removeMesh(mesh);
+            renderTarget.renderList = [mesh];
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [renderTarget];
+            mesh.onLODLevelSelection = () => {};
+            const ClipPlanes = () =>
+                [scene.clipPlane, scene.clipPlane2, scene.clipPlane3, scene.clipPlane4, scene.clipPlane5, scene.clipPlane6]
+                    .map((clipPlane) => (clipPlane === plane() ? "pass plane" : clipPlane ? "other plane" : "none"))
+                    .join(" ");
+            const reads: string[] = [];
+            output.onClearObservable.add(() => reads.push(`clear: ${ClipPlanes()}`));
+            NotDrawing(renderTarget._renderer.onBeforeRenderingManagerRenderObservable.add(() => reads.push(`draws: ${ClipPlanes()}`)));
+
+            for (let frame = 0; frame < 3; frame++) {
+                reads.length = 0;
+                scene.render();
+                engine.endFrame();
+                expect(reads).toEqual(["clear: none none none none none none", "draws: pass plane none none none none none"]);
+                // the scene's planes after the pass, as the pass left them
+                expect(scene.clipPlane).toBeFalsy();
+            }
+        });
+
         // The clear that a LOD level selection callback brings into a render target's pass is left out of the render targets' time, with
         // the camera's binding for it and the binding of the pass's target again after it: in the scene instrumentation's time (from
         // the object renderer's init to its finish) and in the Performance Viewer's.

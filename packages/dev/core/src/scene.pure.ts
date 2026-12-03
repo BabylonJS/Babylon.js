@@ -5506,7 +5506,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * selects the LOD of, which runs before the pass clears or draws): with the camera's state, as between two render targets, then
      * with the pass's state back, and its target bound again as the pass bound it. The callback finds what it found when the
      * camera's target was cleared before the render targets: the camera, its viewport, render pass id, transform, scene UBO and
-     * view-history pass for the clear, and no eye position forced or mirrored by the pass. The observers of the pass that ran before
+     * view-history pass for the clear, and no eye position forced or mirrored by the pass nor clip plane it set (a mirror's, a
+     * refraction texture's), all given back to the pass after the clear. The observers of the pass that ran before
      * are known not to draw into the camera's target (else it was cleared before the render target), so the target bound is the
      * render target's (or the input of its post process, a 2D texture). The render targets' time leaves out the whole switch.
      * @param camera the camera
@@ -5528,16 +5529,29 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const forcedViewPosition = this._forcedViewPosition;
         const mirroredCameraPosition = this._mirroredCameraPosition;
         const renderTarget = this._pendingClearRenderTarget;
+        const clipPlane = this.clipPlane;
+        const clipPlane2 = this.clipPlane2;
+        const clipPlane3 = this.clipPlane3;
+        const clipPlane4 = this.clipPlane4;
+        const clipPlane5 = this.clipPlane5;
+        const clipPlane6 = this.clipPlane6;
 
         this._activeCamera = camera;
         this._forcedViewPosition = null;
         this._mirroredCameraPosition = null;
+        this.clipPlane = this.clipPlane2 = this.clipPlane3 = this.clipPlane4 = this.clipPlane5 = this.clipPlane6 = null;
         engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
         engine.setViewport(camera.viewport);
         this._clearPendingCameraFrameBuffer(camera, true, false, renderTarget ? this._pendingClearSceneUbo : null, this._pendingClearViewPassId);
 
         this._activeCamera = passCamera;
         this._mirroredCameraPosition = mirroredCameraPosition;
+        this.clipPlane = clipPlane;
+        this.clipPlane2 = clipPlane2;
+        this.clipPlane3 = clipPlane3;
+        this.clipPlane4 = clipPlane4;
+        this.clipPlane5 = clipPlane5;
+        this.clipPlane6 = clipPlane6;
         if (forcedViewPosition) {
             this._forcedViewPosition = forcedViewPosition;
         }
