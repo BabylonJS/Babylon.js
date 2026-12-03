@@ -7,6 +7,7 @@ import { type Material } from "core/Materials/material";
 import { MaterialPluginBase } from "core/Materials/materialPluginBase";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type PushMaterial } from "core/Materials/pushMaterial";
+import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { type UniformBuffer } from "core/Materials/uniformBuffer";
@@ -265,6 +266,154 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
 
         expect(uboErrors()).toEqual([]);
         expect(uniformOffset(boundMaterial, "displacement")).toBe(uniformOffset(sourceMaterial, "displacement"));
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
+    });
+
+    it("does not create the effect of the source material in the draw slot of a camera pass that now draws another material", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const sourceMaterial = new StandardMaterial("source", scene);
+        sphere.material = sourceMaterial;
+        new DisplacePlugin(sourceMaterial);
+        sourceMaterial.shadowDepthWrapper = new ShadowDepthWrapper(sourceMaterial, scene);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        // the camera now draws another (frozen) material, while the shadow map keeps the source material and its wrapper
+        sphere.setMaterialForRenderPass(generator.getShadowMap()!.renderPassId, sourceMaterial);
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        sphere.material = cameraMaterial;
+        await vi.waitFor(() => {
+            scene.render();
+            expect(sphere.isReady(true)).toBe(true);
+        });
+        cameraMaterial.freeze();
+        scene.render();
+
+        // the effects the camera material binds from now on
+        const cameraSources: string[] = [];
+        const bind = cameraMaterial.bindForSubMesh.bind(cameraMaterial);
+        vi.spyOn(cameraMaterial, "bindForSubMesh").mockImplementation((world, mesh, subMesh) => {
+            cameraSources.push(subMesh.effect!.vertexSourceCodeBeforeMigration);
+            bind(world, mesh, subMesh);
+        });
+
+        drawnSources.length = 0;
+        new ShiftPlugin(sourceMaterial);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        // the shadow map recovered with the new layout of the source material...
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
+        // ...and the camera still draws its own material with its own effect
+        expect(cameraSources.length).toBeGreaterThan(0);
+        expect(cameraSources.filter((source) => source.includes("displacement") || source.includes("shiftColor"))).toEqual([]);
+    });
+
+    it("binds a render pass material whose explicit Material uniform buffer matches the layout of the source material", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const sourceMaterial = new StandardMaterial("source", scene);
+        sphere.material = sourceMaterial;
+        new DisplacePlugin(sourceMaterial);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene);
+        sourceMaterial.shadowDepthWrapper = wrapper;
+
+        // a buffer with the layout of the source material, owned by another material
+        const layoutMaterial = new StandardMaterial("layout", scene);
+        new DisplacePlugin(layoutMaterial);
+        layoutMaterial.buildUniformLayout();
+
+        // the shadow map binds a ShaderMaterial that sets this buffer for the Material block
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        const boundMaterial = new ShaderMaterial("bound", scene, { vertexSource: "", fragmentSource: "" }, { attributes: ["position"], uniforms: ["world"] });
+        boundMaterial.setUniformBuffer("Material", layoutMaterial._uniformBuffer);
+        boundMaterial.shadowDepthWrapper = wrapper;
+        sphere.setMaterialForRenderPass(generator.getShadowMap()!.renderPassId, boundMaterial);
+
+        const warnings = vi.spyOn(Logger, "Warn");
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        expect(warnings.mock.calls.filter(([message]) => String(message).includes("ShadowDepthWrapper"))).toEqual([]);
+        expect(drawnSources.every((source) => source.includes("displacement"))).toBe(true);
+    });
+
+    it("does not render a shadow map refreshed once again for a caster whose bound material does not match the source material", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const sourceMaterial = new StandardMaterial("source", scene);
+        sphere.material = sourceMaterial;
+        new DisplacePlugin(sourceMaterial);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene);
+        sourceMaterial.shadowDepthWrapper = wrapper;
+
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        const shadowMap = generator.getShadowMap()!;
+        shadowMap.refreshRate = 0;
+        const boundMaterial = new StandardMaterial("bound", scene);
+        new DisplacePlugin(boundMaterial);
+        boundMaterial.shadowDepthWrapper = wrapper;
+        sphere.setMaterialForRenderPass(shadowMap.renderPassId, boundMaterial);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+        let shadowMapRenders = 0;
+        shadowMap.onBeforeRenderObservable.add(() => shadowMapRenders++);
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        vi.spyOn(Logger, "Warn");
+        new ShiftPlugin(boundMaterial);
+        // the user refreshes the shadow map once after changing the material, then renders unchanged frames
+        drawnSources.length = 0;
+        shadowMapRenders = 0;
+        shadowMap.resetRefreshCounter();
+        for (let i = 0; i < 5; ++i) {
+            scene.render();
+        }
+
+        expect(drawnSources).toEqual([]);
+        expect(shadowMapRenders).toBe(1);
+        // the caster is not waited for either
+        await generator.forceCompilationAsync();
+
+        // the source material gets the same plugin and the user refreshes the shadow map: the caster is drawn again
+        new ShiftPlugin(sourceMaterial);
+        shadowMap.resetRefreshCounter();
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
         expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
     });
 

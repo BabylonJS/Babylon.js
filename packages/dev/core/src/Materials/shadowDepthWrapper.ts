@@ -69,6 +69,8 @@ export class ShadowDepthWrapper {
     // for a material bound in place of the base material: whether its uniform buffer can be bound to an effect compiled for the
     // layout of the base material buffer it was compared with
     private _boundBufferCompatibility = new WeakMap<UniformBuffer, [UniformBuffer, boolean]>();
+    // a render pass of the wrapper, to create the effect of the base material again when the pass it was created for draws another material
+    private _renderPassId: number | undefined;
     private _subMeshToDepthWrapper: MapMap<
         Nullable<SubMesh>,
         ShadowGenerator,
@@ -205,7 +207,7 @@ export class ShadowDepthWrapper {
             if (!this._baseMaterial.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances)) {
                 return false;
             }
-        } else if (!this._isBaseEffectUpToDate(subMesh, useInstances) || !this._canBindMaterial(subMesh)) {
+        } else if (!this._isBaseEffectUpToDate(subMesh, useInstances) || this._getBoundBufferCompatibility(subMesh, true) === false) {
             return false;
         }
 
@@ -215,9 +217,12 @@ export class ShadowDepthWrapper {
     // Adding a plugin to the material recreates its uniform buffer, with a layout that can move the uniforms of the effect (a plugin
     // that sorts ahead of an existing one shifts its uniforms): the effect and its depth effect read the previous layout. The camera
     // pass, which usually creates the effect again, may not draw the caster any more (it can stay in the render list of the shadow
-    // generator while masked out of the camera): create the effect again here, in the render pass the previous one was created for
-    // (isReadyForSubMesh builds the layout first). The draw cache of that pass has been reset with the buffer, so the instancing flag
-    // of the shadow map is used: if the camera pass draws the caster with another one, it creates the effect once more
+    // generator while masked out of the camera): create the effect again here (isReadyForSubMesh builds the layout first), in the
+    // render pass the previous one was created for if the base material still draws the sub mesh there, else in a pass of the wrapper:
+    // the draw slot of a pass belongs to the material that pass draws (the camera material may have been swapped, while the base
+    // material stays the material of the shadow map pass), which could otherwise take the effect and defines of the base material as
+    // its own. The draw cache of the previous pass has been reset with the buffer, so the instancing flag of the shadow map is used: if
+    // the camera pass draws the caster with another one, it creates the effect once more
     private _isBaseEffectUpToDate(subMesh: SubMesh, useInstances: boolean): boolean {
         const origEffectAndRenderPassId = this._subMeshToEffect.get(subMesh);
         if (!origEffectAndRenderPassId || origEffectAndRenderPassId[2] === this._baseMaterial._uniformBuffer) {
@@ -225,8 +230,14 @@ export class ShadowDepthWrapper {
         }
 
         const engine = this._scene.getEngine();
+        let renderPassId = origEffectAndRenderPassId[1];
+        if (renderPassId !== this._renderPassId && subMesh.getMaterial(false, renderPassId) !== this._baseMaterial) {
+            this._renderPassId ??= engine.createRenderPassId(`ShadowDepthWrapper - ${this._baseMaterial.name}`);
+            renderPassId = this._renderPassId;
+        }
+
         const currentRenderPassId = engine.currentRenderPassId;
-        engine.currentRenderPassId = origEffectAndRenderPassId[1];
+        engine.currentRenderPassId = renderPassId;
         try {
             this._baseMaterial.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances);
         } finally {
@@ -238,20 +249,30 @@ export class ShadowDepthWrapper {
     }
 
     // The shadow generator binds the material of its render pass, which can differ from the base material the shader comes from
-    // (setMaterialForRenderPass). Its uniform buffer is bound to the depth effect: its layout must exist (adding a plugin recreates
-    // the buffer, and this material may never go through its own isReadyForSubMesh) and match the one the effect was compiled for
-    private _canBindMaterial(subMesh: SubMesh): boolean {
+    // (setMaterialForRenderPass). The uniform buffer that material binds to the "Material" block of the depth effect must match the
+    // layout the effect was compiled for: returns whether it does, or null when there is nothing to check (the base material itself,
+    // or a material that binds no buffer to that block). The managed buffer of the material gets its layout built if needed when
+    // buildLayout is set (adding a plugin recreates the buffer, and the material may never go through its own isReadyForSubMesh);
+    // otherwise an unbuilt layout returns null
+    private _getBoundBufferCompatibility(subMesh: SubMesh, buildLayout: boolean): Nullable<boolean> {
         const material = subMesh.getMaterial();
         const origUniformBuffer = this._subMeshToEffect.get(subMesh)?.[2];
         if (!material || material === this._baseMaterial || !origUniformBuffer) {
-            return true;
+            return null;
         }
 
-        if (!material._uniformBufferLayoutBuilt) {
+        const uniformBuffer = material._getMaterialBlockUniformBuffer();
+        if (!uniformBuffer) {
+            return null;
+        }
+
+        if (uniformBuffer === material._uniformBuffer && !material._uniformBufferLayoutBuilt) {
+            if (!buildLayout) {
+                return null;
+            }
             material.buildUniformLayout();
         }
 
-        const uniformBuffer = material._uniformBuffer;
         let compatibility = this._boundBufferCompatibility.get(uniformBuffer);
         if (compatibility?.[0] !== origUniformBuffer) {
             compatibility = [origUniformBuffer, uniformBuffer._hasCompatibleLayout(origUniformBuffer)];
@@ -267,6 +288,22 @@ export class ShadowDepthWrapper {
     }
 
     /**
+     * Checks whether the sub mesh is left out of the shadow map until its materials change: the effect of the base material is up
+     * to date, but the material bound by the shadow map has a uniform buffer layout that does not match it. Trying again would not
+     * draw it, so the shadow generator does not wait for it (a shadow map rendered once is not rendered again for it)
+     * @param subMesh the sub mesh to check
+     * @returns true if the sub mesh is left out of the shadow map
+     * @internal
+     */
+    public _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
+        if (this.standalone || this._subMeshToEffect.get(subMesh)?.[2] !== this._baseMaterial._uniformBuffer) {
+            return false;
+        }
+
+        return this._getBoundBufferCompatibility(subMesh, false) === false;
+    }
+
+    /**
      * Disposes the resources
      */
     public dispose(): void {
@@ -278,6 +315,11 @@ export class ShadowDepthWrapper {
             const [mesh, observer] = entry.value;
 
             mesh.onDisposeObservable.remove(observer);
+        }
+
+        if (this._renderPassId !== undefined) {
+            this._scene.getEngine().releaseRenderPassId(this._renderPassId);
+            this._renderPassId = undefined;
         }
     }
 

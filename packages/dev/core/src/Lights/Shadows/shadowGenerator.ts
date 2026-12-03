@@ -1145,7 +1145,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
                 const isTransparent = material.needAlphaBlendingForMesh(renderingMesh);
 
-                isReady = this.isReady(subMesh, hardwareInstancedRendering, isTransparent) && isReady;
+                isReady = (this.isReady(subMesh, hardwareInstancedRendering, isTransparent) || this._isLeftOutOfShadowMap(subMesh)) && isReady;
             }
 
             return isReady;
@@ -1602,11 +1602,17 @@ export class ShadowGenerator implements IShadowGenerator {
                 renderingMesh._keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState);
             }
         } else {
-            // Need to reset refresh rate of the shadowMap
-            if (this._shadowMap) {
+            // Need to reset refresh rate of the shadowMap, unless the caster cannot be drawn before its materials change
+            if (this._shadowMap && !this._isLeftOutOfShadowMap(subMesh)) {
                 this._shadowMap.resetRefreshCounter();
             }
         }
+    }
+
+    // a caster that is not ready because it cannot be drawn before its materials change (see ShadowDepthWrapper._isLeftOutOfShadowMap):
+    // nothing to wait for
+    private _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
+        return this._shadersLoaded && !!subMesh.getMaterial()?.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh);
     }
 
     protected _applyFilterValues(): void {
@@ -1671,7 +1677,8 @@ export class ShadowGenerator implements IShadowGenerator {
                     subMeshes[currentIndex],
                     localOptions.useInstances,
                     subMeshes[currentIndex].getMaterial()?.needAlphaBlendingForMesh(subMeshes[currentIndex].getMesh()) ?? false
-                )
+                ) ||
+                this._isLeftOutOfShadowMap(subMeshes[currentIndex])
             ) {
                 currentIndex++;
                 if (currentIndex >= subMeshes.length) {
