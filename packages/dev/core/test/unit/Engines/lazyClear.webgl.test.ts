@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { Engine } from "core/Engines/engine";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
-import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { WebGLHardwareTexture } from "core/Engines/WebGL/webGLHardwareTexture";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Color4 } from "core/Maths/math.color";
 
@@ -57,8 +58,8 @@ interface IContext {
     repoint: (target: RenderTargetWrapper, source: RenderTargetWrapper) => void;
     /** Gives a multiview render target new texture arrays */
     repointToNew: (target: RenderTargetWrapper) => void;
-    /** A 2D array texture that wraps the color texture array of a multiview render target */
-    wrapViews: (target: RenderTargetWrapper) => InternalTexture;
+    /** A 2D array texture over the color texture array of the first multiview render target, as an application wraps the image of an XR layer */
+    viewsAlias: InternalTexture;
     /** The contents of the framebuffers, by name */
     contents: Record<string, IBuffers>;
     /** What each read saw */
@@ -74,8 +75,8 @@ interface IContext {
     sampleAsMaterial: (target: RenderTargetWrapper) => void;
     /** Draws with an effect that samples the texture bound to its unit, as a material that does not bind its texture again */
     drawWithBoundTexture: () => void;
-    /** Another InternalTexture, which wraps the WebGL texture of a target */
-    wrap: (target: RenderTargetWrapper) => InternalTexture;
+    /** Another InternalTexture, which wraps the WebGL texture of a: it is created before any clear is recorded */
+    aAlias: InternalTexture;
     /** What the browser shows of the canvas, were the frame presented now */
     present: () => void;
 }
@@ -112,6 +113,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         clearDepth: 1,
         clearStencil: 0,
         boundTextures: new Set<unknown>(),
+        // the target each texture was first bound to: it is the only one the texture can be bound to
+        textureTargets: new Map<unknown, number>(),
         // the framebuffers each texture is attached to
         textureFramebuffers: new Map<unknown, Set<unknown>>(),
         // the depth and stencil renderbuffer of each framebuffer
@@ -143,20 +146,37 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         const attachment = state.attachments.get(framebuffer);
         return attachment ? `${name} ${attachment}` : name;
     };
-    // the depth and stencil of a framebuffer are those of its renderbuffer, which framebuffers can share
+    // Each buffer is kept by its own attachment. The color of a framebuffer is the one of its color attachment, which its name
+    // tells; its depth and stencil are those of its depth texture or renderbuffer. Framebuffers can share the one and not the other.
+    const colors = new Map<string, string[]>();
     const depthStencils = new Map<unknown, { depth: string[]; stencil: string[] }>();
+    const depthKeyOf = (framebuffer: unknown): unknown => state.depthTextures.get(framebuffer) ?? state.renderbuffers.get(framebuffer) ?? framebuffer;
+    // What a framebuffer holds is told by its color attachment and, when it is the one of another target, by its depth attachment
+    const keyOf = (framebuffer: unknown): string => {
+        const name = nameOf(framebuffer);
+        const depthName = names.get(depthKeyOf(framebuffer));
+        const colorName = framebuffer ? (names.get(state.colorTextures.get(framebuffer)) ?? names.get(framebuffer)) : "canvas";
+        return depthName === undefined || depthName === colorName ? name : `${name} + depth of ${depthName}`;
+    };
     const buffers = (framebuffer: unknown): IBuffers => {
         const name = nameOf(framebuffer);
-        if (!contents[name]) {
-            const key = state.depthTextures.get(framebuffer) ?? state.renderbuffers.get(framebuffer) ?? framebuffer;
-            let depthStencil = depthStencils.get(key);
-            if (!depthStencil) {
-                depthStencils.set(key, (depthStencil = { depth: [], stencil: [] }));
-            }
-            contents[name] = { color: [], depth: depthStencil.depth, stencil: depthStencil.stencil };
+        let color = colors.get(name);
+        if (!color) {
+            colors.set(name, (color = []));
         }
-        return contents[name];
+        const depthKey = depthKeyOf(framebuffer);
+        let depthStencil = depthStencils.get(depthKey);
+        if (!depthStencil) {
+            depthStencils.set(depthKey, (depthStencil = { depth: [], stencil: [] }));
+        }
+        const key = keyOf(framebuffer);
+        const current = contents[key];
+        if (!current || current.color !== color || current.depth !== depthStencil.depth) {
+            contents[key] = { color, depth: depthStencil.depth, stencil: depthStencil.stencil };
+        }
+        return contents[key];
     };
+    const held = (framebuffer: unknown): string => JSON.stringify(contents[keyOf(framebuffer)] ?? null);
     const where = () => (state.scissor ? ` in ${state.scissorBox}` : "");
 
     gl.createFramebuffer = () => ({ id: ++nextId });
@@ -176,10 +196,24 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             calls.push(`bind ${nameOf(framebuffer)}`);
         }
     };
+    // a depth, stencil or depth and stencil attachment that is a texture
+    const attachDepthTexture = (texture: unknown) => {
+        const key = keyOf(state.framebuffer);
+        if (texture) {
+            state.depthTextures.set(state.framebuffer, texture);
+        } else {
+            state.depthTextures.delete(state.framebuffer);
+        }
+        if (keyOf(state.framebuffer) !== key) {
+            delete contents[key];
+        }
+    };
     gl.framebufferTextureLayer = (_target: number, attachment: number, texture: unknown, level: number, layer: number) => {
         if (attachment === gl.COLOR_ATTACHMENT0) {
             state.attachments.set(state.framebuffer, `layer ${layer}`);
             state.colorTextures.set(state.framebuffer, texture);
+        } else {
+            attachDepthTexture(texture);
         }
         let framebuffers = state.textureFramebuffers.get(texture);
         if (!framebuffers) {
@@ -190,6 +224,8 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     gl.framebufferTexture2D = (_target: number, attachment: number, _textureTarget: number, texture: unknown) => {
         if (attachment === gl.COLOR_ATTACHMENT0) {
             state.colorTextures.set(state.framebuffer, texture);
+        } else {
+            attachDepthTexture(texture);
         }
         let framebuffers = state.textureFramebuffers.get(texture);
         if (!framebuffers) {
@@ -209,18 +245,18 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
                 }
                 framebuffers.add(state.framebuffer);
             } else {
-                state.depthTextures.set(state.framebuffer, texture);
+                attachDepthTexture(texture);
             }
         },
     };
     gl.framebufferRenderbuffer = (_target: number, attachment: number, _renderbufferTarget: number, renderbuffer: unknown) => {
         if (attachment !== gl.COLOR_ATTACHMENT0 && renderbuffer) {
-            state.renderbuffers.set(state.framebuffer, renderbuffer);
             // the framebuffer keeps its color, and gets the depth and stencil of the renderbuffer
-            const color = contents[nameOf(state.framebuffer)]?.color;
-            delete contents[nameOf(state.framebuffer)];
-            if (color) {
-                buffers(state.framebuffer).color = color;
+            const key = keyOf(state.framebuffer);
+            state.renderbuffers.set(state.framebuffer, renderbuffer);
+            if (contents[key]) {
+                delete contents[key];
+                buffers(state.framebuffer);
             }
         }
     };
@@ -307,7 +343,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         let sampled = "";
         for (const texture of state.boundTextures) {
             for (const framebuffer of state.textureFramebuffers.get(texture) ?? []) {
-                sampled += ` sampling ${nameOf(framebuffer)}=${JSON.stringify(contents[nameOf(framebuffer)] ?? null)}`;
+                sampled += ` sampling ${keyOf(framebuffer)}=${held(framebuffer)}`;
             }
         }
         const what = `draw ${label}${where()} with depth function ${state.depthFunc}${sampled}`;
@@ -325,15 +361,22 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     gl.drawArrays = drawn;
     gl.drawElementsInstanced = drawn;
     gl.drawArraysInstanced = drawn;
-    gl.bindTexture = (_target: number, texture: unknown) => {
+    gl.bindTexture = (target: number, texture: unknown) => {
         // one texture unit is enough: the engine binds a texture to sample it, or null
         state.boundTextures.clear();
         if (texture) {
+            // INVALID_OPERATION: a texture keeps the target it was first bound to (OpenGL ES 3.0, 3.8.1)
+            const firstTarget = state.textureTargets.get(texture);
+            if (firstTarget === undefined) {
+                state.textureTargets.set(texture, target);
+            } else if (firstTarget !== target) {
+                reads.push(`error: ${names.get(texture) ?? "a texture"} is bound to another target than its own`);
+            }
             state.boundTextures.add(texture);
         }
     };
     gl.readPixels = () => {
-        reads.push(`${nameOf(state.framebuffer)}: ${JSON.stringify(contents[nameOf(state.framebuffer)] ?? null)}`);
+        reads.push(`${keyOf(state.framebuffer)}: ${held(state.framebuffer)}`);
     };
     gl.blitFramebuffer = () => {
         calls.push("resolve");
@@ -342,7 +385,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         calls.push("generate mipmaps");
         for (const texture of state.boundTextures) {
             for (const framebuffer of state.textureFramebuffers.get(texture) ?? []) {
-                reads.push(`mipmaps of ${nameOf(framebuffer)}: ${JSON.stringify(contents[nameOf(framebuffer)] ?? null)}`);
+                reads.push(`mipmaps of ${keyOf(framebuffer)}: ${held(framebuffer)}`);
             }
         }
     };
@@ -368,6 +411,14 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     const create = (name: string, creationOptions: object = {}, size: number | { width: number; height: number; layers: number } = 16): RenderTargetWrapper => {
         const target = engine.createRenderTargetTexture(size, { generateDepthBuffer: true, generateStencilBuffer: true, generateMipMaps: false, ...creationOptions });
         names.set((target as any)._framebuffer, name);
+        // its attachments: another framebuffer that is given one of them holds what it holds
+        const colorTexture = target.texture?._hardwareTexture?.underlyingResource;
+        if (colorTexture) {
+            names.set(colorTexture, name);
+        }
+        if ((target as any)._depthStencilBuffer) {
+            names.set((target as any)._depthStencilBuffer, name);
+        }
         if ((target as any)._MSAAFramebuffer) {
             names.set((target as any)._MSAAFramebuffer, `${name} (multisampled)`);
         }
@@ -382,17 +433,31 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     engine.getCaps().multiview = multiview;
     const createViews = (name: string, color?: unknown, depth?: unknown): RenderTargetWrapper => {
         const target = engine.createMultiviewRenderTargetTexture(16, 16, color as WebGLTexture, depth as WebGLTexture);
+        // the texture arrays that are its own
         if (!color) {
             names.set((target as any)._colorTextureArray, name);
+        }
+        if (!depth) {
+            names.set((target as any)._depthStencilTextureArray, name);
         }
         return target;
     };
     const views = createViews("views");
     const sameViews = createViews("", (views as any)._colorTextureArray, (views as any)._depthStencilTextureArray);
-    const sameColorViews = createViews("", (views as any)._colorTextureArray);
+    const sameColorViews = createViews("views with the same color", (views as any)._colorTextureArray);
     const sameDepthViews = createViews("views with the same depth", undefined, (views as any)._depthStencilTextureArray);
     const otherViews = createViews("other views");
     const spaceWarp = createViews("motion vectors", undefined, (views as any)._depthStencilTextureArray);
+    // The alias exists before any clear is recorded, and is not bound to be created: nothing but its use issues a clear
+    const viewsAlias = new InternalTexture(engine, InternalTextureSource.External, true);
+    viewsAlias._hardwareTexture = new WebGLHardwareTexture((views as any)._colorTextureArray, gl);
+    viewsAlias.is2DArray = true;
+    viewsAlias.baseWidth = viewsAlias.width = 16;
+    viewsAlias.baseHeight = viewsAlias.height = 16;
+    viewsAlias.depth = 2;
+    viewsAlias.isReady = true;
+    // wrapping binds the texture to set its sampling mode: it is done here, so that only the use of the alias issues a clear
+    const aAlias = engine.wrapWebGLTexture(a.texture!._hardwareTexture!.underlyingResource, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE, 16, 16);
     engine.restoreDefaultFramebuffer();
     calls.length = 0;
     reads.length = 0;
@@ -426,13 +491,9 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         },
         repointToNew: (target) => {
             names.set(((target as any)._colorTextureArray = gl.createTexture()), "new views");
-            (target as any)._depthStencilTextureArray = gl.createTexture();
+            names.set(((target as any)._depthStencilTextureArray = gl.createTexture()), "new views");
         },
-        wrapViews: (target) => {
-            const texture = engine.wrapWebGLTexture((target as any)._colorTextureArray, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE, 16, 16);
-            texture.is2DArray = true;
-            return texture;
-        },
+        viewsAlias,
         contents,
         reads,
         calls,
@@ -455,7 +516,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             (engine as any)._currentEffect = { _samplerList: ["sampler"] };
             draw("material again");
         },
-        wrap: (target) => engine.wrapWebGLTexture(target.texture!._hardwareTexture!.underlyingResource, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE, 16, 16),
+        aAlias,
         present: () => {
             reads.push(`presented: ${JSON.stringify(contents["canvas"] ?? null)}`);
         },
@@ -788,7 +849,7 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.clearLazily(),
             (c) => c.engine.bindFramebuffer(c.b),
             (c) => {
-                c.engine._bindTexture(0, c.wrap(c.a), "sampler");
+                c.engine._bindTexture(0, c.aAlias, "sampler");
                 c.draw("sampler");
             },
             (c) => c.engine.bindFramebuffer(c.a),
@@ -811,7 +872,7 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
         steps: [
             (c) => c.clearLazily(),
             (c) => c.engine.bindFramebuffer(c.b),
-            (c) => c.b.setTexture(c.wrap(c.a), 0, false),
+            (c) => c.b.setTexture(c.aAlias, 0, false),
             (c) => c.draw("b"),
             (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.draw(),
@@ -874,7 +935,8 @@ const MultiviewUses: { [name: string]: { steps: Step[]; shares: boolean } } = {
         steps: [
             (c) => c.engine.bindFramebuffer(c.b),
             (c) => {
-                c.engine._bindTexture(0, c.wrapViews(c.views), "sampler");
+                c.calls.push(`sample the alias, clear ${c.engine._lazyClearPending ? "recorded" : "issued"}`);
+                c.engine._bindTexture(0, c.viewsAlias, "sampler");
                 c.draw("other");
                 c.engine._bindTexture(0, null, "sampler");
             },
@@ -925,6 +987,8 @@ describe("Lazy clear with WebGL", () => {
 
             expect(lazy.contents).toEqual(eager.contents);
             expect(lazy.reads).toEqual(eager.reads);
+            // nothing the context rejects: a deleted object, a texture bound to another target than its own
+            expect(lazy.reads.filter((read) => read.startsWith("error"))).toEqual([]);
         });
 
         it("leaves the state of the context as a clear issued at once does", () => {
@@ -993,8 +1057,49 @@ describe("Lazy clear with WebGL", () => {
             "gives another wrapper of its texture to the target rendered first, while that target is bound",
         ]) {
             const lazy = RunScenario(name, true);
+            // the target rendered first holds the texture of a: what it draws, it draws into a
             expect(lazy.calls.indexOf("clear a")).toBeGreaterThanOrEqual(0);
-            expect(lazy.calls.indexOf("clear a")).toBeLessThan(lazy.calls.indexOf("draw b into b"));
+            expect(lazy.calls.indexOf("draw b into a")).toBeGreaterThanOrEqual(0);
+            expect(lazy.calls.indexOf("clear a")).toBeLessThan(lazy.calls.indexOf("draw b into a"));
+        }
+    });
+
+    it("keeps the clear of a multiview render target recorded until a texture over its color texture array is bound to be sampled", () => {
+        const lazy = RunScenario("is a multiview render target, and uses a texture that wraps its color texture array, sampled into another target first", true);
+
+        // the alias is a 2D array texture from the start: binding it is the first thing that reads the array
+        expect(lazy.calls.slice(lazy.calls.indexOf("bind b"))).toEqual([
+            "bind b",
+            "sample the alias, clear recorded",
+            "bind views",
+            "clear views",
+            "bind b",
+            "draw other into b",
+            "bind views",
+            "attach views",
+            "draw mesh into views",
+        ]);
+        expect(lazy.reads).toEqual([]);
+    });
+
+    it("keeps apart the depth and stencil of two multiview render targets over the same color texture array", () => {
+        const name = "is a multiview render target, and uses another multiview render target over the same color texture array first";
+        for (const lazy of [true, false]) {
+            const { contents, calls } = RunScenario(name, lazy);
+            const own = contents["views"];
+            const other = contents["views + depth of views with the same color"];
+
+            expect(calls.filter((call) => call.startsWith("clear") || call.startsWith("draw"))).toEqual(["clear views", "draw other into views", "draw mesh into views"]);
+            // both draws go to the shared color, on top of the clear
+            expect(other.color).toBe(own.color);
+            expect(own.color.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw other", "draw mesh"]);
+            // the other render target draws into its own depth and stencil, which the clear does not reach
+            expect(other.depth).not.toBe(own.depth);
+            expect(other.stencil).not.toBe(own.stencil);
+            expect(other.depth.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["draw other"]);
+            expect(other.stencil.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["draw other"]);
+            expect(own.depth.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw mesh"]);
+            expect(own.stencil.map((entry) => entry.split(" ").slice(0, 2).join(" "))).toEqual(["cleared to", "draw mesh"]);
         }
     });
 
