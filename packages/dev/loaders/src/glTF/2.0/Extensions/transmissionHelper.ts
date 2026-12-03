@@ -3,6 +3,7 @@ import { type Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { type Scene } from "core/scene";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
+import { type TransformNode } from "core/Meshes/transformNode";
 import { type SubMesh } from "core/Meshes/subMesh";
 import { type Texture } from "core/Materials/Textures/texture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -116,9 +117,27 @@ export class TransmissionHelper {
     private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
     // The scene's default material that the meshes without a material were classified with, once one was.
     private _classifiedDefaultMaterial: Nullable<Material> = null;
-    // The meshes without a material that were classified while they had no submeshes, so were drawing nothing. A mesh can get
-    // its geometry later (a ground from a height map gets it when the image is loaded); it is then drawn with the default material.
-    private readonly _meshesWithoutSubMeshes = new Set<AbstractMesh>();
+    // The meshes without a material that were classified while they had no submeshes, so were drawing nothing, with the observer
+    // of their world matrix updates. A mesh can get its geometry later (a ground from a height map gets it when the image is
+    // loaded); it is then drawn with the default material. The scene doesn't notify that, but a submesh created with its bounding
+    // box (as the geometry creates them) forces a world matrix update, which queues the mesh in _meshesWithNewSubMeshes.
+    private readonly _meshesWithoutSubMeshes = new Map<AbstractMesh, Nullable<Observer<TransformNode>>>();
+    private _meshesWithNewSubMeshes = new Set<AbstractMesh>();
+    private readonly _onWatchedMeshWorldMatrixUpdated = (node: TransformNode) => {
+        const mesh = node as AbstractMesh;
+        if (mesh.subMeshes?.length) {
+            this._queueMeshWithNewSubMeshes(mesh);
+            // The instances of a mesh copy its submeshes without a world matrix update, once it has them.
+            const instances = (mesh as { instances?: AbstractMesh[] }).instances;
+            if (instances) {
+                for (const instance of instances) {
+                    if (this._meshesWithoutSubMeshes.has(instance)) {
+                        this._queueMeshWithNewSubMeshes(instance);
+                    }
+                }
+            }
+        }
+    };
     // The targets the helper created. A refraction texture that is one of them was bound by the helper, not by the application.
     private readonly _createdTargets = new WeakSet<object>();
 
@@ -241,16 +260,18 @@ export class TransmissionHelper {
      */
     private _getEffectiveMaterial(mesh: AbstractMesh): Nullable<Material> {
         if (mesh.material) {
-            this._meshesWithoutSubMeshes.delete(mesh);
+            this._unwatchSubMeshes(mesh);
             return mesh.material;
         }
         // The default material is created on first use, so it isn't requested for a mesh that draws nothing. The mesh is
         // classified again by _refreshMeshesWithoutMaterial when it gets submeshes.
         if (!mesh.subMeshes?.length) {
-            this._meshesWithoutSubMeshes.add(mesh);
+            if (!this._meshesWithoutSubMeshes.has(mesh)) {
+                this._meshesWithoutSubMeshes.set(mesh, mesh.onAfterWorldMatrixUpdateObservable.add(this._onWatchedMeshWorldMatrixUpdated));
+            }
             return null;
         }
-        this._meshesWithoutSubMeshes.delete(mesh);
+        this._unwatchSubMeshes(mesh);
         if (!this._scene._hasDefaultMaterial) {
             return null;
         }
@@ -262,28 +283,40 @@ export class TransmissionHelper {
         return defaultMaterial;
     }
 
+    private _unwatchSubMeshes(mesh: AbstractMesh): void {
+        if (this._meshesWithoutSubMeshes.has(mesh)) {
+            mesh.onAfterWorldMatrixUpdateObservable.remove(this._meshesWithoutSubMeshes.get(mesh) ?? null);
+            this._meshesWithoutSubMeshes.delete(mesh);
+        }
+    }
+
+    private _queueMeshWithNewSubMeshes(mesh: AbstractMesh): void {
+        this._unwatchSubMeshes(mesh);
+        this._meshesWithNewSubMeshes.add(mesh);
+    }
+
     /**
      * Reclassify the meshes without a material when the scene's default material, which they are drawn with, has changed, and
-     * the ones that got submeshes since they were classified without any. The scene notifies neither, so they are checked before
-     * a mesh is classified or its cache indices are read, by the ready check, and before each capture. The caches are updated
-     * in place, in one pass: the opaque one is the target's render list.
+     * the meshes queued since they got submeshes. The scene notifies neither: the default material is compared, and the meshes
+     * are queued by their world matrix updates and the ready check. This is checked before a mesh is classified or its cache
+     * indices are read, by the ready check, and before each capture, and costs a comparison and a queue size unless something
+     * changed. The caches are updated in place, in one pass: the opaque one is the target's render list.
      */
     private _refreshMeshesWithoutMaterial(): void {
         // The default material is checked only once it is used, so that the check doesn't create it.
         const defaultMaterialChanged = !!this._classifiedDefaultMaterial && this._scene.defaultMaterial !== this._classifiedDefaultMaterial;
-        let meshesWithNewSubMeshes: Nullable<Set<AbstractMesh>> = null;
-        for (const mesh of this._meshesWithoutSubMeshes) {
-            if (mesh.subMeshes?.length) {
-                (meshesWithNewSubMeshes ??= new Set()).add(mesh);
-            }
-        }
-        if (!defaultMaterialChanged && !meshesWithNewSubMeshes) {
+        if (!defaultMaterialChanged && !this._meshesWithNewSubMeshes.size) {
             return;
         }
         if (defaultMaterialChanged) {
             this._classifiedDefaultMaterial = this._scene.defaultMaterial;
         }
-        const needsClassification = (mesh: AbstractMesh) => (defaultMaterialChanged && !mesh.material) || !!meshesWithNewSubMeshes?.has(mesh);
+        // Take the queue before classifying the meshes in it.
+        const meshesWithNewSubMeshes = this._meshesWithNewSubMeshes;
+        if (meshesWithNewSubMeshes.size) {
+            this._meshesWithNewSubMeshes = new Set();
+        }
+        const needsClassification = (mesh: AbstractMesh) => (defaultMaterialChanged && !mesh.material) || meshesWithNewSubMeshes.has(mesh);
 
         const opaqueMeshes = this._opaqueMeshesCache;
         const transparentMeshes = this._transparentMeshesCache;
@@ -467,6 +500,13 @@ export class TransmissionHelper {
         if (reconcile) {
             this._reconcileMeshes();
         }
+        // A mesh can get submeshes without a world matrix update: when its world matrix is frozen, or when they are set directly.
+        // The ready check, which visits every mesh already, finds those.
+        for (const mesh of this._meshesWithoutSubMeshes.keys()) {
+            if (mesh.subMeshes?.length) {
+                this._queueMeshWithNewSubMeshes(mesh);
+            }
+        }
         this._refreshMeshesWithoutMaterial();
         return this._pendingClassifications.size === 0;
     }
@@ -502,7 +542,8 @@ export class TransmissionHelper {
         }
         this._translucentMaterialIndices.delete(mesh);
         this._opaqueOnlySubMeshes.delete(mesh);
-        this._meshesWithoutSubMeshes.delete(mesh);
+        this._unwatchSubMeshes(mesh);
+        this._meshesWithNewSubMeshes.delete(mesh);
     }
 
     private _parseScene(): void {
@@ -658,7 +699,9 @@ export class TransmissionHelper {
         this._materialObservers.clear();
         this._pendingClassifications.clear();
         this._classifiedDefaultMaterial = null;
+        this._meshesWithoutSubMeshes.forEach((observer, mesh) => mesh.onAfterWorldMatrixUpdateObservable.remove(observer));
         this._meshesWithoutSubMeshes.clear();
+        this._meshesWithNewSubMeshes.clear();
 
         this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;

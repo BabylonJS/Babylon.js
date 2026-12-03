@@ -298,7 +298,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(helper._opaqueMeshesCache).toContain(captured);
         expect(helper._opaqueMeshesCache).toContain(awaited);
 
-        // The scene doesn't notify that a mesh gets submeshes: the next capture reclassifies it.
+        // Its geometry creates a submesh, which updates its world matrix: the next capture reclassifies it.
         CreateBoxVertexData({}).applyToMesh(captured);
         helper.getOpaqueTarget().render();
         expect(helper._opaqueMeshesCache).not.toContain(captured);
@@ -309,6 +309,35 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         await scene.whenReadyAsync();
         expect(helper._opaqueMeshesCache).not.toContain(awaited);
         expect(helper._transparentMeshesCache).toContain(awaited);
+    });
+
+    it("should find the late geometry of a mesh without a material at capture from its world matrix update, and otherwise in the ready check", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        const source = new Mesh("source", scene);
+        const instance = source.createInstance("instance");
+        const frozen = new Mesh("frozen", scene);
+        frozen.freezeWorldMatrix();
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).toEqual(expect.arrayContaining([source, instance, frozen]));
+
+        // An instance gets the submeshes of its source without a world matrix update of its own; the frozen mesh gets them
+        // without one at all, so the capture doesn't look at it.
+        CreateBoxVertexData({}).applyToMesh(source);
+        CreateBoxVertexData({}).applyToMesh(frozen);
+        helper.getOpaqueTarget().render();
+        expect(helper._transparentMeshesCache).toEqual(expect.arrayContaining([source, instance]));
+        expect(helper._opaqueMeshesCache).not.toContain(source);
+        expect(helper._opaqueMeshesCache).not.toContain(instance);
+        expect(helper._opaqueMeshesCache).toContain(frozen);
+
+        // The ready check does.
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(frozen);
+        expect(helper._transparentMeshesCache).toContain(frozen);
     });
 
     it("should keep the refraction texture of a transmissive default material, also when the target is recreated", async () => {
