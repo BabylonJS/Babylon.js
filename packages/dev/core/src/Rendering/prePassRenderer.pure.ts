@@ -265,16 +265,16 @@ export class PrePassRenderer {
     public _setRenderTarget(prePassRenderTarget: Nullable<PrePassRenderTarget>, camera?: Camera): void {
         if (prePassRenderTarget) {
             this._currentTarget = prePassRenderTarget;
+            prePassRenderTarget._renderedFrameId = this._scene.getFrameId();
             // A texture rendered without being in the render targets of the scene or of a rendered camera (from an observer, a material):
-            // only its renders tell that it takes part in the frames (see _cameraRequiresCanvasSize). The render targets of the scene are
+            // its first render tells that it takes part in the frames (see _cameraRequiresCanvasSize). The render targets of the scene are
             // rendered before _scheduleRenderTargets stamps them: the list is searched in the first frame a texture is in it.
-            const renderId = this._sceneRenderId;
             if (
-                prePassRenderTarget._scheduledRenderId !== renderId &&
-                prePassRenderTarget._renderedRenderId !== renderId &&
+                !prePassRenderTarget._renderedByHand &&
+                prePassRenderTarget._scheduledRenderId !== this._sceneRenderId &&
                 !(this._scene.renderTargetsEnabled && this._scene.customRenderTargets.indexOf(prePassRenderTarget.renderTargetTexture!) !== -1)
             ) {
-                prePassRenderTarget._renderedRenderId = renderId;
+                prePassRenderTarget._renderedByHand = true;
             }
         } else if (camera) {
             this._engine.currentRenderPassId = camera.renderPassId;
@@ -346,7 +346,7 @@ export class PrePassRenderer {
      */
     private _scheduleRenderTargets(): void {
         const scene = this._scene;
-        this._scheduleRenderTargetList(scene.customRenderTargets);
+        this._scheduleRenderTargetList(scene.customRenderTargets, null);
         const cameras = scene.activeCameras;
         if (cameras && cameras.length > 0) {
             for (let i = 0; i < cameras.length; i++) {
@@ -358,26 +358,75 @@ export class PrePassRenderer {
     }
 
     private _scheduleCameraRenderTargets(camera: Camera): void {
-        this._scheduleRenderTargetList(camera.customRenderTargets);
+        // (the render targets of a rig camera are rendered with each of its eyes)
+        this._scheduleRenderTargetList(camera.customRenderTargets, camera);
         const eyes = camera._rigCameras;
         for (let i = 0; i < eyes.length; i++) {
-            this._scheduleRenderTargetList(eyes[i].customRenderTargets);
+            this._scheduleRenderTargetList(eyes[i].customRenderTargets, eyes[i]);
         }
     }
 
-    private _scheduleRenderTargetList(textures: Nullable<RenderTargetTexture[]>): void {
+    /**
+     * @param textures a list of render target textures
+     * @param camera the camera whose render targets they are (null: the render targets of the scene)
+     */
+    private _scheduleRenderTargetList(textures: Nullable<RenderTargetTexture[]>, camera: Nullable<Camera>): void {
         if (!textures) {
             return;
         }
+        const renderId = this._sceneRenderId;
         for (let i = 0; i < textures.length; i++) {
             const texture = textures[i];
             if (texture.noPrePassRenderer) {
                 continue;
             }
-            // (as the scene component creates it when the texture is first rendered)
-            texture._prePassRenderTarget ??= this._createRenderTarget(texture.name + "_prePassRTT", texture);
-            texture._prePassRenderTarget._scheduledRenderId = this._sceneRenderId;
+            let target = texture._prePassRenderTarget;
+            if (target) {
+                // A texture rendered once (REFRESHRATE_RENDER_ONCE) that has rendered keeps its result without rendering again, until its
+                // refresh counter is reset: it no longer takes part in the frames, except the one it rendered in (the render targets of the
+                // scene are rendered before this). Read without advancing the scheduler of the texture.
+                if (texture.refreshRate === 0 && texture.currentRefreshId !== -1 && target._renderedFrameId !== this._scene.getFrameId() && !this._engine.snapshotRendering) {
+                    continue;
+                }
+                if (target._scheduledRenderId !== renderId) {
+                    target._scheduledRenderId = renderId;
+                    target._camera = camera;
+                }
+            } else {
+                // (as the scene component creates it when the texture is first rendered, but with the camera the texture renders with)
+                target = this._newRenderTarget(texture.name + "_prePassRTT", texture, this._engine.getRenderWidth(), this._engine.getRenderHeight());
+                texture._prePassRenderTarget = target;
+                target._scheduledRenderId = renderId;
+                target._camera = camera;
+                if (this._enabled) {
+                    this._update();
+                }
+            }
         }
+    }
+
+    /**
+     * @param target the prepass target of a render target texture
+     * @param camera the camera being rendered, or evaluated
+     * @returns the camera whose post-processes the texture renders when they are the ones of its camera: its own camera, else the camera
+     * whose render targets list it in this render of the scene (the camera given, when it is one of the eyes of that camera), else the
+     * camera given
+     */
+    private _getTextureCamera(target: PrePassRenderTarget, camera: Nullable<Camera>): Nullable<Camera> {
+        const texture = target.renderTargetTexture!;
+        if (texture.activeCamera) {
+            return texture.activeCamera;
+        }
+        let owner = target._camera;
+        if (owner && target._scheduledRenderId !== this._sceneRenderId) {
+            // no longer listed: the camera is not held
+            target._camera = null;
+            owner = null;
+        }
+        if (!owner || owner === camera || (camera && camera.rigParent === owner)) {
+            return camera;
+        }
+        return owner._rigCameras.length > 0 ? owner._rigCameras[0] : owner;
     }
 
     private _geometryBuffer: Nullable<GeometryBufferRenderer>;
@@ -588,9 +637,9 @@ export class PrePassRenderer {
      * that post-process too. The prepass of that texture has the size of the canvas (see _keepsCanvasSizeFor), and the post-process is
      * activated for the texture with the input it was last given: fed at two sizes, the state would be created again at every pass.
      * Only the textures taking part in the frames count, not those that keep a prepass they no longer render: the textures listed in
-     * the render targets of the scene or of a rendered camera, for as long as they are listed, whatever their refresh rate (see
-     * _scheduleRenderTargets), and a texture rendered by other means (from an observer, a material) from its first render until it has
-     * not been rendered for _UnusedSceneTargetRenders renders of the scene, however sparse its renders are within that delay.
+     * the render targets of the scene or of a rendered camera, for as long as they are listed, whatever their refresh rate, except a
+     * texture rendered once that has rendered (see _scheduleRenderTargets), and a texture rendered by other means (from an observer, a
+     * material) from its first render until it is disposed, however sparse its renders are.
      */
     private _cameraRequiresCanvasSize(camera: Camera): boolean {
         const postProcesses = camera._postProcesses;
@@ -602,15 +651,13 @@ export class PrePassRenderer {
         }
         const renderTargets = this.renderTargets;
         const renderId = this._sceneRenderId;
-        const oldest = renderId - PrePassRenderer._UnusedSceneTargetRenders;
         for (let i = 0; i < renderTargets.length; i++) {
             const target = renderTargets[i];
             const texture = target.renderTargetTexture;
-            if (!texture || (target._scheduledRenderId !== renderId && (target._renderedRenderId < 0 || target._renderedRenderId < oldest))) {
+            if (!texture || texture.noPrePassRenderer || (target._scheduledRenderId !== renderId && !target._renderedByHand)) {
                 continue;
             }
-            // (a texture without a camera of its own renders with the camera being rendered)
-            const source = texture.useCameraPostProcesses ? (texture.activeCamera ?? camera)._postProcesses : texture.postProcesses;
+            const source = texture.useCameraPostProcesses ? this._getTextureCamera(target, camera)!._postProcesses : texture.postProcesses;
             if (!source) {
                 continue;
             }
@@ -1247,7 +1294,7 @@ export class PrePassRenderer {
             return camera._postProcesses;
         } else if (prePassRenderTarget.renderTargetTexture) {
             if (prePassRenderTarget.renderTargetTexture.useCameraPostProcesses) {
-                const camera = prePassRenderTarget.renderTargetTexture.activeCamera ? prePassRenderTarget.renderTargetTexture.activeCamera : this._scene.activeCamera;
+                const camera = this._getTextureCamera(prePassRenderTarget, this._scene.activeCamera);
                 return camera ? camera._postProcesses : [];
             } else if (prePassRenderTarget.renderTargetTexture.postProcesses) {
                 return prePassRenderTarget.renderTargetTexture.postProcesses;
