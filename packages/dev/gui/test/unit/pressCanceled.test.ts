@@ -8,15 +8,18 @@ import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
-import { PointerEventTypes } from "core/Events/pointerEvents";
+import { PointerEventTypes, PointerInfo } from "core/Events/pointerEvents";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import { Vector3 } from "core/Maths/math.vector";
+import { Vector2, Vector3 } from "core/Maths/math.vector";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Scene } from "core/scene";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
 import { Button } from "gui/2D/controls/button";
 import { type Control } from "gui/2D/controls/control";
+import { Slider } from "gui/2D/controls/sliders/slider";
+import { StackPanel } from "gui/2D/controls/stackPanel";
+import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
 import { MeshButton3D } from "gui/3D/controls/meshButton3D";
 import { GUI3DManager } from "gui/3D/gui3DManager";
 
@@ -157,6 +160,65 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(heard).toEqual(["enter", "down", "click", "up"]);
             expect(mainHeard).toEqual(["down#300", "up#300 canceled"]);
         });
+
+        /** What the texture still holds for a pointer: routing, capture and hover state. */
+        function heldFor(pointerId: number) {
+            return {
+                down: texture._lastControlDown[pointerId]?.name ?? null,
+                capturing: texture._capturingControl[pointerId]?.name ?? null,
+                over: texture._lastControlOver[pointerId]?.name ?? null,
+                captured: texture._capturedPointerIds.has(pointerId),
+                takenFromScene: (texture as any)._pointerDownsTakenFromScene.has(pointerId) as boolean,
+            };
+        }
+        const nothingHeld = { down: null, capturing: null, over: null, captured: false, takenFromScene: false };
+
+        it("a canceled press whose control's pointer up observer throws: the texture keeps nothing of it, the control still hears the pointer leave, and the error surfaces", () => {
+            pointerCoordinates(true);
+            scene.simulatePointerMove(mainPick(), pointer);
+            scene.simulatePointerDown(mainPick(), pointer);
+            expect(heldFor(pointer.pointerId)).toEqual({ down: "button", capturing: null, over: "button", captured: true, takenFromScene: true });
+            const failure = new Error("pointer up observer");
+            button.onPointerUpObservable.add(() => {
+                throw failure;
+            });
+
+            expect(() => scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer)).toThrow(failure);
+
+            expect(heard).toEqual(["enter", "down", "up canceled", "out canceled"]);
+            expect(heldFor(pointer.pointerId)).toEqual(nothingHeld);
+            expect(mainHeard).toEqual([]);
+        });
+
+        it("a button's canceled pointer up that starts a slider press of the same pointer: the slider keeps its capture and goes on hearing the pointer's moves", () => {
+            const slider = new Slider("slider");
+            texture.addControl(slider);
+            // The slider covers the right half of the screen
+            slider._currentMeasure.copyFromFloats(128, 0, 128, 256);
+            const sliderHeard = observe2D(slider);
+            const sliderMoves = vi.spyOn(slider, "_onPointerMove");
+            pointerCoordinates(true);
+            scene.simulatePointerMove(mainPick(), pointer);
+            scene.simulatePointerDown(mainPick(), pointer);
+            button.onPointerUpObservable.addOnce(() => {
+                pointerCoordinates(false);
+                scene.simulatePointerMove(mainPick(), pointer);
+                scene.simulatePointerDown(mainPick(), pointer);
+            });
+
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer);
+
+            expect(heard).toEqual(["enter", "down", "up canceled", "out canceled"]);
+            expect(sliderHeard).toEqual(["enter", "down"]);
+            expect(heldFor(pointer.pointerId)).toEqual({ down: "slider", capturing: "slider", over: "slider", captured: true, takenFromScene: true });
+            sliderMoves.mockClear();
+            scene.pointerX = 200;
+            scene.simulatePointerMove(mainPick(), pointer);
+            expect(sliderMoves).toHaveBeenCalledTimes(1);
+            scene.simulatePointerUp(mainPick(), pointer);
+            expect(sliderHeard).toEqual(["enter", "down", "click", "up"]);
+            expect(texture._capturingControl[pointer.pointerId]).toBeUndefined();
+        });
     });
 
     describe("a texture on a mesh", () => {
@@ -234,6 +296,106 @@ describe("GUI and a pointer up whose press was canceled", () => {
             scene.simulatePointerUp(pick(), otherPointer);
             expect(counts).toEqual({ down: 1, up: 1, click: 1 });
             manager.dispose();
+        });
+
+        it("a canceled press whose pointer up observer starts a new press of the same pointer: the cancel ends only the press it found, and the new press goes on until its own pointer up", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const counts = { down: 0, up: 0, click: 0 };
+            control.onPointerDownObservable.add(() => counts.down++);
+            control.onPointerClickObservable.add(() => counts.click++);
+            const pick = () => utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            // Presses again on every pointer up, up to a bound, so that a cancel that ends the new press too is seen to repeat
+            control.onPointerUpObservable.add(() => {
+                if (++counts.up <= 3) {
+                    scene.simulatePointerMove(pick(), pointer);
+                    scene.simulatePointerDown(pick(), pointer);
+                }
+            });
+            scene.simulatePointerMove(pick(), pointer);
+            scene.simulatePointerDown(pick(), pointer);
+
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer);
+
+            expect(counts).toEqual({ down: 2, up: 1, click: 0 });
+            expect(manager._lastControlDown[pointer.pointerId]).toBe(control);
+            expect((control as any)._downPointerIds[pointer.pointerId]).toBe(1);
+            control.onPointerUpObservable.clear();
+            control.onPointerUpObservable.add(() => counts.up++);
+            scene.simulatePointerUp(pick(), pointer);
+            expect(counts).toEqual({ down: 2, up: 2, click: 1 });
+            expect(manager._lastControlDown[pointer.pointerId]).toBeUndefined();
+            manager.dispose();
+        });
+    });
+
+    describe("GUI3D hover", () => {
+        it("an XR press canceled on a control (an aborted select, the pointer still there) ends the control's hover, and the pointer's move onto a main-scene mesh leaves nothing behind", () => {
+            const xrPointer = { pointerId: 302, pointerType: "xr" };
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const mainMesh = createBox("mainMesh", scene);
+            mainMesh.position.y = 5;
+            mainMesh.computeWorldMatrix(true);
+            const heard: string[] = [];
+            control.onPointerEnterObservable.add(() => heard.push("enter"));
+            control.onPointerOutObservable.add(() => heard.push("out"));
+            control.onPointerClickObservable.add(() => heard.push("click"));
+            const onControl = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            scene.simulatePointerMove(onControl, xrPointer);
+            scene.simulatePointerDown(onControl, xrPointer);
+            expect(manager._lastControlOver[xrPointer.pointerId]).toBe(control);
+
+            scene._inputManager._simulatePointerCancel(onControl, xrPointer);
+            scene.simulatePointerMove(scene.pickWithRay(new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100))!, xrPointer);
+
+            expect(heard).toEqual(["enter", "out"]);
+            expect(manager._lastControlOver[xrPointer.pointerId]).toBeUndefined();
+            expect(manager._lastControlDown[xrPointer.pointerId]).toBeUndefined();
+            manager.dispose();
+        });
+    });
+
+    describe("a parsed virtual keyboard", () => {
+        /** A keyboard whose key buttons come from parsed content, as VirtualKeyboard._parseFromContent wires them. */
+        function parsedKeyboard() {
+            const texture = AdvancedDynamicTexture.CreateFullscreenUI("ui", true, scene);
+            const keyboard = new VirtualKeyboard("keyboard");
+            texture.addControl(keyboard);
+            const row = new StackPanel("row");
+            const key = Button.CreateSimpleButton("a", "a");
+            row.addControl(key);
+            keyboard.addControl(row);
+            keyboard._parseFromContent({}, texture);
+            const typed: string[] = [];
+            keyboard.onKeyPressObservable.add((typedKey) => typed.push(typedKey));
+            return { texture, key, typed };
+        }
+
+        const release = (key: Control, canceled: boolean) => {
+            const pointerInfo = new PointerInfo(PointerEventTypes.POINTERUP, { pointerId: pointer.pointerId, _pressCanceled: canceled } as IPointerEvent, null);
+            key._onPointerDown(key, new Vector2(0, 0), pointer.pointerId, 0, null);
+            key._onPointerUp(key, new Vector2(0, 0), pointer.pointerId, 0, !canceled, pointerInfo);
+        };
+
+        it("types the key's name at the time of the release: a renamed key types its new name, and a canceled release types nothing", () => {
+            const { texture, key, typed } = parsedKeyboard();
+            release(key, false);
+            expect(typed).toEqual(["a"]);
+
+            // An application remaps the layout by renaming the parsed button
+            key.name = "b";
+            release(key, false);
+            release(key, true);
+
+            expect(typed).toEqual(["a", "b"]);
+            texture.dispose();
         });
     });
 });

@@ -2441,6 +2441,11 @@ export class Control implements IAnimatable, IFocusableControl {
 
         delete this._downPointerIds[pointerId];
 
+        // Before the observers run: a press one of them starts for this pointer is a new one, and keeps its capture
+        if (pi && this.uniqueId !== this._host.rootContainer.uniqueId) {
+            this._host._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
+        }
+
         let canNotifyClick: boolean = notifyClick;
         if (notifyClick && (this._enterCount > 0 || this._enterCount === -1)) {
             if (!this._host.usePointerTapForClickEvent) {
@@ -2451,10 +2456,6 @@ export class Control implements IAnimatable, IFocusableControl {
 
         if (canNotify && this.parent != null && !this.isPointerBlocker) {
             this.parent._onPointerUp(target, coordinates, pointerId, buttonIndex, canNotifyClick, pi);
-        }
-
-        if (pi && this.uniqueId !== this._host.rootContainer.uniqueId) {
-            this._host._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
         }
 
         if (this._host.usePointerTapForClickEvent && this.isPointerBlocker) {

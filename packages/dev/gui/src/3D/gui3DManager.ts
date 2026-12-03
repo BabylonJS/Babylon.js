@@ -138,8 +138,8 @@ export class GUI3DManager implements IDisposable {
     private _handlePointerOut(pointerId: number, isPointerUp: boolean, notifyClick = true) {
         const previousControlOver = this._lastControlOver[pointerId];
         if (previousControlOver) {
-            previousControlOver._onPointerOut(previousControlOver);
             delete this._lastControlOver[pointerId];
+            previousControlOver._onPointerOut(previousControlOver);
         }
 
         if (isPointerUp) {
@@ -157,12 +157,13 @@ export class GUI3DManager implements IDisposable {
     private _releaseLastControlDown(pointerId: number, notifyClick: boolean) {
         const control = this._lastControlDown[pointerId];
         if (control) {
+            // Forgotten before the control's observers run: a press one of them starts for this pointer is a new one
+            delete this._lastControlDown[pointerId];
             if (notifyClick) {
                 control.forcePointerUp();
             } else {
                 control._cancelPointerDown(pointerId);
             }
-            delete this._lastControlDown[pointerId];
         }
     }
 

@@ -140,8 +140,6 @@ export interface IWebXRControllerPointerSelectionOptions {
  * A module that will enable pointer selection for motion controllers of XR Input Sources
  */
 export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
-    private static _IdCounter = 200;
-
     private _attachController = (xrController: WebXRInputSource) => {
         const existingControllerData = this._controllers[xrController.uniqueId];
         if (existingControllerData && !existingControllerData.detached) {
@@ -167,7 +165,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pick: null,
             tmpRay: new Ray(new Vector3(), new Vector3()),
             disabledByNearInteraction: false,
-            id: WebXRControllerPointerSelection._IdCounter++,
+            id: this._xrSessionManager._allocatePointerId(),
         };
 
         if (this._attachedController) {
@@ -423,7 +421,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pick: null,
                 tmpRay: new Ray(new Vector3(), new Vector3()),
                 disabledByNearInteraction: false,
-                id: WebXRControllerPointerSelection._IdCounter++,
+                id: this._xrSessionManager._allocatePointerId(),
             };
             this._attachGazeMode();
         }
@@ -590,11 +588,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
     /**
      * Disables or enables the pointer of a controller while near interaction owns it. Near interaction disables it before it
-     * delivers a pointer down of its own with the same pointer id: a press this feature still holds on it ends there, so
-     * that each press gets its own pointer up and the near press is not ended by this one's later release.
+     * delivers a pointer down of its own for that input: a press this feature still holds on it ends there, so that each press
+     * gets its own pointer up and the input does not hold a far press and a near press at once.
      * @param id near interaction's pointer id for the controller
      * @param state whether near interaction owns the pointer
-     * @param xrController the controller's input source. The two features number their pointers independently, so the
+     * @param xrController the controller's input source. Each controller of each feature has a pointer id of its own, so the
      * controller is the one with the same XR input source (WebXR Device API: an XRInputSource is the input's identity), not
      * the one with the same pointer id; without it, the one with the same pointer id.
      * @internal
@@ -611,10 +609,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 if (takesOver) {
                     // From here on the pointer has no pick of this feature, as from its next frame: a button press or select
                     // until then starts no far press on the pick of the frame before.
-                    const pick = controllerData.pick;
                     controllerData.pick = null;
                     if (controllerData.pointerDownTriggered) {
-                        this._endPressOnNearTakeover(controllerData, pick);
+                        this._endPressOnNearTakeover(controllerData);
                     }
                 }
                 return;
@@ -652,17 +649,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     this._options.forceGripIfAvailable && controllerData.xrController.grip
                         ? controllerData.xrController.grip.position
                         : controllerData.xrController.pointer.position;
-                controllerData.xrController.getWorldPointerRayToRef(controllerData.tmpRay, this._options.forceGripIfAvailable);
             } else if (controllerData.webXRCamera) {
                 controllerGlobalPosition = controllerData.webXRCamera.position;
-                controllerData.webXRCamera.getForwardRayToRef(controllerData.tmpRay);
             } else {
                 continue;
             }
 
-            if (this._options.maxPointerDistance) {
-                controllerData.tmpRay.length = this._options.maxPointerDistance;
-            }
             // update pointerX and pointerY of the scene. Only if the flag is set to true!
             if (!this._options.disableScenePointerVectorUpdate && controllerGlobalPosition) {
                 const scene = this._xrSessionManager.scene;
@@ -690,41 +682,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 }
             }
 
-            let utilityScenePick = null;
-            // Picking should discover utility content, not create a scene to render every frame.
-            // The default layer is shared by every scene: it only counts here while it is the one drawn over this scene.
-            let utilityScene = this._options.customUtilityLayerScene;
-            if (!utilityScene) {
-                const defaultLayer = UtilityLayerRenderer._DefaultUtilityLayer;
-                if (defaultLayer && defaultLayer.originalScene === this._scene) {
-                    utilityScene = defaultLayer.utilityLayerScene;
-                }
-            }
-            if (utilityScene) {
-                utilityScenePick = utilityScene.pickWithRay(controllerData.tmpRay, utilityScene.pointerMovePredicate || this.raySelectionPredicate);
-            }
-
-            const originalScenePick = this._scene.pickWithRay(controllerData.tmpRay, this._scene.pointerMovePredicate || this.raySelectionPredicate);
-            if (!utilityScenePick || !utilityScenePick.hit) {
-                // No hit in utility scene
-                controllerData.pick = originalScenePick;
-            } else if (!originalScenePick || !originalScenePick.hit) {
-                // No hit in original scene
-                controllerData.pick = utilityScenePick;
-            } else if (utilityScenePick.distance < originalScenePick.distance) {
-                // Hit is closer in utility scene
-                controllerData.pick = utilityScenePick;
-            } else {
-                // Hit is closer in original scene
-                controllerData.pick = originalScenePick;
-            }
-
-            if (controllerData.pick && controllerData.xrController) {
-                controllerData.pick.aimTransform = controllerData.xrController.pointer;
-                controllerData.pick.gripTransform = controllerData.xrController.grip || null;
-                controllerData.pick.originMesh = controllerData.xrController.pointer;
-                controllerData.tmpRay.length = controllerData.pick.distance;
-            }
+            controllerData.pick = this._pickWithControllerRay(controllerData);
 
             const pick = controllerData.pick;
 
@@ -756,6 +714,61 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 controllerData.meshUnderPointer = null;
             }
         }
+    }
+
+    /**
+     * Picks along a controller's pointer ray as it is now: the closer hit of the utility scene and the scene.
+     * @param controllerData the controller
+     * @returns the pick
+     */
+    private _pickWithControllerRay(controllerData: (typeof this._controllers)[string]): Nullable<PickingInfo> {
+        if (controllerData.xrController) {
+            controllerData.xrController.getWorldPointerRayToRef(controllerData.tmpRay, this._options.forceGripIfAvailable);
+        } else if (controllerData.webXRCamera) {
+            controllerData.webXRCamera.getForwardRayToRef(controllerData.tmpRay);
+        } else {
+            return null;
+        }
+        if (this._options.maxPointerDistance) {
+            controllerData.tmpRay.length = this._options.maxPointerDistance;
+        }
+        let pick: Nullable<PickingInfo>;
+        let utilityScenePick = null;
+        // Picking should discover utility content, not create a scene to render every frame.
+        // The default layer is shared by every scene: it only counts here while it is the one drawn over this scene.
+        let utilityScene = this._options.customUtilityLayerScene;
+        if (!utilityScene) {
+            const defaultLayer = UtilityLayerRenderer._DefaultUtilityLayer;
+            if (defaultLayer && defaultLayer.originalScene === this._scene) {
+                utilityScene = defaultLayer.utilityLayerScene;
+            }
+        }
+        if (utilityScene) {
+            utilityScenePick = utilityScene.pickWithRay(controllerData.tmpRay, utilityScene.pointerMovePredicate || this.raySelectionPredicate);
+        }
+
+        const originalScenePick = this._scene.pickWithRay(controllerData.tmpRay, this._scene.pointerMovePredicate || this.raySelectionPredicate);
+        if (!utilityScenePick || !utilityScenePick.hit) {
+            // No hit in utility scene
+            pick = originalScenePick;
+        } else if (!originalScenePick || !originalScenePick.hit) {
+            // No hit in original scene
+            pick = utilityScenePick;
+        } else if (utilityScenePick.distance < originalScenePick.distance) {
+            // Hit is closer in utility scene
+            pick = utilityScenePick;
+        } else {
+            // Hit is closer in original scene
+            pick = originalScenePick;
+        }
+
+        if (pick && controllerData.xrController) {
+            pick.aimTransform = controllerData.xrController.pointer;
+            pick.gripTransform = controllerData.xrController.grip || null;
+            pick.originMesh = controllerData.xrController.pointer;
+            controllerData.tmpRay.length = pick.distance;
+        }
+        return pick;
     }
 
     private get _utilityLayerScene() {
@@ -1404,24 +1417,25 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Ends the press a controller holds when near interaction takes its pointer over, before the near pointer down that shares
-     * its pointer id: the pointer produces no more events of this feature. A press the input already released (a completed
-     * select whose selectend waits for its frame, see releasedByInput) completes now, with the far pointer's last pick, as
-     * that frame would have completed it. A press still held, or an aborted one, is canceled, with no target (Pointer Events,
-     * pointercancel). The input's later release of it (trigger up or selectend) is not a second pointer up. A detached
-     * controller's press is left to its teardown's release.
+     * Ends the press a controller holds when near interaction takes its pointer over, before near interaction's pointer down:
+     * the pointer produces no more events of this feature. A press the input already released (a completed select whose
+     * selectend waits for its frame, see releasedByInput) completes now, as that frame would have completed it: with a pick
+     * along the pointer's ray as it is now, not the far pointer's last pick, which is the previous frame's when near
+     * interaction runs first in the frame (it was attached first, or this feature was attached again later). A press still
+     * held, or an aborted one, is canceled, with no target (Pointer Events, pointercancel). The input's later release of it
+     * (trigger up or selectend) is not a second pointer up. A detached controller's press is left to its teardown's release.
      * @param controllerData the controller near interaction takes over
-     * @param pick the far pointer's last pick
      */
-    private _endPressOnNearTakeover(controllerData: (typeof this._controllers)[string], pick: Nullable<PickingInfo>): void {
+    private _endPressOnNearTakeover(controllerData: (typeof this._controllers)[string]): void {
         if (controllerData.detached) {
             return;
         }
         controllerData.pressEndedBySwitch = true;
         const completed = !!controllerData.releasedByInput;
+        const pick = completed ? this._pickWithControllerRay(controllerData) : null;
         if (this._pointerDispatchDepth > 0) {
             controllerData.switchEndPending = completed ? 3 : 1;
-            controllerData.takeoverPick = completed ? pick : null;
+            controllerData.takeoverPick = pick;
             this._deferredReleases.push(controllerData);
             return;
         }
@@ -1432,7 +1446,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             pointerType: "xr",
         };
         this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, completed ? pick : null, pointerEventInit, !completed);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERUP, pick, pointerEventInit, !completed);
     }
 
     private _switchCancelsPress(controllerData: (typeof this._controllers)[string], cancelUncaptured: boolean): boolean {

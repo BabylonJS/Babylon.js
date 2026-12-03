@@ -42,7 +42,8 @@ type Ending = "up" | "cancel" | "move";
 
 /**
  * What the layer tells its scene and its pointer-out observers when a completed press ends at each landing, as it did before
- * a press could be canceled. A canceled press must produce the same notifications, each one marked as canceled.
+ * a press could be canceled. A canceled press must produce the same notifications, each one marked as canceled, and a layer
+ * that tracks the pointer's hover tells its consumer that the pointer left.
  */
 const completed: Array<[Layer, Landing, string[]]> = [
     ["an overlay layer (the default)", "still on the layer's mesh", ["up"]],
@@ -174,7 +175,10 @@ describe("UtilityLayerRenderer and a canceled press", () => {
     });
 
     it.each(completed)("%s, press canceled %s: every notification of the layer says so", (kind, landing, expected) => {
-        expect(endPress(kind, landing, "cancel")).toEqual(expected.map((notification) => `${notification} canceled`));
+        // A layer that tracks the pointer's hover (a depth-tested one) tells its consumer that the pointer left after the canceled
+        // pointer up, wherever the press ends (Pointer Events: pointercancel, then pointerout).
+        const notifications = kind === "a depth-tested layer (as GUI3D sets it up)" ? ["up", "out"] : expected;
+        expect(endPress(kind, landing, "cancel")).toEqual(notifications.map((notification) => `${notification} canceled`));
     });
 
     it.each(completed)("%s, pointer moved %s while held: nothing is marked as canceled", (kind, landing, expected) => {
@@ -264,6 +268,93 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         }
 
         expect(log).toEqual(expected);
+        layer.dispose();
+    });
+
+    /**
+     * A press of the layer, then a new pointer down of the same pointer on the layer's mesh that an earlier pre-pointer observer
+     * consumes (the layer does not receive it), then a canceled pointer up. The layer's press was replaced by one it did not
+     * receive: the canceled pointer up is not the layer's to end.
+     */
+    it.each([false, true])(
+        "on an overlay layer that forwards only hits, a replacement pointer down consumed before the layer (cancel with a ray: %s) leaves the canceled pointer up to the main scene",
+        (withRay) => {
+            const layer = createLayer("an overlay layer (the default)");
+            layer.onlyCheckPointerDownEvents = false;
+            layer.utilityLayerScene.activeCamera = scene.activeCamera;
+            createBox("layerMesh", layer.utilityLayerScene);
+            const log: string[] = [];
+            const record = (where: string) => (pointerInfo: PointerInfoBase & { pickInfo: PickingInfo | null }) => {
+                const kind = pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up";
+                const canceled = (pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : "";
+                log.push(`${where}: ${kind}${canceled}`);
+            };
+            layer.utilityLayerScene.onPointerObservable.add(record("layer"), PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+            scene.onPointerObservable.add(record("main"), PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+            const layerRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const downPick = () => layer.utilityLayerScene.pickWithRay(layerRay)!;
+
+            scene.simulatePointerDown(downPick(), pointerEventInit);
+            expect(log).toEqual(["layer: down"]);
+            let consume = true;
+            // Runs before the layer's own pre-pointer observer, and takes the next pointer down
+            scene.onPrePointerObservable.add(
+                (prePointerInfo) => {
+                    if (consume && prePointerInfo.type === PointerEventTypes.POINTERDOWN) {
+                        prePointerInfo.skipOnPointerObservable = true;
+                        consume = false;
+                    }
+                },
+                undefined,
+                true
+            );
+            scene.simulatePointerDown(downPick(), pointerEventInit);
+            expect(log).toEqual(["layer: down"]);
+
+            const cancelPick = withRay ? scene.pickWithRay(new Ray(new Vector3(0, -5, -5), new Vector3(0, 0, 1), 100))! : new PickingInfo();
+            expect(cancelPick.hit).toBe(false);
+            scene._inputManager._simulatePointerCancel(cancelPick, pointerEventInit);
+
+            expect(log).toEqual(["layer: down", "main: up canceled"]);
+            expect([...(layer as any)._overlayPresses]).toEqual([]);
+            layer.dispose();
+        }
+    );
+
+    /**
+     * A depth-tested layer (as GUI3D sets it up) that a pointer hovers. A canceled press of that pointer ends on the layer's
+     * mesh (an aborted select: the XR pointer is still there), then the pointer moves onto a mesh of the main scene. The
+     * layer's consumer hears the pointer leave once: right after the canceled pointer up (Pointer Events: pointercancel, then
+     * pointerout), not never.
+     */
+    it("a depth-tested layer tells its consumer that the pointer of a press canceled on its mesh left, once, before the pointer moves onto the main scene", () => {
+        const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        layer.mainSceneTrackerPredicate = (mesh) => mesh === layerMesh;
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+        const log: string[] = [];
+        layer.utilityLayerScene.onPointerObservable.add((pointerInfo) => {
+            const kind = pointerInfo.type === PointerEventTypes.POINTERUP ? "up" : pointerInfo.type === PointerEventTypes.POINTERMOVE ? "move" : "down";
+            log.push(`${kind}${(pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : ""}`);
+        });
+        layer.onPointerOutObservable.add((pointerId, eventState) => {
+            const pointerInfo = eventState.userInfo as PointerInfoBase | undefined;
+            log.push(`out #${pointerId}${pointerInfo && (pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : ""}`);
+        });
+        const onLayer = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        expect(onLayer.pickedMesh).toBe(layerMesh);
+        scene.simulatePointerMove(onLayer, pointerEventInit);
+        scene.simulatePointerDown(onLayer, pointerEventInit);
+
+        scene._inputManager._simulatePointerCancel(onLayer, pointerEventInit);
+        const onMain = scene.pickWithRay(new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100))!;
+        expect(onMain.pickedMesh).toBe(mainMesh);
+        scene.simulatePointerMove(onMain, pointerEventInit);
+
+        // The move onto the main scene still reaches the layer's scene, as before, with no second pointer-out
+        expect(log).toEqual(["move", "down", "up canceled", "out #200 canceled", "move"]);
         layer.dispose();
     });
 

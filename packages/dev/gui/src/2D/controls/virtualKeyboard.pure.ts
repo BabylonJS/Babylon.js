@@ -83,15 +83,15 @@ export class VirtualKeyboard extends StackPanel {
      * Notifies a key press when the key's button is released, unless that pointer up is not a click (its press was
      * canceled, e.g. by an XR session that ended with the trigger held).
      * @param button the key's button
-     * @param key the key
+     * @param key the key; null for a parsed key button, whose key is its name when it is released (renaming the button remaps it)
      */
-    private _notifyKeyPressOnPointerUp(button: Control, key: string): void {
+    private _notifyKeyPressOnPointerUp(button: Control, key: Nullable<string>): void {
         button.onPointerUpObservable.add((_, eventState) => {
             const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
             if (pointerInfo && (pointerInfo.event as IPointerEvent)._pressCanceled) {
                 return;
             }
-            this.onKeyPressObservable.notifyObservers(key);
+            this.onKeyPressObservable.notifyObservers(key ?? (button.name as string));
         });
     }
 
@@ -350,7 +350,7 @@ export class VirtualKeyboard extends StackPanel {
                 const stackPanel = row as StackPanel;
                 for (const key of stackPanel.children) {
                     if (key.getClassName() === "Button" && key.name) {
-                        this._notifyKeyPressOnPointerUp(key, key.name);
+                        this._notifyKeyPressOnPointerUp(key, null);
                     }
                 }
             }
