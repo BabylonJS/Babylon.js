@@ -489,6 +489,26 @@ describe("InputManager", () => {
             expect(pick).toHaveBeenCalledExactlyOnceWith(128, 128, predicate, true, camera, trianglePredicate);
         });
 
+        it("uses the release camera for default layer-mask filtering after the pointer camera changes", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            box.layerMask = 0x1;
+            camera!.layerMask = 0x1;
+            const otherCamera = new FreeCamera("other", new Vector3(10, 0, -10), scene);
+            otherCamera.layerMask = 0x2;
+            scene!.lazyPointerUpPicking = true;
+            scene!.cameraToUseForPointers = camera;
+
+            const observer = vi.fn<(info: PointerInfo) => void>();
+            scene!.onPointerObservable.add(observer, PointerEventTypes.POINTERUP);
+            const pick = vi.spyOn(scene!, "pick");
+            releaseMouse(true, () => pick.mockClear());
+            expect(pick).not.toHaveBeenCalled();
+
+            scene!.cameraToUseForPointers = otherCamera;
+            expect(observer.mock.calls[0][0].pickInfo?.pickedMesh).toBe(box);
+            expect(pick).toHaveBeenCalledOnce();
+        });
+
         it("processes OnPickUpTrigger before notifying observers of the drag release", () => {
             const box = MeshBuilder.CreateBox("box", {}, scene);
             box.actionManager = new ActionManager(scene);

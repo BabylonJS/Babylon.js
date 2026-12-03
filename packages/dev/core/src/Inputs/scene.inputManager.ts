@@ -514,6 +514,12 @@ export class InputManager {
         return this._isSwiping;
     }
 
+    private static _IsPointerUpPickable(mesh: AbstractMesh, pointerCamera: Scene["cameraToUseForPointers"]): boolean {
+        return mesh.isPickable && mesh.isVisible && mesh.isReady() && mesh.isEnabled() && (!pointerCamera || (pointerCamera.layerMask & mesh.layerMask) !== 0);
+    }
+
+    private readonly _defaultPointerUpPredicate = (mesh: AbstractMesh): boolean => InputManager._IsPointerUpPickable(mesh, this._scene.cameraToUseForPointers);
+
     private _canDeferPointerUpPick(): boolean {
         const scene = this._scene;
         return scene.lazyPointerUpPicking && scene._registeredActions === 0 && !scene.onPointerUp && !scene.onPointerPick && scene._pointerUpStage.length === 0;
@@ -1051,15 +1057,7 @@ export class InputManager {
                 }
 
                 if (!scene.pointerUpPredicate) {
-                    scene.pointerUpPredicate = (mesh: AbstractMesh): boolean => {
-                        return (
-                            mesh.isPickable &&
-                            mesh.isVisible &&
-                            mesh.isReady() &&
-                            mesh.isEnabled() &&
-                            (!scene.cameraToUseForPointers || (scene.cameraToUseForPointers.layerMask & mesh.layerMask) !== 0)
-                        );
-                    };
+                    scene.pointerUpPredicate = this._defaultPointerUpPredicate;
                 }
 
                 let pickInfoFactory: (() => Nullable<PickingInfo>) | undefined;
@@ -1069,10 +1067,13 @@ export class InputManager {
                         if (!scene.skipPointerUpPicking && this._checkForPicking()) {
                             const predicate = scene.pointerUpPredicate;
                             const fastCheck = scene.pointerUpFastCheck;
-                            const camera = scene.cameraToUseForPointers || scene.activeCamera;
+                            const pointerCamera = scene.cameraToUseForPointers;
+                            const camera = pointerCamera || scene.activeCamera;
                             const trianglePredicate = scene.pointerUpTrianglePredicate;
                             pickInfoFactory = () => {
-                                const result = scene.pick(releaseX, releaseY, predicate, fastCheck, camera, trianglePredicate);
+                                const releasePredicate =
+                                    predicate === this._defaultPointerUpPredicate ? (mesh: AbstractMesh) => InputManager._IsPointerUpPickable(mesh, pointerCamera) : predicate;
+                                const result = scene.pick(releaseX, releaseY, releasePredicate, fastCheck, camera, trianglePredicate);
                                 this._setRayOnPointerInfo(result, evt);
                                 return result;
                             };

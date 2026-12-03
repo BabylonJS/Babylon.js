@@ -1183,7 +1183,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Gets or sets whether to pick on demand for `POINTERUP` observers after a drag. Defaults to false.
-     * When enabled, the first read of `PointerInfo.pickInfo` picks at the release coordinates using the scene state at the time of the read.
+     * When enabled, the first read of `PointerInfo.pickInfo` uses the coordinates and picking camera from the release, with the scene state at the time of the read.
      * Clicks, legacy callbacks, and releases with registered actions or pointer-up stages keep their existing picking behavior.
      * `skipPointerUpPicking` takes precedence.
      */
