@@ -593,6 +593,73 @@ describe("WebGPU frame time capture released when disabled", () => {
         expect(f.submits.every((s) => !s.dropped)).toBe(true);
     });
 
+    // A readback resolved in the engine's encoder references the query set until that encoder is submitted. The capture is disabled
+    // in between: the query set is destroyed by the helper once the submission is made, not before, and the buffer the readback
+    // has out is destroyed when the readback is done with it.
+    it.each([
+        { label: "with the start stamp of the frame", flushFirst: false },
+        { label: "after the start stamp of the frame was submitted", flushFirst: true },
+    ])("submits the resolve of a pass readback recorded $label before the capture is disabled, then destroys its buffer once unmapped", async ({ flushFirst }) => {
+        const f = trackedEngine();
+        let finishReadback!: () => void;
+        f.t.mapAsync.mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    finishReadback = resolve;
+                })
+        );
+        const perfCounter = { _addDuration: vi.fn() };
+        f.engine.beginFrame();
+        if (flushFirst) {
+            // Only the commands of the pass reference the query set in the submission to come.
+            f.engine.flushFramebuffer();
+        }
+        const submitted = flushFirst ? [{ stamps: ["start"], dropped: false }] : [];
+        const carriesResolve = { stamps: flushFirst ? ["resolve"] : ["start", "resolve"], dropped: false };
+        // As the engine does around a timed pass: the end of the pass records the resolve and the copy in the render encoder.
+        f.query.startPass({} as GPUComputePassDescriptor, 0);
+        f.query.endPass(0, perfCounter as any);
+        const resolves = ((f.engine as any)._renderEncoder as ReturnType<typeof encoder>).resolveQuerySet;
+        expect(resolves).toHaveBeenCalledOnce();
+        expect(resolves.mock.calls[0][0]).toBe(f.querySets[0]);
+        const readback = f.buffers[f.buffers.length - 1];
+        const queryBuffer = f.buffers[0];
+        expect(f.buffers).toHaveLength(2);
+
+        // The resolve is recorded and not submitted: nothing is destroyed yet.
+        f.engine.captureGPUFrameTime(false);
+        await tick();
+        expect(f.querySets[0].destroyed).toBe(false);
+        expect(f.destroyed()).toBe(0);
+        expect(f.t.mapAsync).not.toHaveBeenCalled();
+
+        // The queue accepts the submission that carries the resolve; the query set and its query buffer go right after it.
+        f.engine.flushFramebuffer();
+        expect(f.submits).toEqual([...submitted, carriesResolve]);
+        await tick();
+        expect(f.querySets[0].destroyed).toBe(true);
+        expect(queryBuffer.destroy).toHaveBeenCalledOnce();
+        expect(f.t.mapAsync).toHaveBeenCalledOnce();
+        expect(readback.unmap).not.toHaveBeenCalled();
+        expect(readback.destroy).not.toHaveBeenCalled();
+
+        // The readback completes: its value is delivered, and its buffer is destroyed once, after it is unmapped.
+        finishReadback();
+        await tick();
+        expect(perfCounter._addDuration).toHaveBeenCalledOnce();
+        expect(perfCounter._addDuration.mock.calls[0][1]).toBe(2500);
+        expect(readback.unmap).toHaveBeenCalledOnce();
+        expect(readback.destroy).toHaveBeenCalledOnce();
+        expect(readback.unmap.mock.invocationCallOrder[0]).toBeLessThan(readback.destroy.mock.invocationCallOrder[0]);
+        expect(f.buffers.filter((b) => b.deferred)).toEqual([]);
+
+        // The rest of the frame carries nothing of the capture, and nothing is destroyed twice.
+        f.engine.endFrame();
+        await tick();
+        expect(f.submits).toEqual([...submitted, carriesResolve, { stamps: [], dropped: false }]);
+        expect(f.buffers.every((b) => b.destroy.mock.calls.length === 1)).toBe(true);
+    });
+
     it("keeps a capture referenced by commands not submitted yet until they are, then releases it without another frame", async () => {
         const f = trackedEngine();
         await f.frame();
@@ -678,22 +745,6 @@ describe("WebGPU query set disposed during a readback", () => {
             expect(q.buffers.every((buffer) => buffer.destroy.mock.calls.length + q.deferred.filter((released) => released === buffer).length === 1)).toBe(true);
         }
     );
-
-    it("destroys the buffer of a readback resolved in the frame's encoder, once that encoder is submitted and the buffer unmapped", async () => {
-        const q = pooledQuerySet(false);
-        const pending = q.querySet.readValues(0, 2, encoder() as any);
-        q.querySet.dispose();
-        const readback = q.buffers[q.buffers.length - 1];
-        await tick();
-        expect(readback.destroy).not.toHaveBeenCalled();
-
-        q.submitEncoders();
-        await tick();
-        readback.mapped();
-        await expect(pending).resolves.toEqual(new BigUint64Array([1000n, 3500n]));
-        expect(readback.destroy).toHaveBeenCalledOnce();
-        expect(q.deferred).not.toContain(readback);
-    });
 
     it.each(Pools)("hands every buffer to the buffer manager on the default disposal when no readback is pending ($pool)", async ({ canUseMultipleBuffers }) => {
         const q = pooledQuerySet(canUseMultipleBuffers);
