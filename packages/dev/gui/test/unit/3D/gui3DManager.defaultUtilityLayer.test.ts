@@ -115,6 +115,8 @@ describe("GUI3DManager and the default utility layer", () => {
         const feature = new WebXRControllerPointerSelection(new WebXRSessionManager(scene), {
             xrInput: { controllers: [], xrCamera: {} } as any,
             disableScenePointerVectorUpdate: true,
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
         });
         const controller = {
             xrController: { uniqueId: "right", inputSource: { handedness: "right", targetRayMode: "tracked-pointer" }, pointer: {}, grip: null, getWorldPointerRayToRef: vi.fn() },
