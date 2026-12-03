@@ -415,8 +415,7 @@ export class ObjectRenderer {
                     }
                 }
                 this._prepareRenderingManager(0, true);
-                this._renderingManager._claimQueues();
-                this._renderingManager._setRefreshesReleases(true);
+                this._renderingManager._freezeQueues(this._activeMeshes, this.cameraForLOD ?? this._scene.activeCamera);
                 this._isFrozen = true;
             },
             (err, isTimeout) => {
@@ -446,7 +445,7 @@ export class ObjectRenderer {
         for (let index = 0; index < this._activeMeshes.length; index++) {
             this._activeMeshes.data[index]._unFreeze();
         }
-        this._renderingManager._setRefreshesReleases(false);
+        this._renderingManager._unfreezeQueues();
         this._isFrozen = false;
     }
 
@@ -1147,13 +1146,12 @@ export class ObjectRenderer {
     }
 
     // A submesh the frozen queues held was released by its mesh (SubMesh.dispose). Each mesh that lost entries is evaluated again as
-    // _prepareRenderingManager evaluates it, for the frozen active meshes it is drawn for and with the level of detail they were frozen with
-    // (the mesh of the entries), once the readiness check accepts these; the submeshes it dispatches take the places of its entries. The
-    // other meshes are not checked or evaluated again. A disposed mesh leaves the list. The bounding boxes shown are those of the list and
-    // of the entries of the queues. Returns true while replacements wait for the readiness check.
+    // _prepareRenderingManager evaluates it, for each source of the frozen evaluation that drew it (RenderingManager._firstSourceOf) and that
+    // the readiness check accepts; the manager puts what it dispatches at the place of its source in the queues. The other meshes are not
+    // checked or evaluated again. A disposed mesh leaves the list. The bounding boxes shown are those of the list and of the entries of the
+    // queues. Returns true while replacements wait for the readiness check.
     private _dispatchReplacementSubMeshes(): boolean {
         const manager = this._renderingManager;
-        const stamp = manager._beginReplacement();
         const activeMeshes = this._activeMeshes;
         let kept = 0;
         for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
@@ -1166,73 +1164,66 @@ export class ObjectRenderer {
             activeMeshes.data[meshIndex] = null as any;
         }
         activeMeshes.length = kept;
+        if (!manager._beginReplacement()) {
+            return false;
+        }
 
         const meshes = manager._replacedMeshes;
-        for (let index = 0; index < meshes.length;) {
+        for (let index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
-            const owner = mesh._masterMesh || mesh;
-            let ready = true;
-            for (let meshIndex = 0; meshIndex < activeMeshes.length && ready; meshIndex++) {
-                const sourceMesh = activeMeshes.data[meshIndex];
-                if (RenderingManager._DrawsSubMeshesOf(sourceMesh, owner)) {
-                    ready = this.customIsReadyFunction ? this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : sourceMesh.isReady(this.refreshRate === 0);
-                }
-            }
-            if (!ready) {
-                this.resetRefreshCounter();
-                index++;
-                continue;
-            }
-            manager._recordQueueLengths();
-            for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
-                const sourceMesh = activeMeshes.data[meshIndex];
-                if (!RenderingManager._DrawsSubMeshesOf(sourceMesh, owner)) {
+            let drawn = false;
+            let evaluated = false;
+            for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
+                const sourceMesh = manager._sourceAt(source);
+                if (!sourceMesh) {
                     continue;
                 }
-                const meshToRender = sourceMesh.isAnInstance && sourceMesh._internalAbstractMeshDataInfo._actAsRegularMesh ? sourceMesh : mesh;
-                const subMeshes = meshToRender.subMeshes;
+                drawn = true;
+                // the readiness of each source, as _prepareRenderingManager checks it
+                if (this.customIsReadyFunction ? !this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : !sourceMesh.isReady(this.refreshRate === 0)) {
+                    this.resetRefreshCounter();
+                    continue;
+                }
+                if (!evaluated) {
+                    evaluated = true;
+                    manager._replaceMesh(mesh);
+                    // the bounds the distance keys of the queues read
+                    RenderingManager._SyncReplacementBounds(mesh);
+                }
+                const subMeshes = mesh.subMeshes;
                 for (let subIndex = 0; subMeshes && subIndex < subMeshes.length; subIndex++) {
                     const subMesh = subMeshes[subIndex];
-                    if (subMesh._queueStamp !== stamp) {
-                        // stamped once: the instances of a mesh share its submeshes
-                        subMesh._queueStamp = stamp;
-                        // the stamp decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                    if (manager._claimReplacement(subMesh, source)) {
+                        // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
                         const wasDispatched = subMesh._wasDispatched;
                         subMesh._wasDispatched = false;
-                        manager.dispatch(subMesh, meshToRender);
+                        manager.dispatch(subMesh, mesh);
                         subMesh._wasDispatched ||= wasDispatched;
                     }
                 }
             }
-            manager._placeReplacements(mesh);
+            if (!drawn) {
+                manager._replaceMesh(mesh);
+            }
         }
-        const waiting = manager._endReplacement();
 
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = this.enableBoundingBoxRendering ? ((this._scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>) : null;
-        if (boundingBoxRenderer) {
+        if (manager._endReplacement() && boundingBoxRenderer) {
             boundingBoxRenderer.reset();
             for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
                 boundingBoxRenderer._preActiveMesh(activeMeshes.data[meshIndex]);
             }
-            const groups = manager.renderingGroups;
-            for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-                // the depth only queue holds entries of the others again
-                for (let queueIndex = 0; groups[groupIndex] && queueIndex < 3; queueIndex++) {
-                    const queue = groups[groupIndex]._queues[queueIndex];
-                    for (let subIndex = 0; subIndex < queue.length; subIndex++) {
-                        const subMesh = queue.data[subIndex];
-                        const mesh = subMesh.getMesh();
-                        boundingBoxRenderer._evaluateSubMesh(mesh._masterMesh || mesh, subMesh);
-                    }
-                }
+            const order = manager._dispatchOrder;
+            for (let subIndex = 0; subIndex < order.length; subIndex++) {
+                boundingBoxRenderer._evaluateSubMesh(manager._dispatchSources[subIndex], order[subIndex]);
             }
             this._activeBoundingBoxes.reset();
             for (let i = 0; i < boundingBoxRenderer.renderList.length; i++) {
                 this._activeBoundingBoxes.push(boundingBoxRenderer.renderList.data[i]);
             }
         }
-        return waiting;
+        return meshes.length !== 0;
     }
 
     /**

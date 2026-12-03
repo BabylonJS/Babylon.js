@@ -428,7 +428,7 @@ export class RenderingGroup {
     /**
      * @internal
      * Retired entries leave the queue in one stable pass. The manager of a group whose queues are refreshed after releases (frozen) is told
-     * where each one was (see RenderingManager._recordReleased).
+     * of each one (see RenderingManager._recordReleased).
      * @param subMeshes the queue
      * @param group the group of the queue
      */
@@ -440,7 +440,7 @@ export class RenderingGroup {
         for (let read = 0; read < length; read++) {
             const subMesh = data[read];
             if (subMesh._isDisposed && subMesh._isRetired()) {
-                manager?._recordReleased(subMeshes, subMesh, write > 0 ? data[write - 1] : null);
+                manager?._recordReleased(subMesh);
             } else {
                 data[write++] = subMesh;
             }
@@ -546,6 +546,20 @@ export class RenderingGroup {
         // the queues are empty: only a submesh released from now on can be a retired entry of them
         const counts = this._releasedSubMeshCounts;
         counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[this._releaseBit];
+    }
+
+    /**
+     * @internal
+     * After a refresh of frozen queues: a group is empty, as after an evaluation, when it has nothing to draw (it does not clear then). The
+     * sprites, dispatched after the refresh, set it again.
+     */
+    public _updateEmpty(): void {
+        this._empty =
+            this._opaqueSubMeshes.length === 0 &&
+            this._alphaTestSubMeshes.length === 0 &&
+            this._transparentSubMeshes.length === 0 &&
+            this._depthOnlySubMeshes.length === 0 &&
+            this._particleSystems.length === 0;
     }
 
     /**

@@ -4883,8 +4883,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             this._evaluateActiveMeshes();
-            this._renderingManager._claimQueues();
-            this._renderingManager._setRefreshesReleases(true);
+            this._renderingManager._freezeQueues(this._activeMeshes, this.activeCamera);
             this._activeMeshesFrozen = true;
             this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
             this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -4926,7 +4925,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._activeMeshes.data[index]._unFreeze();
             }
         }
-        this._renderingManager._setRefreshesReleases(false);
+        this._renderingManager._unfreezeQueues();
 
         this._activeMeshesFrozen = false;
         return this;
@@ -5082,6 +5081,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 mesh._postActivate();
             }
         }
+        if (this._activeMeshesFrozen && this._activeMeshes.length) {
+            // evaluated again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this evaluation on
+            this._renderingManager._freezeQueues(this._activeMeshes, this.activeCamera);
+        }
 
         this.onAfterActiveMeshesEvaluationObservable.notifyObservers(this);
 
@@ -5141,82 +5144,68 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     // A submesh the frozen queues held was released by its mesh (SubMesh.dispose). Each mesh that lost entries is evaluated again as _activeMesh
-    // evaluates it (submesh candidates, frustum, bounding boxes, render targets of materials), for the frozen active meshes it is drawn for
-    // and with the level of detail they were frozen with (the mesh of the entries), once these are ready; the submeshes it dispatches take
-    // the places of its entries. The other meshes are not evaluated again, and the list of active meshes stays as it was frozen.
-    // Returns true while replacements wait for their mesh to be ready.
+    // evaluates it (bounds, submesh candidates, frustum, render targets of materials), for each source of the frozen evaluation that drew it
+    // (RenderingManager._firstSourceOf) and that is ready; the manager puts what it dispatches at the place of its source in the queues. The
+    // other meshes are not evaluated again, and the list of active meshes stays as it was frozen. Returns true while replacements wait.
     private _dispatchReplacementSubMeshes(): boolean {
         const manager = this._renderingManager;
-        const stamp = manager._beginReplacement();
+        if (!manager._beginReplacement()) {
+            return false;
+        }
         const meshes = manager._replacedMeshes;
-        const activeMeshes = this._activeMeshes;
-        for (let index = 0; index < meshes.length;) {
+        for (let index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
-            const owner = mesh._masterMesh || mesh;
-            let ready = true;
-            for (let i = 0; i < activeMeshes.length && ready; i++) {
-                const sourceMesh = activeMeshes.data[i];
-                if (RenderingManager._DrawsSubMeshesOf(sourceMesh, owner) && !sourceMesh.isDisposed()) {
-                    ready = sourceMesh.isReady();
+            let drawn = false;
+            let evaluated = false;
+            for (let source = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh); source !== -1; source = manager._nextSourceOf(source)) {
+                const sourceMesh = manager._sourceAt(source);
+                drawn ||= !!sourceMesh;
+                if (!sourceMesh?.isReady()) {
+                    continue;
                 }
-            }
-            if (!ready) {
-                index++;
-                continue;
-            }
-            manager._recordQueueLengths();
-            if (!mesh.isDisposed()) {
-                // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
-                mesh.computeWorldMatrix();
-                if (!mesh.doNotSyncBoundingInfo) {
-                    mesh._updateBoundingInfo();
+                if (!evaluated) {
+                    evaluated = true;
+                    manager._replaceMesh(mesh);
+                    // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
+                    RenderingManager._SyncReplacementBounds(mesh);
                 }
-                for (let i = 0; i < activeMeshes.length; i++) {
-                    const sourceMesh = activeMeshes.data[i];
-                    if (RenderingManager._DrawsSubMeshesOf(sourceMesh, owner) && !sourceMesh.isDisposed()) {
-                        const actsAsRegularMesh = sourceMesh.isAnInstance && sourceMesh._internalAbstractMeshDataInfo._actAsRegularMesh;
-                        this._evaluateReplacementSubMeshes(sourceMesh, actsAsRegularMesh ? sourceMesh : mesh, stamp);
-                    }
-                }
+                this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
             }
-            manager._placeReplacements(mesh);
-        }
-        const waiting = manager._endReplacement();
-
-        // The lists the evaluation derives from what it queues are built again from the queues: nothing of the released entries stays.
-        for (const step of this._beforeEvaluateActiveMeshStage) {
-            step.action();
-        }
-        for (let i = 0; i < activeMeshes.length; i++) {
-            for (const step of this._preActiveMeshStage) {
-                step.action(activeMeshes.data[i]);
+            if (!drawn) {
+                manager._replaceMesh(mesh);
             }
         }
-        this._processedMaterials.reset();
-        this._materialsRenderTargets.reset();
-        const groups = manager.renderingGroups;
-        for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-            // the depth only queue holds entries of the others again
-            for (let queueIndex = 0; groups[groupIndex] && queueIndex < 3; queueIndex++) {
-                const queue = groups[groupIndex]._queues[queueIndex];
-                for (let i = 0; i < queue.length; i++) {
-                    const subMesh = queue.data[i];
-                    for (const step of this._evaluateSubMeshStage) {
-                        step.action(subMesh.getMesh(), subMesh);
-                    }
-                    const material = subMesh.getMaterial();
-                    if (material && material.hasRenderTargetTextures && material.getRenderTargetTextures != null && this._processedMaterials.indexOf(material) === -1) {
-                        this._processedMaterials.push(material);
-                        this._materialsRenderTargets.concatWithNoDuplicate(material.getRenderTargetTextures());
-                    }
+        if (manager._endReplacement()) {
+            // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
+            const activeMeshes = this._activeMeshes;
+            for (const step of this._beforeEvaluateActiveMeshStage) {
+                step.action();
+            }
+            for (let i = 0; i < activeMeshes.length; i++) {
+                for (const step of this._preActiveMeshStage) {
+                    step.action(activeMeshes.data[i]);
+                }
+            }
+            this._processedMaterials.reset();
+            this._materialsRenderTargets.reset();
+            const order = manager._dispatchOrder;
+            for (let i = 0; i < order.length; i++) {
+                const subMesh = order[i];
+                for (const step of this._evaluateSubMeshStage) {
+                    step.action(subMesh.getMesh(), subMesh);
+                }
+                const material = subMesh.getMaterial();
+                if (material && material.hasRenderTargetTextures && material.getRenderTargetTextures != null && this._processedMaterials.indexOf(material) === -1) {
+                    this._processedMaterials.push(material);
+                    this._materialsRenderTargets.concatWithNoDuplicate(material.getRenderTargetTextures());
                 }
             }
         }
-        return waiting;
+        return meshes.length !== 0;
     }
 
-    // _activeMesh for a mesh whose entries a frozen refresh replaces: the submeshes the frozen queues hold (stamped) are not evaluated again
-    private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, stamp: number): void {
+    // _activeMesh for a mesh a frozen refresh evaluates again, for one of its sources: each submesh once per refresh (RenderingManager._claimReplacement)
+    private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, source: number): void {
         // frozen with keepFrustumCulling: each draw tests the frustum, so the replacements are queued whatever the frustum of this frame is
         let forcePush =
             sourceMesh.hasInstances ||
@@ -5231,10 +5220,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             forcePush = forcePush || len === 1;
             for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
-                if (subMesh._queueStamp !== stamp) {
-                    // stamped once: the instances of a mesh share its submeshes
-                    subMesh._queueStamp = stamp;
-                    // the stamp decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                if (this._renderingManager._claimReplacement(subMesh, source)) {
+                    // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
                     const wasDispatched = subMesh._wasDispatched;
                     subMesh._wasDispatched = false;
                     this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush);

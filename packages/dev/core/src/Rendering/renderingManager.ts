@@ -11,6 +11,7 @@ import { type Camera } from "../Cameras/camera";
 import { type Material } from "../Materials/material";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
+import { type IEdgesRenderer } from "./edgesRenderer";
 
 /**
  * Interface describing the different options available in the rendering manager
@@ -158,18 +159,37 @@ export class RenderingManager {
     public readonly _releaseBit: number;
     private readonly _releaseMask: number;
     private static _QueueStamp = 0;
-    // From _beginReplacement to _endReplacement, and for the meshes whose replacements wait: one slot per released entry of the queues, with
-    // its queue, the mesh it belonged to, and its place: the entry while the queue holds it, then the live entry that preceded it (null: the
-    // first place). Created at the first release.
-    private _slots: Nullable<{
-        queues: SmartArray<SubMesh>[];
-        meshes: AbstractMesh[];
-        entries: Array<Nullable<SubMesh>>;
-        anchors: Array<Nullable<SubMesh>>;
+    // The frozen evaluation (see _freezeQueues) and the state of a refresh. Created at the first freeze.
+    private _frozen: Nullable<{
+        // the sources of the evaluation in their order, the mesh whose submeshes each one dispatched (null once disposed), the next source of
+        // the same mesh (-1: none), and the first source of each mesh: the place of the entries of that mesh in the queues
+        sources: Array<Nullable<AbstractMesh>>;
+        rendered: Array<Nullable<AbstractMesh>>;
+        next: number[];
+        first: Map<AbstractMesh, number>;
+        // the meshes of _replacedMeshes, and those the owner evaluates again in a refresh
+        replaced: Set<AbstractMesh>;
+        evaluated: Set<AbstractMesh>;
+        // the count of the bit of the manager when the queues were last searched for released entries
+        searched: number;
+        // stamps of a refresh (SubMesh._queueStamp): the submeshes of the meshes evaluated again, and those evaluated for a source
+        removed: number;
+        claimed: number;
+        // set when entries left the queues or meshes are evaluated again: the queues are put in order at _endReplacement
+        changed: boolean;
+        // reused storage: the lengths of the queues, the entries a refresh added to a queue, the places of the entries kept, edges renderers
         lengths: number[];
+        added: SubMesh[];
+        places: number[];
+        edges: IEdgesRenderer[];
+        offsets: number[];
     }> = null;
-    /** @internal The meshes that lost entries of the queues and whose replacements are not in them yet (see _beginReplacement) */
+    /** @internal The meshes that lost entries of frozen queues and whose replacements are not queued yet (see _beginReplacement) */
     public readonly _replacedMeshes: AbstractMesh[] = [];
+    /** @internal After a refresh that changed the queues: their entries in the order of an evaluation, and the source of each */
+    public readonly _dispatchOrder: SubMesh[] = [];
+    /** @internal */
+    public readonly _dispatchSources: AbstractMesh[] = [];
     /** @internal Set while the owner of the queues refreshes them after releases instead of filling them again (frozen active meshes) */
     public _refreshesReleases = false;
 
@@ -437,7 +457,9 @@ export class RenderingManager {
     /**
      * @internal
      * The queues are kept from now on (frozen, maintainStateBetweenFrames): the bit of the manager stays only on the submeshes they hold, so the
-     * release of a submesh they no longer hold moves no count of it (SubMesh._queuedMask). A bit two managers share is not cleared.
+     * release of a submesh they no longer hold moves no count of it (SubMesh._queuedMask). A bit two managers share is not cleared. An entry
+     * released since it was queued leaves its queue first (its mesh waits for the next refresh of frozen queues): the queues hold no released
+     * entry when their count is consumed.
      */
     public _claimQueues(): void {
         const mask = this._releaseMask;
@@ -454,9 +476,20 @@ export class RenderingManager {
             const group = this._renderingGroups[index];
             if (group) {
                 for (const queue of group._queues) {
-                    for (let subIndex = 0; subIndex < queue.length; subIndex++) {
-                        queue.data[subIndex]._queuedMask |= mask;
+                    const data = queue.data;
+                    let write = 0;
+                    for (let read = 0; read < queue.length; read++) {
+                        const subMesh = data[read];
+                        if (subMesh._isDisposed && subMesh._isRetired()) {
+                            if (this._refreshesReleases) {
+                                this._recordReleased(subMesh);
+                            }
+                            continue;
+                        }
+                        subMesh._queuedMask |= mask;
+                        data[write++] = subMesh;
                     }
+                    queue.length = write;
                 }
                 group._releasedEntriesRemoved();
             }
@@ -465,211 +498,385 @@ export class RenderingManager {
 
     /**
      * @internal
-     * Sets whether the owner of the queues refreshes them after releases (frozen active meshes) instead of filling them again
-     * @param value true from the freeze to the unfreeze
+     * The owner of the queues froze them (frozen active meshes): from now on it refreshes them after releases instead of filling them again.
+     * Records the frozen evaluation: its sources (the active meshes, in their order) and the mesh each one dispatched the submeshes of (itself, a
+     * level of detail, the mesh a custom selector chose, a mirrored instance itself). The entries of a mesh have the place of its first source in
+     * the queues, as in an evaluation. Then claims the queues (see _claimQueues).
+     * @param activeMeshes the active meshes of the evaluation
+     * @param lodCamera the camera the evaluation selected the levels of detail with
      */
-    public _setRefreshesReleases(value: boolean): void {
-        this._refreshesReleases = value;
-        if (!value && this._slots) {
-            // the queues are filled again
-            this._slots.queues.length = this._slots.meshes.length = this._slots.entries.length = this._slots.anchors.length = 0;
-            this._replacedMeshes.length = 0;
+    public _freezeQueues(activeMeshes: SmartArray<AbstractMesh>, lodCamera: Nullable<Camera>): void {
+        const frozen = (this._frozen ??= {
+            sources: [],
+            rendered: [],
+            next: [],
+            first: new Map(),
+            replaced: new Set(),
+            evaluated: new Set(),
+            searched: 0,
+            removed: 0,
+            claimed: 0,
+            changed: false,
+            lengths: [],
+            added: [],
+            places: [],
+            edges: [],
+            offsets: [],
+        });
+        this._unfreezeQueues();
+        this._refreshesReleases = true;
+        const { sources, rendered, next, first } = frozen;
+        const length = activeMeshes.length;
+        sources.length = rendered.length = next.length = length;
+        for (let index = length - 1; index >= 0; index--) {
+            const source = activeMeshes.data[index];
+            let mesh: AbstractMesh = source;
+            if (lodCamera && !(source.isAnInstance && source._internalAbstractMeshDataInfo._actAsRegularMesh)) {
+                mesh = source._internalAbstractMeshDataInfo._currentLOD.get(lodCamera)?.[0] ?? source;
+            }
+            sources[index] = source;
+            rendered[index] = mesh;
+            next[index] = first.get(mesh) ?? -1;
+            first.set(mesh, index);
+        }
+        this._claimQueues();
+        frozen.searched = this._scene._releasedSubMeshCounts[this._releaseBit];
+    }
+
+    /**
+     * @internal
+     * The owner of the queues fills them again from now on
+     */
+    public _unfreezeQueues(): void {
+        this._refreshesReleases = false;
+        this._replacedMeshes.length = 0;
+        this._dispatchOrder.length = this._dispatchSources.length = 0;
+        const frozen = this._frozen;
+        if (frozen) {
+            frozen.sources.length = frozen.rendered.length = frozen.next.length = frozen.added.length = frozen.edges.length = 0;
+            frozen.first.clear();
+            frozen.replaced.clear();
+            frozen.evaluated.clear();
+            frozen.changed = false;
         }
     }
 
     /**
      * @internal
-     * A released entry left a queue of a manager whose owner refreshes them (see RenderingGroup._RemoveRetired): its slot keeps the live
-     * entry that preceded it, for the submeshes that replace it at the next refresh
-     * @param queue the queue
+     * A released entry left a queue of a manager whose owner refreshes them (see RenderingGroup._RemoveRetired): its mesh waits for the next
+     * refresh, which puts its replacements at the place of its first source
      * @param entry the released entry
-     * @param anchor the live entry that preceded it (null: the first place)
      */
-    public _recordReleased(queue: SmartArray<SubMesh>, entry: SubMesh, anchor: Nullable<SubMesh>): void {
-        const slots = (this._slots ??= { queues: [], meshes: [], entries: [], anchors: [], lengths: [] });
+    public _recordReleased(entry: SubMesh): void {
+        const frozen = this._frozen!;
         const mesh = entry.getMesh();
-        slots.queues.push(queue);
-        slots.meshes.push(mesh);
-        slots.entries.push(null);
-        slots.anchors.push(anchor);
-        if (this._replacedMeshes.indexOf(mesh) === -1) {
+        if (!frozen.replaced.has(mesh)) {
+            frozen.replaced.add(mesh);
             this._replacedMeshes.push(mesh);
         }
+        frozen.changed = true;
     }
 
     /**
      * @internal
-     * Starts a refresh of frozen queues, after a submesh this manager dispatched was released (never on steady frames): stamps their live
-     * entries (SubMesh._queueStamp), and gives a slot to each released entry, whose mesh joins _replacedMeshes. The owner of the queues then
-     * evaluates each of these meshes as its unfrozen evaluation does, between _recordQueueLengths and _placeReplacements, and calls
-     * _endReplacement.
-     * @returns the stamp
+     * Starts a refresh of frozen queues: the owner calls it after a submesh this manager dispatched was released, or while replacements wait,
+     * never on steady frames. Only after a release, the queues are searched for released entries, whose meshes join _replacedMeshes. The owner
+     * then evaluates each of these meshes for its sources (_firstSourceOf, _nextSourceOf) as its evaluation does, and calls _endReplacement.
+     * @returns false if no mesh lost entries
      */
-    public _beginReplacement(): number {
-        const stamp = ++RenderingManager._QueueStamp;
-        const slots = (this._slots ??= { queues: [], meshes: [], entries: [], anchors: [], lengths: [] });
-        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
-            const group = this._renderingGroups[index];
-            if (!group) {
-                continue;
-            }
-            for (const queue of group._queues) {
-                for (let subIndex = 0; subIndex < queue.length; subIndex++) {
-                    const subMesh = queue.data[subIndex];
-                    if (subMesh._isDisposed && subMesh._isRetired()) {
-                        const mesh = subMesh.getMesh();
-                        slots.queues.push(queue);
-                        slots.meshes.push(mesh);
-                        slots.entries.push(subMesh);
-                        slots.anchors.push(null);
-                        if (this._replacedMeshes.indexOf(mesh) === -1) {
-                            this._replacedMeshes.push(mesh);
+    public _beginReplacement(): boolean {
+        const frozen = this._frozen!;
+        const released = this._scene._releasedSubMeshCounts[this._releaseBit];
+        if (frozen.searched !== released) {
+            frozen.searched = released;
+            for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+                const group = this._renderingGroups[index];
+                for (let queueIndex = 0; group && queueIndex < 4; queueIndex++) {
+                    const queue = group._queues[queueIndex];
+                    for (let subIndex = 0; subIndex < queue.length; subIndex++) {
+                        const subMesh = queue.data[subIndex];
+                        if (subMesh._isDisposed && subMesh._isRetired()) {
+                            this._recordReleased(subMesh);
                         }
-                    } else {
-                        subMesh._queueStamp = stamp;
                     }
                 }
             }
         }
-        return stamp;
-    }
-
-    /**
-     * @internal
-     * Records the lengths of the queues, before the owner dispatches the replacements of a mesh (see _placeReplacements)
-     */
-    public _recordQueueLengths(): void {
-        const lengths = this._slots!.lengths;
-        let length = 0;
-        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
-            const queues = this._renderingGroups[index]?._queues;
-            for (let queue = 0; queue < 4; queue++) {
-                lengths[length++] = queues ? queues[queue].length : 0;
-            }
+        if (this._replacedMeshes.length === 0) {
+            return false;
         }
-    }
-
-    /**
-     * @internal
-     * Puts the submeshes the owner dispatched for a mesh of _replacedMeshes since _recordQueueLengths where the entries of that mesh were: in
-     * each queue, they take the places of its released entries in order, and those left follow the last one. In a queue that held no entry
-     * of the mesh, they stay at the end, as in an unfrozen evaluation. The mesh leaves _replacedMeshes.
-     * @param mesh the mesh
-     */
-    public _placeReplacements(mesh: AbstractMesh): void {
-        const slots = this._slots!;
+        frozen.removed = ++RenderingManager._QueueStamp;
+        frozen.claimed = ++RenderingManager._QueueStamp;
+        frozen.evaluated.clear();
+        const lengths = frozen.lengths;
         let length = 0;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const queues = this._renderingGroups[index]?._queues;
             for (let queueIndex = 0; queueIndex < 4; queueIndex++) {
-                const start = slots.lengths[length++];
-                const queue = queues?.[queueIndex];
-                if (!queue || queue.length <= start) {
-                    continue;
-                }
-                const added = queue.data.slice(start, queue.length);
-                queue.length = start;
-                let placed = 0;
-                let last: Nullable<SubMesh> = null;
-                let lastAnchor: Nullable<SubMesh> | undefined = undefined;
-                for (let slot = 0; slot < slots.meshes.length && placed < added.length; slot++) {
-                    if (slots.meshes[slot] !== mesh || slots.queues[slot] !== queue) {
-                        continue;
-                    }
-                    const subMesh = added[placed++];
-                    const entry = slots.entries[slot];
-                    const at = entry ? queue.indexOf(entry) : -1;
-                    if (at !== -1) {
-                        queue.data[at] = subMesh;
-                        lastAnchor = undefined;
-                    } else {
-                        // the entry left the queue while the replacements waited: after the live entry that preceded it, and after the
-                        // replacement already placed there
-                        const anchor = slots.anchors[slot];
-                        RenderingManager._InsertAfter(queue, anchor === lastAnchor ? last : anchor, subMesh);
-                        lastAnchor = anchor;
-                    }
-                    last = subMesh;
-                }
-                for (; placed < added.length; placed++) {
-                    if (last) {
-                        RenderingManager._InsertAfter(queue, last, added[placed]);
-                    } else {
-                        queue.push(added[placed]);
-                    }
-                    last = added[placed];
-                }
+                lengths[length++] = queues ? queues[queueIndex].length : 0;
             }
         }
-        let kept = 0;
-        for (let slot = 0; slot < slots.meshes.length; slot++) {
-            if (slots.meshes[slot] !== mesh) {
-                slots.queues[kept] = slots.queues[slot];
-                slots.meshes[kept] = slots.meshes[slot];
-                slots.entries[kept] = slots.entries[slot];
-                slots.anchors[kept++] = slots.anchors[slot];
-            }
-        }
-        slots.queues.length = slots.meshes.length = slots.entries.length = slots.anchors.length = kept;
-        this._replacedMeshes.splice(this._replacedMeshes.indexOf(mesh), 1);
+        return true;
     }
 
     /**
      * @internal
-     * Ends a refresh: a slot whose replacements wait keeps the live entry that preceded its entry, and the released entries leave the queues.
-     * @returns true if replacements wait: the owner refreshes the queues again at its next start, without another release
+     * @param mesh a mesh of _replacedMeshes
+     * @returns the index of the first source of the frozen evaluation that dispatched the submeshes of the mesh, -1 if none did
+     */
+    public _firstSourceOf(mesh: AbstractMesh): number {
+        return this._frozen!.first.get(mesh) ?? -1;
+    }
+
+    /**
+     * @internal
+     * @param source the index of a source
+     * @returns the index of the next source that dispatched the submeshes of the same mesh, -1 if none did
+     */
+    public _nextSourceOf(source: number): number {
+        return this._frozen!.next[source];
+    }
+
+    /**
+     * @internal
+     * @param source the index of a source
+     * @returns the source, null once it is disposed
+     */
+    public _sourceAt(source: number): Nullable<AbstractMesh> {
+        const sources = this._frozen!.sources;
+        const mesh = sources[source];
+        if (mesh && mesh.isDisposed()) {
+            sources[source] = null;
+            return null;
+        }
+        return mesh;
+    }
+
+    /**
+     * @internal
+     * The owner evaluates a mesh of _replacedMeshes again, as its evaluation does: all its entries leave the queues at _endReplacement, and what
+     * it dispatches for the mesh (see _claimReplacement) takes their place. Called once the readiness check accepts a source of the mesh, or
+     * when no source draws it anymore.
+     * @param mesh the mesh
+     */
+    public _replaceMesh(mesh: AbstractMesh): void {
+        const frozen = this._frozen!;
+        frozen.evaluated.add(mesh);
+        frozen.changed = true;
+        const subMeshes = mesh.subMeshes;
+        for (let index = 0; subMeshes && index < subMeshes.length; index++) {
+            subMeshes[index]._queueStamp = frozen.removed;
+        }
+    }
+
+    /**
+     * @internal
+     * @param subMesh a submesh the owner evaluates for a source
+     * @param source the index of the source
+     * @returns true the first time in a refresh, as the dispatch flag of an evaluation: the owner then evaluates (and dispatches) it
+     */
+    public _claimReplacement(subMesh: SubMesh, source: number): boolean {
+        const frozen = this._frozen!;
+        if (subMesh._queueStamp === frozen.claimed) {
+            return false;
+        }
+        subMesh._queueStamp = frozen.claimed;
+        subMesh._queueOrder = source;
+        return true;
+    }
+
+    /**
+     * @internal
+     * Ends a refresh. In each queue, the released entries and those of the meshes evaluated again leave it, and what the owner dispatched goes
+     * to the place of the source it was dispatched for: a queue keeps the order of an evaluation, its sources in their order, and the submeshes
+     * of each in the order they were dispatched. One pass per queue, in reused storage. A release raised meanwhile (an observer, a readiness
+     * check) leaves its mesh in _replacedMeshes, as a mesh whose sources were not ready does.
+     * The edges renderers of the groups and their emptiness follow their queues as in an evaluation, and _dispatchOrder lists the entries.
+     * @returns true if the queues changed
      */
     public _endReplacement(): boolean {
-        const slots = this._slots!;
-        for (let slot = 0; slot < slots.entries.length; slot++) {
-            const entry = slots.entries[slot];
-            if (entry) {
-                const queue = slots.queues[slot];
-                let anchor: Nullable<SubMesh> = null;
-                for (let at = queue.indexOf(entry) - 1; at >= 0; at--) {
-                    const previous = queue.data[at];
-                    if (!(previous._isDisposed && previous._isRetired())) {
-                        anchor = previous;
-                        break;
+        const frozen = this._frozen!;
+        const { replaced, evaluated, sources, rendered, next } = frozen;
+        const meshes = this._replacedMeshes;
+        let kept = 0;
+        for (let index = 0; index < meshes.length; index++) {
+            const mesh = meshes[index];
+            if (evaluated.has(mesh)) {
+                replaced.delete(mesh);
+                if (mesh.isDisposed()) {
+                    // nothing of a disposed mesh stays referenced until the unfreeze
+                    for (let source = frozen.first.get(mesh) ?? -1; source !== -1; source = next[source]) {
+                        sources[source] = rendered[source] = null;
                     }
+                    frozen.first.delete(mesh);
                 }
-                slots.anchors[slot] = anchor;
-                slots.entries[slot] = null;
+            } else {
+                meshes[kept++] = mesh;
             }
         }
+        meshes.length = kept;
+        if (!frozen.changed) {
+            return false;
+        }
+        frozen.changed = false;
+
+        const { lengths, added, places, first, removed, claimed } = frozen;
+        let queueIndex = 0;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const group = this._renderingGroups[index];
-            if (group) {
-                for (const queue of group._queues) {
-                    RenderingGroup._RemoveRetired(queue);
-                }
-                group._releasedEntriesRemoved();
+            if (!group) {
+                queueIndex += 4;
+                continue;
             }
+            for (let queueOfGroup = 0; queueOfGroup < 4; queueOfGroup++) {
+                const queue = group._queues[queueOfGroup];
+                const data = queue.data;
+                const length = queue.length;
+                const start = Math.min(lengths[queueIndex++] ?? 0, length);
+                let addedCount = 0;
+                for (let read = start; read < length; read++) {
+                    const subMesh = data[read];
+                    if (subMesh._isDisposed && subMesh._isRetired()) {
+                        this._recordReleased(subMesh);
+                    } else {
+                        added[addedCount++] = subMesh;
+                    }
+                }
+                let keptCount = 0;
+                let place = -1;
+                for (let read = 0; read < start; read++) {
+                    const subMesh = data[read];
+                    if (subMesh._isDisposed && subMesh._isRetired()) {
+                        if (!evaluated.has(subMesh.getMesh())) {
+                            this._recordReleased(subMesh);
+                        }
+                        continue;
+                    }
+                    if (subMesh._queueStamp === removed || subMesh._queueStamp === claimed) {
+                        continue;
+                    }
+                    place = first.get(subMesh.getMesh()) ?? place;
+                    data[keptCount] = subMesh;
+                    places[keptCount++] = place;
+                }
+                if (addedCount > 1) {
+                    added.length = addedCount;
+                    added.sort(RenderingManager._CompareQueueOrder);
+                }
+                // both lists are in order: merged from their ends, in place
+                let write = keptCount + addedCount - 1;
+                let keptIndex = keptCount - 1;
+                for (let addedIndex = addedCount - 1; addedIndex >= 0; write--) {
+                    if (keptIndex >= 0 && places[keptIndex] > added[addedIndex]._queueOrder) {
+                        data[write] = data[keptIndex--];
+                    } else {
+                        data[write] = added[addedIndex--];
+                    }
+                }
+                queue.length = keptCount + addedCount;
+            }
+            group._releasedEntriesRemoved();
         }
-        return this._replacedMeshes.length !== 0;
+        added.length = 0;
+        this._orderEntries();
+        return true;
     }
 
-    // Inserts the submesh after an entry of the queue (null: first), or at its end if the queue no longer holds that entry
-    private static _InsertAfter(queue: SmartArray<SubMesh>, entry: Nullable<SubMesh>, subMesh: SubMesh): void {
-        const at = entry ? queue.indexOf(entry) + 1 : 0;
-        queue.push(subMesh);
-        if (at === 0 && entry) {
-            return;
+    // After a refresh: _dispatchOrder lists the entries of the queues in the order of an evaluation (the mesh of each source in their order), and
+    // the edges renderers of each group are those an evaluation gives it: the ones of the meshes evaluated again if they draw in it, and the
+    // ones it had for the others that still draw in it.
+    private _orderEntries(): void {
+        const frozen = this._frozen!;
+        const { sources, rendered, first, evaluated, edges, offsets } = frozen;
+        const groupCount = RenderingManager.MAX_RENDERINGGROUPS - RenderingManager.MIN_RENDERINGGROUPS;
+        // the group of each entry, in its stamp
+        const stamp = RenderingManager._QueueStamp + 1;
+        RenderingManager._QueueStamp += groupCount;
+        edges.length = 0;
+        for (let group = 0; group < groupCount; group++) {
+            offsets[group] = edges.length;
+            const renderingGroup = this._renderingGroups[group + RenderingManager.MIN_RENDERINGGROUPS];
+            if (!renderingGroup) {
+                continue;
+            }
+            for (const queue of renderingGroup._queues) {
+                for (let index = 0; index < queue.length; index++) {
+                    queue.data[index]._queueStamp = stamp + group;
+                }
+            }
+            const groupEdges = renderingGroup._edgesRenderers;
+            for (let index = 0; index < groupEdges.length; index++) {
+                edges.push(groupEdges.data[index]);
+            }
+            groupEdges.reset();
         }
-        for (let index = queue.length - 1; index > at; index--) {
-            queue.data[index] = queue.data[index - 1];
+        offsets[groupCount] = edges.length;
+
+        const order = this._dispatchOrder;
+        const orderSources = this._dispatchSources;
+        let count = 0;
+        for (let index = 0; index < rendered.length; index++) {
+            const mesh = rendered[index];
+            const subMeshes = mesh?.subMeshes;
+            if (!mesh || !subMeshes || first.get(mesh) !== index) {
+                continue;
+            }
+            const edgesRenderer = mesh._edgesRenderer;
+            let edgesGroup = -1;
+            for (let subIndex = 0; subIndex < subMeshes.length; subIndex++) {
+                const subMesh = subMeshes[subIndex];
+                const group = subMesh._queueStamp - stamp;
+                if (group < 0 || group >= groupCount) {
+                    continue;
+                }
+                order[count] = subMesh;
+                orderSources[count++] = sources[index] ?? mesh;
+                if (edgesRenderer && group !== edgesGroup) {
+                    edgesGroup = group;
+                    let drawn: boolean;
+                    if (evaluated.has(mesh)) {
+                        drawn = mesh.isEnabled() && mesh.isVisible && edgesRenderer.isEnabled;
+                    } else {
+                        const at = edges.indexOf(edgesRenderer, offsets[group]);
+                        drawn = at !== -1 && at < offsets[group + 1];
+                    }
+                    if (drawn) {
+                        this._renderingGroups[group + RenderingManager.MIN_RENDERINGGROUPS]._edgesRenderers.pushNoDuplicate(edgesRenderer);
+                    }
+                }
+            }
         }
-        queue.data[at] = subMesh;
+        order.length = orderSources.length = count;
+        edges.length = 0;
+        for (let group = 0; group < groupCount; group++) {
+            this._renderingGroups[group + RenderingManager.MIN_RENDERINGGROUPS]?._updateEmpty();
+        }
+    }
+
+    private static _CompareQueueOrder(a: SubMesh, b: SubMesh): number {
+        return a._queueOrder - b._queueOrder;
     }
 
     /**
      * @internal
-     * @param source a mesh of the list of an evaluation
-     * @param mesh a mesh that owns submeshes (a level of detail is owned by its master mesh)
-     * @returns true if the submeshes of the mesh are drawn for the source: the mesh itself, or one of its instances
+     * Synchronizes the bounds of the submeshes of a mesh a refresh evaluates again, as an evaluation does before it reads them (frustum test,
+     * distance key): a level of detail with the world matrix of its master (Mesh.getLOD), then a billboard one with its own.
+     * @param mesh the mesh whose submeshes are evaluated
      */
-    public static _DrawsSubMeshesOf(source: AbstractMesh, mesh: AbstractMesh): boolean {
-        return source === mesh || (source.isAnInstance && (source as unknown as { sourceMesh: AbstractMesh }).sourceMesh === mesh);
+    public static _SyncReplacementBounds(mesh: AbstractMesh): void {
+        const master = mesh._masterMesh;
+        if (master) {
+            master.computeWorldMatrix();
+            mesh._updateSubMeshesBoundingInfo(master.worldMatrixFromCache);
+            if (mesh.billboardMode !== 0) {
+                mesh.computeWorldMatrix();
+            }
+            return;
+        }
+        mesh.computeWorldMatrix();
+        if (!mesh.doNotSyncBoundingInfo) {
+            mesh._updateBoundingInfo();
+        }
     }
 
     /**
