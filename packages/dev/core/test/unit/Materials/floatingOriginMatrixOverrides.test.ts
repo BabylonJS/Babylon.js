@@ -68,36 +68,50 @@ describe("Floating origin matrix overrides", () => {
         const view = Matrix.LookAtLH(new Vector3(100000, 5, 100000), new Vector3(100000, 0, 100100), Vector3.Up());
         const projection = Matrix.PerspectiveFovLH(0.8, 1.5, 0.5, 1000);
         const transform = view.multiply(projection);
-        let engine: { frameId: number; uploads: number; gpu: Float32Array | null; [key: string]: any };
+        // The matrices the scene returns: the camera's, or the light's during a shadow pass
+        let sceneMatrices: { view: Matrix; projection: Matrix; transform: Matrix };
+        let engine: { frameId: number; uploads: number; [key: string]: any };
         let ubo: UniformBuffer;
 
         beforeEach(() => {
             eye.set(100000, 5, 100000);
             FloatingOriginCurrentScene.eyeAtCamera = true;
-            const scene = { floatingOriginOffset: eye, getViewMatrix: () => view, getProjectionMatrix: () => projection, getTransformMatrix: () => transform } as any;
+            sceneMatrices = { view, projection, transform };
+            const scene = {
+                floatingOriginOffset: eye,
+                getViewMatrix: () => sceneMatrices.view,
+                getProjectionMatrix: () => sceneMatrices.projection,
+                getTransformMatrix: () => sceneMatrices.transform,
+            } as any;
             FloatingOriginCurrentScene.getScene = () => scene;
-            // A minimal engine that tracks its uniform buffers per frame as WebGPUEngine does, and records the uploads
+            // A minimal engine that tracks its uniform buffers per frame as WebGPUEngine does, and records the uploads (in total, and on
+            // each buffer with the uploaded values)
             engine = {
                 supportsUniformBuffers: true,
                 frameId: 1,
                 uploads: 0,
-                gpu: null,
                 _uniformBuffers: [],
                 _features: { trackUbosInFrame: true, checkUbosContentBeforeUpload: true, uniformBufferHardCheckMatrix: false },
                 createUniformBuffer: (data: Float32Array) => ({ data }),
                 createDynamicUniformBuffer: (data: Float32Array) => ({ data }),
-                updateUniformBuffer: (_buffer: any, data: Float32Array) => {
+                updateUniformBuffer: (buffer: any, data: Float32Array) => {
                     engine.uploads++;
-                    engine.gpu = data.slice();
+                    buffer.uploads = (buffer.uploads ?? 0) + 1;
+                    buffer.gpu = data.slice();
                 },
                 _releaseBuffer: () => true,
             };
-            ubo = new UniformBuffer(engine as any, undefined, false, "floatingOrigin-test");
-            for (const name of ["world", "view", "viewProjection", "worldView", "worldViewProjection", "u_World"]) {
-                ubo.addUniform(name, 16);
-            }
-            ubo.create();
+            ubo = createUbo("floatingOrigin-test");
         });
+
+        function createUbo(name: string): UniformBuffer {
+            const result = new UniformBuffer(engine as any, undefined, false, name);
+            for (const uniform of ["world", "view", "viewProjection", "worldView", "worldViewProjection", "u_World"]) {
+                result.addUniform(uniform, 16);
+            }
+            result.create();
+            return result;
+        }
 
         afterEach(() => {
             FloatingOriginCurrentScene.eyeAtCamera = true;
@@ -114,9 +128,14 @@ describe("Floating origin matrix overrides", () => {
             return engine.uploads - before;
         }
 
-        function uploaded(name: string): number[] {
-            const location = (ubo as any)._uniformLocations[name];
-            return Array.from(engine.gpu!.subarray(location, location + 16));
+        // The values last uploaded to the uniform, and the number of uploads of the uniform buffer
+        function uploaded(name: string, target = ubo): number[] {
+            const location = (target as any)._uniformLocations[name];
+            return Array.from((target as any)._buffer.gpu.subarray(location, location + 16));
+        }
+
+        function uploadCount(target: UniformBuffer): number {
+            return (target as any)._buffer.uploads ?? 0;
         }
 
         it("doesn't upload an unchanged offset world matrix again", () => {
@@ -152,31 +171,48 @@ describe("Floating origin matrix overrides", () => {
             expect(uploaded("world")).toEqual(expected);
         });
 
-        // ShadowGenerator renders with the light's matrices, eyeAtCamera off, then restores the camera, which gives the scene's transform
-        // matrix a new flag
+        // ShadowGenerator renders with the light's matrices through its own scene uniform buffer, eyeAtCamera off, then restores the camera,
+        // which gives the scene's transform matrix a new flag
         it("doesn't upload the camera matrices again after a shadow pass restores the same camera", () => {
-            expect(
-                frame([
-                    ["view", view],
-                    ["viewProjection", transform],
-                ])
-            ).toBe(1);
-            FloatingOriginCurrentScene.eyeAtCamera = false;
-            FloatingOriginCurrentScene.eyeAtCamera = true;
-            transform.markAsUpdated();
-            expect(
-                frame([
-                    ["view", view],
-                    ["viewProjection", transform],
-                ])
-            ).toBe(0);
+            const cameraWrites = (): Array<[string, Matrix]> => [
+                ["view", view],
+                ["viewProjection", transform],
+            ];
+            expect(frame(cameraWrites())).toBe(1);
+            const cameraValues = uploaded("viewProjection");
+
+            const lightUbo = createUbo("floatingOrigin-test-light");
+            const lightView = Matrix.LookAtLH(new Vector3(100050, 80, 100050), new Vector3(100000, 0, 100100), Vector3.Up());
+            const lightProjection = Matrix.OrthoLH(200, 200, 0.1, 500);
+            const lightTransform = lightView.multiply(lightProjection);
+            const shadowPassThenCamera = () => {
+                engine.frameId++;
+                sceneMatrices = { view: lightView, projection: lightProjection, transform: lightTransform };
+                FloatingOriginCurrentScene.eyeAtCamera = false;
+                lightUbo.updateMatrix("view", lightView);
+                lightUbo.updateMatrix("viewProjection", lightTransform);
+                lightUbo.update();
+                sceneMatrices = { view, projection, transform };
+                FloatingOriginCurrentScene.eyeAtCamera = true;
+                transform.markAsUpdated();
+                const before = uploadCount(ubo);
+                for (const [name, matrix] of cameraWrites()) {
+                    ubo.updateMatrix(name, matrix);
+                }
+                ubo.update();
+                return uploadCount(ubo) - before;
+            };
+
+            expect(shadowPassThenCamera()).toBe(0);
+            expect(uploadCount(lightUbo)).toBe(1);
+            expect(uploaded("viewProjection", lightUbo)).not.toEqual(cameraValues);
+            expect(uploaded("viewProjection")).toEqual(cameraValues);
+            // The next frame, with nothing moved, uploads neither buffer
+            expect(shadowPassThenCamera()).toBe(0);
+            expect(uploadCount(lightUbo)).toBe(1);
+
             projection.markAsUpdated();
-            expect(
-                frame([
-                    ["view", view],
-                    ["viewProjection", transform],
-                ])
-            ).toBe(0);
+            expect(frame(cameraWrites())).toBe(0);
             // A camera that turned
             const turnedView = Matrix.LookAtLH(new Vector3(100000, 5, 100000), new Vector3(100010, 0, 100100), Vector3.Up());
             expect(
@@ -185,6 +221,17 @@ describe("Floating origin matrix overrides", () => {
                     ["viewProjection", transform],
                 ])
             ).toBe(1);
+        });
+
+        // A static buffer with a single GPU buffer drops its pending upload when the frame rolls over (UniformBuffer._checkNewFrame), so
+        // values staged in an earlier frame and never flushed differ from the GPU buffer: a matching offset matrix must still be uploaded
+        it("uploads an offset matrix that matches values staged in an earlier frame and never uploaded", () => {
+            frame([["world", Matrix.Translation(100010, 0, 100020)]]);
+            const staged = Matrix.Translation(30, -5, 40);
+            engine.frameId++;
+            ubo.updateUniform("world", staged.asArray(), 16);
+            expect(frame([["world", Matrix.Translation(100030, 0, 100040)]])).toBe(1);
+            expect(uploaded("world")).toEqual(Array.from(staged.asArray()));
         });
 
         // ShaderMaterial and NodeMaterial rebuild these matrices on every bind

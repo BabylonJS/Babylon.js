@@ -223,7 +223,13 @@ function OffsetMatrixIsInBuffer(ubo: any, uniformName: string, offsetMatrix: IMa
         return false;
     }
     // The same frame bookkeeping updateUniform does first, as it can switch the buffer the values are compared with
+    const pendingSync: boolean = ubo._needSync;
     ubo._checkNewFrame();
+    if (pendingSync && !ubo._needSync) {
+        // The frame rolled over while values staged in an earlier frame were still waiting for update(), and the rollover dropped the
+        // pending upload: _bufferData no longer matches the GPU buffer, so write as usual, which marks the buffer for upload again
+        return false;
+    }
     const location: number | undefined = ubo._uniformLocations[uniformName];
     if (location === undefined) {
         return false;
