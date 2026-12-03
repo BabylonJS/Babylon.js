@@ -222,6 +222,16 @@ function syntaxName(node) {
     return node.type === "Identifier" ? node.name : String(node.value);
 }
 
+function staticSpecifierValue(node) {
+    if (node.type === "Literal" && typeof node.value === "string") {
+        return node.value;
+    }
+    if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
+        return node.quasis[0].value.cooked ?? node.quasis[0].value.raw;
+    }
+    return undefined;
+}
+
 function dependencyForSpecifier(bundle, specifier) {
     const dependency = findWorkspacePackage(specifier);
     return dependency && dependency !== bundle && dependency.file ? dependency : undefined;
@@ -250,11 +260,11 @@ function collectNamespaceRequests(source, bundle, entries, requests) {
         } else if (node.type === "ExportAllDeclaration" && node.exported) {
             specifier = node.source.value;
             needsNamespace = true;
-        } else if (node.type === "ImportExpression" && node.source.type === "Literal" && typeof node.source.value === "string") {
-            specifier = node.source.value;
+        } else if (node.type === "ImportExpression") {
+            specifier = staticSpecifierValue(node.source);
             needsNamespace = true;
         }
-        if (!needsNamespace) {
+        if (!needsNamespace || !specifier) {
             return;
         }
         const dependency = dependencyForSpecifier(bundle, specifier);
@@ -327,7 +337,10 @@ function rewriteCrossPackageSpecifiers(source, bundle, entries, namespaceExports
                 continue;
             }
             if (statement.exported) {
-                const mapped = namespaceExports.get(details.dependency.packageName).get(details.subpath);
+                const mapped = namespaceExports.get(details.dependency.packageName)?.get(details.subpath);
+                if (!mapped) {
+                    throw new Error(`${bundle.packageName} is missing a namespace export for ${statement.source.value}.`);
+                }
                 replace(
                     statement,
                     `export { ${syntaxExportName(mapped)} as ${syntaxExportName(syntaxName(statement.exported))} } from ${JSON.stringify(
@@ -335,23 +348,27 @@ function rewriteCrossPackageSpecifiers(source, bundle, entries, namespaceExports
                     )};`
                 );
             } else {
-                const specifiers = Object.entries(details.table)
-                    .filter(([name]) => name !== "default")
-                    .map(([name, mapped]) => `${syntaxExportName(mapped)} as ${syntaxExportName(name)}`);
-                replace(statement, `export { ${specifiers.join(", ")} } from ${JSON.stringify(crossPackageSpecifier(details.dependency))};`);
+                replace(statement.source, JSON.stringify(`playground-star:${details.dependency.alias}:${details.subpath}`));
             }
         }
     }
 
     visitSyntax(program, (node) => {
-        if (node.type !== "ImportExpression" || node.source.type !== "Literal" || typeof node.source.value !== "string") {
+        if (node.type !== "ImportExpression") {
             return;
         }
-        const details = dependencyDetails(node.source.value);
+        const specifier = staticSpecifierValue(node.source);
+        if (!specifier) {
+            return;
+        }
+        const details = dependencyDetails(specifier);
         if (!details) {
             return;
         }
-        const mapped = namespaceExports.get(details.dependency.packageName).get(details.subpath);
+        const mapped = namespaceExports.get(details.dependency.packageName)?.get(details.subpath);
+        if (!mapped) {
+            throw new Error(`${bundle.packageName} is missing a namespace export for ${specifier}.`);
+        }
         replace(node, `import(${JSON.stringify(crossPackageSpecifier(details.dependency))}).then((module) => module.${mapped})`);
     });
 
@@ -691,6 +708,7 @@ async function createEntry(bundle) {
 
     const exportBindings = new Map();
     const subpathExports = Object.create(null);
+    const namespaceBindings = new Map();
     const addExportBinding = (bundleExportName, binding) => {
         const existing = exportBindings.get(bundleExportName);
         if (existing && !bindingsAreEqual(existing, binding)) {
@@ -706,6 +724,7 @@ async function createEntry(bundle) {
 
     if (bundle.supportedExports) {
         const rootTable = Object.create(null);
+        const rootBindings = new Map();
         for (const declaration of bundle.supportedExports) {
             const origin = resolve(distDirectory, declaration.module);
             const available = new Map([...exportResolver.modules.get(origin).exports].map(([name, binding]) => [name, bindingForEmission(binding, origin, name, distDirectory)]));
@@ -715,9 +734,12 @@ async function createEntry(bundle) {
                 }
                 addExportBinding(name, available.get(name));
                 rootTable[name] = name;
+                rootBindings.set(name, available.get(name));
             }
         }
         subpathExports["."] = rootTable;
+        namespaceBindings.set(".", rootBindings);
+        namespaceBindings.set("index", rootBindings);
     } else {
         for (const file of publicFiles) {
             const subpath = publicSubpath(distDirectory, file);
@@ -732,11 +754,13 @@ async function createEntry(bundle) {
                 table[name] = bundleExportName;
             }
             subpathExports[subpath] = table;
+            namespaceBindings.set(subpath, exportsByFile.get(file));
         }
         for (const [subpath, table] of Object.entries(subpathExports)) {
             const alias = indexSubpathAlias(subpath);
             if (alias && !subpathExports[alias]) {
                 subpathExports[alias] = table;
+                namespaceBindings.set(alias, namespaceBindings.get(subpath));
             }
         }
 
@@ -747,6 +771,8 @@ async function createEntry(bundle) {
         }
         subpathExports["."] = rootTable;
         subpathExports.index = rootTable;
+        namespaceBindings.set(".", rootExports);
+        namespaceBindings.set("index", rootExports);
     }
 
     const bindingIdentityGaps = [];
@@ -809,15 +835,53 @@ async function createEntry(bundle) {
         publicFiles,
         conflicts,
         subpathExports,
+        namespaceBindings,
         bindingIdentityGaps,
         exportScope: bundle.supportedExports ? "standalone-runtime" : "root-and-deep-imports",
     };
 }
 
-function createFrameworkExternalPlugin(bundle) {
+function addNamespaceExport(bundle, entry, subpath, exportName) {
+    const bindings = entry.namespaceBindings.get(subpath);
+    if (!bindings) {
+        throw new Error(`${bundle.packageName} cannot build a namespace for unknown subpath ${subpath}.`);
+    }
+    const imports = [];
+    const properties = [];
+    let index = 0;
+    for (const [name, binding] of [...bindings].sort(([left], [right]) => left.localeCompare(right))) {
+        const localName = `${exportName}_${index++}`;
+        imports.push(`import { ${syntaxExportName(binding.sourceName)} as ${localName} } from ${JSON.stringify(moduleSpecifier(entry.resolveDir, binding.origin))};`);
+        properties.push(`${JSON.stringify(name)}: ${localName}`);
+    }
+    entry.contents += `\n${imports.join("\n")}\nconst ${exportName} = Object.freeze(Object.assign(Object.create(null), { ${properties.join(", ")} }));\nexport { ${exportName} };`;
+    entry.expectedExports.push(exportName);
+}
+
+function createFrameworkExternalPlugin(bundle, entries) {
+    const starNamespace = "playground-star-adapter";
     return {
         name: "playground-framework-externals",
         setup(buildContext) {
+            buildContext.onResolve({ filter: /^playground-star:/ }, (args) => {
+                const [, alias, subpath] = args.path.split(":");
+                const dependency = bundles.find((candidate) => candidate.alias === alias);
+                return dependency ? { path: args.path, namespace: starNamespace, pluginData: { dependency, subpath } } : undefined;
+            });
+            buildContext.onLoad({ filter: /.*/, namespace: starNamespace }, (args) => {
+                const { dependency, subpath } = args.pluginData;
+                const table = entries.get(dependency.packageName)?.subpathExports[subpath];
+                if (!table) {
+                    throw new Error(`${bundle.packageName} star-exports unknown public subpath ${dependency.packageName}/${subpath}.`);
+                }
+                const declarations = Object.entries(table)
+                    .filter(([name]) => name !== "default")
+                    .map(([name, mapped]) => `${syntaxExportName(mapped)} as ${syntaxExportName(name)}`);
+                return {
+                    contents: `export { ${declarations.join(", ")} } from ${JSON.stringify(crossPackageSpecifier(dependency))};`,
+                    loader: "js",
+                };
+            });
             buildContext.onResolve({ filter: /^playground-bundle:/ }, (args) => {
                 const dependency = workspacePackages.find(({ alias }) => args.path === `playground-bundle:${alias}`);
                 return dependency ? { path: `./${dependency.file}`, external: true } : undefined;
@@ -837,14 +901,15 @@ function createFrameworkExternalPlugin(bundle) {
     };
 }
 
-function createStylePlugin(bundle, entries, namespaceExports) {
+function createStylePlugin(bundle, entries, namespaceExports, onSource) {
     const namespaceStyleImport = /\bimport\s+\*\s+as\s+(\w+)\s+from\s+(["'][^"']+\.module\.(?:scss|css|less|sass)["'])/g;
     return {
         name: "playground-inline-styles",
         setup(buildContext) {
             buildContext.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
                 const source = await readFile(args.path, "utf8");
-                const contents = rewriteCrossPackageSpecifiers(source, bundle, entries, namespaceExports);
+                onSource?.(source);
+                const contents = namespaceExports ? rewriteCrossPackageSpecifiers(source, bundle, entries, namespaceExports) : source;
                 const transformed = contents.replace(namespaceStyleImport, (_match, name, path) => `import ${name} from ${path}`);
                 const extension = args.path.split(".").pop();
                 const loader = extension === "tsx" ? "tsx" : extension === "ts" ? "ts" : extension === "jsx" ? "jsx" : "js";
@@ -956,11 +1021,38 @@ try {
     }
     const namespaceRequests = new Map();
     for (const bundle of bundles) {
-        const distDirectory = resolve(repoRoot, bundle.dist);
-        const files = [...(await listFiles(distDirectory, (path) => path.endsWith(".js"))), ...resolveExtraPublicModules(bundle.packageName)];
-        for (const file of new Set(files)) {
-            collectNamespaceRequests(await readFile(file, "utf8"), bundle, entries, namespaceRequests);
-        }
+        const entry = entries.get(bundle.packageName);
+        await build({
+            stdin: {
+                contents: entry.contents,
+                resolveDir: entry.resolveDir,
+                sourcefile: `${bundle.alias}-namespace-discovery.js`,
+                loader: "js",
+            },
+            absWorkingDir: repoRoot,
+            bundle: true,
+            write: false,
+            format: "esm",
+            platform: "browser",
+            target: "es2022",
+            treeShaking: false,
+            ignoreAnnotations: true,
+            plugins: [
+                createFrameworkExternalPlugin(bundle, entries),
+                createStylePlugin(bundle, entries, undefined, (source) => collectNamespaceRequests(source, bundle, entries, namespaceRequests)),
+            ],
+            loader: {
+                ".gif": "dataurl",
+                ".jpg": "dataurl",
+                ".jpeg": "dataurl",
+                ".png": "dataurl",
+                ".svg": "dataurl",
+                ".ttf": "dataurl",
+                ".woff": "dataurl",
+                ".woff2": "dataurl",
+            },
+            logLevel: "silent",
+        });
     }
     const namespaceExports = new Map();
     for (const bundle of bundles) {
@@ -969,13 +1061,7 @@ try {
         const entry = entries.get(bundle.packageName);
         for (const subpath of namespaceRequests.get(bundle.packageName) ?? []) {
             const exportName = namespaceExportName(bundle.packageName, subpath);
-            const specifier = subpath === "." ? bundle.alias : `${bundle.alias}/${subpath}`;
-            const moduleFile = await resolveModuleFile(resolve(repoRoot, bundle.dist, "index.js"), specifier);
-            if (!moduleFile) {
-                throw new Error(`${bundle.packageName} cannot resolve namespace subpath ${subpath}.`);
-            }
-            entry.contents += `\nimport * as ${exportName} from ${JSON.stringify(moduleSpecifier(entry.resolveDir, moduleFile))};\nexport { ${exportName} };`;
-            entry.expectedExports.push(exportName);
+            addNamespaceExport(bundle, entry, subpath, exportName);
             packageExports.set(subpath, exportName);
         }
     }
@@ -1000,7 +1086,7 @@ try {
             ignoreAnnotations: true,
             legalComments: "none",
             metafile: true,
-            plugins: [createFrameworkExternalPlugin(bundle), createStylePlugin(bundle, entries, namespaceExports)],
+            plugins: [createFrameworkExternalPlugin(bundle, entries), createStylePlugin(bundle, entries, namespaceExports)],
             loader: {
                 ".gif": "dataurl",
                 ".jpg": "dataurl",

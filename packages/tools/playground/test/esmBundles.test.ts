@@ -189,6 +189,9 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
             const postProcessesWereLazy = performance.getEntriesByName(postProcessUrl).length === 0;
             const dynamicPostProcesses = await gui.loadFixturePostProcesses();
             const postProcesses = await import(postProcessUrl);
+            const dynamicGLTF2 = await gui.loadFixtureGLTF2();
+            const dynamicInspector = await gui.loadFixtureInspector();
+            const dynamicTools = await gui.loadFixtureTools();
             await import(`${url}babylonjs.proceduralTextures.esm.js`);
             await import(`${url}babylonjs.addons.esm.js`);
 
@@ -206,9 +209,13 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 guiQuotedImportIsPreserved: gui.FixtureQuotedFoo === gui.FixtureFoo,
                 guiStringNamedExportIsPreserved: typeof gui["*"] === "object",
                 guiReexportUsesManifestGLTF2Loader: gui.FixtureGLTF2Loader === gltf2Loader,
+                guiStarExportPreservesOverride: gui.FixtureOverriddenObservable === "fixture override",
                 consumerNamespacesAreShared: gui.FixtureObservableNamespace === materials.FixtureObservableNamespace,
                 dynamicProviderStayedLazy: postProcessesWereLazy,
                 dynamicProviderUsesMappedNamespace: dynamicPostProcesses.BlackAndWhitePostProcess === postProcesses.BlackAndWhitePostProcess,
+                templateDynamicImportUsesMappedNamespace: dynamicGLTF2.GLTFLoader === gltf2Loader,
+                transitiveDynamicImportUsesMappedNamespace: dynamicTools.Tools === core.Tools,
+                inspectorNamespaceKeys: Object.keys(dynamicInspector).sort(),
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
                 gltfLoaderAliasesAreFunctions: typeof gltf1Loader === "function" && typeof gltf2Loader === "function",
@@ -230,9 +237,13 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.guiQuotedImportIsPreserved).toBe(true);
     expect(result.guiStringNamedExportIsPreserved).toBe(true);
     expect(result.guiReexportUsesManifestGLTF2Loader).toBe(true);
+    expect(result.guiStarExportPreservesOverride).toBe(true);
     expect(result.consumerNamespacesAreShared).toBe(true);
     expect(result.dynamicProviderStayedLazy).toBe(true);
     expect(result.dynamicProviderUsesMappedNamespace).toBe(true);
+    expect(result.templateDynamicImportUsesMappedNamespace).toBe(true);
+    expect(result.transitiveDynamicImportUsesMappedNamespace).toBe(true);
+    expect(result.inspectorNamespaceKeys).toEqual(["AttachDebugLayer", "ConvertOptions", "DetachDebugLayer", "Inspector", "ShowInspector", "StartInspectable"]);
     expect(result.materialUsesCorePushMaterial).toBe(true);
     expect(result.gltfRegistered).toBe(true);
     expect(result.gltfLoaderAliasesAreFunctions).toBe(true);
