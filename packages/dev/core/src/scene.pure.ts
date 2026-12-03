@@ -1181,6 +1181,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._pointerPickingConfiguration.skipPointerUpPicking = value;
     }
 
+    /**
+     * Gets or sets whether to pick on demand for `POINTERUP` observers after a drag. Defaults to false.
+     * When enabled, the first read of `PointerInfo.pickInfo` picks at the release coordinates using the scene state at the time of the read.
+     * Clicks, legacy callbacks, and releases with registered actions or pointer-up stages keep their existing picking behavior.
+     * `skipPointerUpPicking` takes precedence.
+     */
+    public get lazyPointerUpPicking(): boolean {
+        return this._pointerPickingConfiguration.lazyPointerUpPicking;
+    }
+
+    public set lazyPointerUpPicking(value: boolean) {
+        this._pointerPickingConfiguration.lazyPointerUpPicking = value;
+    }
+
     /** Callback called when a pointer move is detected */
     public onPointerMove?: (evt: IPointerEvent, pickInfo: PickingInfo, type: PointerEventTypes) => void;
     /** Callback called when a pointer down is detected  */

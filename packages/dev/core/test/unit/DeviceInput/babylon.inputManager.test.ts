@@ -2,6 +2,7 @@
  * @vitest-environment happy-dom
  */
 
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { PickingInfo } from "core/Collisions/pickingInfo";
@@ -10,7 +11,7 @@ import { DeviceType, PointerInput } from "core/DeviceInput";
 import { InternalDeviceSourceManager } from "core/DeviceInput/internalDeviceSourceManager";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type Engine } from "core/Engines/engine";
-import { type IPointerEvent, type IUIEvent, PointerEventTypes } from "core/Events";
+import { type IPointerEvent, type IUIEvent, type PointerInfo, PointerEventTypes } from "core/Events";
 import { Vector3 } from "core/Maths/math.vector";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
@@ -416,6 +417,112 @@ describe("InputManager", () => {
         expect(lazyPickCt).toBe(2);
         expect(lazyPickHitCt).toBe(1);
         expect(pickSpy).toHaveBeenCalledTimes(6);
+    });
+
+    describe("pointer-up picking after a drag", () => {
+        function releaseMouse(drag: boolean, beforeRelease: () => void): void {
+            const input = deviceInputSystem!;
+            input.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 128, false);
+            input.changeInput(DeviceType.Mouse, 0, PointerInput.Vertical, 128, false);
+            input.changeInput(DeviceType.Mouse, 0, PointerInput.LeftClick, 1);
+            if (drag) {
+                input.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 129 + Scene.DragMovementThreshold, false);
+                input.changeInput(DeviceType.Mouse, 0, PointerInput.Move, 1);
+                input.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 128, false);
+                input.changeInput(DeviceType.Mouse, 0, PointerInput.Move, 1);
+            }
+            beforeRelease();
+            input.changeInput(DeviceType.Mouse, 0, PointerInput.LeftClick, 0);
+        }
+
+        it.each([
+            { name: "click", lazy: true, drag: false, readHit: true, skip: false, beforeRead: 1, total: 1 },
+            { name: "unread drag", lazy: true, drag: true, readHit: false, skip: false, beforeRead: 0, total: 0 },
+            { name: "read drag", lazy: true, drag: true, readHit: true, skip: false, beforeRead: 0, total: 1 },
+            { name: "default drag", lazy: false, drag: true, readHit: false, skip: false, beforeRead: 1, total: 1 },
+            { name: "skipped drag", lazy: true, drag: true, readHit: true, skip: true, beforeRead: 0, total: 0 },
+        ])("picks $total time(s) on release for a $name", ({ lazy, drag, readHit, skip, beforeRead, total }) => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            const pick = vi.spyOn(scene!, "pick");
+            scene!.lazyPointerUpPicking = lazy;
+            scene!.skipPointerUpPicking = skip;
+            const firstObserver = vi.fn(() => {
+                expect(pick).toHaveBeenCalledTimes(beforeRead);
+            });
+            scene!.onPointerObservable.add(firstObserver, PointerEventTypes.POINTERUP);
+            if (readHit) {
+                let hit: Nullable<PickingInfo>;
+                scene!.onPointerObservable.add((info) => {
+                    hit = info.pickInfo;
+                    expect(hit?.pickedMesh ?? null).toBe(skip ? null : box);
+                }, PointerEventTypes.POINTERUP);
+                scene!.onPointerObservable.add((info) => {
+                    expect(info.pickInfo).toBe(hit);
+                }, PointerEventTypes.POINTERUP);
+            }
+
+            releaseMouse(drag, () => pick.mockClear());
+
+            expect(firstObserver).toHaveBeenCalledOnce();
+            expect(pick).toHaveBeenCalledTimes(total);
+        });
+
+        it("uses the release coordinates and pointer-up settings even if another input arrives before the first read", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            const pick = vi.spyOn(scene!, "pick");
+            const predicate: Scene["pointerUpPredicate"] = (mesh) => mesh === box;
+            const trianglePredicate = () => true;
+            scene!.lazyPointerUpPicking = true;
+            scene!.pointerUpPredicate = predicate;
+            scene!.pointerUpTrianglePredicate = trianglePredicate;
+            scene!.pointerUpFastCheck = true;
+            scene!.cameraToUseForPointers = camera;
+            const observer = vi.fn<(info: PointerInfo) => void>();
+            scene!.onPointerObservable.add(observer, PointerEventTypes.POINTERUP);
+
+            releaseMouse(true, () => pick.mockClear());
+            deviceInputSystem!.changeInput(DeviceType.Mouse, 0, PointerInput.Horizontal, 0, false);
+            deviceInputSystem!.changeInput(DeviceType.Mouse, 0, PointerInput.Move, 1);
+            expect(pick).not.toHaveBeenCalled();
+
+            expect(observer.mock.calls[0][0].pickInfo?.pickedMesh).toBe(box);
+            expect(pick).toHaveBeenCalledExactlyOnceWith(128, 128, predicate, true, camera, trianglePredicate);
+        });
+
+        it("processes OnPickUpTrigger before notifying observers of the drag release", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            box.actionManager = new ActionManager(scene);
+            const onPickUp = vi.fn();
+            box.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPickUpTrigger, onPickUp));
+            const pick = vi.spyOn(scene!, "pick");
+            scene!.lazyPointerUpPicking = true;
+            const observer = vi.fn(() => {
+                expect(onPickUp).toHaveBeenCalledOnce();
+                expect(pick).toHaveBeenCalledOnce();
+            });
+            scene!.onPointerObservable.add(observer, PointerEventTypes.POINTERUP);
+
+            releaseMouse(true, () => pick.mockClear());
+
+            expect(observer).toHaveBeenCalledOnce();
+        });
+
+        it("provides an eager hit to the legacy callback even when the pointer-up observer ignores it", () => {
+            const box = MeshBuilder.CreateBox("box", {}, scene);
+            const pick = vi.spyOn(scene!, "pick");
+            scene!.lazyPointerUpPicking = true;
+            scene!.onPointerObservable.add(() => {
+                expect(pick).toHaveBeenCalledOnce();
+            }, PointerEventTypes.POINTERUP);
+            const onPointerUp = vi.fn((_evt: IPointerEvent, hit: Nullable<PickingInfo>) => {
+                expect(hit?.pickedMesh).toBe(box);
+            });
+            scene!.onPointerUp = onPointerUp;
+
+            releaseMouse(true, () => pick.mockClear());
+
+            expect(onPointerUp).toHaveBeenCalledOnce();
+        });
     });
 
     it("onPointerObservable returns correct PointerEventTypes", () => {
