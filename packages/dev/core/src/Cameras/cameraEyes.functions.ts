@@ -21,6 +21,36 @@ export function GetCameraEyes(camera: Nullable<Camera> | undefined): Nullable<Ca
 }
 
 /**
+ * Gets the index of a camera among the eyes of its rig: the slot of what is kept from frame to frame for the view it renders (the previous
+ * matrices of the velocity, for e.g.), so that each eye of a rig reads its own previous frame, not the other eye's. 0 for the first eye and
+ * for a camera that is not an eye (a single view keeps the slot it always had).
+ * @param camera defines the camera rendering the view
+ * @returns the index of the eye, or 0
+ * @internal
+ */
+export function GetEyeIndex(camera: Nullable<Camera> | undefined): number {
+    const rigParent = camera?.rigParent;
+    if (!camera || !rigParent) {
+        return 0;
+    }
+    const index = rigParent._rigCameras.indexOf(camera);
+    return index > 0 ? index : 0;
+}
+
+/**
+ * Tells whether a camera renders the last view of a frame for what is kept from frame to frame for all the views at once (the previous world
+ * matrices of thin instances, for e.g.): a camera that is not an eye, or the last eye of its rig. The eyes before it then read what the
+ * previous frame kept, as the last eye does.
+ * @param camera defines the camera rendering the view
+ * @returns true if the camera is not an eye or is the last eye of its rig
+ * @internal
+ */
+export function IsLastEyeOrView(camera: Nullable<Camera> | undefined): boolean {
+    const rigCameras = camera?.rigParent?._rigCameras;
+    return !rigCameras || rigCameras.length === 0 || rigCameras[rigCameras.length - 1] === camera;
+}
+
+/**
  * Computes the rectangle in pixels of a viewport of a render target, rounded as the engines round viewports
  * @param viewport defines the viewport, relative to the size of the render target
  * @param width defines the width of the render target

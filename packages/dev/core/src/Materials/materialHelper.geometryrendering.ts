@@ -2,6 +2,7 @@ import { type MaterialDefines, type Effect, type Mesh, type AbstractMesh, type M
 import { Constants } from "core/Engines/constants";
 import { Matrix } from "core/Maths/math.vector.pure";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { GetEyeIndex } from "core/Cameras/cameraEyes.functions";
 
 /**
  * Provides the object ID written by geometry rendering for a mesh.
@@ -92,6 +93,13 @@ export type GeometryRenderingConfiguration = {
 
     /** @internal */
     _worldMatrixFrameIds?: { [index: number]: number };
+
+    /**
+     * @internal
+     * The view-projection and bones histories of the eyes of a rig after the first (the first eye's, and a single view's, are those of the
+     * configuration): each eye reads and writes its own (the world matrices are kept once per frame, for all the views)
+     */
+    _eyeConfigurations?: Pick<GeometryRenderingConfiguration, "previousViewProjection" | "currentViewProjection" | "lastUpdateFrameId" | "previousBones">[];
 
     /**
      * Defines used for the geometry rendering.
@@ -540,24 +548,36 @@ export class MaterialHelperGeometryRendering {
             }
             currentWorldMatrices[mesh.uniqueId].copyFrom(world);
 
+            // the view-projection and the bones of the view being rendered (each eye of a rig has its own)
+            const eye = GetEyeIndex(scene.activeCamera);
+            const history =
+                eye === 0
+                    ? configuration
+                    : ((configuration._eyeConfigurations ??= [])[eye - 1] ??= {
+                          previousViewProjection: Matrix.Zero(),
+                          currentViewProjection: Matrix.Zero(),
+                          lastUpdateFrameId: -1,
+                          previousBones: {},
+                      });
+
             // WGSL shaders read the camera's previous view-projection from the scene uniform buffer (Scene.finalizeSceneUbo)
             if (effect.shaderLanguage !== ShaderLanguage.WGSL) {
-                if (configuration.lastUpdateFrameId === -1) {
-                    configuration.lastUpdateFrameId = engine.frameId;
-                    configuration.previousViewProjection.copyFrom(scene.getTransformMatrix());
-                    configuration.currentViewProjection.copyFrom(scene.getTransformMatrix());
-                } else if (configuration.currentViewProjection.updateFlag !== scene.getTransformMatrix().updateFlag) {
+                if (history.lastUpdateFrameId === -1) {
+                    history.lastUpdateFrameId = engine.frameId;
+                    history.previousViewProjection.copyFrom(scene.getTransformMatrix());
+                    history.currentViewProjection.copyFrom(scene.getTransformMatrix());
+                } else if (history.currentViewProjection.updateFlag !== scene.getTransformMatrix().updateFlag) {
                     // First update of the prepass configuration for this rendering pass
-                    configuration.lastUpdateFrameId = engine.frameId;
-                    configuration.previousViewProjection.copyFrom(configuration.currentViewProjection);
-                    configuration.currentViewProjection.copyFrom(scene.getTransformMatrix());
-                } else if (configuration.lastUpdateFrameId !== engine.frameId) {
+                    history.lastUpdateFrameId = engine.frameId;
+                    history.previousViewProjection.copyFrom(history.currentViewProjection);
+                    history.currentViewProjection.copyFrom(scene.getTransformMatrix());
+                } else if (history.lastUpdateFrameId !== engine.frameId) {
                     // The scene transformation did not change from the previous frame (so no camera motion), we must update previousViewProjection accordingly
-                    configuration.lastUpdateFrameId = engine.frameId;
-                    configuration.previousViewProjection.copyFrom(configuration.currentViewProjection);
+                    history.lastUpdateFrameId = engine.frameId;
+                    history.previousViewProjection.copyFrom(history.currentViewProjection);
                 }
 
-                effect.setMatrix("previousViewProjection", configuration.previousViewProjection);
+                effect.setMatrix("previousViewProjection", history.previousViewProjection);
             }
 
             effect.setMatrix("previousWorld", configuration.previousWorldMatrices[mesh.uniqueId]);
@@ -569,11 +589,11 @@ export class MaterialHelperGeometryRendering {
                     const matrices = skeleton.getTransformMatrices(mesh);
 
                     if (matrices) {
-                        if (!configuration.previousBones[mesh.uniqueId]) {
-                            configuration.previousBones[mesh.uniqueId] = matrices.slice();
+                        if (!history.previousBones[mesh.uniqueId]) {
+                            history.previousBones[mesh.uniqueId] = matrices.slice();
                         }
-                        effect.setMatrices("mPreviousBones", configuration.previousBones[mesh.uniqueId]);
-                        configuration.previousBones[mesh.uniqueId].set(matrices);
+                        effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
+                        history.previousBones[mesh.uniqueId].set(matrices);
                     }
                 }
             }

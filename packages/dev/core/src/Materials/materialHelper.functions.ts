@@ -484,11 +484,13 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
             if (matrices) {
                 effect.setMatrices("mBones", matrices);
                 if (prePassConfiguration && mesh.getScene().prePassRenderer && mesh.getScene().prePassRenderer!.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)) {
-                    if (!prePassConfiguration.previousBones[mesh.uniqueId]) {
-                        prePassConfiguration.previousBones[mesh.uniqueId] = matrices.slice();
+                    // the bones of the view being rendered (each eye of a rig has its own)
+                    const history = prePassConfiguration._getEyeConfiguration(mesh.getScene());
+                    if (!history.previousBones[mesh.uniqueId]) {
+                        history.previousBones[mesh.uniqueId] = matrices.slice();
                     }
-                    effect.setMatrices("mPreviousBones", prePassConfiguration.previousBones[mesh.uniqueId]);
-                    CopyBonesTransformationMatrices(matrices, prePassConfiguration.previousBones[mesh.uniqueId]);
+                    effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
+                    CopyBonesTransformationMatrices(matrices, history.previousBones[mesh.uniqueId]);
                 }
             }
         }

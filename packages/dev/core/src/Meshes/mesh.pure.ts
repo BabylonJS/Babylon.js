@@ -10,6 +10,7 @@ import { Tags } from "../Misc/tags";
 import { type Coroutine, runCoroutineSync, runCoroutineAsync, createYieldingScheduler } from "../Misc/coroutine";
 import { type Nullable, type FloatArray, type IndicesArray, type DeepImmutable } from "../types";
 import { Camera } from "../Cameras/camera.pure";
+import { GetEyeIndex, IsLastEyeOrView } from "../Cameras/cameraEyes.functions";
 import { type Scene, ScenePerformancePriority } from "../scene.pure";
 import { type Vector4, Quaternion, Matrix, Vector3, Vector2 } from "../Maths/math.vector.pure";
 import { type Color4, Color3 } from "../Maths/math.color.pure";
@@ -138,6 +139,8 @@ class _InstanceDataStorage {
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
     /** @internal */
+    public masterMeshPreviousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
+    /** @internal */
     public engine: AbstractEngine;
 }
 
@@ -183,6 +186,17 @@ class _ThinInstanceDataStorage {
     public worldMatrices: Nullable<Matrix[]> = null;
     /** @internal */
     public masterMeshPreviousWorldMatrix: Nullable<Matrix>;
+}
+
+// Writes the previous world matrix of an instance kept by an eye of a rig after the first (see GetEyeIndex) into the instance data (the world
+// matrix itself the first time), and keeps the world matrix for the next frame of that eye, so that no eye reads another eye's frame
+function WriteEyePreviousWorldMatrix(matrices: Matrix[], slot: number, world: Matrix, data: Float32Array, offset: number): void {
+    let previous = matrices[slot];
+    if (!previous) {
+        previous = matrices[slot] = world.clone();
+    }
+    previous.copyToArray(data, offset);
+    previous.copyFrom(world);
 }
 
 /**
@@ -2287,8 +2301,18 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (!this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer)) {
             const world = this.getWorldMatrix();
+            // the eye of a rig being rendered: the eyes after the first keep the previous world matrices of their own (see GetEyeIndex)
+            const previousWorldEye = this._scene.needsPreviousWorldMatrices ? GetEyeIndex(this._scene.activeCamera) : 0;
             if (renderSelf) {
-                if (this._scene.needsPreviousWorldMatrices) {
+                if (this._scene.needsPreviousWorldMatrices && previousWorldEye > 0) {
+                    WriteEyePreviousWorldMatrix(
+                        (instanceDataStorage.masterMeshPreviousWorldMatricesOfEyes ??= []),
+                        previousWorldEye - 1,
+                        world,
+                        instanceStorage.instancesPreviousData,
+                        offset
+                    );
+                } else if (this._scene.needsPreviousWorldMatrices) {
                     if (!instanceDataStorage.masterMeshPreviousWorldMatrix) {
                         instanceDataStorage.masterMeshPreviousWorldMatrix = world.clone();
                         instanceDataStorage.masterMeshPreviousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
@@ -2326,7 +2350,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     const matrix = instance.getWorldMatrix();
                     matrix.copyToArray(instanceStorage.instancesData, offset);
 
-                    if (this._scene.needsPreviousWorldMatrices) {
+                    if (this._scene.needsPreviousWorldMatrices && previousWorldEye > 0) {
+                        WriteEyePreviousWorldMatrix((instance._previousWorldMatricesOfEyes ??= []), previousWorldEye - 1, matrix, instanceStorage.instancesPreviousData, offset);
+                    } else if (this._scene.needsPreviousWorldMatrices) {
                         if (!instance._previousWorldMatrix) {
                             instance._previousWorldMatrix = matrix.clone();
                             instance._previousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
@@ -2488,10 +2514,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         // Write current matrices as previous matrices
         // Default behaviour when previous matrices are not specified explicitly
         // Will break if instances number/order changes
+        // The eyes of a rig rendering one after the other all read the matrices of the previous frame: the last eye writes them
         if (this._scene.needsPreviousWorldMatrices && !this._thinInstanceDataStorage.previousMatrixData && this._thinInstanceDataStorage.matrixData) {
             if (!this._thinInstanceDataStorage.previousMatrixBuffer) {
                 this._thinInstanceDataStorage.previousMatrixBuffer = this._thinInstanceCreateMatrixBuffer("previousWorld", this._thinInstanceDataStorage.matrixData, false);
-            } else {
+            } else if (IsLastEyeOrView(this._scene.activeCamera)) {
                 this._thinInstanceDataStorage.previousMatrixBuffer.updateDirectly(this._thinInstanceDataStorage.matrixData, 0, instancesCount);
             }
         }
