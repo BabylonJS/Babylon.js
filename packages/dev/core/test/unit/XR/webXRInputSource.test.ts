@@ -327,6 +327,58 @@ describe("WebXRInputSource", () => {
             }
         );
 
+        it.each([
+            ["no observer throws", [] as string[]],
+            ["a once-only observer of the source's disposal throws", ["public"]],
+            ["an observer of the pointer mesh's disposal throws", ["pointer"]],
+            ["an earlier internal observer throws", ["internal"]],
+            ["an observer of the source's disposal and an earlier internal observer throw", ["public", "internal"]],
+        ])("notifies every internal observer of the finished disposal once when %s, and the first error surfaces", (_, throwing) => {
+            const source = new WebXRInputSource(scene, createMockInputSource(), { doNotLoadControllerMesh: true });
+            const errors: Record<string, Error> = { public: new Error("public"), pointer: new Error("pointer"), internal: new Error("internal") };
+            const order: string[] = [];
+            source.pointer.onDisposeObservable.add(() => {
+                if (throwing.includes("pointer")) {
+                    throw errors.pointer;
+                }
+            });
+            source.onDisposeObservable.addOnce(() => {
+                order.push("public");
+                if (throwing.includes("public")) {
+                    throw errors.public;
+                }
+            });
+            source._onDisposedObservable.addOnce(() => {
+                order.push("internal 1");
+                if (throwing.includes("internal")) {
+                    throw errors.internal;
+                }
+            });
+            const removed = source._onDisposedObservable.add(() => order.push("removed"));
+            source._onDisposedObservable.add((disposed) => {
+                expect(disposed).toBe(source);
+                expect(source.pointer.isDisposed()).toBe(true);
+                order.push("internal 2");
+            });
+            // An observer that is removed before the disposal is not notified.
+            source._onDisposedObservable.remove(removed);
+
+            let surfaced: unknown;
+            try {
+                source.dispose();
+            } catch (error) {
+                surfaced = error;
+            }
+
+            expect(surfaced).toBe(errors[throwing[0]]);
+
+            expect(order).toEqual(["public", "internal 1", "internal 2"]);
+            expect(source._onDisposedObservable.hasObservers()).toBe(false);
+            // A retry notifies no one again.
+            expect(() => source.dispose()).not.toThrow();
+            expect(order).toEqual(["public", "internal 1", "internal 2"]);
+        });
+
         it("disposes a model that arrives after an ordinary disposal, as before", async () => {
             const { source, finishLoading } = await createSourceWithPendingModel();
             const disposed = vi.fn();

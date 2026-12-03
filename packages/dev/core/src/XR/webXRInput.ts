@@ -52,13 +52,6 @@ export class WebXRInput implements IDisposable {
      * XR controllers being tracked
      */
     public controllers: Array<WebXRInputSource> = [];
-    /**
-     * Notified each time this input has disposed a controller (one it reported removed, or one it still listed when it
-     * was disposed itself), whether or not that disposal threw. A controller's own dispose observers are not all reached
-     * when one of them throws; an observer here is. Every observer is notified even if an earlier one throws.
-     * @internal
-     */
-    public readonly _onControllerDisposedObservable = new Observable<WebXRInputSource>();
     private _frameObserver: Nullable<Observer<any>>;
     private _sessionEndedObserver: Nullable<Observer<any>>;
     private _sessionCleanupObserver: Nullable<Observer<void>>;
@@ -137,39 +130,6 @@ export class WebXRInput implements IDisposable {
         this._addAndRemoveControllers(event.added, event.removed);
     };
 
-    /**
-     * Disposes a controller, then tells whoever waits for that disposal (see _onControllerDisposedObservable), even if an
-     * observer of the disposal threw before the controller's own dispose observers were all reached. The first error
-     * surfaces afterwards.
-     * @param controller the controller to dispose
-     */
-    private _disposeController(controller: WebXRInputSource): void {
-        let failed = false;
-        let firstError: unknown;
-        try {
-            controller.dispose();
-        } catch (error) {
-            failed = true;
-            firstError = error;
-        }
-        const disposed = this._onControllerDisposedObservable;
-        if (disposed.hasObservers()) {
-            for (const observer of disposed.observers.slice()) {
-                try {
-                    disposed.notifyObserver(observer, controller);
-                } catch (error) {
-                    if (!failed) {
-                        failed = true;
-                        firstError = error;
-                    }
-                }
-            }
-        }
-        if (failed) {
-            throw firstError;
-        }
-    }
-
     private _removeAllControllers() {
         this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
         this._currentXRSession = null;
@@ -224,7 +184,7 @@ export class WebXRInput implements IDisposable {
                 }
             }
             try {
-                this._disposeController(c);
+                c.dispose();
             } catch (error) {
                 if (!failed) {
                     failed = true;
@@ -250,7 +210,7 @@ export class WebXRInput implements IDisposable {
         let firstError: unknown;
         for (const c of this.controllers) {
             try {
-                this._disposeController(c);
+                c.dispose();
             } catch (error) {
                 if (!failed) {
                     failed = true;
@@ -264,7 +224,6 @@ export class WebXRInput implements IDisposable {
         this.xrSessionManager._onSessionCleanupObservable.remove(this._sessionCleanupObserver);
         this.onControllerAddedObservable.clear();
         this.onControllerRemovedObservable.clear();
-        this._onControllerDisposedObservable.clear();
 
         // clear the controller cache
         WebXRMotionControllerManager.ClearControllerCache();

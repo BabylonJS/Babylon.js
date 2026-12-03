@@ -62,6 +62,13 @@ export class WebXRInputSource {
      */
     public onDisposeObservable = new Observable<WebXRInputSource>();
     /**
+     * Notified at the end of every disposal, after {@link onDisposeObservable}, with this controller: each observer even if
+     * an observer of onDisposeObservable, of a mesh's disposal or an earlier observer here throws. Internal cleanup that
+     * must follow the disposal (e.g. pointer selection ending a held press) subscribes here.
+     * @internal
+     */
+    public readonly _onDisposedObservable = new Observable<WebXRInputSource>();
+    /**
      * Will be triggered when the mesh associated with the motion controller is done loading.
      * It is also possible that this will never trigger (!) if no mesh was loaded, or if the developer decides to load a different mesh
      * A shortened version of controller -> motion controller -> on mesh loaded.
@@ -203,6 +210,20 @@ export class WebXRInputSource {
             }
         }
         this.onDisposeObservable.clear();
+        const disposed = this._onDisposedObservable;
+        if (disposed.hasObservers()) {
+            for (const observer of disposed.observers.slice()) {
+                try {
+                    disposed.notifyObserver(observer, this);
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
+            }
+            disposed.clear();
+        }
         if (failed) {
             throw firstError;
         }

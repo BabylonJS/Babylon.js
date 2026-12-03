@@ -307,6 +307,7 @@ describe("WebXRControllerPointerSelection", () => {
                 motionController: null,
                 onMotionControllerInitObservable: new Observable(),
                 onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
             } as any;
         }
 
@@ -609,7 +610,7 @@ describe("WebXRControllerPointerSelection", () => {
 
             // The touch ends: WebXRInput removes the input source and disposes it, and the session ends before another frame.
             xrInput.onControllerRemovedObservable.notifyObservers(inputSource);
-            inputSource.onDisposeObservable.notifyObservers(inputSource);
+            inputSource._onDisposedObservable.notifyObservers(inputSource);
             fireEnd();
             expect(pointerUp).toHaveBeenCalledTimes(1);
 
@@ -816,13 +817,13 @@ describe("WebXRControllerPointerSelection", () => {
                     }
                     xrInput.controllers.splice(controllerIndex, 1);
                     xrInput.onControllerRemovedObservable.notifyObservers(removed);
-                    removed.onDisposeObservable.notifyObservers(removed);
+                    removed._onDisposedObservable.notifyObservers(removed);
                 };
 
                 /** Disposes every input source the way WebXRInput.dispose() does: no removal is reported first. */
                 const disposeInputs = () => {
                     for (const input of inputs) {
-                        input.inputSource.onDisposeObservable.notifyObservers(input.inputSource);
+                        input.inputSource._onDisposedObservable.notifyObservers(input.inputSource);
                     }
                 };
 
@@ -1582,7 +1583,7 @@ describe("WebXRControllerPointerSelection", () => {
                     [
                         [
                             (setup) => {
-                                setup.onNext(DOWN, () => setup.inputSource.onDisposeObservable.notifyObservers(setup.inputSource));
+                                setup.onNext(DOWN, () => setup.inputSource._onDisposedObservable.notifyObservers(setup.inputSource));
                                 setup.press();
                             },
                             [DOWN, UP],
@@ -1914,6 +1915,84 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(hit.onPick).toHaveBeenCalledTimes(1);
                 }
             );
+
+            it.each(["gamepad button", "select events"] as const)(
+                "%s: when a pre-pointer observer of the pointer down calls setAttachedController, the press is canceled after its down and nothing stays held",
+                async (path) => {
+                    const hit = setUpHitTarget();
+                    const setup = await setUpInput(path, undefined, { aim: aimThroughOrigin });
+                    const pad = createInputSource("pad", "left");
+                    pad.getWorldPointerRayToRef = vi.fn();
+                    const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                    pad.motionController = { getComponent: () => null, getMainComponent: () => component };
+                    const xrInput = (setup.feature as any)._options.xrInput;
+                    xrInput.controllers.push(pad);
+                    xrInput.onControllerAddedObservable.notifyObservers(pad);
+                    setup.frame();
+                    const order: string[] = [];
+                    // Runs before the scene's input manager records the press.
+                    const prePointer = scene.onPrePointerObservable.add(() => {
+                        scene.onPrePointerObservable.remove(prePointer);
+                        order.push("pre-pointer down");
+                        expect(setup.feature.setAttachedController("pad")).toBe(true);
+                    }, PointerEventTypes.POINTERDOWN);
+                    scene.onPointerObservable.add(
+                        (pointerInfo) => order.push(pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up"),
+                        PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP
+                    );
+
+                    setup.press();
+
+                    expect(order).toEqual(["pre-pointer down", "down", "up"]);
+                    expect(setup.feature.attachedControllerId).toBe("pad");
+                    expectEndedOnce(hit, setup, "canceled");
+                    // The trigger's release and the session's end have nothing left to release.
+                    setup.release();
+                    setup.fireEnd();
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                    expect(hit.onPick).not.toHaveBeenCalled();
+                }
+            );
+
+            it.each([
+                ["and back before the next frame", true],
+                ["and selection stays there", false],
+            ])("select events: a selectend already reported when setAttachedController switches away %s completes the press: one pointer up and one click", async (_, back) => {
+                const { hit, setup } = await holdGamepadWithSecondPad("select events");
+                expect(scene.isPointerCaptured(setup.pointerId)).toBeFalsy();
+
+                // The input releases; its selectend waits for the next frame.
+                setup.select("selectend");
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                expect(setup.feature.setAttachedController("pad")).toBe(true);
+                if (back) {
+                    setup.feature.setAttachedController("input-0");
+                }
+                expect(setup.feature.attachedControllerId).toBe(back ? "input-0" : "pad");
+                setup.frame();
+
+                expectEndedOnce(hit, setup, "completed");
+                setup.fireEnd();
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(1);
+                expect(hit.onPick).toHaveBeenCalledTimes(1);
+            });
+
+            it("select events: after a reported selectend completed the press on a switch away and back, the next press of the same trigger is an ordinary one", async () => {
+                const { hit, setup } = await holdGamepadWithSecondPad("select events");
+                setup.select("selectend");
+                expect(setup.feature.setAttachedController("pad")).toBe(true);
+                expect(setup.feature.setAttachedController("input-0")).toBe(true);
+                setup.frame();
+                setup.frame();
+
+                setup.press();
+                setup.release();
+
+                expect(setup.count(PointerEventTypes.POINTERDOWN)).toBe(2);
+                expect(setup.count(PointerEventTypes.POINTERUP)).toBe(2);
+                expect(hit.onPick).toHaveBeenCalledTimes(2);
+                expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
+            });
 
             it("gamepad button: the press that switches selection to a controller delivers no pointer down, and its release a pointer up, as before", async () => {
                 const hit = setUpHitTarget();

@@ -125,6 +125,7 @@ describe("GUI controls and a canceled XR press", () => {
             motionController: { getComponent: () => null, getMainComponent: () => component },
             onMotionControllerInitObservable: new Observable(),
             onDisposeObservable: new Observable(),
+            _onDisposedObservable: new Observable(),
             getWorldPointerRayToRef: (ray: Ray) => {
                 ray.origin.set(0, 0, -5);
                 ray.direction.set(0, 0, 1);
