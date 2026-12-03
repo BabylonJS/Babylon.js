@@ -314,12 +314,23 @@ export class PerfCollectionStrategy {
             });
             scene._observersDrawingIntoCameraTarget.set(onAfterActiveMeshesObserver, () => false);
 
+            // The camera's clear that a LOD level selection callback brings forward is left out
+            let clearStartTime = 0;
+            const onCameraClearObserver = scene._onCameraClearInActiveMeshesEvaluationObservable.add((starts) => {
+                if (starts) {
+                    clearStartTime = PrecisionDate.Now;
+                } else {
+                    startTime += PrecisionDate.Now - clearStartTime;
+                }
+            });
+
             return {
                 id: "Meshes Selection",
                 getData: () => timeTaken,
                 dispose: () => {
                     scene.onBeforeActiveMeshesEvaluationObservable.remove(onBeforeActiveMeshesObserver);
                     scene.onAfterActiveMeshesEvaluationObservable.remove(onAfterActiveMeshesObserver);
+                    scene._onCameraClearInActiveMeshesEvaluationObservable.remove(onCameraClearObserver);
                 },
             };
         };

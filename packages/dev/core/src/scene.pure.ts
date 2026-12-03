@@ -5304,11 +5304,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * observers, not the scene's size or past subscriptions. An observable unregisters by itself when its last observer is removed,
      * whether this check runs or not; one whose observers are all about to be removed is forgotten here already. A mesh's LOD level
      * selection callback is not predicted: the clear comes right before the callback when it runs in the evaluation of the active
-     * meshes (see _clearCameraFrameBufferBeforeCallback).
+     * meshes, and stays first once such a callback ran while a render target rendered (see _clearCameraFrameBufferBeforeCallback).
      * @returns true if an observer or a callback may draw
      */
     private _nodeObserversMayDraw(): boolean {
-        if (this.customLODSelector !== undefined && this.customLODSelector !== null) {
+        if (this._lodCallbackRanInRenderTarget || (this.customLODSelector !== undefined && this.customLODSelector !== null)) {
             return true;
         }
         const observables = this._registeredObservables;
@@ -5403,19 +5403,45 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * meshes, whether the camera's target must be bound again before the camera draws.
      */
     private _pendingClearTargetsRendered = false;
+    /**
+     * Whether a mesh's LOD level selection callback ran while a render target rendered. Such a callback may bind the camera's target
+     * and draw into it, and the target cannot be cleared for it then (the render target would have to be unbound in its pass): the
+     * scene keeps the clear before the render targets from then on.
+     */
+    private _lodCallbackRanInRenderTarget = false;
+
+    /**
+     * @internal
+     * Notified when the camera's target, whose clear was deferred, is cleared while the active meshes are evaluated (before a mesh's
+     * LOD level selection callback): with true before the clear, and with false after it. The time of the evaluation leaves the
+     * clear out.
+     */
+    public _onCameraClearInActiveMeshesEvaluationObservable = new Observable<boolean>();
 
     /**
      * @internal
      * Clears the camera's target, if its clear is still deferred, right before a callback that runs in the evaluation of the active
      * meshes and may draw into it (a mesh's LOD level selection callback): the clear follows the callbacks that run, with no list or
-     * count of them to maintain. While a render target renders, a callback is one of that target's draw-time hooks, as its material
-     * and mesh observers are, and the clear stays deferred.
+     * count of them to maintain. The clear's observers may unset or replace the callback: the caller reads it again. A callback
+     * that runs while a render target renders is only recorded: the next clears come before the render targets.
      */
     public _clearCameraFrameBufferBeforeCallback(): void {
+        if (this._intermediateRendering) {
+            this._lodCallbackRanInRenderTarget = true;
+            return;
+        }
         const camera = this._pendingClearCamera;
-        if (camera && !this._intermediateRendering) {
+        if (camera) {
             this._pendingClearCamera = null;
+            const observable = this._onCameraClearInActiveMeshesEvaluationObservable;
+            const timed = observable.hasObservers();
+            if (timed) {
+                observable.notifyObservers(true);
+            }
             this._pendingClearTargetsRendered = this._clearPendingCameraFrameBuffer(camera, false, false);
+            if (timed) {
+                observable.notifyObservers(false);
+            }
         }
     }
 
@@ -5629,13 +5655,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             const pendingClearCamera = this._pendingClearCamera;
             const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
             this._pendingClearCamera = camera;
-            this._evaluateActiveMeshes();
-            if (this._pendingClearCamera !== camera) {
-                clearPending = false;
-                needRebind = this._pendingClearTargetsRendered;
+            try {
+                this._evaluateActiveMeshes();
+                if (this._pendingClearCamera !== camera) {
+                    clearPending = false;
+                    needRebind = this._pendingClearTargetsRendered;
+                }
+            } finally {
+                // also when the evaluation throws: no request outlives the camera's rendering
+                this._pendingClearCamera = pendingClearCamera;
+                this._pendingClearTargetsRendered = pendingClearTargetsRendered;
             }
-            this._pendingClearCamera = pendingClearCamera;
-            this._pendingClearTargetsRendered = pendingClearTargetsRendered;
         } else {
             this._evaluateActiveMeshes();
         }
@@ -5730,15 +5760,18 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 // a step renders restores the state of this one.
                 const pendingClearCamera = this._pendingClearCamera;
                 const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
-                for (const step of this._cameraDrawRenderTargetStage) {
-                    this._pendingClearCamera = clearPending ? camera : null;
-                    this._pendingClearTargetsRendered = needRebind;
-                    // effect layer call object renderer in this step so bounding box render list must be restored
-                    needRebind = step.action(this.activeCamera) || needRebind;
-                    clearPending = clearPending && this._pendingClearCamera === camera;
+                try {
+                    for (const step of this._cameraDrawRenderTargetStage) {
+                        this._pendingClearCamera = clearPending ? camera : null;
+                        this._pendingClearTargetsRendered = needRebind;
+                        // effect layer call object renderer in this step so bounding box render list must be restored
+                        needRebind = step.action(this.activeCamera) || needRebind;
+                        clearPending = clearPending && this._pendingClearCamera === camera;
+                    }
+                } finally {
+                    this._pendingClearCamera = pendingClearCamera;
+                    this._pendingClearTargetsRendered = pendingClearTargetsRendered;
                 }
-                this._pendingClearCamera = pendingClearCamera;
-                this._pendingClearTargetsRendered = pendingClearTargetsRendered;
 
                 if (boundingBoxRenderer && currentBoundingBoxMeshList) {
                     boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
@@ -6590,6 +6623,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderTargetsRenderObservable.clear();
         this._onRenderTargetsRenderedObservable.clear();
         this._onCameraClearInRenderTargetsObservable.clear();
+        this._onCameraClearInActiveMeshesEvaluationObservable.clear();
         for (const observable of this._registeredObservables) {
             observable._registryIndex = -1;
         }

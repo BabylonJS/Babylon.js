@@ -4,6 +4,7 @@ import { type Nullable } from "../types";
 import { type Camera } from "../Cameras/camera";
 import { type Scene, type IDisposable } from "../scene";
 import { PerfCounter } from "../Misc/perfCounter";
+import { PrecisionDate } from "../Misc/precisionDate";
 import { type ObjectRenderer } from "../Rendering/objectRenderer";
 /**
  * This class can be used to get instrumentation data from a Babylon engine
@@ -43,6 +44,10 @@ export class SceneInstrumentation implements IDisposable {
     // Observers
     private _onBeforeActiveMeshesEvaluationObserver: Nullable<Observer<Scene>> = null;
     private _onAfterActiveMeshesEvaluationObserver: Nullable<Observer<Scene>> = null;
+    // The camera's clear that a LOD level selection callback brings forward is left out of the active meshes evaluation time
+    private _onCameraClearInActiveMeshesEvaluationObserver: Nullable<Observer<boolean>> = null;
+    private _cameraClearStartTime = 0;
+    private _cameraClearTime = 0;
     private _onBeforeRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
     private _onAfterRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
 
@@ -97,6 +102,7 @@ export class SceneInstrumentation implements IDisposable {
         if (value) {
             this._onBeforeActiveMeshesEvaluationObserver = this.scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
                 Tools.StartPerformanceCounter("Active meshes evaluation");
+                this._cameraClearTime = 0;
                 this._activeMeshesEvaluationTime.beginMonitoring();
             });
             this.scene._observersDrawingIntoCameraTarget.set(this._onBeforeActiveMeshesEvaluationObserver, () => false);
@@ -104,14 +110,28 @@ export class SceneInstrumentation implements IDisposable {
             this._onAfterActiveMeshesEvaluationObserver = this.scene.onAfterActiveMeshesEvaluationObservable.add(() => {
                 Tools.EndPerformanceCounter("Active meshes evaluation");
                 this._activeMeshesEvaluationTime.endMonitoring(false);
+                if (this._cameraClearTime !== 0) {
+                    this._activeMeshesEvaluationTime.addCount(-this._cameraClearTime, false);
+                }
             });
             this.scene._observersDrawingIntoCameraTarget.set(this._onAfterActiveMeshesEvaluationObserver, () => false);
+
+            this._onCameraClearInActiveMeshesEvaluationObserver = this.scene._onCameraClearInActiveMeshesEvaluationObservable.add((starts) => {
+                if (starts) {
+                    this._cameraClearStartTime = PrecisionDate.Now;
+                } else {
+                    this._cameraClearTime += PrecisionDate.Now - this._cameraClearStartTime;
+                }
+            });
         } else {
             this.scene.onBeforeActiveMeshesEvaluationObservable.remove(this._onBeforeActiveMeshesEvaluationObserver);
             this._onBeforeActiveMeshesEvaluationObserver = null;
 
             this.scene.onAfterActiveMeshesEvaluationObservable.remove(this._onAfterActiveMeshesEvaluationObserver);
             this._onAfterActiveMeshesEvaluationObserver = null;
+
+            this.scene._onCameraClearInActiveMeshesEvaluationObservable.remove(this._onCameraClearInActiveMeshesEvaluationObserver);
+            this._onCameraClearInActiveMeshesEvaluationObserver = null;
         }
     }
 
@@ -612,6 +632,9 @@ export class SceneInstrumentation implements IDisposable {
 
         this.scene.onAfterActiveMeshesEvaluationObservable.remove(this._onAfterActiveMeshesEvaluationObserver);
         this._onAfterActiveMeshesEvaluationObserver = null;
+
+        this.scene._onCameraClearInActiveMeshesEvaluationObservable.remove(this._onCameraClearInActiveMeshesEvaluationObserver);
+        this._onCameraClearInActiveMeshesEvaluationObserver = null;
 
         this._removeRenderTargetsObservers();
 

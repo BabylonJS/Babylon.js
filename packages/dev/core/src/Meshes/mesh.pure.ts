@@ -1248,9 +1248,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (compareSign * internalDataInfo._LODLevels[internalDataInfo._LODLevels.length - 1].distanceOrScreenCoverage > compareSign * compareValue) {
             if (this.onLODLevelSelection) {
-                // the callback may draw into the camera's target: a clear still deferred comes first
+                // the callback may draw into the camera's target: a clear still deferred comes first. Its observers may unset the callback.
                 this._scene._clearCameraFrameBufferBeforeCallback();
-                this.onLODLevelSelection(compareValue, this, this);
+                this.onLODLevelSelection?.(compareValue, this, this);
             }
             return this;
         }
@@ -1275,7 +1275,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 if (this.onLODLevelSelection) {
                     this._scene._clearCameraFrameBufferBeforeCallback();
-                    this.onLODLevelSelection(compareValue, this, level.mesh);
+                    this.onLODLevelSelection?.(compareValue, this, level.mesh);
                 }
 
                 return level.mesh;
@@ -1284,7 +1284,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (this.onLODLevelSelection) {
             this._scene._clearCameraFrameBufferBeforeCallback();
-            this.onLODLevelSelection(compareValue, this, this);
+            this.onLODLevelSelection?.(compareValue, this, this);
         }
         return this;
     }

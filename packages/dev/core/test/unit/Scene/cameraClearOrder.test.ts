@@ -21,6 +21,7 @@ import { GlowLayer } from "core/Layers/glowLayer";
 import { HighlightLayer } from "core/Layers/highlightLayer";
 import { PerfCollectionStrategy } from "core/Misc/PerformanceViewer/performanceViewerCollectionStrategies";
 import { PrecisionDate } from "core/Misc/precisionDate";
+import { SceneInstrumentation } from "core/Instrumentation/sceneInstrumentation";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { Mesh as MeshClass, type Mesh } from "core/Meshes/mesh";
 import { MeshLODLevel } from "core/Meshes/meshLODLevel";
@@ -577,24 +578,237 @@ describe("Clear of a camera's target", () => {
             expect(levelReads).toHaveBeenCalledTimes(0);
         });
 
-        // While a render target renders, a LOD level selection callback is one of its draw-time hooks, as the observers of its meshes
-        // and materials are: it draws into the render target, and the clear of the camera's target stays deferred
-        it("leaves the clear deferred past a LOD level selection callback that runs while a render target renders", () => {
-            const mesh = CreateBox("lod", { size: 1 }, scene);
-            mesh.addLODLevel(1000, null);
-            // the cameras do not evaluate it: the render target selects its LOD
-            scene.removeMesh(mesh);
-            background.renderList!.push(mesh);
-            mesh.onLODLevelSelection = () => events.push(`paint into ${Bound()}`);
+        // While a render target renders, the camera's target cannot be cleared for a callback without unbinding the render target.
+        // So once a LOD level selection callback ran in such a pass (a mesh only a render target selects the LOD of), the scene keeps
+        // the clear before the render targets, as it was: the callback's drawing into the camera's target, which it binds itself,
+        // comes after the clear. A scene with no such callback pays a flag read for it.
+        it.each([
+            { pass: "a render target of the camera", useStep: false, bindOutput: false },
+            { pass: "a render target of the camera", useStep: false, bindOutput: true },
+            { pass: "a render target that a step of the camera draw render target stage renders", useStep: true, bindOutput: false },
+            { pass: "a render target that a step of the camera draw render target stage renders", useStep: true, bindOutput: true },
+        ])(
+            "clears the camera's target before its render targets once a LOD level selection callback ran in $pass (binding the camera's output: $bindOutput)",
+            ({ useStep, bindOutput }) => {
+                const mesh = CreateBox("lod", { size: 1 }, scene);
+                mesh.addLODLevel(1000, null);
+                // the cameras do not evaluate it: the render target selects its LOD
+                scene.removeMesh(mesh);
+                const pass = useStep ? other : background;
+                pass.renderList = [...(pass.renderList ?? []), mesh];
+                if (useStep) {
+                    scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                        if (camera.outputRenderTarget !== output) {
+                            return false;
+                        }
+                        scene._clearCameraFrameBufferBeforeRenderTarget(other, false);
+                        other.render();
+                        return true;
+                    });
+                }
+                mesh.onLODLevelSelection = () => {
+                    const renderTarget = engine._currentRenderTarget!;
+                    const layer = boundLayer;
+                    if (bindOutput) {
+                        engine.bindFramebuffer(output.renderTarget!);
+                    }
+                    events.push(`paint into ${Bound()}`);
+                    if (bindOutput) {
+                        engine.bindFramebuffer(renderTarget, 0, undefined, undefined, undefined, 0, layer);
+                    }
+                };
+                const clears = vi.spyOn(scene, "_clearCameraFrameBufferBeforeCallback");
 
-            expect(RenderFrame()).toEqual([
+                // the frame in which such a callback runs for the first time tells the scene
+                scene.render();
+                engine.endFrame();
+                expect(clears).toHaveBeenCalledTimes(1);
+
+                const expected = [
+                    "clear canvas",
+                    "draw canvas camera into canvas",
+                    "clear output",
+                    "render background for texture camera",
+                    `paint into ${bindOutput ? "output" : useStep ? "other" : "background"}`,
+                    "draw texture camera into output",
+                ];
+                // steady state: the same passes in each frame, the camera's target cleared once
+                for (let frame = 0; frame < 4; frame++) {
+                    events.length = 0;
+                    scene.render();
+                    engine.endFrame();
+                    expect(events.filter((event) => !event.startsWith("clear other"))).toEqual(expected);
+                }
+                expect(clears).toHaveBeenCalledTimes(5);
+            }
+        );
+
+        // The camera's target is cleared right before a LOD level selection callback: a clear observer of the camera's output runs then,
+        // and can unset or replace the callback. The callback set after the clear is the one that runs.
+        it.each([
+            { branch: "nearer than its nearest level", distance: 1000 },
+            { branch: "past a level", distance: 1 },
+            { branch: "at the distance of its nearest level", distance: 5 },
+        ])("calls the LOD level selection callback set after the camera's clear, for a mesh $branch", ({ distance }) => {
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(distance, null);
+            const first = vi.fn(() => {
+                if (scene.activeCamera!.outputRenderTarget === output) {
+                    events.push(`paint into ${Bound()}`);
+                }
+            });
+            const replacement = vi.fn(() => events.push(`replacement paints into ${Bound()}`));
+            mesh.onLODLevelSelection = first;
+            RenderFrame();
+            first.mockClear();
+
+            let next: any = undefined;
+            output.onClearObservable.add(() => {
+                events.push(`clear ${Bound()}`);
+                mesh.onLODLevelSelection = next;
+            });
+
+            // unset by the clear observer: no callback runs for the texture camera
+            mesh.onLODLevelSelection = first;
+            events.length = 0;
+            expect(() => scene.render()).not.toThrow();
+            engine.endFrame();
+            expect(events).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "render background for texture camera", "draw texture camera into output"]);
+            // by the canvas camera only
+            expect(first).toHaveBeenCalledTimes(1);
+
+            // replaced by the clear observer: the replacement runs, after the clear
+            mesh.onLODLevelSelection = first;
+            next = replacement;
+            events.length = 0;
+            scene.render();
+            expect(events).toEqual([
                 "clear canvas",
                 "draw canvas camera into canvas",
-                "render background for texture camera",
-                "paint into background",
                 "clear output",
+                "replacement paints into output",
+                "render background for texture camera",
                 "draw texture camera into output",
             ]);
+            expect(first).toHaveBeenCalledTimes(2);
+            expect(replacement).toHaveBeenCalledTimes(1);
+        });
+
+        // A camera's rendering that throws leaves no clear pending: a LOD selection or a render target outside the rendering of a camera
+        // does not bind or clear the target of that camera
+        it.each([
+            {
+                failure: "the provider of the active mesh candidates",
+                arrange: (fails: () => boolean) => {
+                    const getActiveMeshCandidates = scene.getActiveMeshCandidates;
+                    scene.getActiveMeshCandidates = () => {
+                        if (fails()) {
+                            throw new Error("failure");
+                        }
+                        return getActiveMeshCandidates();
+                    };
+                },
+            },
+            {
+                failure: "the evaluation of a mesh",
+                arrange: (fails: () => boolean) => {
+                    const box = scene.getMeshByName("box")!;
+                    const computeWorldMatrix = box.computeWorldMatrix;
+                    box.computeWorldMatrix = function (this: Mesh, ...args: any[]) {
+                        if (fails()) {
+                            throw new Error("failure");
+                        }
+                        return computeWorldMatrix.apply(this, args as any);
+                    } as any;
+                },
+            },
+            {
+                failure: "a step of the camera draw render target stage",
+                arrange: (fails: () => boolean) => {
+                    scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, () => {
+                        if (fails()) {
+                            throw new Error("failure");
+                        }
+                        return false;
+                    });
+                },
+            },
+        ])("leaves no clear pending when $failure throws", ({ arrange }) => {
+            const deferred = ["clear canvas", "draw canvas camera into canvas", "render background for texture camera", "clear output", "draw texture camera into output"];
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(1000, null);
+            const next = Name(new RenderTargetTexture("next", 32, scene), "next");
+            // an observer not known not to draw
+            next.onBeforeBindObservable.add(() => {});
+            let armed = false;
+            arrange(() => armed && scene.activeCamera!.outputRenderTarget === output);
+            expect(RenderFrame()).toEqual(deferred);
+
+            armed = true;
+            expect(() => scene.render()).toThrow("failure");
+            armed = false;
+            // the aborted frame left the flag of the render targets set, as it does on master
+            scene._intermediateRendering = false;
+
+            const binds = (engine.bindFramebuffer as any).mock.calls.length;
+            const restores = vi.spyOn(engine, "restoreDefaultFramebuffer");
+            events.length = 0;
+            const callback = vi.fn();
+            mesh.onLODLevelSelection = callback;
+            mesh.getLOD(scene.activeCameras![1]);
+            scene._clearCameraFrameBufferBeforeRenderTarget(next, false);
+            expect(callback).toHaveBeenCalledTimes(1);
+            expect(events).toEqual([]);
+            expect((engine.bindFramebuffer as any).mock.calls.length).toBe(binds);
+            expect(restores).toHaveBeenCalledTimes(0);
+
+            // the next frames render as before
+            mesh.onLODLevelSelection = undefined as any;
+            engine.endFrame();
+            expect(RenderFrame()).toEqual(deferred);
+        });
+
+        // The clear that a LOD level selection callback brings forward runs while the active meshes are evaluated: the time of their
+        // evaluation leaves it out, with the work of its observers, as it did when the target was cleared before the evaluation
+        it("keeps the camera's clear before a LOD level selection callback out of the time of the active meshes' evaluation", () => {
+            let now = 0;
+            vi.spyOn(PrecisionDate, "Now", "get").mockImplementation(() => now);
+            const clear = engine.clear as any;
+            const recordClear = clear.getMockImplementation();
+            clear.mockImplementation((...args: any[]) => {
+                // The camera output's clear takes 1000 ms
+                if (Bound() === "output") {
+                    now += 1000;
+                }
+                recordClear(...args);
+            });
+            const mesh = CreateBox("lod", { size: 1 }, scene);
+            mesh.addLODLevel(1000, null);
+            // the selection takes 1 ms
+            mesh.onLODLevelSelection = () => (now += 1);
+            const strategy = PerfCollectionStrategy.MeshesSelectionStrategy()(scene);
+            const instrumentation = new SceneInstrumentation(scene);
+            instrumentation.captureActiveMeshesEvaluationTime = true;
+
+            // steady state: in each frame
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame()).toEqual([
+                    "clear canvas",
+                    "draw canvas camera into canvas",
+                    "clear output",
+                    "render background for texture camera",
+                    "draw texture camera into output",
+                ]);
+                expect(strategy.getData()).toBe(1);
+                expect(instrumentation.activeMeshesEvaluationTimeCounter.current).toBe(1);
+                engine.endFrame();
+            }
+
+            // a counter that stops listening leaves the clear alone
+            instrumentation.captureActiveMeshesEvaluationTime = false;
+            strategy.dispose();
+            expect(scene._onCameraClearInActiveMeshesEvaluationObservable.hasObservers()).toBe(false);
+            instrumentation.dispose();
         });
 
         // The scene forgets the observables, skeletons and meshes whose observers or callbacks no longer run (their owner disposed, its
