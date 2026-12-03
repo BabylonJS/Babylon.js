@@ -3425,4 +3425,71 @@ describe("ThinNativeEngine", () => {
             expect(setViewport.mock.calls[0][0]).toEqual({ x: 0, y: 0, width: 1, height: 1 });
         });
     });
+    // The native side sets the viewport from fractions of the bound framebuffer (COMMAND_SETVIEWPORT), and gives the shaders their fragment
+    // coordinates from the bottom of the whole framebuffer, as WebGL does (render target transform). What is indexed by the position of a
+    // fragment relative to the viewport (the tiles of clustered lights, which cover the viewport of the camera) reads the viewport in fragment
+    // coordinates: with two cameras side by side, each has its own origin and size, not the whole framebuffer.
+    describe("viewport in fragment coordinates", () => {
+        beforeEach(() => {
+            vi.stubGlobal("_native", { Engine: new Proxy({}, { get: (_target, name) => String(name) }) });
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+        });
+
+        const createEngine = () => {
+            const commands: unknown[][] = [];
+            let currentCommand: unknown[] = [];
+            const engine = Object.assign(Object.create(ThinNativeEngine.prototype), {
+                _engine: { getRenderWidth: () => 800, getRenderHeight: () => 600 },
+                _currentRenderTarget: null,
+                // the fields an engine initializes when constructed
+                _viewportCached: { x: 0, y: 0, z: 0, w: 0 },
+                _fragmentViewport: { x: 0, y: 0, width: 0, height: 0 },
+                _commandBufferEncoder: {
+                    startEncodingCommand: (command: unknown) => {
+                        currentCommand = [command];
+                    },
+                    encodeCommandArgAsFloat32: (arg: unknown) => currentCommand.push(arg),
+                    finishEncodingCommand: () => commands.push(currentCommand),
+                },
+            }) as ThinNativeEngine;
+            return { engine, commands };
+        };
+
+        it("is the whole framebuffer until a viewport is set", () => {
+            const { engine } = createEngine();
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 800, height: 600 });
+        });
+
+        it.each([
+            ["the left half", { x: 0, y: 0, width: 0.5, height: 1 }, { x: 0, y: 0, width: 400, height: 600 }],
+            ["the right half", { x: 0.5, y: 0, width: 0.5, height: 1 }, { x: 400, y: 0, width: 400, height: 600 }],
+            ["the top half (from the bottom, as WebGL)", { x: 0, y: 0.5, width: 1, height: 0.5 }, { x: 0, y: 300, width: 800, height: 300 }],
+            ["the whole framebuffer", { x: 0, y: 0, width: 1, height: 1 }, { x: 0, y: 0, width: 800, height: 600 }],
+        ])("is the viewport in pixels of the canvas for %s, and still sends the fractions to the native side", (_name, viewport, expected) => {
+            const { engine, commands } = createEngine();
+
+            engine.setViewport(viewport);
+
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual(expected);
+            expect(commands).toEqual([["COMMAND_SETVIEWPORT", viewport.x, viewport.y, viewport.width, viewport.height]]);
+        });
+
+        it("is in pixels of the bound render target, and follows the viewports of the cameras rendered one after the other", () => {
+            const { engine } = createEngine();
+            (engine as any)._currentRenderTarget = { width: 256, height: 128 };
+
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 128, y: 0, width: 128, height: 128 });
+
+            (engine as any)._currentRenderTarget = null;
+            engine.setViewport({ x: 0, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 0, y: 0, width: 400, height: 600 });
+            engine.setViewport({ x: 0.5, y: 0, width: 0.5, height: 1 });
+            expect({ ...engine._getViewportInFragmentCoordinates() }).toEqual({ x: 400, y: 0, width: 400, height: 600 });
+        });
+    });
 });
