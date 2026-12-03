@@ -693,14 +693,14 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
             (c) => c.engine.beginOcclusionQuery(0, 0),
             (c) => c.draw("b"),
             (c) => c.sample(c.a),
-            (c) => c.engine.endOcclusionQuery(),
+            (c) => c.engine.endOcclusionQuery(0),
             (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.draw(),
         ],
     },
     "is drawn into by an occlusion query": {
         target: "a",
-        steps: [(c) => c.clearLazily(), (c) => c.engine.beginOcclusionQuery(0, 0), (c) => c.draw("queried"), (c) => c.engine.endOcclusionQuery(), (c) => c.draw()],
+        steps: [(c) => c.clearLazily(), (c) => c.engine.beginOcclusionQuery(0, 0), (c) => c.draw("queried"), (c) => c.engine.endOcclusionQuery(0), (c) => c.draw()],
     },
     "is sampled by another target, with a material that keeps it": {
         target: "a",
@@ -892,7 +892,7 @@ describe("Lazy clear with WebGPU", () => {
         const context = CreateContext(true);
         context.engine.bindFramebuffer(context.b);
         context.engine.beginOcclusionQuery(0, 0);
-        context.engine.endOcclusionQuery();
+        context.engine.endOcclusionQuery(0);
         context.engine.bindFramebuffer(context.a);
         context.engine.beginOcclusionQuery(0, 0);
         context.clearLazily();
