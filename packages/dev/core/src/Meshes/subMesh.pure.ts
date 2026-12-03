@@ -210,7 +210,7 @@ export class SubMesh implements ICullable {
     public _isDisposed = false;
     /** @internal The bits of the rendering managers that dispatched it (RenderingManager._releaseBit). Unlike _wasDispatched, nothing resets them. */
     public _queuedMask = 0;
-    /** @internal Written by RenderingManager._stampQueues: the submeshes a frozen rendering manager holds carry its last stamp. */
+    /** @internal Written by RenderingManager._beginReplacement: the submeshes a frozen rendering manager holds carry its last stamp. */
     public _queueStamp = 0;
 
     /** @internal */
@@ -825,8 +825,8 @@ export class SubMesh implements ICullable {
         let queuedMask = this._queuedMask;
         if (queuedMask !== 0) {
             // It may be an entry of the queues of the rendering managers that dispatched it: the count of each of their bits moves. The queues
-            // of frozen active meshes are not filled again: at its next start, the owner of such a manager adds the submeshes that replace this
-            // one to them (Scene._dispatchReplacementSubMeshes, ObjectRenderer._dispatchReplacementSubMeshes), and both stay frozen.
+            // of frozen active meshes are not filled again: at its next start, the owner of such a manager evaluates this mesh again and puts
+            // the submeshes that replace this one where it was (Scene._dispatchReplacementSubMeshes, ObjectRenderer._dispatchReplacementSubMeshes).
             // Nothing is cleared here: this can run while a list is read (an observer of a world matrix, of a draw). The rendering groups
             // that hand their queues to code of the application before they draw them compare the count too (RenderingGroup).
             const scene = this._mesh.getScene();

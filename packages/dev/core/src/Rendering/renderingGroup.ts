@@ -11,6 +11,7 @@ import { Constants } from "../Engines/constants";
 import { type Material } from "../Materials/material";
 import { type Scene } from "../scene";
 import { type Camera } from "../Cameras/camera";
+import { type RenderingManager } from "./renderingManager";
 
 /**
  * This represents the object necessary to create a rendering group.
@@ -38,6 +39,10 @@ export class RenderingGroup {
     // checked for a custom render function. A release of a submesh no manager with this bit dispatched does not move it.
     private _releasedSubMeshCounts: number[];
     private _releaseBit = 0;
+    /** @internal The opaque, alpha test, transparent and depth only queues, in this order */
+    public readonly _queues: SmartArray<SubMesh>[];
+    /** @internal */
+    public _manager: Nullable<RenderingManager> = null;
 
     private _renderOpaque: (subMeshes: SmartArray<SubMesh>) => void;
     private _renderAlphaTest: (subMeshes: SmartArray<SubMesh>) => void;
@@ -111,6 +116,7 @@ export class RenderingGroup {
         this._scene = scene;
         const released = scene._releasedSubMeshCounts[0];
         this._releasedSubMeshCounts = [released, released, released, released, released];
+        this._queues = [this._opaqueSubMeshes, this._alphaTestSubMeshes, this._transparentSubMeshes, this._depthOnlySubMeshes];
 
         this.opaqueSortCompareFn = opaqueSortCompareFn;
         this.alphaTestSortCompareFn = alphaTestSortCompareFn;
@@ -154,10 +160,10 @@ export class RenderingGroup {
             const counts = this._releasedSubMeshCounts;
             if (counts[4] !== released) {
                 counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = released;
-                RenderingGroup._RemoveRetired(this._opaqueSubMeshes);
-                RenderingGroup._RemoveRetired(this._alphaTestSubMeshes);
-                RenderingGroup._RemoveRetired(this._transparentSubMeshes);
-                RenderingGroup._RemoveRetired(this._depthOnlySubMeshes);
+                RenderingGroup._RemoveRetired(this._opaqueSubMeshes, this);
+                RenderingGroup._RemoveRetired(this._alphaTestSubMeshes, this);
+                RenderingGroup._RemoveRetired(this._transparentSubMeshes, this);
+                RenderingGroup._RemoveRetired(this._depthOnlySubMeshes, this);
             }
             customRenderFunction(this._opaqueSubMeshes, this._alphaTestSubMeshes, this._transparentSubMeshes, this._depthOnlySubMeshes);
             return;
@@ -210,6 +216,8 @@ export class RenderingGroup {
                 customRenderTransparentSubMeshes(this._transparentSubMeshes, this);
             } else {
                 if (this._scene.useOrderIndependentTransparency) {
+                    // as before a function of the application, which depth peeling is: see _removeReleased
+                    this._removeReleased(this._transparentSubMeshes);
                     const excludedMeshes = this._scene.depthPeelingRenderer!.render(this._transparentSubMeshes);
                     if (excludedMeshes.length) {
                         // Render leftover meshes that could not be processed by depth peeling
@@ -369,7 +377,7 @@ export class RenderingGroup {
 
         if (hasRetired) {
             // Only on a render that met one: a queue kept across frames (maintainStateBetweenFrames, frozen active meshes) does not meet it again.
-            RenderingGroup._RemoveRetired(subMeshes);
+            RenderingGroup._RemoveRetired(subMeshes, group);
         }
     }
 
@@ -393,54 +401,47 @@ export class RenderingGroup {
             RenderingGroup._RemoveRetired(subMeshes);
         } else if (this._releasedSubMeshCounts[queue] !== released) {
             this._releasedSubMeshCounts[queue] = released;
-            RenderingGroup._RemoveRetired(subMeshes);
+            RenderingGroup._RemoveRetired(subMeshes, this);
         }
     }
 
     /**
      * @internal
-     * Sets the bit of the rendering manager of the group (RenderingManager._releaseBit)
-     * @param bit the bit
+     * Sets the rendering manager of the group, and its bit (RenderingManager._releaseBit)
+     * @param manager the manager
      */
-    public _setReleaseBit(bit: number): void {
-        this._releaseBit = bit;
-        const counts = this._releasedSubMeshCounts;
-        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[bit];
+    public _setManager(manager: RenderingManager): void {
+        this._manager = manager;
+        this._releaseBit = manager._releaseBit;
+        this._releasedEntriesRemoved();
     }
 
     /**
      * @internal
-     * Removes the released entries of the four queues and writes the stamp to the others (see RenderingManager._stampQueues)
-     * @param stamp the stamp
+     * The queues hold no released entry now (see RenderingManager._endReplacement and _claimQueues)
      */
-    public _stampQueues(stamp: number): void {
-        RenderingGroup._StampQueue(this._opaqueSubMeshes, stamp);
-        RenderingGroup._StampQueue(this._alphaTestSubMeshes, stamp);
-        RenderingGroup._StampQueue(this._transparentSubMeshes, stamp);
-        RenderingGroup._StampQueue(this._depthOnlySubMeshes, stamp);
-        // the queues hold no released entry now
+    public _releasedEntriesRemoved(): void {
         const counts = this._releasedSubMeshCounts;
         counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = this._scene._releasedSubMeshCounts[this._releaseBit];
     }
 
-    private static _StampQueue(subMeshes: SmartArray<SubMesh>, stamp: number): void {
-        RenderingGroup._RemoveRetired(subMeshes);
-        for (let index = 0; index < subMeshes.length; index++) {
-            subMeshes.data[index]._queueStamp = stamp;
-        }
-    }
-
-    // Retired entries leave the queue in one stable pass that writes only from the first of them.
-    private static _RemoveRetired(subMeshes: SmartArray<SubMesh>): void {
+    /**
+     * @internal
+     * Retired entries leave the queue in one stable pass. The manager of a group whose queues are refreshed after releases (frozen) is told
+     * where each one was (see RenderingManager._recordReleased).
+     * @param subMeshes the queue
+     * @param group the group of the queue
+     */
+    public static _RemoveRetired(subMeshes: SmartArray<SubMesh>, group?: RenderingGroup): void {
         const data = subMeshes.data;
         const length = subMeshes.length;
+        const manager = group?._manager?._refreshesReleases ? group._manager : null;
         let write = 0;
-        while (write < length && !(data[write]._isDisposed && data[write]._isRetired())) {
-            write++;
-        }
-        for (let read = write + 1; read < length; read++) {
+        for (let read = 0; read < length; read++) {
             const subMesh = data[read];
-            if (!(subMesh._isDisposed && subMesh._isRetired())) {
+            if (subMesh._isDisposed && subMesh._isRetired()) {
+                manager?._recordReleased(subMeshes, subMesh, write > 0 ? data[write - 1] : null);
+            } else {
                 data[write++] = subMesh;
             }
         }

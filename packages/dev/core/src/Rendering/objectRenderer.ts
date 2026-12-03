@@ -415,6 +415,8 @@ export class ObjectRenderer {
                     }
                 }
                 this._prepareRenderingManager(0, true);
+                this._renderingManager._claimQueues();
+                this._renderingManager._setRefreshesReleases(true);
                 this._isFrozen = true;
             },
             (err, isTimeout) => {
@@ -444,6 +446,7 @@ export class ObjectRenderer {
         for (let index = 0; index < this._activeMeshes.length; index++) {
             this._activeMeshes.data[index]._unFreeze();
         }
+        this._renderingManager._setRefreshesReleases(false);
         this._isFrozen = false;
     }
 
@@ -1002,8 +1005,8 @@ export class ObjectRenderer {
         if (scene._activeMeshesFrozen && this._isFrozen) {
             const released = scene._releasedSubMeshCounts[this._renderingManager._releaseBit];
             if (this._releasedSubMeshCount !== released) {
-                this._releasedSubMeshCount = released;
-                this._dispatchReplacementSubMeshes(cameraForLOD, this.enableBoundingBoxRendering ? boundingBoxRenderer : null);
+                // -1 while replacements wait for the readiness check: the queues are refreshed again at the next start
+                this._releasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
             }
             this._renderingManager.resetSprites();
 
@@ -1143,57 +1146,93 @@ export class ObjectRenderer {
         return currentRenderList;
     }
 
-    // A submesh the frozen queues may hold was released by its mesh (SubMesh.dispose): the submeshes of the frozen active meshes that the
-    // queues do not hold (those that replace it) are dispatched, and the queues keep their other entries. The meshes are not selected again:
-    // the list, their readiness and visibility stay as they were frozen, so _unfreezeActiveMeshes finds every mesh it froze. A disposed mesh
-    // leaves the list. The bounding boxes shown for the list are collected again, those of the submeshes included.
-    private _dispatchReplacementSubMeshes(cameraForLOD: Nullable<Camera>, boundingBoxRenderer: Nullable<BoundingBoxRenderer>): void {
-        const stamp = this._renderingManager._stampQueues();
+    // A submesh the frozen queues held was released by its mesh (SubMesh.dispose). Each mesh that lost entries is evaluated again as
+    // _prepareRenderingManager evaluates it, for the frozen active meshes it is drawn for and with the level of detail they were frozen with
+    // (the mesh of the entries), once the readiness check accepts these; the submeshes it dispatches take the places of its entries. The
+    // other meshes are not checked or evaluated again. A disposed mesh leaves the list. The bounding boxes shown are those of the list and
+    // of the entries of the queues. Returns true while replacements wait for the readiness check.
+    private _dispatchReplacementSubMeshes(): boolean {
+        const manager = this._renderingManager;
+        const stamp = manager._beginReplacement();
         const activeMeshes = this._activeMeshes;
-        boundingBoxRenderer?.reset();
         let kept = 0;
         for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
             const mesh = activeMeshes.data[meshIndex];
-            if (mesh.isDisposed()) {
-                continue;
-            }
-            activeMeshes.data[kept++] = mesh;
-            let meshToRender = (cameraForLOD && mesh._internalAbstractMeshDataInfo._currentLOD.get(cameraForLOD)?.[0]) || mesh;
-            if (mesh.isAnInstance && mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
-                meshToRender = mesh;
-            }
-            boundingBoxRenderer?._preActiveMesh(mesh);
-            const subMeshes = meshToRender.subMeshes;
-            if (!subMeshes) {
-                continue;
-            }
-            const showsSubMeshes = boundingBoxRenderer && (!mesh.isAnInstance || meshToRender === mesh);
-            for (let subIndex = 0; subIndex < subMeshes.length; subIndex++) {
-                const subMesh = subMeshes[subIndex];
-                if (showsSubMeshes) {
-                    boundingBoxRenderer._evaluateSubMesh(mesh, subMesh);
-                }
-                if (subMesh._queueStamp !== stamp) {
-                    // stamped once: the instances of a mesh share its submeshes
-                    subMesh._queueStamp = stamp;
-                    // the stamp decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
-                    const wasDispatched = subMesh._wasDispatched;
-                    subMesh._wasDispatched = false;
-                    this._renderingManager.dispatch(subMesh, meshToRender);
-                    subMesh._wasDispatched ||= wasDispatched;
-                }
-            }
-        }
-        if (boundingBoxRenderer) {
-            this._activeBoundingBoxes.reset();
-            for (let i = 0; i < boundingBoxRenderer.renderList.length; i++) {
-                this._activeBoundingBoxes.push(boundingBoxRenderer.renderList.data[i]);
+            if (!mesh.isDisposed()) {
+                activeMeshes.data[kept++] = mesh;
             }
         }
         for (let meshIndex = kept; meshIndex < activeMeshes.length; meshIndex++) {
             activeMeshes.data[meshIndex] = null as any;
         }
         activeMeshes.length = kept;
+
+        const meshes = manager._replacedMeshes;
+        for (let index = 0; index < meshes.length;) {
+            const mesh = meshes[index];
+            const owner = mesh._masterMesh || mesh;
+            let ready = true;
+            for (let meshIndex = 0; meshIndex < activeMeshes.length && ready; meshIndex++) {
+                const sourceMesh = activeMeshes.data[meshIndex];
+                if (RenderingManager._DrawsSubMeshesOf(sourceMesh, owner)) {
+                    ready = this.customIsReadyFunction ? this.customIsReadyFunction(sourceMesh, this.refreshRate, false) : sourceMesh.isReady(this.refreshRate === 0);
+                }
+            }
+            if (!ready) {
+                this.resetRefreshCounter();
+                index++;
+                continue;
+            }
+            manager._recordQueueLengths();
+            for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
+                const sourceMesh = activeMeshes.data[meshIndex];
+                if (!RenderingManager._DrawsSubMeshesOf(sourceMesh, owner)) {
+                    continue;
+                }
+                const meshToRender = sourceMesh.isAnInstance && sourceMesh._internalAbstractMeshDataInfo._actAsRegularMesh ? sourceMesh : mesh;
+                const subMeshes = meshToRender.subMeshes;
+                for (let subIndex = 0; subMeshes && subIndex < subMeshes.length; subIndex++) {
+                    const subMesh = subMeshes[subIndex];
+                    if (subMesh._queueStamp !== stamp) {
+                        // stamped once: the instances of a mesh share its submeshes
+                        subMesh._queueStamp = stamp;
+                        // the stamp decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                        const wasDispatched = subMesh._wasDispatched;
+                        subMesh._wasDispatched = false;
+                        manager.dispatch(subMesh, meshToRender);
+                        subMesh._wasDispatched ||= wasDispatched;
+                    }
+                }
+            }
+            manager._placeReplacements(mesh);
+        }
+        const waiting = manager._endReplacement();
+
+        // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+        const boundingBoxRenderer = this.enableBoundingBoxRendering ? ((this._scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>) : null;
+        if (boundingBoxRenderer) {
+            boundingBoxRenderer.reset();
+            for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
+                boundingBoxRenderer._preActiveMesh(activeMeshes.data[meshIndex]);
+            }
+            const groups = manager.renderingGroups;
+            for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+                // the depth only queue holds entries of the others again
+                for (let queueIndex = 0; groups[groupIndex] && queueIndex < 3; queueIndex++) {
+                    const queue = groups[groupIndex]._queues[queueIndex];
+                    for (let subIndex = 0; subIndex < queue.length; subIndex++) {
+                        const subMesh = queue.data[subIndex];
+                        const mesh = subMesh.getMesh();
+                        boundingBoxRenderer._evaluateSubMesh(mesh._masterMesh || mesh, subMesh);
+                    }
+                }
+            }
+            this._activeBoundingBoxes.reset();
+            for (let i = 0; i < boundingBoxRenderer.renderList.length; i++) {
+                this._activeBoundingBoxes.push(boundingBoxRenderer.renderList.data[i]);
+            }
+        }
+        return waiting;
     }
 
     /**

@@ -708,10 +708,12 @@ it.each(
     [
         ...Releases.map((release) => ({ ...release, queues: "queue emptied each frame", maintained: false })),
         ...Replacements.map((release) => ({ ...release, queues: "queue kept between frames", maintained: true })),
-    ].flatMap((variant) => [false, true].map((flagsReset) => ({ ...variant, flagsReset })))
+    ]
+        .flatMap((variant) => [false, true].map((flagsReset) => ({ ...variant, flagsReset })))
+        .flatMap((variant) => [false, true].map((formerlyShared) => ({ ...variant, formerlyShared })))
 )(
-    "hands a transparent-only render function no submesh released after its queue was filled, and reads no queue for a release in another renderer, when a mesh receives $change ($queues, dispatch flags reset first: $flagsReset)",
-    async ({ replace, expected, maintained, flagsReset }) => {
+    "hands a transparent-only render function no submesh released after its queue was filled, and reads no queue for a release in another renderer, when a mesh receives $change ($queues, dispatch flags reset first: $flagsReset, released mesh formerly drawn by the target too: $formerlyShared)",
+    async ({ replace, expected, maintained, flagsReset, formerlyShared }) => {
         const recorded = CreateRecordedScene(Material.MATERIAL_ALPHABLEND);
         const { scene, camera, boxes, changed } = recorded;
         try {
@@ -764,8 +766,14 @@ it.each(
                 scene.render();
                 return drawn.slice().sort();
             };
+            if (formerlyShared) {
+                // The target draws the mesh of the other renderer too, then fills its queue again without it.
+                target.renderList = [...boxes, other];
+            }
             render();
             await scene.whenReadyAsync();
+            expect(render()).toEqual(formerlyShared ? [...All, "other 0+36"].sort() : All);
+            target.renderList = boxes;
             expect(render()).toEqual(All);
             renderer.renderingManager.maintainStateBetweenFrames = maintained;
             expect(render()).toEqual(All);
@@ -1172,6 +1180,283 @@ it("refreshes the submesh bounding boxes a frozen frame graph object renderer sh
         expect(renderer._isFrozen).toBe(true);
         scene.frameGraph = null;
         frameGraph.dispose();
+    } finally {
+        recorded.dispose();
+    }
+});
+
+// A frozen refresh evaluates only the meshes that lost entries of the frozen queues, as an unfrozen evaluation does, and puts the submeshes that
+// replace an entry where it was.
+
+it.each(
+    FrozenPaths.flatMap((path) => [
+        ...Replacements.map((replacement) => ({ ...path, ...replacement, queue: "opaque", mode: Material.MATERIAL_OPAQUE })),
+        // (one submesh: two halves of the box would be sorted by their own centers)
+        ...Replacements.slice(0, 3).map((replacement) => ({ ...path, ...replacement, queue: "transparent", mode: Material.MATERIAL_ALPHABLEND })),
+    ])
+)(
+    "keeps the draw order of a frozen $queue entry for the submeshes replacing it when its mesh receives $change, through $path",
+    async ({ frameGraph: useFrameGraph, mode, replace, expected }) => {
+        const recorded = CreateRecordedScene(mode);
+        const { scene, boxes, changed, draws } = recorded;
+        try {
+            // "changed" and "near" are at the same distance from the camera, and have the same alpha index: a stable sort keeps their order.
+            changed.position.set(0, 3, 0);
+            boxes[2].position.set(0, -3, 0);
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            const ordered = () => {
+                draws.length = 0;
+                scene.render();
+                return draws.slice();
+            };
+            ordered();
+            await scene.whenReadyAsync();
+            ordered();
+            scene.freezeActiveMeshes();
+            expect(ordered()).toEqual(["far 0+36", "changed 0+36", "near 0+36"]);
+            replace(changed);
+            for (let frame = 0; frame < 3; frame++) {
+                expect(ordered()).toEqual(["far 0+36", ...expected, "near 0+36"]);
+            }
+            if (graph) {
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths)(
+    "draws only the level of detail selected when the active meshes were frozen, after a camera switch, when another mesh's submesh is released, through $path",
+    async ({ frameGraph: useFrameGraph }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, camera, boxes, changed, material, render } = recorded;
+        try {
+            // the camera is 13 units from "far": its lower level is drawn
+            const low = CreateBox("far low", { size: 0.5 }, scene);
+            low.material = material;
+            boxes[0].addLODLevel(5, low);
+            // the other two between "far" and the camera that follows
+            changed.position.x = 1;
+            boxes[2].position.x = 2;
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            if (graph) {
+                graph.renderer.cameraForLOD = camera;
+            }
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes();
+            expect(render()).toEqual(["changed 0+36", "far low 0+36", "near 0+36"]);
+
+            // A camera 4.5 units from "far", which would select "far" itself: the task switches to it, and the camera of the scene moves there
+            // while a render target that draws "far" with it selects again the level of detail the scene and the target share for it.
+            if (graph) {
+                const close = new FreeCamera("close", new Vector3(-1.5, 0, 0), scene);
+                close.setTarget(new Vector3(3, 0, 0));
+                graph.task.camera = close;
+                graph.renderer.cameraForLOD = close;
+            } else {
+                camera.position.set(-1.5, 0, 0);
+                camera.setTarget(new Vector3(3, 0, 0));
+                const target = new RenderTargetTexture("target", 16, scene);
+                target.activeCamera = camera;
+                target.renderList = [boxes[0]];
+                target.customRenderFunction = () => {};
+                scene.customRenderTargets.push(target);
+            }
+            expect(render()).toEqual(["changed 0+36", "far low 0+36", "near 0+36"]);
+            changed.setIndices([0, 1, 2]);
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(["changed 0+3", "far low 0+36", "near 0+36"]);
+            }
+            if (graph) {
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it.each(FrozenPaths)(
+    "queues a replacement only once the readiness check of its renderer accepts its mesh, without another release, and keeps drawing the other meshes, through $path",
+    async ({ frameGraph: useFrameGraph }) => {
+        const recorded = CreateRecordedScene();
+        const { scene, boxes, changed, render } = recorded;
+        try {
+            const graph = useFrameGraph ? await AddFrameGraphAsync(recorded) : null;
+            const manager = (graph ? graph.renderer.renderingManager : scene.renderingManager) as RenderingManager;
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes();
+            expect(render()).toEqual(All);
+
+            // The check rejects "changed" (its replacement) and "near" (not affected: it is not checked again, and keeps drawing).
+            const near = boxes[2];
+            let accepted = false;
+            if (graph) {
+                graph.renderer.customIsReadyFunction = (mesh: AbstractMesh) => (mesh !== changed || accepted) && mesh !== near;
+            } else {
+                vi.spyOn(changed, "isReady").mockImplementation(() => accepted);
+                vi.spyOn(near, "isReady").mockReturnValue(false);
+            }
+            changed.setIndices([0, 1, 2]);
+            const released = scene._releasedSubMeshCounts[manager._releaseBit];
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(Others);
+            }
+            accepted = true;
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(["changed 0+3", ...Others]);
+            }
+            expect(scene._releasedSubMeshCounts[manager._releaseBit]).toBe(released);
+            expect(scene._activeMeshesFrozen).toBe(true);
+            if (graph) {
+                expect(graph.renderer._isFrozen).toBe(true);
+                scene.frameGraph = null;
+                graph.frameGraph.dispose();
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it("honours the submesh candidates of the scene for the replacements it adds to frozen queues, and admits no excluded submesh of another mesh", async () => {
+    const recorded = CreateRecordedScene();
+    const { scene, boxes, changed, render } = recorded;
+    try {
+        // The application draws only the first submesh of "changed" and "near" (both in the frustum).
+        scene.getActiveSubMeshCandidates = (mesh: AbstractMesh) => {
+            const subMeshes = mesh.subMeshes.filter((sub) => mesh === boxes[0] || sub.indexStart === 0);
+            return { data: subMeshes, length: subMeshes.length };
+        };
+        boxes[2].subdivide(2);
+        render();
+        await scene.whenReadyAsync();
+        render();
+        scene.freezeActiveMeshes();
+        expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+18"]);
+        changed.subdivide(2);
+        for (let frame = 0; frame < 3; frame++) {
+            expect(render()).toEqual(["changed 0+18", "far 0+36", "near 0+18"]);
+        }
+        boxes[0].setIndices([0, 1, 2]);
+        for (let frame = 0; frame < 3; frame++) {
+            expect(render()).toEqual(["changed 0+18", "far 0+3", "near 0+18"]);
+        }
+    } finally {
+        recorded.dispose();
+    }
+});
+
+it.each([false, true])(
+    "tests the submeshes replacing a frozen global one against the frustum with their world bounds, for a mesh whose local origin is outside it (keepFrustumCulling: %s)",
+    async (keepFrustumCulling) => {
+        const recorded = CreateRecordedScene();
+        const { scene, camera, boxes, changed, render } = recorded;
+        try {
+            // Everything is 100 units up: the local bounds of the boxes are outside the frustum, their world bounds inside.
+            camera.position.set(-10, 100, 0);
+            camera.setTarget(new Vector3(0, 100, 0));
+            for (const box of boxes) {
+                box.position.y = 100;
+            }
+            render();
+            await scene.whenReadyAsync();
+            render();
+            scene.freezeActiveMeshes(false, undefined, undefined, true, keepFrustumCulling);
+            expect(render()).toEqual(All);
+            changed.releaseSubMeshes();
+            const vertices = changed.getTotalVertices();
+            new SubMesh(0, 0, vertices, 0, 18, changed);
+            new SubMesh(0, 0, vertices, 18, 18, changed);
+            for (let frame = 0; frame < 3; frame++) {
+                expect(render()).toEqual(["changed 0+18", "changed 18+18", ...Others]);
+            }
+        } finally {
+            recorded.dispose();
+        }
+    }
+);
+
+it("shows the bounding boxes of the entries of the frozen queues of the scene, and none of the submeshes they replaced", async () => {
+    const recorded = CreateRecordedScene();
+    const { scene, boxes, changed, render } = recorded;
+    try {
+        boxes[0].showBoundingBox = true;
+        changed.showSubMeshesBoundingBox = true;
+        const boundingBoxRenderer = scene.getBoundingBoxRenderer();
+        // what is shown is checked, not drawn: its shaders are not loaded
+        vi.spyOn(boundingBoxRenderer, "render").mockImplementation(() => {});
+        const shown = () => boundingBoxRenderer.renderList.data.slice(0, boundingBoxRenderer.renderList.length);
+        const expected = () => [boxes[0].getBoundingInfo().boundingBox, ...changed.subMeshes.map((sub) => sub.getBoundingInfo().boundingBox)];
+        render();
+        await scene.whenReadyAsync();
+        render();
+        scene.freezeActiveMeshes();
+        render();
+        expect(shown()).toHaveLength(2);
+        expect(new Set(shown())).toEqual(new Set(expected()));
+        for (const count of [2, 3, 2, 1]) {
+            changed.subdivide(count);
+            for (let frame = 0; frame < 2; frame++) {
+                render();
+                expect(shown()).toHaveLength(1 + changed.subMeshes.length);
+                expect(new Set(shown())).toEqual(new Set(expected()));
+            }
+        }
+    } finally {
+        recorded.dispose();
+    }
+});
+
+it("renders the render target of the material of an entry of the frozen queues of the scene, and stops one no entry uses after a replacement", async () => {
+    const recorded = CreateRecordedScene();
+    const { scene, changed, material, render } = recorded;
+    try {
+        // A material with a render target texture (a mirror, a refraction texture).
+        const mirror = new RenderTargetTexture("mirror", 16, scene);
+        const mirrored = new StandardMaterial("mirrored", scene);
+        Object.defineProperty(mirrored, "hasRenderTargetTextures", { get: () => true });
+        mirrored.getRenderTargetTextures = () => {
+            const targets = new SmartArray<RenderTargetTexture>(1);
+            targets.push(mirror);
+            return targets;
+        };
+        const renders = vi.spyOn(mirror, "render");
+        changed.material = mirrored;
+        render();
+        await scene.whenReadyAsync();
+        render();
+        scene.freezeActiveMeshes();
+        render();
+        renders.mockClear();
+        render();
+        expect(renders).toHaveBeenCalledTimes(1);
+
+        // The material changes and the mesh gets new indices: no entry uses the mirror anymore.
+        changed.material = material;
+        changed.setIndices([0, 1, 2]);
+        render();
+        renders.mockClear();
+        for (let frame = 0; frame < 3; frame++) {
+            expect(render()).toEqual(["changed 0+3", ...Others]);
+        }
+        expect(renders).not.toHaveBeenCalled();
+
+        // And back: the replacement uses it again.
+        changed.material = mirrored;
+        changed.setIndices([0, 1, 2, 3, 4, 5]);
+        render();
+        renders.mockClear();
+        render();
+        expect(renders).toHaveBeenCalledTimes(1);
     } finally {
         recorded.dispose();
     }
