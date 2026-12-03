@@ -1112,17 +1112,21 @@ export class PrePassRenderer {
         return null;
     }
 
-    private _enable() {
-        const previousMrtCount = this.mrtCount;
-
+    private _enable(previousLayout: number[]) {
         for (let i = 0; i < this._effectConfigurations.length; i++) {
             if (this._effectConfigurations[i].enabled) {
                 this._enableTextures(this._effectConfigurations[i].texturesRequired);
             }
         }
 
+        // A target that already has the textures of the layout keeps them, and what was drawn into them in this frame
+        let layoutChanged = previousLayout.length !== this._mrtLayout.length;
+        for (let i = 0; !layoutChanged && i < previousLayout.length; i++) {
+            layoutChanged = previousLayout[i] !== this._mrtLayout[i];
+        }
+
         for (let i = 0; i < this.renderTargets.length; i++) {
-            if (this.mrtCount !== previousMrtCount || this.renderTargets[i].count !== this.mrtCount) {
+            if (layoutChanged || this.renderTargets[i].count !== this.mrtCount) {
                 this.renderTargets[i].updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
             }
 
@@ -1333,6 +1337,8 @@ export class PrePassRenderer {
     }
 
     private _update() {
+        // (_disable resets the layout to a new array)
+        const previousLayout = this._mrtLayout;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
@@ -1409,7 +1415,7 @@ export class PrePassRenderer {
         this._isDirty = false;
 
         if (enablePrePass) {
-            this._enable();
+            this._enable(previousLayout);
         }
     }
 

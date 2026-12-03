@@ -980,6 +980,8 @@ describe("PrePassRenderer targets of the scene", () => {
     // Two cameras overlaid on one output render through one target: the second does not clear the color the first drew. A texture that
     // renders with the TAA of the second camera is first rendered after the first camera drew (unless the scene renders it): the cameras
     // keep, for that frame, the target the first one selected, and both render at the size of the canvas from the next frame.
+    // The first prepass of the texture updates the prepass renderer: the targets keep their attachments (what the first camera drew),
+    // unless the update changes the textures of the prepass (the velocity that the reprojection of the TAA needs, enabled by the texture).
     describe.each(schedules.flatMap((schedule) => [[...schedule, false] as const, [...schedule, true] as const]))(
         "TAA on the second of two cameras drawing to one smaller output, and a texture first rendered through %s",
         (_name, schedule, beforeCameras, reprojectHistory) => {
@@ -1002,6 +1004,9 @@ describe("PrePassRenderer targets of the scene", () => {
                 frame();
                 expect(texture._prePassRenderTarget).toBeTruthy();
                 expect(passes[1].target).toBe(passes[0].target);
+                if (!reprojectHistory) {
+                    expect(passes[1].bound).toBe(passes[0].bound);
+                }
                 const first: Size = beforeCameras ? CanvasSize : [64, 32];
                 expect(boundSizes()).toEqual([
                     ["first", ...first],
