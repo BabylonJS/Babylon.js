@@ -52,6 +52,20 @@ export class WebXRInput implements IDisposable {
      * XR controllers being tracked
      */
     public controllers: Array<WebXRInputSource> = [];
+    /**
+     * Notified each time this input has disposed a controller (one it reported removed, or one it still listed when it
+     * was disposed itself), whether or not that disposal threw. For a removal, this is the end of it: every subscriber of
+     * onControllerRemovedObservable has been notified. Every observer is notified even if an earlier one throws.
+     * @internal
+     */
+    public readonly _onControllerDisposedObservable = new Observable<WebXRInputSource>();
+    /**
+     * The controller whose removal this input is reporting, from before onControllerRemovedObservable is notified until
+     * the controller has been disposed; _onControllerDisposedObservable is notified with it right after. For a removal
+     * reported from inside another one, the outer one. Null when no removal is in progress.
+     * @internal
+     */
+    public _controllerBeingRemoved: Nullable<WebXRInputSource> = null;
     private _frameObserver: Nullable<Observer<any>>;
     private _sessionEndedObserver: Nullable<Observer<any>>;
     private _sessionCleanupObserver: Nullable<Observer<void>>;
@@ -130,6 +144,41 @@ export class WebXRInput implements IDisposable {
         this._addAndRemoveControllers(event.added, event.removed);
     };
 
+    /**
+     * Disposes a controller, then tells whoever waits for that disposal (see _onControllerDisposedObservable), even if an
+     * observer of the disposal threw. The first error surfaces afterwards.
+     * @param controller the controller to dispose
+     */
+    private _disposeController(controller: WebXRInputSource): void {
+        let failed = false;
+        let firstError: unknown;
+        try {
+            controller.dispose();
+        } catch (error) {
+            failed = true;
+            firstError = error;
+        }
+        if (this._controllerBeingRemoved === controller) {
+            this._controllerBeingRemoved = null;
+        }
+        const disposed = this._onControllerDisposedObservable;
+        if (disposed.hasObservers()) {
+            for (const observer of disposed.observers.slice()) {
+                try {
+                    disposed.notifyObserver(observer, controller);
+                } catch (error) {
+                    if (!failed) {
+                        failed = true;
+                        firstError = error;
+                    }
+                }
+            }
+        }
+        if (failed) {
+            throw firstError;
+        }
+    }
+
     private _removeAllControllers() {
         this._currentXRSession?.removeEventListener("inputsourceschange", this._onInputSourcesChange);
         this._currentXRSession = null;
@@ -175,6 +224,8 @@ export class WebXRInput implements IDisposable {
         let failed = false;
         let firstError: unknown;
         for (const c of removedControllers) {
+            // Announced, so that a release this removal causes can wait for its end (see _controllerBeingRemoved).
+            this._controllerBeingRemoved = this._controllerBeingRemoved || c;
             try {
                 this.onControllerRemovedObservable.notifyObservers(c);
             } catch (error) {
@@ -184,7 +235,7 @@ export class WebXRInput implements IDisposable {
                 }
             }
             try {
-                c.dispose();
+                this._disposeController(c);
             } catch (error) {
                 if (!failed) {
                     failed = true;
@@ -210,7 +261,7 @@ export class WebXRInput implements IDisposable {
         let firstError: unknown;
         for (const c of this.controllers) {
             try {
-                c.dispose();
+                this._disposeController(c);
             } catch (error) {
                 if (!failed) {
                     failed = true;

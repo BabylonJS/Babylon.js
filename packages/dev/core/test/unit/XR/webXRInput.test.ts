@@ -295,10 +295,11 @@ describe("WebXRInput", () => {
         /**
          * Pointer selection on this input, in a running session, with a screen touch held on a mesh that has an OnPick
          * action. The input was created before the features manager, so at the session's end it removes its controllers
-         * before the feature is detached: the feature hears of the removal first, and waits for the source's disposal to
-         * release the touch.
+         * before the feature is detached: the feature hears of the removal first, and waits for the input to finish the
+         * removal before it releases the touch.
+         * @param touches the number of touches held (each its own input source and pointer)
          */
-        async function holdTouchWithPointerSelection() {
+        async function holdTouchWithPointerSelection(touches = 1) {
             const target = MeshBuilder.CreateBox("target", { size: 1 }, scene);
             target.material = new StandardMaterial("targetMaterial", scene);
             target.position.z = 3;
@@ -339,19 +340,24 @@ describe("WebXRInput", () => {
                 scene.onBeforeRenderObservable.notifyObservers(scene);
             };
             // The touch: a screen input source, whose ray (the pointer's, along +z) hits the target.
-            listeners.get("inputsourceschange")!({ added: [{ targetRayMode: "screen", handedness: "none", profiles: [] }], removed: [] });
+            listeners.get("inputsourceschange")!({ added: Array.from({ length: touches }, () => ({ targetRayMode: "screen", handedness: "none", profiles: [] })), removed: [] });
             frame();
             frame();
-            const source = xrInput.controllers[0];
-            const pointerId: number = (pointerSelection as any)._controllers[source.uniqueId].id;
+            const sources = [...xrInput.controllers];
+            expect(sources.length).toBe(touches);
+            const pointerIds: number[] = sources.map((touch) => (pointerSelection as any)._controllers[touch.uniqueId].id);
             const pressed = (scene._inputManager as any)._simulatedPressedMeshes as Map<number, unknown>;
-            expect(pressed.get(pointerId)).toBe(target);
+            for (const id of pointerIds) {
+                expect(pressed.get(id)).toBe(target);
+            }
             expect(delivered.ups).toBe(0);
-            return { featuresManager, pointerSelection, source, pointerId, pressed, delivered, frames, frame, fireEnd: () => listeners.get("end")!() };
+            const [source] = sources;
+            const [pointerId] = pointerIds;
+            return { featuresManager, pointerSelection, source, pointerId, sources, pointerIds, pressed, delivered, frames, frame, fireEnd: () => listeners.get("end")!() };
         }
 
         type HeldTouch = Awaited<ReturnType<typeof holdTouchWithPointerSelection>>;
-        // What can keep the source's disposal from reaching pointer selection's observer of it, which releases the touch.
+        // What can go wrong between the removal notification and the end of the removal, where the touch is released.
         const abortedDisposals: Array<[string, (held: HeldTouch, error: Error) => void]> = [
             [
                 "an earlier observer of the source's disposal throws",
@@ -376,6 +382,13 @@ describe("WebXRInput", () => {
                     });
                 },
             ],
+            [
+                "a subscriber of the removal in WebXRInput.onControllerRemovedObservable throws",
+                (_, error) =>
+                    xrInput.onControllerRemovedObservable.add(() => {
+                        throw error;
+                    }),
+            ],
         ];
 
         it.each(abortedDisposals)(
@@ -383,9 +396,9 @@ describe("WebXRInput", () => {
             async (_, arrange) => {
                 const held = await holdTouchWithPointerSelection();
                 const error = new Error("disposal observer failed");
-                arrange(held, error);
                 const removed: WebXRInputSource[] = [];
                 xrInput.onControllerRemovedObservable.add((source) => removed.push(source));
+                arrange(held, error);
                 const framesBefore = held.frames.count;
 
                 expect(() => held.fireEnd()).toThrow(error);
@@ -468,6 +481,108 @@ describe("WebXRInput", () => {
             expect(held.delivered.ups).toBe(1);
         });
 
+        /**
+         * Two releases are waiting when a subscriber of the first removal tears more down: the removed source's, and one
+         * the subscriber caused. Neither may be delivered inside the removal notification: an observer of the pointer up
+         * that throws would keep the subscribers after that one from hearing of the removal. The input tells when it has
+         * finished the removal (the notification and the disposal attempt), and both are delivered then.
+         */
+        const teardownsInsideARemoval: Array<[string, number, (held: HeldTouch) => void, (held: HeldTouch, removed: WebXRInputSource) => void]> = [
+            ["with two touches held, detaches pointer selection", 2, () => {}, (held) => held.pointerSelection.detach()],
+            [
+                "with two touches held, detaches pointer selection, and the application had disposed the first source before",
+                2,
+                (held) => {
+                    // The first touch is canceled on the next frame; the input still lists its source and removes it at the end.
+                    held.sources[0].dispose();
+                    held.frame();
+                    expect(held.delivered.ups).toBe(1);
+                },
+                (held) => held.pointerSelection.detach(),
+            ],
+            ["with two touches held, disposes the other touch's source", 2, () => {}, (held) => held.sources[1].dispose()],
+            ["with one touch held, disposes the removed source itself", 1, () => {}, (_, removed) => removed.dispose()],
+        ];
+
+        it.each(teardownsInsideARemoval)(
+            "when a subscriber of the first removal, as the session ends %s, the subscribers after it hear of the removal before any pointer up, and the last touch's pointer up observer throws",
+            async (_, touches, arrange, tearDown) => {
+                const held = await holdTouchWithPointerSelection(touches);
+                arrange(held);
+                const upsBefore = held.delivered.ups;
+                const error = new Error("pointer up observer failed");
+                const order: string[] = [];
+                const index = (source: WebXRInputSource) => held.sources.indexOf(source);
+                xrInput.onControllerRemovedObservable.add((source) => {
+                    if (index(source) === 0) {
+                        order.push("removal 0: subscriber tears down");
+                        tearDown(held, source);
+                    }
+                });
+                xrInput.onControllerRemovedObservable.add((source) => order.push(`removal ${index(source)}: later subscriber`));
+                const lastPointerId = held.pointerIds[touches - 1];
+                scene.onPointerObservable.add((pointerInfo) => {
+                    const id = (pointerInfo.event as PointerEvent).pointerId;
+                    order.push(`pointer up ${held.pointerIds.indexOf(id)}`);
+                    if (id === lastPointerId) {
+                        throw error;
+                    }
+                }, PointerEventTypes.POINTERUP);
+                const framesBefore = held.frames.count;
+
+                expect(() => held.fireEnd()).toThrow(error);
+
+                // Every touch still held gets its one pointer up, after the first removal's subscribers have all run.
+                const stillHeld = held.pointerIds.map((_, touch) => `pointer up ${touch}`).slice(touches - (held.delivered.ups - upsBefore));
+                expect(order.slice(0, 2 + stillHeld.length)).toEqual(["removal 0: subscriber tears down", "removal 0: later subscriber", ...stillHeld]);
+                expect(order.filter((entry) => entry.startsWith("pointer up")).length).toBe(stillHeld.length);
+                expect(order.filter((entry) => entry.endsWith("later subscriber")).length).toBe(touches);
+                // Each canceled once; no record, mesh or material is left, with no further frame.
+                expect(held.delivered).toEqual({ ups: touches, onPick: 0, picks: 0, taps: 0 });
+                for (const id of held.pointerIds) {
+                    expect(held.pressed.has(id)).toBe(false);
+                }
+                expect(Object.keys((held.pointerSelection as any)._controllers)).toEqual([]);
+                expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+                expect(scene.materials.filter((material) => material.name === "laserPointerMat" || material.name === "targetMat")).toEqual([]);
+                expect(xrInput.controllers).toEqual([]);
+                expect(xrInput._controllerBeingRemoved).toBeNull();
+                expect(xrInput._onControllerDisposedObservable.observers.filter((observer) => !observer._willBeUnregistered)).toEqual([]);
+                expect(held.frames.count).toBe(framesBefore);
+                held.featuresManager.dispose();
+                expect(held.delivered.ups).toBe(touches);
+            }
+        );
+
+        it("when the application reports a removal on WebXRInput.onControllerRemovedObservable itself as the session ends, without disposing the source, the held touch is canceled once: with that report, since nothing is certain to follow it", async () => {
+            const held = await holdTouchWithPointerSelection();
+            let upsAfterReport = -1;
+            // The first end observer, ahead of the input's own removal of its controllers.
+            sessionManager.onXRSessionEnded.add(
+                () => {
+                    xrInput.onControllerRemovedObservable.notifyObservers(held.source);
+                    upsAfterReport = held.delivered.ups;
+                    // The source was not disposed, and the input has not removed it.
+                    expect(held.source.pointer.isDisposed()).toBe(false);
+                    expect(xrInput.controllers).toEqual([held.source]);
+                },
+                undefined,
+                true
+            );
+            const framesBefore = held.frames.count;
+
+            held.fireEnd();
+
+            expect(upsAfterReport).toBe(1);
+            expect(held.delivered).toEqual({ ups: 1, onPick: 0, picks: 0, taps: 0 });
+            expect(held.pressed.has(held.pointerId)).toBe(false);
+            expect(Object.keys((held.pointerSelection as any)._controllers)).toEqual([]);
+            expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+            expect(held.frames.count).toBe(framesBefore);
+            held.featuresManager.dispose();
+            expect(held.delivered.ups).toBe(1);
+        });
+
         it.each([
             ["between frames", false],
             ["inside an XR frame", true],
@@ -476,9 +591,16 @@ describe("WebXRInput", () => {
             async (_, inFrame) => {
                 const held = await holdTouchWithPointerSelection();
                 const error = new Error("disposal observer failed");
-                held.source.onDisposeObservable.addOnce(() => {
-                    throw error;
-                });
+                // Ahead of every observer registered so far, pointer selection's included, and removed by its first call.
+                held.source.onDisposeObservable.add(
+                    () => {
+                        throw error;
+                    },
+                    undefined,
+                    true,
+                    undefined,
+                    true
+                );
                 const laterObserver = vi.fn();
                 held.source.onDisposeObservable.add(laterObserver);
 
@@ -493,7 +615,6 @@ describe("WebXRInput", () => {
                 expect(laterObserver).not.toHaveBeenCalled();
                 const record = (held.pointerSelection as any)._controllers[held.source.uniqueId];
                 expect(record.detached).toBe(true);
-                expect(held.source._onDisposedObservable.hasObservers()).toBe(false);
                 // Inside a frame the touch is canceled at once; between frames, on the next one.
                 expect(held.delivered.ups).toBe(inFrame ? 1 : 0);
                 // A retry has nothing left to do.

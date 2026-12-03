@@ -366,13 +366,18 @@ describe("WebXRControllerPointerSelection", () => {
             expect(scene.materials).not.toContain(featureMaterial);
         });
 
-        /** A feature attached the way the features manager attaches it, with input observables that really notify. */
+        /**
+         * A feature attached the way the features manager attaches it, with input observables that really notify, and
+         * WebXRInput's internal members for announcing a removal and telling of its end.
+         */
         function createAttachedFeature(overrides?: Partial<IWebXRControllerPointerSelectionOptions>) {
             const xrInput = {
                 controllers: [],
                 xrCamera: {},
                 onControllerAddedObservable: new Observable<any>(),
                 onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
             } as any;
             const feature = createFeature({ xrInput, ...overrides });
             feature.attach();
@@ -808,7 +813,10 @@ describe("WebXRControllerPointerSelection", () => {
                         inputComponent.onButtonStateChangedObservable.notifyObservers(inputComponent);
                     });
                 const select = (type: string, index = 0) => dispatchSessionEvent(type, { inputSource: inputs[index].inputSource.inputSource });
-                /** Removes the input source the way WebXRInput does: removed notification, then disposal. */
+                /**
+                 * Removes the input source the way WebXRInput does: it announces the removal, notifies it, disposes the
+                 * source and tells of the removal's end, each step whatever the one before threw; the first error surfaces.
+                 */
                 const removeInput = (index = 0) => {
                     const removed = inputs[index].inputSource;
                     const controllerIndex = xrInput.controllers.indexOf(removed);
@@ -816,8 +824,24 @@ describe("WebXRControllerPointerSelection", () => {
                         return;
                     }
                     xrInput.controllers.splice(controllerIndex, 1);
-                    xrInput.onControllerRemovedObservable.notifyObservers(removed);
-                    removed._onDisposedObservable.notifyObservers(removed);
+                    const errors: unknown[] = [];
+                    const attempt = (step: () => void) => {
+                        try {
+                            step();
+                        } catch (error) {
+                            errors.push(error);
+                        }
+                    };
+                    xrInput._controllerBeingRemoved = xrInput._controllerBeingRemoved || removed;
+                    attempt(() => xrInput.onControllerRemovedObservable.notifyObservers(removed));
+                    attempt(() => removed._onDisposedObservable.notifyObservers(removed));
+                    if (xrInput._controllerBeingRemoved === removed) {
+                        xrInput._controllerBeingRemoved = null;
+                    }
+                    attempt(() => xrInput._onControllerDisposedObservable.notifyObservers(removed));
+                    if (errors.length) {
+                        throw errors[0];
+                    }
                 };
 
                 /** Disposes every input source the way WebXRInput.dispose() does: no removal is reported first. */
@@ -1806,6 +1830,102 @@ describe("WebXRControllerPointerSelection", () => {
                 expect(meshAliveAtUp).toBe(true);
                 expect(laserPointer.isDisposed()).toBe(true);
             });
+
+            /**
+             * A removal that nothing is certain to follow: the input does not announce it (another input implementation, or
+             * an application notifying the observable itself) and never disposes the source. Every pointer down still gets
+             * its one pointer up or cancel, as a DOM pointer does. Outside a session no frame, session cleanup or disposal
+             * can be waited for, so the release comes with the removal; during one it waits for the frame or the cleanup.
+             */
+            const unannouncedRemovals: Array<[string, (setup: Setup, reportRemoval: () => void) => void, (path: AnyPath) => "completed" | "canceled", (path: AnyPath) => number]> =
+                [
+                    [
+                        "as the session ends, and then the feature is detached",
+                        (setup, reportRemoval) => {
+                            sessionManager.onXRSessionEnded.addOnce(() => {
+                                reportRemoval();
+                                setup.feature.detach();
+                            });
+                            setup.fireEnd();
+                        },
+                        () => "canceled",
+                        () => 1,
+                    ],
+                    [
+                        "as the session ends, after the feature was detached",
+                        (setup, reportRemoval) => {
+                            sessionManager.onXRSessionEnded.addOnce(() => {
+                                setup.feature.detach();
+                                reportRemoval();
+                            });
+                            setup.fireEnd();
+                        },
+                        () => "canceled",
+                        () => 1,
+                    ],
+                    [
+                        "during the session, and the feature is detached before the session ends without another frame",
+                        (setup, reportRemoval) => {
+                            reportRemoval();
+                            setup.feature.detach();
+                            setup.fireEnd();
+                        },
+                        (path) => (touchOrGaze(path) ? "completed" : "canceled"),
+                        () => 0,
+                    ],
+                    [
+                        "during the session, after the feature was detached, and the session ends without another frame",
+                        (setup, reportRemoval) => {
+                            setup.feature.detach();
+                            reportRemoval();
+                            setup.fireEnd();
+                        },
+                        () => "canceled",
+                        // The detach released a gaze at once, as before; any other waits for a frame or the cleanup.
+                        (path) => (path === "gaze dwell" ? 1 : 0),
+                    ],
+                ];
+
+            it.each(everyPath.flatMap((path) => unannouncedRemovals.map(([name, end, kind, upsByThen]) => [path, name, kind(path), end, upsByThen(path)] as const)))(
+                "%s: when a removal is reported without being announced or followed by the source's disposal, %s, the held press is %s exactly once and its meshes are released",
+                async (path, _, kind, end, upsWhenReported) => {
+                    const { hit, setup } = await holdOnHit(path);
+                    const xrInput = (setup.feature as any)._options.xrInput;
+                    let upsAfterRemoval = -1;
+                    const reportRemoval = () => {
+                        xrInput.onControllerRemovedObservable.notifyObservers(setup.inputSource);
+                        upsAfterRemoval = setup.count(PointerEventTypes.POINTERUP);
+                    };
+
+                    end(setup, reportRemoval);
+
+                    // Outside a session the release does not wait: the pointer is up when the removal has been reported. During
+                    // one it waits for the frame or, here, the session's cleanup.
+                    expect(upsAfterRemoval).toBe(upsWhenReported);
+                    expect(sessionManager.inXRSession).toBe(false);
+                    expect(Object.keys((setup.feature as any)._controllers)).toEqual([]);
+                    expect(scene.meshes.filter((mesh) => mesh.name === "laserPointer" || mesh.name === "gazeTracker")).toEqual([]);
+                    expect(setup.inputSource._onDisposedObservable.hasObservers()).toBe(false);
+                    expectEndedOnce(hit, setup, kind);
+                }
+            );
+
+            it.each(everyPath)(
+                "%s: during the session, a removal that is not announced still leaves the press held until the next frame, after a later subscriber of the removal",
+                async (path) => {
+                    const { hit, setup } = await holdOnHit(path);
+                    const xrInput = (setup.feature as any)._options.xrInput;
+                    const laterSubscriber = vi.fn(() => expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0));
+                    xrInput.onControllerRemovedObservable.add(laterSubscriber);
+
+                    xrInput.onControllerRemovedObservable.notifyObservers(setup.inputSource);
+
+                    expect(laterSubscriber).toHaveBeenCalledTimes(1);
+                    expect(setup.count(PointerEventTypes.POINTERUP)).toBe(0);
+                    scene.onBeforeRenderObservable.notifyObservers(scene);
+                    expectEndedOnce(hit, setup, touchOrGaze(path) ? "completed" : "canceled");
+                }
+            );
 
             const gazeSwitches: Array<[string, (setup: Setup, padId: string, pressPad: () => void) => void]> = [
                 ["the gamepad's button is pressed (switch on click)", (_, __, pressPad) => pressPad()],

@@ -3,7 +3,7 @@
 import { WebXRFeatureName, WebXRFeaturesManager } from "../webXRFeaturesManager";
 import { type WebXRSessionManager } from "../webXRSessionManager";
 import { type AbstractMesh } from "../../Meshes/abstractMesh.pure";
-import { type Observer } from "../../Misc/observable.pure";
+import { type Observable, type Observer } from "../../Misc/observable.pure";
 import { type WebXRInput } from "../webXRInput";
 import { type WebXRInputSource } from "../webXRInputSource";
 import { type Scene } from "../../scene.pure";
@@ -240,8 +240,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             sourceDisposeObserver?: Nullable<Observer<WebXRInputSource>>;
             // set when the input source's removal is being reported: the held pointer is released once the source is disposed
             releaseOnSourceDispose?: boolean;
-            // that release, waiting for the source's disposal
+            // that release, waiting for the end of the removal (see _detachControllerNow), and the observable it waits on
             sourceReleaseObserver?: Nullable<Observer<WebXRInputSource>>;
+            releaseWaitObservable?: Observable<WebXRInputSource>;
             // set when a detached controller's meshes are disposed right after its queued release, under this id
             disposeAfterRelease?: string;
             // teardown support: set when the controller is detached, so a second detach does not tear it down again
@@ -366,8 +367,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     controllerData.releasedByInput = true;
                 }
                 // This observer runs first, so a release delivered from it would interrupt the other subscribers of the
-                // removal if an observer of that release throws. The release waits for the input source's disposal, which
-                // follows the removal notification.
+                // removal if an observer of that release throws. The release waits for the end of the removal where
+                // something is certain to end the wait (see _detachControllerNow).
                 if (controllerData && !controllerData.detached) {
                     controllerData.releaseOnSourceDispose = true;
                 }
@@ -1020,12 +1021,12 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // frame may never come, so release them right after this teardown instead.
             if (!this._xrSessionManager.inXRSession) {
                 this._disposeAfterTeardown(xrControllerUniqueId, controllerData);
-                // A release still waiting for the input source's disposal keeps waiting when the feature is detached: a
-                // subscriber of the source's removal is detaching it, and a release delivered here would interrupt the
-                // subscribers after that one if an observer of the pointer up throws. The source tells of its disposal
-                // whatever its other observers do (see WebXRInputSource._onDisposedObservable), and this record hears it
-                // although the feature is detached; the meshes follow the release. Only the session's cleanup, which is
-                // not part of any removal, releases a pointer whose source was reported removed and never disposed.
+                // A release still waiting for the end of a removal keeps waiting when the feature is detached: a
+                // subscriber of the removal is detaching it, and a release delivered here would interrupt the subscribers
+                // after that one if an observer of the pointer up throws. The input tells of the removal's end whatever
+                // its observers do (see WebXRInput._onControllerDisposedObservable), and this record hears it although
+                // the feature is detached; the meshes follow the release. The session's cleanup, which is not part of any
+                // removal, releases a pointer that is still waiting.
                 if (sessionCleanup) {
                     this._releaseAfterSourceDisposal(controllerData);
                 }
@@ -1073,11 +1074,32 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         // Inside a teardown nothing is released yet: the release is delivered once the teardown has finished, or on the next
         // frame (a gaze's, at once). Either way it comes before the meshes are disposed, so that its observers can still find
         // the controller by its pointer id, and the disposal happens whatever those observers do.
-        // When the input source's removal is being reported, the release waits for the source's disposal, which comes after
-        // every subscriber of the removal has heard of it (see the removal observer in attach).
+        // While an input source's removal is being reported, the release waits for the end of that removal, so that every
+        // subscriber of the removal hears of it whatever an observer of the pointer up does. It waits only for what is
+        // certain to come, so that every pointer down gets its one pointer up:
+        // - WebXRInput announces the removal it is reporting and tells when it has finished it, whatever threw meanwhile.
+        //   Every controller torn down during that removal waits for it: the removed one, and any other (a subscriber of
+        //   the removal detached the feature, or disposed another source).
+        // - A removal reported by anything else (another input implementation, or an application notifying the observable)
+        //   waits for its source's disposal while the session runs: the next frame or the session's cleanup releases the
+        //   pointer if no disposal follows (see _disposeDetachedController).
+        // - Outside a session nothing more is certain to come for such a removal, so the release is delivered with this
+        //   teardown.
         const source = controllerData.xrController;
-        if (controllerData.releaseOnSourceDispose && controllerData.pointerDownTriggered && source) {
+        const input = this._options.xrInput;
+        const beingRemoved = input._controllerBeingRemoved;
+        if (!controllerData.pointerDownTriggered) {
+            this._releaseDetachedController(controllerData);
+        } else if (beingRemoved) {
+            controllerData.releaseWaitObservable = input._onControllerDisposedObservable;
+            controllerData.sourceReleaseObserver = input._onControllerDisposedObservable.add((disposed) => {
+                if (disposed === beingRemoved) {
+                    this._releaseAfterSourceDisposal(controllerData);
+                }
+            });
+        } else if (controllerData.releaseOnSourceDispose && source && this._xrSessionManager.inXRSession) {
             // The source notifies this observer even if an earlier observer of its disposal throws.
+            controllerData.releaseWaitObservable = source._onDisposedObservable;
             controllerData.sourceReleaseObserver = source._onDisposedObservable.addOnce(() => this._releaseAfterSourceDisposal(controllerData));
         } else {
             this._releaseDetachedController(controllerData);
@@ -1099,7 +1121,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Releases the held pointer of a detached controller whose release was waiting for its input source's disposal, and
+     * Releases the held pointer of a detached controller whose release was waiting for the end of a removal, and
      * queues the mesh disposal that was waiting for that release, if any. Runs once per wait.
      * @param controllerData the record that was detached
      */
@@ -1107,7 +1129,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         if (!controllerData.sourceReleaseObserver) {
             return;
         }
-        controllerData.xrController?._onDisposedObservable.remove(controllerData.sourceReleaseObserver);
+        controllerData.releaseWaitObservable?.remove(controllerData.sourceReleaseObserver);
         controllerData.sourceReleaseObserver = null;
         this._tearDown(() => {
             this._releaseDetachedController(controllerData);
@@ -1127,7 +1149,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     private _disposeAfterTeardown(xrControllerUniqueId: string, controllerData: (typeof this._controllers)[string]): void {
         if (controllerData.disposeAfterRelease === undefined) {
             controllerData.disposeAfterRelease = xrControllerUniqueId;
-            // A release waiting for the input source's disposal queues the disposal behind it when it comes.
+            // A release waiting for the end of a removal queues the disposal behind it when it comes.
             if (!controllerData.sourceReleaseObserver) {
                 this._deferredReleases.push(controllerData);
             }
@@ -1384,7 +1406,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         if (controllerData.sourceReleaseObserver) {
             // The input source was reported removed but has not been disposed: its held pointer is released now, before the
             // meshes go, and the meshes go whatever an observer of that release does.
-            controllerData.xrController?._onDisposedObservable.remove(controllerData.sourceReleaseObserver);
+            controllerData.releaseWaitObservable?.remove(controllerData.sourceReleaseObserver);
             controllerData.sourceReleaseObserver = null;
             try {
                 this._releaseHeldPointer(controllerData);
