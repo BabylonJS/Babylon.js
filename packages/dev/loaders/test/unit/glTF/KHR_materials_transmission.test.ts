@@ -285,59 +285,56 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         expect(helper._transparentMeshesCache).toContain(box);
     });
 
-    it("should move a mesh without a material out of the opaque target when it gets its geometry later, and the default material is transmissive", async () => {
+    it("should leave a mesh without a material out of the next capture once it gets its geometry, when the default material is transmissive", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
 
         const helper = getTransmissionHelper(scene);
         scene.defaultMaterial = helper._transparentMeshesCache[0].material;
-        // Like a ground created from a height map, the meshes are classified before their geometry is loaded.
-        const captured = new Mesh("captured", scene);
-        const awaited = new Mesh("awaited", scene);
-        await scene.whenReadyAsync();
-        expect(helper._opaqueMeshesCache).toContain(captured);
-        expect(helper._opaqueMeshesCache).toContain(awaited);
-
-        // Its geometry creates a submesh, which updates its world matrix: the next capture reclassifies it.
-        CreateBoxVertexData({}).applyToMesh(captured);
-        helper.getOpaqueTarget().render();
-        expect(helper._opaqueMeshesCache).not.toContain(captured);
-        expect(helper._transparentMeshesCache).toContain(captured);
-
-        // So does the ready check.
-        CreateBoxVertexData({}).applyToMesh(awaited);
-        await scene.whenReadyAsync();
-        expect(helper._opaqueMeshesCache).not.toContain(awaited);
-        expect(helper._transparentMeshesCache).toContain(awaited);
-    });
-
-    it("should find the late geometry of a mesh without a material at capture from its world matrix update, and otherwise in the ready check", async () => {
-        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
-        await scene.whenReadyAsync();
-
-        const helper = getTransmissionHelper(scene);
-        scene.defaultMaterial = helper._transparentMeshesCache[0].material;
+        // Like a ground created from a height map, the meshes are classified before their geometry is loaded. The scene doesn't
+        // notify that they get submeshes, and neither does a world matrix update: the instance copies those of its source, and the
+        // frozen mesh's world matrix isn't updated.
         const source = new Mesh("source", scene);
         const instance = source.createInstance("instance");
         const frozen = new Mesh("frozen", scene);
         frozen.freezeWorldMatrix();
         await scene.whenReadyAsync();
-        expect(helper._opaqueMeshesCache).toEqual(expect.arrayContaining([source, instance, frozen]));
+        const lateMeshes = [source, instance, frozen];
+        expect(helper._opaqueMeshesCache).toEqual(expect.arrayContaining(lateMeshes));
+        const opaqueMesh = getOpaqueMesh(helper);
 
-        // An instance gets the submeshes of its source without a world matrix update of its own; the frozen mesh gets them
-        // without one at all, so the capture doesn't look at it.
         CreateBoxVertexData({}).applyToMesh(source);
         CreateBoxVertexData({}).applyToMesh(frozen);
+        const render = vi.spyOn(Mesh.prototype, "render");
         helper.getOpaqueTarget().render();
-        expect(helper._transparentMeshesCache).toEqual(expect.arrayContaining([source, instance]));
-        expect(helper._opaqueMeshesCache).not.toContain(source);
-        expect(helper._opaqueMeshesCache).not.toContain(instance);
+        const drawnMeshes = new Set(render.mock.calls.flatMap(([subMesh]) => [subMesh.getMesh(), subMesh.getRenderingMesh()]));
+        render.mockRestore();
+        expect(drawnMeshes).toContain(opaqueMesh);
+        for (const mesh of lateMeshes) {
+            expect(drawnMeshes).not.toContain(mesh);
+            expect(helper._opaqueMeshesCache).not.toContain(mesh);
+            expect(helper._transparentMeshesCache).toContain(mesh);
+        }
+    });
+
+    it("should draw a mesh without a material into the next capture once it gets its geometry, when the default material is opaque", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const frozen = new Mesh("frozen", scene);
+        frozen.freezeWorldMatrix();
+        await scene.whenReadyAsync();
         expect(helper._opaqueMeshesCache).toContain(frozen);
 
-        // The ready check does.
-        await scene.whenReadyAsync();
-        expect(helper._opaqueMeshesCache).not.toContain(frozen);
-        expect(helper._transparentMeshesCache).toContain(frozen);
+        CreateBoxVertexData({}).applyToMesh(frozen);
+        const render = vi.spyOn(Mesh.prototype, "render");
+        helper.getOpaqueTarget().render();
+        const drawnMeshes = new Set(render.mock.calls.map(([subMesh]) => subMesh.getMesh()));
+        render.mockRestore();
+        expect(drawnMeshes).toContain(frozen);
+        expect(helper._opaqueMeshesCache).toContain(frozen);
+        expect(helper._transparentMeshesCache).not.toContain(frozen);
     });
 
     it("should keep the refraction texture of a transmissive default material, also when the target is recreated", async () => {
