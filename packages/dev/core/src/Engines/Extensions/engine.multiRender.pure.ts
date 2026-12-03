@@ -582,6 +582,10 @@ export function RegisterEnginesExtensionsEngineMultiRender(): void {
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
+
         const attachments = rtWrapper._attachments!;
         const count = attachments.length;
 

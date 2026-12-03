@@ -1206,16 +1206,24 @@ export class ThinEngine extends AbstractEngine {
         if (!this._lazyClearTarget || !effect) {
             return;
         }
-        // The samplers of an effect use the units 0 to n-1. A sampler reads the texture bound to the target its type names, which
-        // may be another one than the last texture bound to its unit: every target of the unit is checked
+        // The samplers of an effect use the units 0 to n-1. A sampler reads the texture bound to the target its type names (OpenGL ES
+        // 3.0, 2.12.6), which may be another one than the last texture bound to its unit: the target of each unit was captured when
+        // the program was set up. Every target of a unit whose target is unknown is checked.
         const boundTextures = this._boundTexturesByTarget;
-        const count = Math.min(effect._samplerList.length * ThinEngine._TextureTargetCount, boundTextures.length);
-        for (let index = 0; index < count; index++) {
-            const texture = boundTextures[index];
-            if (texture) {
-                this._flushLazyClearOfTexture(texture);
-                if (!this._lazyClearPending) {
-                    return;
+        const targetCount = ThinEngine._TextureTargetCount;
+        const samplerList = effect._samplerList;
+        const samplerTargets = (effect._pipelineContext as Nullable<WebGLPipelineContext>)?._getSamplerTargets(samplerList);
+        const units = Math.min(samplerList.length, boundTextures.length / targetCount);
+        for (let unit = 0; unit < units; unit++) {
+            const target = samplerTargets ? samplerTargets[unit] : -1;
+            const last = target >= 0 ? target : targetCount - 1;
+            for (let index = target >= 0 ? target : 0; index <= last; index++) {
+                const texture = boundTextures[unit * targetCount + index];
+                if (texture) {
+                    this._flushLazyClearOfTexture(texture);
+                    if (!this._lazyClearPending) {
+                        return;
+                    }
                 }
             }
         }
@@ -1612,9 +1620,39 @@ export class ThinEngine extends AbstractEngine {
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
+
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rtWrapper._MSAAFramebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rtWrapper._framebuffer);
         gl.blitFramebuffer(0, 0, texture.width, texture.height, 0, 0, texture.width, texture.height, bufferBits, gl.NEAREST);
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear before the blit that resolves a multisampled render target, if the clear writes a buffer the blit reads
+     * or writes: the blit copies only the buffers its mask names (OpenGL ES 3.0, 4.3.3), from the multisampled framebuffer of the
+     * render target into its textures. To be called while a clear is recorded for a render target (_lazyClearTarget).
+     * @param rtWrapper the render target resolved
+     * @param bufferBits the buffers the blit copies
+     */
+    public _flushLazyClearOfResolve(rtWrapper: WebGLRenderTargetWrapper, bufferBits: number): void {
+        const gl = this._gl;
+        if (bufferBits & gl.COLOR_BUFFER_BIT && this._lazyClearHasColor) {
+            const textures = rtWrapper.textures;
+            for (let index = 0; textures && index < textures.length && this._lazyClearPending; index++) {
+                this._flushLazyClearOfTexture(textures[index]);
+            }
+        }
+        if (this._lazyClearPending && ((bufferBits & gl.DEPTH_BUFFER_BIT && this._lazyClearDepth) || (bufferBits & gl.STENCIL_BUFFER_BIT && this._lazyClearStencil))) {
+            const depthStencilBuffer = rtWrapper._depthStencilBuffer;
+            if (depthStencilBuffer && depthStencilBuffer === (this._lazyClearTarget as Nullable<WebGLRenderTargetWrapper>)?._depthStencilBuffer) {
+                this._flushLazyClear();
+            } else {
+                this._flushLazyClearOfTexture(rtWrapper._depthStencilTexture);
+            }
+        }
     }
 
     /**

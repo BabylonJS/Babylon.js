@@ -97,6 +97,10 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             const depthStencil = descriptor.depthStencilAttachment;
             const colorName = viewName(color?.view as any);
             const depthName = viewName(depthStencil?.view as any);
+            if (currentPass) {
+                // the command encoder is locked while a render pass is open (WebGPU, GPUCommandEncoder.beginRenderPass)
+                reads.push(`error: a render pass of ${colorName} begins while the one of ${currentPass.color} is open`);
+            }
             const clears: string[] = [];
             if (color && color.loadOp === "clear") {
                 const value = color.clearValue as { r: number; g: number; b: number; a: number };
@@ -200,6 +204,15 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         readPixels: (texture: { name: string }) => {
             reads.push(`${texture.name}: ${JSON.stringify(contents[texture.name] ?? null)}, submitted: ${JSON.stringify(submitted[texture.name] ?? null)}`);
             return Promise.resolve(new Uint8Array(4));
+        },
+        // The depth resolve is a render pass of its own on the command encoder: it samples the multisampled depth texture and writes
+        // its resolve target, and nothing else
+        resolveMSAADepthTexture: (msaaTexture: { name: string }, outputTexture: { name: string }) => {
+            if (currentPass) {
+                reads.push(`error: the depth resolve of ${outputTexture.name} begins while the render pass of ${currentPass.color} is open`);
+            }
+            passes.push(`${outputTexture.name} (depth resolve)`);
+            buffers(`${outputTexture.name} resolved`).depth = [...buffers(msaaTexture.name).depth];
         },
         destroyDeferredTextures: () => {},
         setCommandEncoder: () => {},
@@ -850,7 +863,76 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
         target: "multisampled",
         steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.multisampled.resolveMSAATextures(), (c) => c.draw("b")],
     },
+    // A resolve of another render target depends on the clear only through the attachments it resolves. The multisampled render
+    // target is given textures that wrap the GPU textures of a (alias) before the clear is recorded.
+    "wraps its color in a multisampled render target whose depth only is resolved while another target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setTexture(c.alias.texture!, 0, false),
+            (c) => ResolveOnly(c.multisampled, { depth: true }),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "wraps its depth in a multisampled render target whose depth only is resolved while it is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setDepthStencilTexture(c.alias._depthStencilTexture, false),
+            (c) => ResolveOnly(c.multisampled, { depth: true }),
+            (c) => c.clearLazily(),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.draw(),
+        ],
+    },
+    "is cleared without its depth, and wraps its depth in a multisampled render target whose depth only is resolved while another target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setDepthStencilTexture(c.alias._depthStencilTexture, false),
+            (c) => ResolveOnly(c.multisampled, { depth: true }),
+            (c) => c.clearLazily(Blue, false, false),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "wraps its depth in a multisampled render target whose stencil only is resolved while another target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setDepthStencilTexture(c.alias._depthStencilTexture, false),
+            (c) => ResolveOnly(c.multisampled, { stencil: true }),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "wraps its color in a multisampled render target whose colors only are resolved while it is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setTexture(c.alias.texture!, 0, false),
+            (c) => ResolveOnly(c.multisampled, { colors: true }),
+            (c) => c.clearLazily(),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
 };
+
+/** Sets which attachments a resolve of a render target resolves */
+function ResolveOnly(target: RenderTargetWrapper, what: { colors?: boolean; depth?: boolean; stencil?: boolean }): void {
+    target.resolveMSAAColors = !!what.colors;
+    target.resolveMSAADepth = !!what.depth;
+    target.resolveMSAAStencil = !!what.stencil;
+}
 
 function RunScenario(name: string, lazy: boolean): IContext {
     const scenario = Scenarios[name];
@@ -885,6 +967,8 @@ describe("Lazy clear with WebGPU", () => {
 
             expect(lazy.contents).toEqual(eager.contents);
             expect(lazy.reads).toEqual(eager.reads);
+            // nothing the device rejects: a render pass begun while another is open
+            expect(lazy.reads.filter((read) => read.startsWith("error"))).toEqual([]);
         });
 
         it("leaves the state of the engine as a clear issued at once does", () => {
@@ -992,6 +1076,36 @@ describe("Lazy clear with WebGPU", () => {
 
         expect(eager.passes).toEqual(["multisampled (clears color depth stencil)", "b: b", "multisampled: mesh"]);
         expect(lazy.passes).toEqual(["b: b", "multisampled (clears color depth stencil): mesh"]);
+    });
+
+    it("resolves the depth of another render target without issuing the clear, unless the clear writes the depth it resolves", () => {
+        // the depth resolve does not read or write the color the render targets share
+        expect(RunScenario("wraps its color in a multisampled render target whose depth only is resolved while another target is bound", true).passes).toEqual([
+            "b: b",
+            "multisampled (depth resolve)",
+            "a (clears color depth stencil): mesh",
+        ]);
+        // a clear without the depth, and a resolve without the depth (WebGPU resolves no stencil), leave the shared depth as they found it
+        for (const name of [
+            "is cleared without its depth, and wraps its depth in a multisampled render target whose depth only is resolved while another target is bound",
+            "wraps its depth in a multisampled render target whose stencil only is resolved while another target is bound",
+        ]) {
+            const lazy = RunScenario(name, true);
+            expect(lazy.passes[lazy.passes.length - 1]).toMatch(/^a \(clears color( depth stencil)?\): mesh$/);
+            expect(lazy.passes.filter((pass) => pass.startsWith("a (clears"))).toHaveLength(1);
+        }
+
+        // the depth they share: the clear comes first, and the render pass it starts ends before the depth resolve begins its own
+        const lazy = RunScenario("wraps its depth in a multisampled render target whose depth only is resolved while it is bound", true);
+        expect(lazy.passes).toEqual(["a (clears color depth stencil)", "a (depth resolve)", "a: mesh"]);
+        expect(lazy.contents["a resolved"].depth).toEqual(["cleared to 1"]);
+        expect(lazy.reads).toEqual([]);
+
+        // the colors: the resolve of the color they share comes after the clear
+        const colors = RunScenario("wraps its color in a multisampled render target whose colors only are resolved while it is bound", true);
+        expect(colors.passes.slice(0, 2)).toEqual(["a (clears color depth stencil)", "a"]);
+        expect(colors.contents["a resolved"].color).toEqual(["cleared to 0,0,1,1"]);
+        expect(colors.reads).toEqual([]);
     });
 
     it("issues the clear before an occlusion query begins, and not while one is open", () => {

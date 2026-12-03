@@ -4,6 +4,7 @@ import { Constants } from "core/Engines/constants";
 import { Engine } from "core/Engines/engine";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { WebGLHardwareTexture } from "core/Engines/WebGL/webGLHardwareTexture";
+import { WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
 import { Color4 } from "core/Maths/math.color";
@@ -55,7 +56,22 @@ interface IFramebufferState {
 /** A sampler uniform of the program a draw runs: the unit it is set to, and the target of that unit its type reads */
 interface ISampler {
     unit: number;
-    type: "2D" | "2D array";
+    type: SamplerType;
+}
+
+type SamplerType = "2D" | "cube" | "2D array" | "3D";
+
+/** A uniform of a program: its name, the type of a sampler, and its size (an array of samplers is named after its first element) */
+interface IUniform {
+    name: string;
+    type: SamplerType;
+    size?: number;
+}
+
+/** What the engine reads of an effect: the samplers by unit, and the program they were set up for */
+interface IEffect {
+    _samplerList: string[];
+    _pipelineContext: WebGLPipelineContext;
 }
 
 interface IContext {
@@ -108,6 +124,13 @@ interface IContext {
     sampleAsMaterial: (target: RenderTargetWrapper) => void;
     /** Draws with an effect that samples the texture bound to its unit, as a material that does not bind its texture again */
     drawWithBoundTexture: (samplers?: ISampler[]) => void;
+    /**
+     * Makes current an effect whose program declares the given uniforms, set up as Effect does once its program is linked
+     * (_fillEffectInformation): the sampler list gives the unit of each sampler
+     */
+    useEffect: (uniforms: IUniform[], samplerList: string[]) => IEffect;
+    /** How many times the engine asked the context for the type of a uniform */
+    uniformQueries: () => number;
     /** Another InternalTexture, which wraps the WebGL texture of a: it is created before any clear is recorded */
     aAlias: InternalTexture;
     /** What the browser shows of the canvas, were the frame presented now */
@@ -485,8 +508,19 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     // What a draw samples: for each sampler uniform of its program, the texture bound to the target its type names, on the unit it
     // is set to. A texture bound to another target of that unit, or to a unit no sampler uses, is not read (OpenGL ES 3.0 and
     // GLSL ES 3.00, Samplers)
-    const sampledBy = (sampler: ISampler): IGLObject | undefined =>
-        state.boundTextures.get(`${String(sampler.unit).padStart(2, "0")} ${sampler.type === "2D array" ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D}`);
+    const targetOf: Record<SamplerType, number> = { "2D": gl.TEXTURE_2D, cube: gl.TEXTURE_CUBE_MAP, "2D array": gl.TEXTURE_2D_ARRAY, "3D": gl.TEXTURE_3D };
+    const sampledBy = (sampler: ISampler): IGLObject | undefined => state.boundTextures.get(`${String(sampler.unit).padStart(2, "0")} ${targetOf[sampler.type]}`);
+    // The uniforms of a program, as the context lists them once it is linked: a sampler is a uniform whose type names the target it reads
+    const typeOf: Record<SamplerType, number> = { "2D": gl.SAMPLER_2D, cube: gl.SAMPLER_CUBE, "2D array": gl.SAMPLER_2D_ARRAY, "3D": gl.SAMPLER_3D };
+    let uniformQueries = 0;
+    gl.getProgramParameter = (program: { uniforms?: IUniform[] } | null, parameter: number) =>
+        parameter === gl.ACTIVE_UNIFORMS && program?.uniforms ? program.uniforms.length : null;
+    gl.getActiveUniform = (program: { uniforms: IUniform[] }, index: number) => {
+        uniformQueries++;
+        const uniform = program.uniforms[index];
+        return { name: uniform.size ? `${uniform.name}[0]` : uniform.name, type: typeOf[uniform.type], size: uniform.size ?? 1 };
+    };
+    gl.getUniformLocation = (program: { uniforms?: IUniform[] } | null, name: string) => (program?.uniforms?.some((uniform) => uniform.name === name) ? { program, name } : null);
     const drawn = () => {
         calls.push(`draw ${label} into ${nameOf(state.drawFramebuffer)}`);
         if (state.rasterizerDiscard || !isComplete("draw into")) {
@@ -683,6 +717,17 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         delete contents[name];
     }
 
+    const useEffect = (uniforms: IUniform[], samplerList: string[]): IEffect => {
+        const pipelineContext = new WebGLPipelineContext();
+        pipelineContext.engine = engine;
+        pipelineContext.program = { id: ++nextId, kind: "program", uniforms } as unknown as WebGLProgram;
+        const locations: Record<string, unknown> = {};
+        const effect = { _samplerList: samplerList, _pipelineContext: pipelineContext, getUniform: (name: string) => locations[name], bindUniformBlock: () => {} };
+        pipelineContext._fillEffectInformation(effect as any, {}, samplerList.slice(), locations as any, samplerList, {}, [], []);
+        (engine as any)._currentEffect = effect;
+        return effect;
+    };
+
     const draw = (what = "mesh", uses: ISampler[] = []) => {
         label = what;
         samplers = uses;
@@ -734,9 +779,16 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             draw("material", [{ unit: 0, type: "2D" }]);
         },
         drawWithBoundTexture: (samplers = [{ unit: 0, type: "2D" }]) => {
-            (engine as any)._currentEffect = { _samplerList: ["sampler"] };
+            const count = Math.max(...samplers.map((sampler) => sampler.unit)) + 1;
+            const samplerList = Array.from({ length: count }, (_, unit) => `sampler${unit}`);
+            useEffect(
+                samplerList.map((name, unit) => ({ name, type: samplers.find((sampler) => sampler.unit === unit)?.type ?? "2D" })),
+                samplerList
+            );
             draw("material again", samplers);
         },
+        useEffect,
+        uniformQueries: () => uniformQueries,
         aAlias,
         present: () => {
             reads.push(`presented: ${JSON.stringify(held(null))}`);
@@ -1148,6 +1200,71 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.draw(),
         ],
     },
+    // The same bindings, with a sampler of another type: the draw reads the texture bound to the target its sampler names, which is not
+    // an attachment of the target of the clear
+    "is not sampled by another target through a unit that keeps a 2D array texture over it, with a 2D sampler": {
+        target: "views",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.viewsAlias, "sampler"),
+            (c) => c.draw("other", [{ unit: 0, type: "2D array" }]),
+            (c) => c.engine.bindMultiviewFramebuffer(c.views),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.engine.emptyTexture, "other sampler"),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "2D" }]),
+            (c) => c.engine.bindMultiviewFramebuffer(c.views),
+            (c) => c.draw(),
+        ],
+    },
+    "is not sampled by another target through a unit that keeps its 2D texture, with a 2D array, a cube or a 3D sampler": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.a.texture, "sampler"),
+            (c) => c.draw("other", [{ unit: 0, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "2D array" }]),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "cube" }]),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "3D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    // Effect.setTextureArray gives the elements of an array of samplers the units that follow the unit of the array: a sampler declared
+    // after the array moves to another unit, where it reads the texture kept there
+    "is sampled by another target through a sampler that a texture array moves to the unit that keeps its texture": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(2, c.a.texture, "sampler"),
+            (c) => c.draw("other", [{ unit: 2, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => {
+                const uniforms: IUniform[] = [
+                    { name: "array", type: "2D array", size: 2 },
+                    { name: "sampler", type: "2D" },
+                ];
+                const effect = c.useEffect(uniforms, ["array", "sampler"]);
+                c.draw("material", [
+                    { unit: 0, type: "2D array" },
+                    { unit: 1, type: "2D" },
+                ]);
+                effect._samplerList.splice(1, 0, "arrayEx0");
+                c.draw("material with the array", [
+                    { unit: 0, type: "2D array" },
+                    { unit: 1, type: "2D array" },
+                    { unit: 2, type: "2D" },
+                ]);
+            },
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
     // A resolve writes the textures of the multisampled render target: one shared with the target of the clear is written after the
     // clear, as with a clear issued at once
     "shares its texture with a multisampled render target resolved before the camera draws": {
@@ -1176,6 +1293,28 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.clearLazily(),
             (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.draw(),
+        ],
+    },
+    // The blit of a resolve copies only the buffers its mask names (OpenGL ES 3.0, 4.3.3): a resolve of the depth and the stencil
+    // does not write the color texture the render targets share
+    "shares its texture with a multisampled render target whose depth and stencil only are resolved": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.multisampled),
+            (c) => c.multisampled.setTexture(c.a.texture!, 0, false),
+            (c) => c.draw("multisampled"),
+            (c) => c.engine.unBindFramebuffer(c.multisampled),
+            (c) => {
+                c.multisampled.resolveMSAAColors = false;
+                c.multisampled.resolveMSAADepth = c.multisampled.resolveMSAAStencil = true;
+            },
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.draw(),
         ],
     },
@@ -1479,6 +1618,55 @@ describe("Lazy clear with WebGL", () => {
         context.a.dispose();
         expect(bound.includes(texture)).toBe(false);
         expect(engine._boundTexturesByTarget).toBe(bound);
+    });
+
+    it("keeps the clear recorded for a draw whose sampler reads another target of the unit that keeps an attachment of its target", () => {
+        const views = RunScenario("is not sampled by another target through a unit that keeps a 2D array texture over it, with a 2D sampler", true);
+        expect(views.calls.slice(-3)).toEqual(["bind views", "clear views", "draw mesh into views"]);
+
+        const a = RunScenario("is not sampled by another target through a unit that keeps its 2D texture, with a 2D array, a cube or a 3D sampler", true);
+        expect(a.calls.slice(-6)).toEqual(["draw material again into b", "draw material again into b", "draw material again into b", "bind a", "clear a", "draw mesh into a"]);
+
+        // the sampler moved to the unit by a texture array reads the texture kept there: the clear comes first
+        const moved = RunScenario("is sampled by another target through a sampler that a texture array moves to the unit that keeps its texture", true);
+        expect(moved.calls.slice(-7)).toEqual(["draw material into b", "bind a", "clear a", "bind b", "draw material with the array into b", "bind a", "draw mesh into a"]);
+    });
+
+    it("captures the target each sampler reads when the program is set up, and asks nothing of the context at a draw", () => {
+        const context = CreateContext(true);
+        const engine = context.engine as any;
+        context.engine.bindFramebuffer(context.a);
+        context.clearLazily();
+        context.engine.bindFramebuffer(context.b);
+        const effect = context.useEffect(
+            [
+                { name: "array", type: "2D array", size: 2 },
+                { name: "cube", type: "cube" },
+                { name: "volume", type: "3D" },
+            ],
+            ["array", "cube", "volume"]
+        );
+        expect(effect._pipelineContext._samplerTargets).toEqual([2, 1, 3]);
+        const queries = context.uniformQueries();
+        const targets = effect._pipelineContext._samplerTargets;
+        for (let frame = 0; frame < 4; frame++) {
+            context.draw("material");
+        }
+        expect(engine._lazyClearPending).toBe(true);
+        expect(context.uniformQueries()).toBe(queries);
+        expect(effect._pipelineContext._samplerTargets).toBe(targets);
+        // the units a texture array adds read what the array reads
+        effect._samplerList.splice(1, 0, "arrayEx0");
+        context.draw("material");
+        expect(effect._pipelineContext._samplerTargets).toEqual([2, 2, 1, 3]);
+        expect(effect._pipelineContext._samplerTargets).toBe(targets);
+        expect(context.uniformQueries()).toBe(queries);
+    });
+
+    it("resolves the depth and the stencil of a render target without issuing the clear of a target it shares only its color with", () => {
+        const lazy = RunScenario("shares its texture with a multisampled render target whose depth and stencil only are resolved", true);
+        // the multisampled framebuffer is read and the framebuffer over the texture of a is drawn into: the clear of a comes after
+        expect(lazy.calls.slice(-7)).toEqual(["bind multisampled (multisampled)", "bind a", "resolve", "bind b", "bind a", "clear a", "draw mesh into a"]);
     });
 
     it("keeps the clear recorded for a draw whose effect samples another texture", () => {

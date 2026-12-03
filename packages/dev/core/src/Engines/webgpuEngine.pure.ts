@@ -4580,11 +4580,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const resolvesColors = texture.resolveMSAAColors && resolveColors;
         const resolvesDepth = texture.resolveMSAADepth && !!texture._depthStencilTexture;
 
-        if (this._lazyClearPending && this._lazyClearTarget === texture && (resolvesColors || resolvesDepth)) {
-            // the multisampled textures are read below, outside of a render pass (the colors the render passes resolve themselves
-            // are resolved with the recorded clear, in the next render pass of the target)
-            this._flushLazyClear();
-            this._endCurrentRenderPass();
+        if (this._lazyClearTarget && (resolvesColors || (resolvesDepth && this._lazyClearDepth))) {
+            // The recorded clear is issued first if it writes what the resolve reads or writes (the colors the render passes resolve
+            // themselves are resolved with the recorded clear, in the next render pass of the target). The colors are resolved by a
+            // render pass over every attachment of the render target, which loads and stores each; the depth by a render pass that
+            // samples the multisampled depth texture and writes its resolve target, and nothing else.
+            if (resolvesColors) {
+                this._flushLazyClearOfAttachments(texture);
+            } else {
+                this._flushLazyClearOfTexture(texture._depthStencilTexture);
+            }
         }
 
         if (resolvesColors) {
@@ -4601,6 +4606,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         if (resolvesDepth) {
+            // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
+            // clear started above, or the one of the bound target) ends first
+            this._endCurrentRenderPass();
+
             const gpuTextureWrapper = texture._depthStencilTexture!._hardwareTexture as WebGPUHardwareTexture;
 
             this._textureHelper.resolveMSAADepthTexture(gpuTextureWrapper.getMSAATexture(texture.samples)!, gpuTextureWrapper.underlyingResource!, this._renderEncoder);

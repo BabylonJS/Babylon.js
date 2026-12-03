@@ -27,6 +27,19 @@ export class WebGLPipelineContext implements IPipelineContext {
     /** @internal */
     public _isDisposed = false;
 
+    /**
+     * @internal
+     * The texture target each sampler uniform of the program reads, by name, from its type (OpenGL ES 3.0, 2.12.6): 0 for TEXTURE_2D,
+     * 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D. Captured when the program is set up.
+     */
+    public _samplerTargetsByName: { [name: string]: number } = {};
+
+    /**
+     * @internal
+     * The texture target each sampler unit of the effect reads (-1: unknown), built from _samplerTargetsByName for its sampler list
+     */
+    public _samplerTargets: number[] = [];
+
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
         return this.isParallelCompiled;
@@ -90,10 +103,56 @@ export class WebGLPipelineContext implements IPipelineContext {
         samplerList.forEach((name, index) => {
             samplers[name] = index;
         });
+        this._captureSamplerTargets(samplerList);
 
         for (const attr of engine.getAttributes(this, attributesNames)) {
             attributes.push(attr);
         }
+    }
+
+    /**
+     * Captures the texture target each sampler uniform of the program reads (see _samplerTargetsByName)
+     * @param samplerList the samplers of the effect, by unit
+     */
+    private _captureSamplerTargets(samplerList: string[]): void {
+        const gl = this.engine._gl;
+        const program = this.program;
+        const targets = this._samplerTargetsByName;
+        // null once the context is lost: the targets are then unknown
+        const count = gl && program ? gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) : 0;
+        for (let index = 0; index < count; index++) {
+            const info = gl.getActiveUniform(program!, index);
+            const target = info ? GetSamplerTarget(gl, info.type) : -1;
+            if (target >= 0) {
+                // an array of samplers is named after its first element
+                const name = info!.name;
+                targets[name.endsWith("[0]") ? name.substring(0, name.length - 3) : name] = target;
+            }
+        }
+        this._samplerTargets.length = 0;
+        this._getSamplerTargets(samplerList);
+    }
+
+    /**
+     * @internal
+     * Gets the texture target each sampler unit of the effect reads (see _samplerTargets). They are built again if the sampler list
+     * changed since: Effect.setTextureArray gives the elements of an array the units that follow the unit of the array.
+     * @param samplerList the samplers of the effect, by unit
+     * @returns the target each unit reads
+     */
+    public _getSamplerTargets(samplerList: string[]): number[] {
+        const targets = this._samplerTargets;
+        if (targets.length !== samplerList.length) {
+            const byName = this._samplerTargetsByName;
+            targets.length = 0;
+            for (let unit = 0; unit < samplerList.length; unit++) {
+                const name = samplerList[unit];
+                // the units Effect.setTextureArray adds for the elements of an array are named after it (name + "Ex" + index)
+                const ex = name.lastIndexOf("Ex");
+                targets.push(byName[name] ?? (ex > 0 ? byName[name.substring(0, ex)] : undefined) ?? -1);
+            }
+        }
+        return targets;
     }
 
     /**
@@ -652,4 +711,27 @@ export class WebGLPipelineContext implements IPipelineContext {
     public _getFragmentShaderCode(): string | null {
         return this.fragmentShader ? this.engine._getShaderSource(this.fragmentShader) : null;
     }
+}
+
+/**
+ * Gets the texture target a sampler type reads (OpenGL ES 3.0, 2.12.6)
+ * @param gl the context
+ * @param type the type of a uniform
+ * @returns 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D, -1 if the uniform is not a sampler
+ */
+function GetSamplerTarget(gl: WebGL2RenderingContext, type: number): number {
+    // the constants of WebGL 2 are undefined in a WebGL 1 context
+    if (type === gl.SAMPLER_2D || type === gl.SAMPLER_2D_SHADOW || type === gl.INT_SAMPLER_2D || type === gl.UNSIGNED_INT_SAMPLER_2D) {
+        return 0;
+    }
+    if (type === gl.SAMPLER_CUBE || type === gl.SAMPLER_CUBE_SHADOW || type === gl.INT_SAMPLER_CUBE || type === gl.UNSIGNED_INT_SAMPLER_CUBE) {
+        return 1;
+    }
+    if (type === gl.SAMPLER_2D_ARRAY || type === gl.SAMPLER_2D_ARRAY_SHADOW || type === gl.INT_SAMPLER_2D_ARRAY || type === gl.UNSIGNED_INT_SAMPLER_2D_ARRAY) {
+        return 2;
+    }
+    if (type === gl.SAMPLER_3D || type === gl.INT_SAMPLER_3D || type === gl.UNSIGNED_INT_SAMPLER_3D) {
+        return 3;
+    }
+    return -1;
 }

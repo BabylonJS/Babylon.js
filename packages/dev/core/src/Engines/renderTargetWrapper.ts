@@ -255,7 +255,6 @@ export class RenderTargetWrapper {
      * Note that if samples equals 1 (no MSAA), no resolve is performed.
      */
     public resolveMSAATextures(): void {
-        this._flushLazyClearOfAttachments();
         if (this.isMulti) {
             this._engine.resolveMultiFramebuffer(this);
         } else {
@@ -313,18 +312,6 @@ export class RenderTargetWrapper {
             if (texture && engine._lazyClearTarget) {
                 engine._flushLazyClearOfTexture(texture);
             }
-        }
-    }
-
-    /**
-     * Issues the clear the engine recorded for this render target, or for a render target that shares an attachment with it (a
-     * texture, or a GPU resource two wrappers wrap): for what writes the attachments of the render target without binding it, as a
-     * resolve writes its textures
-     */
-    protected _flushLazyClearOfAttachments(): void {
-        const engine = this._engine;
-        if (engine._lazyClearPending) {
-            engine._flushLazyClearOfAttachments(this);
         }
     }
 
