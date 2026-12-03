@@ -260,6 +260,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         await scene.whenReadyAsync();
 
         const helper = getTransmissionHelper(scene);
+        const opaqueDefaultMaterial = scene.defaultMaterial;
         const transmissiveMaterial = helper._transparentMeshesCache[0].material;
         expect(transmissiveMaterial).toBeTruthy();
         scene.defaultMaterial = transmissiveMaterial;
@@ -268,6 +269,42 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         await scene.whenReadyAsync();
         expect(helper._opaqueMeshesCache).not.toContain(box);
         expect(helper._transparentMeshesCache).toContain(box);
+
+        // The scene doesn't notify a default material change: the next capture reclassifies the box.
+        scene.defaultMaterial = opaqueDefaultMaterial;
+        helper.getOpaqueTarget().render();
+        expect(helper._opaqueMeshesCache).toContain(box);
+        expect(helper._transparentMeshesCache).not.toContain(box);
+
+        // So does the ready check.
+        scene.defaultMaterial = transmissiveMaterial;
+        await scene.whenReadyAsync();
+        expect(helper._opaqueMeshesCache).not.toContain(box);
+        expect(helper._transparentMeshesCache).toContain(box);
+    });
+
+    it("should keep the refraction texture of a transmissive default material, also when the target is recreated", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const gltfMaterial = helper._transparentMeshesCache[0].material as PBRMaterial;
+        const defaultMaterial = new PBRMaterial("transmissiveDefault", scene);
+        defaultMaterial.subSurface.isRefractionEnabled = true;
+        const refractionTexture = new RenderTargetTexture("applicationRefraction", 64, scene);
+        defaultMaterial.subSurface.refractionTexture = refractionTexture;
+        scene.defaultMaterial = defaultMaterial;
+
+        const box = CreateBox("box", {}, scene);
+        await scene.whenReadyAsync();
+        expect(helper._transparentMeshesCache).toContain(box);
+        expect(defaultMaterial.subSurface.refractionTexture).toBe(refractionTexture);
+
+        const previousTarget = helper.getOpaqueTarget();
+        helper.updateOptions({ renderSize: 256 });
+        expect(helper.getOpaqueTarget()).not.toBe(previousTarget);
+        expect(gltfMaterial.subSurface.refractionTexture).toBe(helper.getOpaqueTarget());
+        expect(defaultMaterial.subSurface.refractionTexture).toBe(refractionTexture);
     });
 
     it("should handle merged mesh with MultiMaterial as 'mixed'", async () => {

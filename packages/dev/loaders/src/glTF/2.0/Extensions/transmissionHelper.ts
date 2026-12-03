@@ -114,6 +114,8 @@ export class TransmissionHelper {
     // request; removing the mesh drops the token, so a stale deferred classification does nothing.
     private _pendingClassifications = new Map<AbstractMesh, object>();
     private readonly _readyCheck = { isReady: () => this._areAllMeshesClassified() };
+    // The scene's default material that the meshes without a material were classified with, once one was.
+    private _classifiedDefaultMaterial: Nullable<Material> = null;
 
     // Material implementations registered by loaders. Each entry maps a material class
     // to its adapter class so the helper can classify and interact with materials
@@ -240,12 +242,35 @@ export class TransmissionHelper {
         if (!mesh.subMeshes?.length || !this._scene._hasDefaultMaterial) {
             return null;
         }
-        return this._scene.defaultMaterial;
+        this._checkDefaultMaterial();
+        return this._classifiedDefaultMaterial;
+    }
+
+    /**
+     * Reclassify the meshes without a material when the scene's default material, which they are drawn with, has changed.
+     * The scene doesn't notify the change, so it is checked before each capture, by the ready check, and before classifying
+     * a mesh with the default material.
+     */
+    private _checkDefaultMaterial(): void {
+        const defaultMaterial = this._scene.defaultMaterial;
+        if (defaultMaterial === this._classifiedDefaultMaterial) {
+            return;
+        }
+        const previousDefaultMaterial = this._classifiedDefaultMaterial;
+        this._classifiedDefaultMaterial = defaultMaterial;
+        if (previousDefaultMaterial) {
+            for (const mesh of this._opaqueMeshesCache.concat(this._transparentMeshesCache)) {
+                if (!mesh.material) {
+                    this._onMeshMaterialChanged(mesh);
+                }
+            }
+        }
     }
 
     /**
      * Classify a mesh's materials as transparent, opaque, or mixed.
-     * Sets the refraction background texture on any translucent materials found.
+     * Sets the refraction background texture on the translucent materials the mesh is given. The scene's default material,
+     * used by a mesh without a material, keeps its own: the application owns it.
      * For mixed MultiMaterial meshes, populates _translucentMaterialIndices so
      * their translucent submeshes can be excluded from the opaque render target.
      * @param mesh - The mesh to classify
@@ -256,6 +281,7 @@ export class TransmissionHelper {
         if (!material) {
             return "opaque";
         }
+        const bindsCapture = material === mesh.material;
 
         // Single material case
         if (!(material instanceof MultiMaterial)) {
@@ -264,7 +290,9 @@ export class TransmissionHelper {
                 return "opaque";
             }
             if (adapter.isTranslucent()) {
-                adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+                if (bindsCapture) {
+                    adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+                }
                 return "transparent";
             }
             return "opaque";
@@ -284,7 +312,9 @@ export class TransmissionHelper {
             const adapter = this._getOrCreateAdapter(subMat);
             if (adapter) {
                 if (adapter.isTranslucent()) {
-                    adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+                    if (bindsCapture) {
+                        adapter.refractionBackgroundTexture = this._opaqueRenderTarget;
+                    }
                     hasTranslucent = true;
                     translucentIndices.add(i);
                 } else {
@@ -371,6 +401,10 @@ export class TransmissionHelper {
         }
         if (reconcile) {
             this._reconcileMeshes();
+        }
+        // Checked only once the default material is used, so that the check doesn't create it.
+        if (this._classifiedDefaultMaterial) {
+            this._checkDefaultMaterial();
         }
         return this._pendingClassifications.size === 0;
     }
@@ -488,6 +522,10 @@ export class TransmissionHelper {
 
         let saveSceneEnvIntensity: number;
         this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
+            // Meshes without a material are drawn with the scene's default material, which may have changed since they were classified.
+            if (this._classifiedDefaultMaterial) {
+                this._checkDefaultMaterial();
+            }
             // Scene depth peeling uses the camera's prepass even with no transparent meshes.
             // Capture only the opaque background when OIT is active, without changing the camera pass.
             objectRenderer.renderTransparentMeshes = !this._scene._useOrderIndependentTransparency;
@@ -523,7 +561,8 @@ export class TransmissionHelper {
             this._savedSubMeshes.clear();
         });
 
-        // Update refraction textures on transparent and mixed meshes
+        // Update refraction textures on transparent and mixed meshes. A mesh without a material is drawn with the scene's
+        // default material, which isn't bound to the capture (see _classifyMeshMaterials).
         for (const mesh of this._transparentMeshesCache) {
             if (mesh.material) {
                 this._classifyMeshMaterials(mesh);
@@ -557,6 +596,7 @@ export class TransmissionHelper {
         this._materialObservers.forEach((observer) => observer?.remove());
         this._materialObservers.clear();
         this._pendingClassifications.clear();
+        this._classifiedDefaultMaterial = null;
 
         this._scene.removeIsReadyCheck(this._readyCheck);
         this._scene._transmissionHelper = undefined;
