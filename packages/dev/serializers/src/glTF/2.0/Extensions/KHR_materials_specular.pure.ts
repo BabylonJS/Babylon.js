@@ -398,6 +398,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * - With a scene, otherwise, makes its internal texture itself, as a video texture does, so the export waits for
      *   it to load.
      * A texture disposed since the export read it fails the export too. Every wait ends when the extension is disposed.
+     * The export only gets here once the scene is ready, unless it does not wait for it (exportWithoutWaitingForScene).
+     * A video texture whose video fails to load reports no load error (loadingError), so its material is not ready
+     * while it is blocking, and an export that waits for the scene never starts; it must be nonblocking to fail here.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is

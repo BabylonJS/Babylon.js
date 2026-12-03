@@ -130,6 +130,12 @@ export interface IExportOptions {
 
     /**
      * Begin serialization without waiting for the scene to be ready. Defaults to false.
+     *
+     * A blocking texture that failed to load with a load error (loadingError) does not keep its material from being
+     * ready. A video texture whose video fails to load reports no load error, so while a material uses it as a blocking
+     * texture, the scene is never ready and an export that waits for it never starts. Make such a texture nonblocking
+     * (`isBlocking = false`) for the export to start, and fail for an OpenPBR specular map whose video fails to load
+     * (KHR_materials_specular).
      */
     exportWithoutWaitingForScene?: boolean;
 
