@@ -7,7 +7,6 @@ import { type Material } from "core/Materials/material";
 import { type IKHRInteractivity } from "babylonjs-gltf2interface";
 import { type GLTFData } from "./glTFData";
 import { GLTFExporter } from "./glTFExporter";
-import { Logger } from "core/Misc/logger";
 
 /**
  * Indexed glTF root collections that KHR_interactivity references can target.
@@ -170,9 +169,9 @@ export interface IExportOptions {
 
 /**
  * Generates an export, then disposes the exporter, which releases what the extensions made for it, also when the
- * export fails. A failure to dispose is logged, with the name of the extension. When the export fails, its error is
- * kept; when it succeeds, the first failure to dispose fails it with what the extension threw, once every extension
- * is disposed.
+ * export fails. A failure to dispose is logged, with the name of the extension, and a log callback that throws is
+ * ignored. When the export fails, its error is kept; when it succeeds, the first failure to dispose fails it with what
+ * the extension threw, once every extension is disposed.
  * @param exporter The exporter
  * @param generateAsync Generates the export
  * @returns The exported data
@@ -186,11 +185,8 @@ async function GenerateAndDisposeAsync(exporter: GLTFExporter, generateAsync: ()
         throw error;
     }
     const failures = exporter._disposeExtensions();
-    for (const failure of failures) {
-        Logger.Error(failure.message);
-    }
     if (failures.length) {
-        // Reject with what the extension threw, as the message logged above names the extension.
+        // Reject with what the extension threw, as the logged message names the extension.
         throw failures[0].error;
     }
     return data;

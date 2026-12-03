@@ -488,25 +488,28 @@ export class GLTFExporter {
      * another fails to, and a failure is logged rather than thrown, so that it cannot hide why an export failed.
      */
     public dispose() {
-        for (const failure of this._disposeExtensions()) {
-            Logger.Error(failure.message);
-        }
+        this._disposeExtensions();
     }
 
     /**
-     * Disposes every extension, even when another fails to.
-     * @returns The extensions that failed to dispose: the name of each, the value it threw, and a message that names it
+     * Disposes every extension, even when another fails to, and logs each failure with the name of the extension.
+     * Logging cannot change how the export settles, so a log callback that throws is ignored.
+     * @returns The extensions that failed to dispose: the name of each and the value it threw
      * @internal
      */
-    public _disposeExtensions(): { extension: string; error: unknown; message: string }[] {
-        const failures: { extension: string; error: unknown; message: string }[] = [];
+    public _disposeExtensions(): { extension: string; error: unknown }[] {
+        const failures: { extension: string; error: unknown }[] = [];
         for (const key in this._extensions) {
             const extension = this._extensions[key];
             try {
                 extension.dispose();
             } catch (error) {
-                const message = `glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`;
-                failures.push({ extension: key, error, message });
+                failures.push({ extension: key, error });
+                try {
+                    Logger.Error(`glTF exporter: the ${key} extension failed to dispose: ${error instanceof Error ? error.message : String(error)}`);
+                } catch {
+                    // An application log callback threw; the failure is still reported through the return value.
+                }
             }
         }
         return failures;

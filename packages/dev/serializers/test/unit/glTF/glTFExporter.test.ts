@@ -371,6 +371,39 @@ describe("glTF exporter", () => {
                 expect(loggedErrors).toEqual(["glTF exporter: the test_failing extension failed to dispose: Forced cleanup failure"]);
             });
         }
+
+        // An application log callback that throws, as for every entry logged while the extensions are disposed.
+        for (const format of ["gltf", "glb"] as const) {
+            for (const failure of ["export", "cleanup"] as const) {
+                it(`rejects with the ${failure} failure when the log callback throws (${format})`, async () => {
+                    if (failure === "cleanup") {
+                        GLTFExporter.UnregisterExtension("test_failing");
+                        GLTFExporter.RegisterExtension("test_failing", () => ({ ...createExtension("test_failing", true), preGenerateBinaryAsync: undefined }), 0);
+                    }
+                    CreateBox("box", {}, testScene.scene);
+                    const loggedErrors: string[] = [];
+                    vi.spyOn(console, "error").mockImplementation(() => {});
+                    const onNewCacheEntry = Logger.OnNewCacheEntry;
+                    Logger.OnNewCacheEntry = (entry) => {
+                        loggedErrors.push(entry);
+                        throw new Error("Forced log failure");
+                    };
+                    let rejection: unknown;
+                    try {
+                        const exportAsync = format === "gltf" ? GLTF2Export.GLTFAsync : GLTF2Export.GLBAsync;
+                        await exportAsync(testScene.scene, "model", { exportWithoutWaitingForScene: true }).catch((error) => (rejection = error));
+                    } finally {
+                        Logger.OnNewCacheEntry = onNewCacheEntry;
+                    }
+
+                    // The export error, or the very value the extension threw when only cleanup fails.
+                    expect((rejection as Error).message).toBe(failure === "export" ? "Forced export failure" : "Forced cleanup failure");
+                    expect(rejection === cleanupError).toBe(failure === "cleanup");
+                    expect(disposed).toEqual(["test_failing", "test_disposed"]);
+                    expect(loggedErrors).toEqual([expect.stringContaining("glTF exporter: the test_failing extension failed to dispose: Forced cleanup failure")]);
+                });
+            }
+        }
     });
 
     // A KHR_interactivity provider that resolves materials, as a graph that references them does, and can report them
