@@ -10,16 +10,29 @@ const baseUrl = "http://127.0.0.1:1374/esm/";
 const buildScript = resolve(__dirname, "../scripts/build-esm-bundles.mjs");
 const serverScript = resolve(__dirname, "../scripts/serve-esm-bundles.mjs");
 const frameworkExternalFixture = resolve(__dirname, "fixtures/esm-framework-external/public.js");
+const frameworkExternalMaterialsFixture = resolve(__dirname, "fixtures/esm-framework-external/materials.js");
 const execFileAsync = promisify(execFile);
 let server: ChildProcess | undefined;
 let testRoot: string | undefined;
 
 test.beforeAll(async () => {
     testRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-test-"));
-    await execFileAsync(process.execPath, [buildScript, "--outdir", testRoot, "--extra-public-module", `@babylonjs/gui=${frameworkExternalFixture}`], {
-        cwd: process.cwd(),
-        timeout: 45_000,
-    });
+    await execFileAsync(
+        process.execPath,
+        [
+            buildScript,
+            "--outdir",
+            testRoot,
+            "--extra-public-module",
+            `@babylonjs/gui=${frameworkExternalFixture}`,
+            "--extra-public-module",
+            `@babylonjs/materials=${frameworkExternalMaterialsFixture}`,
+        ],
+        {
+            cwd: process.cwd(),
+            timeout: 45_000,
+        }
+    );
     const child = spawn(process.execPath, [serverScript, "--root", testRoot, "--host", "127.0.0.1", "--port", "1374"], {
         cwd: process.cwd(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -80,25 +93,31 @@ test("module export inspection preserves aliases through a cyclic barrel", async
     const { stdout: barrelStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", barrel], { cwd: process.cwd() });
     const barrelExports = JSON.parse(barrelStdout);
     expect(barrelExports.Bar).toEqual(barrelExports.Foo);
-    expect(barrelExports.First).toEqual(barrelExports.Foo);
-    expect(barrelExports.Second).toEqual(barrelExports.Foo);
-    expect(barrelExports.Third).toEqual(barrelExports.Foo);
+    expect(barrelExports.First).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
+    expect(barrelExports.Second).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
+    expect(barrelExports.Third).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
     expect(barrelExports.Bar.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
 
     const nested = resolve(__dirname, "fixtures/esm-export-cycle/nested.js");
     const commented = resolve(__dirname, "fixtures/esm-export-cycle/commented.js");
     const namespaceBarrel = resolve(__dirname, "fixtures/esm-export-cycle/namespace/barrel.js");
+    const sourceAliasCycle = resolve(__dirname, "fixtures/esm-export-cycle/source-alias/a.js");
     const ambiguityDirectory = resolve(__dirname, "fixtures/esm-export-cycle/ambiguity");
     const ambiguityFiles = ["a.js", "b.js", "c.js"].map((file) => resolve(ambiguityDirectory, file));
     const { stdout: commentedStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", commented], { cwd: process.cwd() });
     const commentedExports = JSON.parse(commentedStdout);
-    expect(commentedExports.CommentedFoo).toEqual(barrelExports.Foo);
-    expect(commentedExports.BraceCommentedFoo).toEqual(barrelExports.Foo);
-    expect(commentedExports.QuotedFoo).toEqual(barrelExports.Foo);
+    expect(commentedExports.CommentedFoo).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
+    expect(commentedExports.BraceCommentedFoo).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
+    expect(commentedExports.QuotedFoo).toMatchObject({ origin: barrelExports.Foo.origin, identityName: barrelExports.Foo.identityName });
     const { stdout: namespaceStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", namespaceBarrel], {
         cwd: process.cwd(),
     });
     expect(JSON.parse(namespaceStdout).Value).toBeUndefined();
+    const { stdout: sourceAliasStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", sourceAliasCycle], {
+        cwd: process.cwd(),
+        timeout: 5000,
+    });
+    expect(JSON.parse(sourceAliasStdout).X.origin).toMatch(/fixtures\/esm-export-cycle\/foo\.js$/);
     for (const ambiguityFile of ambiguityFiles) {
         const { stdout: ambiguityStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-exports", ambiguityFile], {
             cwd: process.cwd(),
@@ -107,12 +126,16 @@ test("module export inspection preserves aliases through a cyclic barrel", async
         expect(JSON.parse(ambiguityStdout).X).toBeUndefined();
     }
 
-    const { stdout: statsStdout } = await execFileAsync(process.execPath, [buildScript, "--inspect-module-export-stats", nested, commented, namespaceBarrel, ...ambiguityFiles], {
-        cwd: process.cwd(),
-    });
+    const { stdout: statsStdout } = await execFileAsync(
+        process.execPath,
+        [buildScript, "--inspect-module-export-stats", nested, commented, namespaceBarrel, sourceAliasCycle, ...ambiguityFiles],
+        {
+            cwd: process.cwd(),
+        }
+    );
     const stats = JSON.parse(statsStdout);
-    expect(stats.rootCount).toBe(6);
-    expect(stats.moduleCount).toBe(18);
+    expect(stats.rootCount).toBe(7);
+    expect(stats.moduleCount).toBe(23);
     expect(stats.resolutionRuns).toBe(1);
     expect(stats.resolutionVisits).toBe(stats.resolutionPasses * stats.moduleCount);
     expect(stats.resolutionPasses).toBeLessThanOrEqual(stats.moduleCount + 1);
@@ -162,7 +185,10 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
             const loaders = await import(`${url}babylonjs.loaders.esm.js`);
             const materials = await import(`${url}babylonjs.materials.esm.js`);
             await import(`${url}babylonjs.serializers.esm.js`);
-            await import(`${url}babylonjs.postProcess.esm.js`);
+            const postProcessUrl = `${url}babylonjs.postProcess.esm.js`;
+            const postProcessesWereLazy = performance.getEntriesByName(postProcessUrl).length === 0;
+            const dynamicPostProcesses = await gui.loadFixturePostProcesses();
+            const postProcesses = await import(postProcessUrl);
             await import(`${url}babylonjs.proceduralTextures.esm.js`);
             await import(`${url}babylonjs.addons.esm.js`);
 
@@ -178,7 +204,11 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 guiUsesCoreDynamicTexture: Object.getPrototypeOf(gui.AdvancedDynamicTexture.prototype) === core.DynamicTexture.prototype,
                 guiReexportUsesCoreObservable: gui.FixtureObservable === core.Observable,
                 guiQuotedImportIsPreserved: gui.FixtureQuotedFoo === gui.FixtureFoo,
+                guiStringNamedExportIsPreserved: typeof gui["*"] === "object",
                 guiReexportUsesManifestGLTF2Loader: gui.FixtureGLTF2Loader === gltf2Loader,
+                consumerNamespacesAreShared: gui.FixtureObservableNamespace === materials.FixtureObservableNamespace,
+                dynamicProviderStayedLazy: postProcessesWereLazy,
+                dynamicProviderUsesMappedNamespace: dynamicPostProcesses.BlackAndWhitePostProcess === postProcesses.BlackAndWhitePostProcess,
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
                 gltfRegistered: core.SceneLoader.IsPluginForExtensionAvailable(".gltf"),
                 gltfLoaderAliasesAreFunctions: typeof gltf1Loader === "function" && typeof gltf2Loader === "function",
@@ -198,7 +228,11 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.guiUsesCoreDynamicTexture).toBe(true);
     expect(result.guiReexportUsesCoreObservable).toBe(true);
     expect(result.guiQuotedImportIsPreserved).toBe(true);
+    expect(result.guiStringNamedExportIsPreserved).toBe(true);
     expect(result.guiReexportUsesManifestGLTF2Loader).toBe(true);
+    expect(result.consumerNamespacesAreShared).toBe(true);
+    expect(result.dynamicProviderStayedLazy).toBe(true);
+    expect(result.dynamicProviderUsesMappedNamespace).toBe(true);
     expect(result.materialUsesCorePushMaterial).toBe(true);
     expect(result.gltfRegistered).toBe(true);
     expect(result.gltfLoaderAliasesAreFunctions).toBe(true);
