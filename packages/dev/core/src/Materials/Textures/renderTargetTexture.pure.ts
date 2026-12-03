@@ -436,8 +436,10 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     protected _renderTargetOptions: RenderTargetCreationOptions;
     private _canRescale = true;
     protected _renderTarget: Nullable<RenderTargetWrapper> = null;
-    private _currentFaceIndex: number;
-    private _currentLayer: number;
+    /** @internal the face and the layer of the pass being rendered */
+    public _currentFaceIndex: number;
+    /** @internal */
+    public _currentLayer: number;
     private _currentUseCameraPostProcess: boolean;
     private _currentDumpForDebug: boolean;
     private _dontDisposeObjectRenderer = false;

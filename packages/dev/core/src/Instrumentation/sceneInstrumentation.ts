@@ -48,6 +48,9 @@ export class SceneInstrumentation implements IDisposable {
     private _onCameraClearInActiveMeshesEvaluationObserver: Nullable<Observer<boolean>> = null;
     private _cameraClearStartTime = 0;
     private _cameraClearTime = 0;
+    // Whether the evaluation, and a clear in it, started: an observer added meanwhile is told of their end only
+    private _activeMeshesEvaluationStarted = false;
+    private _cameraClearStarted = false;
     private _onBeforeRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
     private _onAfterRenderTargetsRenderObserver: Nullable<Observer<ObjectRenderer>>[] = [];
 
@@ -103,12 +106,18 @@ export class SceneInstrumentation implements IDisposable {
             this._onBeforeActiveMeshesEvaluationObserver = this.scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
                 Tools.StartPerformanceCounter("Active meshes evaluation");
                 this._cameraClearTime = 0;
+                this._cameraClearStarted = false;
+                this._activeMeshesEvaluationStarted = true;
                 this._activeMeshesEvaluationTime.beginMonitoring();
             });
             this.scene._observersDrawingIntoCameraTarget.set(this._onBeforeActiveMeshesEvaluationObserver, () => false);
 
             this._onAfterActiveMeshesEvaluationObserver = this.scene.onAfterActiveMeshesEvaluationObservable.add(() => {
                 Tools.EndPerformanceCounter("Active meshes evaluation");
+                if (!this._activeMeshesEvaluationStarted) {
+                    return;
+                }
+                this._activeMeshesEvaluationStarted = false;
                 this._activeMeshesEvaluationTime.endMonitoring(false);
                 if (this._cameraClearTime !== 0) {
                     this._activeMeshesEvaluationTime.addCount(-this._cameraClearTime, false);
@@ -119,7 +128,9 @@ export class SceneInstrumentation implements IDisposable {
             this._onCameraClearInActiveMeshesEvaluationObserver = this.scene._onCameraClearInActiveMeshesEvaluationObservable.add((starts) => {
                 if (starts) {
                     this._cameraClearStartTime = PrecisionDate.Now;
-                } else {
+                    this._cameraClearStarted = this._activeMeshesEvaluationStarted;
+                } else if (this._cameraClearStarted) {
+                    this._cameraClearStarted = false;
                     this._cameraClearTime += PrecisionDate.Now - this._cameraClearStartTime;
                 }
             });
