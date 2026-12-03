@@ -19,11 +19,17 @@ export function RegisterThinEngineScissor(): void {
         // Change state
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(x, y, width, height);
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
     };
 
     ThinEngine.prototype.disableScissor = function (): void {
         const gl = this._gl;
 
         gl.disable(gl.SCISSOR_TEST);
+        this._currentScissorEnabled = false;
     };
 }

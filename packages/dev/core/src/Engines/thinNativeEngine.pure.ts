@@ -813,6 +813,11 @@ export class ThinNativeEngine extends ThinEngine {
         this._commandBufferEncoder.encodeCommandArgAsFloat32(width);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(height);
         this._commandBufferEncoder.finishEncodingCommand();
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
     }
 
     /**
@@ -825,6 +830,7 @@ export class ThinNativeEngine extends ThinEngine {
         this._commandBufferEncoder.encodeCommandArgAsFloat32(0);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(0);
         this._commandBufferEncoder.finishEncodingCommand();
+        this._currentScissorEnabled = false;
     }
 
     /**

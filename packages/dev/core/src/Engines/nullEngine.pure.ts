@@ -1110,6 +1110,28 @@ export class NullEngine extends Engine {
     }
 
     /**
+     * Enable scissor test on a specific rectangle (ie. render will only be executed on a specific portion of the screen)
+     * @param x defines the x-coordinate of the bottom left corner of the scissor rectangle
+     * @param y defines the y-coordinate of the bottom left corner of the scissor rectangle
+     * @param width defines the width of the scissor rectangle
+     * @param height defines the height of the scissor rectangle
+     */
+    public override enableScissor(x: number, y: number, width: number, height: number): void {
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
+    }
+
+    /**
+     * Disable previously set scissor test rectangle
+     */
+    public override disableScissor(): void {
+        this._currentScissorEnabled = false;
+    }
+
+    /**
      * Unbind the current render target texture from the webGL context
      * @param rtWrapper defines the render target wrapper to unbind
      * @param disableGenerateMipMaps defines a boolean indicating that mipmaps must not be generated

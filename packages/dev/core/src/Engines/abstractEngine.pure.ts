@@ -1431,6 +1431,20 @@ export abstract class AbstractEngine {
     public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>) => void> = null;
 
     /**
+     * @internal
+     * The scissor test that enableScissor and disableScissor set last: whether it is enabled, and its rectangle
+     */
+    public _currentScissorEnabled = false;
+    /** @internal */
+    public _currentScissorX = 0;
+    /** @internal */
+    public _currentScissorY = 0;
+    /** @internal */
+    public _currentScissorWidth = 0;
+    /** @internal */
+    public _currentScissorHeight = 0;
+
+    /**
      * Update the sampling mode of a given texture
      * @param texture defines the texture to update
      * @param wrapU defines the texture wrap mode of the u coordinates

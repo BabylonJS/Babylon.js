@@ -5174,6 +5174,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _recordedClearColorWrite = true;
     private _recordedClearDepthMask = true;
     private _recordedClearStencilMask = 0xff;
+    private _recordedClearScissorEnabled = false;
+    private _recordedClearScissorX = 0;
+    private _recordedClearScissorY = 0;
+    private _recordedClearScissorWidth = 0;
+    private _recordedClearScissorHeight = 0;
 
     /**
      * @internal
@@ -5208,11 +5213,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._recordedClearColorWrite = engine.getColorWrite();
         this._recordedClearDepthMask = engine.depthCullingState.depthMask;
         this._recordedClearStencilMask = engine.stencilState.mask;
+        this._recordedClearScissorEnabled = !!engine._currentScissorEnabled;
+        this._recordedClearScissorX = engine._currentScissorX;
+        this._recordedClearScissorY = engine._currentScissorY;
+        this._recordedClearScissorWidth = engine._currentScissorWidth;
+        this._recordedClearScissorHeight = engine._currentScissorHeight;
     }
 
     /**
-     * Issues the recorded clear of the camera's target into the bound target, with the color, depth and stencil writes it was recorded
-     * with (a pass may have turned the color writes off, as PCF shadows do), and gives the bound target its own writes back after it
+     * Issues the recorded clear of the camera's target into the bound target, with the color, depth and stencil writes and the scissor
+     * test it was recorded with (a pass may have turned the color writes off, as PCF shadows do, or set a scissor), and gives the bound
+     * target its own writes and scissor test back after it
      */
     private _issueRecordedCameraClear(): void {
         const engine = this._engine;
@@ -5221,15 +5232,55 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const colorWrite = engine.getColorWrite();
         const depthMask = depthCullingState.depthMask;
         const stencilMask = stencilState.mask;
+        const scissorEnabled = !!engine._currentScissorEnabled;
+        const scissorX = engine._currentScissorX;
+        const scissorY = engine._currentScissorY;
+        const scissorWidth = engine._currentScissorWidth;
+        const scissorHeight = engine._currentScissorHeight;
+        const scissorChanged =
+            scissorEnabled !== this._recordedClearScissorEnabled ||
+            (scissorEnabled &&
+                (scissorX !== this._recordedClearScissorX ||
+                    scissorY !== this._recordedClearScissorY ||
+                    scissorWidth !== this._recordedClearScissorWidth ||
+                    scissorHeight !== this._recordedClearScissorHeight));
         engine.setColorWrite(this._recordedClearColorWrite);
         depthCullingState.depthMask = this._recordedClearDepthMask;
         stencilState.mask = this._recordedClearStencilMask;
         try {
+            if (scissorChanged) {
+                this._setScissor(
+                    this._recordedClearScissorEnabled,
+                    this._recordedClearScissorX,
+                    this._recordedClearScissorY,
+                    this._recordedClearScissorWidth,
+                    this._recordedClearScissorHeight
+                );
+            }
             engine.clear(this._recordedClearBackBuffer ? this._recordedClearColor : null, this._recordedClearBackBuffer, this._recordedClearDepth, this._recordedClearStencil);
         } finally {
             engine.setColorWrite(colorWrite);
             depthCullingState.depthMask = depthMask;
             stencilState.mask = stencilMask;
+            if (scissorChanged) {
+                this._setScissor(scissorEnabled, scissorX, scissorY, scissorWidth, scissorHeight);
+            }
+        }
+    }
+
+    /**
+     * Sets the engine's scissor test (only called when it was set, so the engine has enableScissor and disableScissor)
+     * @param enabled whether the scissor test is enabled
+     * @param x the x-coordinate of the bottom left corner of the rectangle
+     * @param y the y-coordinate of the bottom left corner of the rectangle
+     * @param width the width of the rectangle
+     * @param height the height of the rectangle
+     */
+    private _setScissor(enabled: boolean, x: number, y: number, width: number, height: number): void {
+        if (enabled) {
+            this._engine.enableScissor(x, y, width, height);
+        } else {
+            this._engine.disableScissor();
         }
     }
 

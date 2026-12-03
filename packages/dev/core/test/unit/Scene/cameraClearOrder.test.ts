@@ -2315,6 +2315,33 @@ describe("Clear of a camera's target", () => {
                 ]);
             });
 
+            // A hook in a render target's pass that sets a scissor, then binds the camera's output to draw into it: the clear that bind
+            // brings clears what the clear before the render targets clears (no scissor there), and the hook finds its scissor again
+            it("clears the camera's target with the scissor of the clear's time when a hook in a pass sets one before binding it", () => {
+                const scissors: string[] = [];
+                const Scissor = () =>
+                    engine._currentScissorEnabled ? `${engine._currentScissorX} ${engine._currentScissorY} ${engine._currentScissorWidth} ${engine._currentScissorHeight}` : "none";
+                vi.mocked(engine.clear).mockImplementation(() => {
+                    if (Bound() === "output") {
+                        scissors.push(`clear: ${Scissor()}`);
+                    }
+                });
+                background.customRenderFunction = () => {
+                    engine.enableScissor(2, 3, 4, 5);
+                    engine.bindFramebuffer(output.renderTarget!);
+                    scissors.push(`paint: ${Scissor()}`);
+                    engine.bindFramebuffer(background.renderTarget!);
+                    engine.disableScissor();
+                };
+
+                for (let frame = 0; frame < 3; frame++) {
+                    scissors.length = 0;
+                    scene.render();
+                    engine.endFrame();
+                    expect(scissors).toEqual(["clear: none", "paint: 2 3 4 5"]);
+                }
+            });
+
             // A clear that a bind in a render target's pass brings, and that throws, gives the pass its color writes back and leaves
             // its clip planes alone; the scene stops watching the binds
             it("gives a render target's pass its state back when the camera's clear in it throws", () => {
