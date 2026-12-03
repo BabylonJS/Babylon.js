@@ -2176,4 +2176,84 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(bound.every((texture) => texture === lastTarget.textures[depthIndex].getInternalTexture())).toBe(true);
         expect([bound[0].width, bound[0].height]).toEqual(last === "canvas" ? CanvasSize : [64, 32]);
     });
+
+    const taaOnEach = (cameras: Camera[]) => () => {
+        const pipelines = cameras.map((taaCamera, i) => new TAARenderingPipeline(`taa ${i}`, scene, [taaCamera]));
+        pipelines.forEach((pipeline) => (pipeline.reprojectHistory = true));
+        return pipelines[0];
+    };
+
+    const cameraless = () => {
+        const texture = new RenderTargetTexture("texture", { width: 40, height: 24 }, scene);
+        texture.renderList = [];
+        texture.useCameraPostProcesses = true;
+        return texture;
+    };
+
+    // A texture without a camera of its own, rendered by hand, renders the TAA of whichever camera draws it. Once a camera lists it, it
+    // counts as listed: only that camera keeps the size of the canvas.
+    it("counts a texture first rendered by hand, then listed by a camera, with that camera only", async () => {
+        const cameras = [camera("first", [64, 32]), camera("second", [48, 80])];
+        await setup(cameras, { pipeline: taaOnEach(cameras) });
+        const texture = cameraless();
+        const observer = scene.onBeforeCameraRenderObservable.add((rendered) => rendered === cameras[0] && texture.render());
+        await settle();
+        expect(boundSizes()).toEqual([
+            ["first", ...CanvasSize],
+            ["second", ...CanvasSize],
+        ]);
+
+        scene.onBeforeCameraRenderObservable.remove(observer);
+        cameras[0].customRenderTargets.push(texture);
+        for (let i = 0; i < 3; i++) {
+            frame();
+            expect(boundSizes()).toEqual([
+                ["first", ...CanvasSize],
+                ["second", 48, 80],
+            ]);
+        }
+    });
+
+    // A rig camera renders its list with each of its eyes: the prepass of a texture without a camera of its own keeps the size of the canvas
+    // in the renders of every eye when a post-process of one of the eyes keeps state sized from its input, instead of alternating sizes.
+    it("keeps at the size of the canvas, for every eye, the prepass of a texture that a rig camera lists when one eye keeps sized state", async () => {
+        const xr = rig("xr", [
+            [96, 64],
+            [96, 64],
+        ]);
+        await setup([xr]);
+        // (state kept per camera, like a TAA history, on the right eye only)
+        new PassPostProcess("per camera state", 1, xr._rigCameras[1])._prePassSizedState = "perCamera";
+        const texture = cameraless();
+        xr.customRenderTargets.push(texture);
+        const renders: string[] = [];
+        texture.onAfterRenderObservable.add(() =>
+            renders.push(`${scene.activeCamera!.name} ${texture._prePassRenderTarget!.getRenderWidth()}x${texture._prePassRenderTarget!.getRenderHeight()}`)
+        );
+        await settle();
+        take(created);
+        take(disposed);
+        renders.length = 0;
+        frames(3);
+        expect(renders).toEqual(Array.from({ length: 3 }, () => [`xr_L ${CanvasSize.join("x")}`, `xr_R ${CanvasSize.join("x")}`]).flat());
+        expect(take(created)).toEqual([]);
+        expect(take(disposed)).toEqual([]);
+    });
+
+    // A texture of the render targets of the scene, also rendered by hand between the cameras, counts in exactly the frames it is listed in
+    it("does not count a texture of the render targets of the scene after it is taken out, when it was also rendered by hand in the frame", async () => {
+        const main = camera("main", [64, 32]);
+        const other = camera("other", [48, 80]);
+        await setup([main, other], { pipeline: taaOnEach([main]) });
+        const texture = auxiliary(main);
+        scene.customRenderTargets.push(texture);
+        const observer = scene.onBeforeCameraRenderObservable.add((rendered) => rendered === other && texture.render());
+        await settle();
+        expect(boundSizes()[0]).toEqual(["main", ...CanvasSize]);
+
+        scene.customRenderTargets.splice(scene.customRenderTargets.indexOf(texture), 1);
+        scene.onBeforeCameraRenderObservable.remove(observer);
+        frame();
+        expect(boundSizes()[0]).toEqual(["main", 64, 32]);
+    });
 });

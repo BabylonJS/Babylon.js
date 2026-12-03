@@ -42,7 +42,9 @@ export function CreatePrePassTexturePlan(): IPrePassTexturePlan {
  * @internal
  */
 export function PlanPrePassTexture(plan: IPrePassTexturePlan, target: PrePassRenderTarget, camera: Nullable<Camera>, last: number, gathered: boolean): void {
-    target._renderId = Math.max(target._renderId, last);
+    if (last !== Infinity) {
+        target._renderId = Math.max(target._renderId, last);
+    }
     let index = 0;
     while (index < plan.count && (plan.targets[index] !== target || plan.cameras[index] !== camera)) {
         index++;
@@ -88,6 +90,18 @@ export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: numb
 /**
  * @param plan the plan
  * @param index an entry of the plan
+ * @param renderId the render of the scene
+ * @returns true if the entry counts in that render. A texture rendered by hand counts only in the renders that do not schedule it.
+ * @internal
+ */
+export function CountsIn(plan: IPrePassTexturePlan, index: number, renderId: number): boolean {
+    const target = plan.targets[index];
+    return !!target && plan.last[index] >= renderId && (plan.last[index] !== Infinity || target._renderId < renderId);
+}
+
+/**
+ * @param plan the plan
+ * @param index an entry of the plan
  * @param camera the camera being rendered
  * @returns the post-processes the texture of the entry renders: its own, or those of its camera, else those of the camera scheduling it
  * (the camera given when it is that camera or one of its eyes, or when the scene schedules the texture, else its first eye)
@@ -122,6 +136,7 @@ export function KeepsSizedState(postProcesses: Nullable<Nullable<PostProcess>[]>
 /**
  * @param plan the plan
  * @param target the prepass target of a render target texture rendering the post-processes of the camera drawing it
+ * @param renderId the render of the scene
  * @param sceneCamera the camera rendering the render targets of the scene
  * @param postProcesses receives the post-processes of every camera scheduling the texture, whose layout its prepass takes
  * @returns false if the texture is not planned, or has a camera of its own
@@ -130,6 +145,7 @@ export function KeepsSizedState(postProcesses: Nullable<Nullable<PostProcess>[]>
 export function CollectPlannedPostProcesses(
     plan: IPrePassTexturePlan,
     target: PrePassRenderTarget,
+    renderId: number,
     sceneCamera: Nullable<Camera>,
     postProcesses: Nullable<PostProcess>[]
 ): boolean {
@@ -137,8 +153,9 @@ export function CollectPlannedPostProcesses(
     postProcesses.length = 0;
     let found = false;
     for (let i = 0; texture.useCameraPostProcesses && !texture.activeCamera && i < plan.count; i++) {
-        const camera = plan.targets[i] === target ? (plan.cameras[i] ?? sceneCamera) : null;
-        found ||= plan.targets[i] === target;
+        const planned = plan.targets[i] === target && CountsIn(plan, i, renderId);
+        const camera = planned ? (plan.cameras[i] ?? sceneCamera) : null;
+        found ||= planned;
         // (a rig camera renders its list with each of its eyes)
         const eyes = camera ? camera._rigCameras.length : 0;
         for (let j = 0; camera && j < Math.max(1, eyes); j++) {

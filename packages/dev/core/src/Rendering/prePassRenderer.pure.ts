@@ -19,6 +19,7 @@ import { type SmartArrayNoDuplicate } from "../Misc/smartArray";
 import {
     type IPrePassTexturePlan,
     CollectPlannedPostProcesses,
+    CountsIn,
     CreatePrePassTexturePlan,
     GetPlannedPostProcesses,
     KeepsSizedState,
@@ -242,6 +243,7 @@ export class PrePassRenderer {
     // The targets of the scene, the default one first: one per size of camera output
     private readonly _sceneTargets: PrePassRenderTarget[] = [];
     private _sceneRenderId = 0;
+    private _sceneRenderFrameId = -1;
     // The target of the scene that a camera rendered through last (null: the default one)
     private _lastSceneTarget: Nullable<PrePassRenderTarget> = null;
     // The render target textures with a prepass that the scene schedules, created with the first of them
@@ -283,6 +285,7 @@ export class PrePassRenderer {
             this._currentTarget = this._enabled && this.defaultRT.enabled ? (this._lastSceneTarget = this._getSceneTarget(camera)) : this.defaultRT;
         } else {
             this._sceneRenderId++;
+            this._sceneRenderFrameId = this._scene.getFrameId();
             this._sweepSceneTargets();
             this._planRenderTargets();
             this._currentTarget = this.defaultRT;
@@ -323,10 +326,16 @@ export class PrePassRenderer {
         if (this._keepsCanvasSize || KeepsSizedState(this._getPostProcessesSource(target))) {
             return true;
         }
+        // A texture rendering the post-processes of the camera drawing it: those of every camera scheduling it (each eye of a rig camera)
+        const texture = target.renderTargetTexture!;
         const plan = this._plan;
-        for (let i = 0; plan && i < plan.count; i++) {
-            if (plan.targets[i] === target && plan.last[i] >= this._sceneRenderId && KeepsSizedState(GetPlannedPostProcesses(plan, i, this._scene.activeCamera))) {
-                return true;
+        for (let i = 0; plan && texture.useCameraPostProcesses && !texture.activeCamera && i < plan.count; i++) {
+            const camera = plan.targets[i] === target && CountsIn(plan, i, this._sceneRenderId) ? (plan.cameras[i] ?? this._scene.activeCamera) : null;
+            const eyes = camera ? camera._rigCameras.length : 0;
+            for (let j = 0; camera && j < Math.max(1, eyes); j++) {
+                if (KeepsSizedState(eyes ? camera._rigCameras[j]._postProcesses : camera._postProcesses)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -421,12 +430,12 @@ export class PrePassRenderer {
     }
 
     // The render targets of the scene render before the render of the scene starts (see _setRenderTarget): they count in it from their
-    // render, as a texture rendered once does only then. A texture rendered without the scene scheduling it (texture.render() from an
+    // render, as a texture rendered once does only then (rendered by hand once it started, in that render only). A texture rendered without the scene scheduling it (texture.render() from an
     // observer) counts from its first render until it is disposed, however sparse its renders are.
     private _onTextureRender(target: PrePassRenderTarget, plan: IPrePassTexturePlan): void {
         const scene = this._scene;
         if (scene.renderTargetsEnabled && scene.customRenderTargets.indexOf(target.renderTargetTexture!) !== -1) {
-            PlanPrePassTexture(plan, target, null, this._sceneRenderId + 1, false);
+            PlanPrePassTexture(plan, target, null, this._sceneRenderId + (this._sceneRenderFrameId === scene.getFrameId() ? 0 : 1), false);
         } else if (target._renderId < this._sceneRenderId) {
             PlanPrePassTexture(plan, target, null, Infinity, false);
         }
@@ -732,7 +741,7 @@ export class PrePassRenderer {
             if (
                 texture &&
                 !texture.noPrePassRenderer &&
-                plan.last[i] >= this._sceneRenderId &&
+                CountsIn(plan, i, this._sceneRenderId) &&
                 KeepsSizedState(postProcesses, "perCamera", GetPlannedPostProcesses(plan, i, camera))
             ) {
                 return true;
@@ -1377,7 +1386,7 @@ export class PrePassRenderer {
         for (let i = 0; i < this.renderTargets.length; i++) {
             if (this.renderTargets[i].renderTargetTexture) {
                 // (a texture rendering the post-processes of the camera drawing it takes the layout of those of every camera scheduling it)
-                const isPlanned = !!this._plan && CollectPlannedPostProcesses(this._plan, this.renderTargets[i], this._scene.activeCamera, planned);
+                const isPlanned = !!this._plan && CollectPlannedPostProcesses(this._plan, this.renderTargets[i], this._sceneRenderId, this._scene.activeCamera, planned);
                 postProcesses = isPlanned ? planned : this._getPostProcessesSource(this.renderTargets[i]);
             } else {
                 // When there are multiple active cameras, we have to choose one. We assume it's the first one and not scene.activeCamera, because in a number of cases,
