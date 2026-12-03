@@ -177,10 +177,10 @@ export class RenderingManager {
         claimed: number;
         // set when entries left the queues or meshes are evaluated again: the queues are put in order at _endReplacement
         changed: boolean;
-        // reused storage: the lengths of the queues, the entries a refresh added to a queue, the places of the entries kept, edges renderers
+        // reused storage: the lengths of the queues, the entries a refresh added to a queue and those it kept, edges renderers
         lengths: number[];
         added: SubMesh[];
-        places: number[];
+        kept: SubMesh[];
         edges: IEdgesRenderer[];
         offsets: number[];
     }> = null;
@@ -519,7 +519,7 @@ export class RenderingManager {
             changed: false,
             lengths: [],
             added: [],
-            places: [],
+            kept: [],
             edges: [],
             offsets: [],
         });
@@ -720,7 +720,7 @@ export class RenderingManager {
         }
         frozen.changed = false;
 
-        const { lengths, added, places, first, removed, claimed } = frozen;
+        const { lengths, added, first, removed, claimed } = frozen;
         let queueIndex = 0;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const group = this._renderingGroups[index];
@@ -744,6 +744,7 @@ export class RenderingManager {
                 }
                 let keptCount = 0;
                 let place = -1;
+                let inOrder = true;
                 for (let read = 0; read < start; read++) {
                     const subMesh = data[read];
                     if (subMesh._isDisposed && subMesh._isRetired()) {
@@ -756,10 +757,25 @@ export class RenderingManager {
                         continue;
                     }
                     place = first.get(subMesh.getMesh()) ?? place;
-                    data[keptCount] = subMesh;
-                    places[keptCount++] = place;
+                    subMesh._queueOrder = place;
+                    inOrder &&= keptCount === 0 || RenderingManager._CompareEvaluationOrder(data[keptCount - 1], subMesh) <= 0;
+                    data[keptCount++] = subMesh;
+                }
+                if (!inOrder) {
+                    // the sort of a draw reorders a queue in place when it is full: the entries kept go back to the order of the evaluation
+                    const kept = frozen.kept;
+                    kept.length = keptCount;
+                    for (let read = 0; read < keptCount; read++) {
+                        kept[read] = data[read];
+                    }
+                    kept.sort(RenderingManager._CompareEvaluationOrder);
+                    for (let read = 0; read < keptCount; read++) {
+                        data[read] = kept[read];
+                    }
+                    kept.length = 0;
                 }
                 if (addedCount > 1) {
+                    // stable: the submeshes dispatched for a source keep the order they were dispatched in
                     added.length = addedCount;
                     added.sort(RenderingManager._CompareQueueOrder);
                 }
@@ -767,7 +783,7 @@ export class RenderingManager {
                 let write = keptCount + addedCount - 1;
                 let keptIndex = keptCount - 1;
                 for (let addedIndex = addedCount - 1; addedIndex >= 0; write--) {
-                    if (keptIndex >= 0 && places[keptIndex] > added[addedIndex]._queueOrder) {
+                    if (keptIndex >= 0 && data[keptIndex]._queueOrder > added[addedIndex]._queueOrder) {
                         data[write] = data[keptIndex--];
                     } else {
                         data[write] = added[addedIndex--];
@@ -855,6 +871,11 @@ export class RenderingManager {
 
     private static _CompareQueueOrder(a: SubMesh, b: SubMesh): number {
         return a._queueOrder - b._queueOrder;
+    }
+
+    // the order of an evaluation: the source each entry is drawn for, then the submeshes of a mesh in their order
+    private static _CompareEvaluationOrder(a: SubMesh, b: SubMesh): number {
+        return a._queueOrder - b._queueOrder || (a.getMesh() === b.getMesh() ? a._id - b._id : 0);
     }
 
     /**

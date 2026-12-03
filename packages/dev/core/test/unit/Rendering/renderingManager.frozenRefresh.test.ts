@@ -336,6 +336,27 @@ const Scenarios: IScenario[] = [
         },
     },
     {
+        // a dispose frees the active meshes and the queues: the frozen scene evaluates them again, and refreshes its queues from that
+        // evaluation on; the queues filled again are full, so the sort of a draw reorders them in place
+        name: "a mesh is disposed, then another mesh is replaced",
+        paths: Paths,
+        build: (world) => {
+            const material = world.material("transparent");
+            world.box("first", 0, 0, 2, material);
+            world.box("disposed", 0, 2, 0, material);
+            world.box("a", 0, 0, 0, material);
+            world.box("last", 0, 0, -2, material);
+        },
+        change: (world, frame) => {
+            const [, disposed, a] = world.meshes as Mesh[];
+            disposed.dispose();
+            world.meshes.splice(1, 1);
+            frame();
+            Reverse(a);
+            frame();
+        },
+    },
+    {
         // the material render targets keep the order of an evaluation (a producer before its consumer)
         name: "an unrelated mesh is replaced while a transparent mesh and a later opaque mesh use materials with render targets",
         paths: ["the scene"],
