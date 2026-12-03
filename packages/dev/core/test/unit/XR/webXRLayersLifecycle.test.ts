@@ -2306,4 +2306,184 @@ describe("WebXRLayers lifecycle", () => {
             expect((sessionManager as any)._retiredLayers).toHaveLength(0);
         }
     );
+
+    // Layers is disabled while the request with its first projection layer is pending. Detaching leaves projection layers
+    // in the render state, so a session that then accepts the request composes that projection from the next frame on, in
+    // place of the base layer it had (WebXR Layers, 11.2 "updateRenderState changes": setting `layers` clears the base
+    // layer): the camera must render through it, although the feature no longer tracks it.
+    type Before = "no XR frame yet" | "XR frames without a base layer" | "an XRWebGLLayer base layer";
+    type Settlement = "accepted" | "rejected" | "accepted, then re-enabled" | "accepted after re-enabling" | "accepted after the session ended";
+    const firstProjectionCases = backends.flatMap((backend) =>
+        (["no XR frame yet", "XR frames without a base layer", "an XRWebGLLayer base layer"] as Before[])
+            .filter((before) => before !== "an XRWebGLLayer base layer" || backend === "WebGL")
+            .flatMap((before) =>
+                (["disable", "detach"] as const).flatMap((release) =>
+                    [true, false].flatMap((reportsLayers) =>
+                        (["accepted", "rejected", "accepted, then re-enabled", "accepted after re-enabling", "accepted after the session ended"] as Settlement[]).flatMap(
+                            // queued: the projection's request is only made after the release, once an earlier request settles.
+                            (settlement) => [false, true].map((queued) => ({ backend, before, release, reportsLayers, settlement, queued }))
+                        )
+                    )
+                )
+            )
+    );
+
+    it.each(firstProjectionCases)(
+        "$backend, promise host: $release while the first projection request is pending after $before, then $settlement (reports layers: $reportsLayers, queued behind an earlier request: $queued)",
+        async ({ backend, before, release, reportsLayers, settlement, queued }) => {
+            const harness = createHarness(backend, "promise", reportsLayers);
+            await sessionManager.initializeSessionAsync("immersive-vr");
+            sessionManager.referenceSpace = { name: "reference" } as unknown as XRReferenceSpace;
+            sessionManager.viewerReferenceSpace = { name: "viewer" } as unknown as XRReferenceSpace;
+            const baseLayer = () => sessionManager._getBaseLayerWrapper()?.layer as unknown;
+            const eyeProvider = () => ((sessionManager as any)._eyeRTTProvider ?? null) as unknown;
+            // Whether the session manager still holds the wrapper of a layer the feature released, to dispose it later.
+            const isRetained = (layer: MockLayer) =>
+                (sessionManager as any)._retiredLayers.some((retired: { wrappedLayer: { layer: unknown } }) => retired.wrappedLayer.layer === layer);
+            let previous: unknown;
+            if (before === "an XRWebGLLayer base layer") {
+                previous = { framebufferWidth: 512, framebufferHeight: 512 };
+                sessionManager.updateRenderState({ baseLayer: previous as XRWebGLLayer });
+                await flush();
+            }
+            if (before !== "no XR frame yet") {
+                harness.frame();
+            }
+            expect(baseLayer()).toBe(previous);
+
+            const featuresManager = new WebXRFeaturesManager(sessionManager);
+            const releaseFeature = () => {
+                if (release === "disable") {
+                    featuresManager.disableFeature(WebXRFeatureName.LAYERS);
+                } else {
+                    featuresManager.detachFeature(WebXRFeatureName.LAYERS);
+                }
+            };
+            let first: ReturnType<typeof harness.holdNextRequest>;
+            if (queued) {
+                // A request of the app that the session rejects later: until then, the projection's edit waits.
+                const earlier = harness.holdNextRequest();
+                sessionManager.updateRenderState({ layers: [harness.createLayer("quad") as unknown as XRLayer] });
+                const requestCount = harness.requests.length;
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                expect(harness.requests).toHaveLength(requestCount);
+                if (before !== "no XR frame yet") {
+                    harness.frame();
+                }
+                releaseFeature();
+                first = harness.holdNextRequest();
+                earlier.reject();
+                await flush();
+                expect(harness.requests).toHaveLength(requestCount + 1);
+            } else {
+                first = harness.holdNextRequest();
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                if (before !== "no XR frame yet") {
+                    harness.frame();
+                }
+                releaseFeature();
+            }
+            const firstRequest = harness.requests.at(-1)!;
+            const projection = firstRequest.layers![0];
+            expect(firstRequest.layers).toEqual([projection]);
+            expect(firstRequest.state).toBe("pending");
+            expect(baseLayer()).toBe(previous);
+            // The steady frames after the projection is the base layer: the camera keeps the same provider, with no request.
+            const expectSteadyFrames = async (layer: MockLayer) => {
+                const provider = eyeProvider();
+                // The harness's WebGL sub-images have no texture to key a render target on, as in the cases above.
+                const eyeTarget = backend === "WebGL" ? null : sessionManager.getRenderTargetTextureForView(leftEye);
+                const requestCount = harness.requests.length;
+                for (let frame = 0; frame < 4; frame++) {
+                    await flush();
+                    harness.frame();
+                    expect(harness.renderState.layers).toEqual([layer]);
+                    expect(baseLayer()).toBe(layer);
+                    expect(eyeProvider()).toBe(provider);
+                    expect(backend === "WebGL" ? null : sessionManager.getRenderTargetTextureForView(leftEye)).toBe(eyeTarget);
+                }
+                expect(harness.requests).toHaveLength(requestCount);
+            };
+            // The first frame with the layer in effect: the camera renders through it.
+            const expectEyeTargetFrom = (layer: MockLayer) => {
+                harness.frame();
+                expect(harness.renderState.layers).toEqual([layer]);
+                expect(baseLayer()).toBe(layer);
+                expect(eyeProvider()).not.toBeNull();
+                if (backend !== "WebGL") {
+                    // The WebGL provider needs a real context to wrap the sub-image textures.
+                    expect(sessionManager.getRenderTargetTextureForView(leftEye)).not.toBeNull();
+                }
+            };
+
+            if (settlement === "accepted") {
+                first.resolve();
+                await flush();
+                expectEyeTargetFrom(projection);
+                await expectSteadyFrames(projection);
+            } else if (settlement === "rejected") {
+                first.reject();
+                for (let frame = 0; frame < 3; frame++) {
+                    await flush();
+                    harness.frame();
+                    expect(harness.renderState.layers).toEqual([]);
+                    expect(baseLayer()).toBe(previous);
+                    expect(eyeProvider() !== null).toBe(!!previous);
+                }
+                // Nobody else can release the projection the session never took. A runtime that does not report its layers
+                // may compose a layer no accepted request held: it is released when the session ends.
+                expect(isRetained(projection)).toBe(!reportsLayers);
+            } else if (settlement === "accepted, then re-enabled") {
+                first.resolve();
+                await flush();
+                expectEyeTargetFrom(projection);
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                featuresManager.attachFeature(WebXRFeatureName.LAYERS);
+                const replacement = harness.requests.at(-1)!.layers![0];
+                expect(replacement).not.toBe(projection);
+                // Requested, not in effect: the retained projection still feeds the camera.
+                expect(baseLayer()).toBe(projection);
+                await flush();
+                expectEyeTargetFrom(replacement);
+                await expectSteadyFrames(replacement);
+                expect(isRetained(projection)).toBe(false);
+            } else if (settlement === "accepted after re-enabling") {
+                featuresManager.enableFeature(WebXRFeatureName.LAYERS, "latest", {});
+                featuresManager.attachFeature(WebXRFeatureName.LAYERS);
+                // The replacement's edit waits for the first request, and its own request stays pending for a frame.
+                const second = harness.holdNextRequest();
+                const requestCount = harness.requests.length;
+                first.resolve();
+                await flush();
+                expect(harness.requests).toHaveLength(requestCount + 1);
+                const replacement = harness.requests.at(-1)!.layers![0];
+                expect(harness.requests.at(-1)!.state).toBe("pending");
+                // This frame starts with the first projection in effect, and nothing else.
+                expectEyeTargetFrom(projection);
+                second.resolve();
+                await flush();
+                expectEyeTargetFrom(replacement);
+                await expectSteadyFrames(replacement);
+                expect(isRetained(projection)).toBe(false);
+            } else {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+                first.resolve();
+                await flush();
+                expect(eyeProvider()).toBeNull();
+            }
+            expect(harness.rejectedSubImages).toEqual([]);
+
+            if (sessionManager.inXRSession) {
+                harness.markEnded();
+                await sessionManager.exitXRAsync();
+            }
+            await flush();
+            expect(sessionManager._getBaseLayerWrapper()).toBeNull();
+            expect(harness.destroyedInUse).toEqual([]);
+            expect((sessionManager as any)._retiredLayers).toHaveLength(0);
+            expect((sessionManager as any)._pendingBaseLayer).toBeNull();
+            expect((sessionManager as any)._removeRetirementObservers).toBeNull();
+        }
+    );
 });

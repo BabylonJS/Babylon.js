@@ -1142,6 +1142,12 @@ export class WebXRLayers extends WebXRAbstractFeature {
             isProjection,
             added,
             (accepted) => {
+                if (accepted && becomesBaseLayer) {
+                    // The session composes this projection layer once the render state with it is in effect, in place of
+                    // its previous base layer, whether or not this feature still tracks the layer (a detach leaves
+                    // projection layers in the render state): the camera switches to it then.
+                    this._xrSessionManager._useBaseLayerWrapperWhenInEffect(wrappedLayer as WebXRLayerWrapper);
+                }
                 if (detachCount !== this._detachCount) {
                     // Detached meanwhile: the layer was released then, and an addition made since settles on its own.
                     return;
@@ -1163,10 +1169,6 @@ export class WebXRLayers extends WebXRAbstractFeature {
                 if (this._additionsNotInEffect.has(wrappedLayer)) {
                     // The render state with it takes effect when a later frame starts.
                     this._additionsNotInEffect.set(wrappedLayer, { frame: this._xrSessionManager.currentFrame, timestamp: this._xrSessionManager.currentTimestamp });
-                }
-                if (becomesBaseLayer) {
-                    // The camera switches to it once the render state with it is in effect.
-                    this._xrSessionManager._useBaseLayerWrapperWhenInEffect(wrappedLayer as WebXRLayerWrapper);
                 }
             }
         );
