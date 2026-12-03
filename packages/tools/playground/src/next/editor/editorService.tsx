@@ -155,8 +155,9 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
     return { source: source.join("") + content.slice(start), nestedBlock };
 }
 
-const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+\w+\s+\w+)/m;
-const ExplicitWgsl = /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\b(?:attribute|varying)\s+\w+\s*:|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
+const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+[A-Za-z_]\w*\b(?!\p{XID_Continue}|\s*:))/mu;
+const ExplicitWgsl =
+    /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\b(?:attribute|varying)\s+[\p{XID_Start}_]\p{XID_Continue}*\s*:|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
 
 function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string, currentLanguage?: string) {
     if (ExtFromPath(path) !== "fx") {

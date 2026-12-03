@@ -280,7 +280,9 @@ describe("PlaygroundEditorService", () => {
     test.each([
         ["attribute position: vec3f;\n@vertex fn main() {}", "wgsl"],
         ["varying uv : vec2f;", "wgsl"],
+        ["varying uv\u00e9: vec2f;", "wgsl"],
         ["attribute highp vec3 position;", "glsl"],
+        ["#define UV_DECL vec2 vUV\nvarying UV_DECL;\nuniform sampler2D textureSampler;", "glsl"],
     ])("recognizes shader declarations in %s as %s", (source, language) => {
         const documentService = createDocumentService();
         documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": source } });

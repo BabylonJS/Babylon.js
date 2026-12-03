@@ -50,8 +50,8 @@ test.describe("Playground next workspace", () => {
         await expect(previewPane).toBeHidden();
 
         await codePane
-            .getByTestId("playground-next-editor-host")
-            .locator(":scope > *")
+            .getByTestId("playground-next-monaco")
+            .locator(".monaco-editor")
             .evaluate((editor) => editor.setAttribute("data-original-editor", ""));
         await page.getByTestId("playground-next-mock-runner").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
         const originalEditor = codePane.locator("[data-original-editor]");
