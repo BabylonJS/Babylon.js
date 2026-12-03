@@ -14,6 +14,11 @@ import { VertexBuffer } from "core/Buffers/buffer";
 import { Skeleton } from "core/Bones/skeleton";
 import { Bone } from "core/Bones/bone";
 import { RenderingGroup } from "core/Rendering/renderingGroup";
+import { ThinDepthPeelingRenderer } from "core/Rendering/thinDepthPeelingRenderer";
+import { FrameGraph } from "core/FrameGraph/frameGraph";
+import { FrameGraphObjectRendererTask } from "core/FrameGraph/Tasks/Rendering/objectRendererTask";
+import { SmartArray } from "core/Misc/smartArray";
+import "core/Engines/Extensions/engine.multiRender";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
 
@@ -472,16 +477,31 @@ const SubMeshRestorations = [
 ];
 
 it.each(SortedQueues.flatMap((queue) => SubMeshRestorations.map((restoration) => ({ ...queue, ...restoration }))))(
-    "draws a mesh whose submeshes were kept across $setup, next to submeshes without bounds ($queue)",
+    "draws a mesh whose submeshes were kept across $setup, when another entry of its queue is retired and removed ($queue)",
     async ({ mode, compare, prepare, disposed }) => {
         const { engine, scene, material } = CreateSortedScene(mode, compare);
         try {
-            const draws = new Map<string, number>();
+            // The draws the engine receives, with the submesh that submitted each of them.
+            const draws: string[] = [];
+            const rendered: SubMesh[] = [];
+            let drawing = "";
+            const record = (_fillMode: number, start: number, count: number) => {
+                draws.push(`${drawing} ${start}+${count}`);
+            };
+            vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+            vi.spyOn(engine, "drawArraysType").mockImplementation(record);
             const originalRender = SubMesh.prototype.render;
             vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
-                const name = this.getMesh().name;
-                draws.set(name, (draws.get(name) ?? 0) + 1);
+                drawing = this.getMesh().name;
+                rendered.push(this);
                 return originalRender.call(this, enableAlphaMode);
+            });
+            // The queues retired entries were removed from, as they were left.
+            const compacted: SubMesh[][] = [];
+            const removeRetired = (RenderingGroup as any)._RemoveRetired;
+            vi.spyOn(RenderingGroup as any, "_RemoveRetired").mockImplementation((queue: any) => {
+                removeRetired(queue);
+                compacted.push(queue.data.slice(0, queue.length));
             });
             const kept = CreateBox("kept", {}, scene);
             kept.material = material;
@@ -496,16 +516,40 @@ it.each(SortedQueues.flatMap((queue) => SubMeshRestorations.map((restoration) =>
             keyed.releaseSubMeshes();
             new SubMesh(0, 0, vertices, 0, 18, keyed, undefined, false);
             new SubMesh(0, 0, vertices, 18, 18, keyed, undefined, false);
-
-            scene.render();
-            await scene.whenReadyAsync();
-            for (let frame = 0; frame < 2; frame++) {
-                draws.clear();
+            // And a box retired after it is queued.
+            const victim = CreateBox("victim", {}, scene);
+            victim.material = material;
+            const render = () => {
+                draws.length = 0;
+                rendered.length = 0;
                 scene.render();
-                expect(draws.get("kept")).toBe(kept.subMeshes.length);
-                expect(draws.get("keyed")).toBe(2);
-            }
+                return draws.slice().sort();
+            };
+
+            render();
+            await scene.whenReadyAsync();
+            const keptDraws = kept.subMeshes.map((sub) => (kept.isUnIndexed ? `kept ${sub.verticesStart}+${sub.verticesCount}` : `kept ${sub.indexStart}+${sub.indexCount}`));
+            expect(keptDraws.length).toBeGreaterThan(0);
+            const others = [...keptDraws, "keyed 0+18", "keyed 18+18"];
+            expect(render()).toEqual([...others, "victim 0+36"].sort());
             expect(kept.subMeshes.every((sub) => sub._isDisposed === disposed)).toBe(true);
+            expect(compacted).toEqual([]);
+
+            // Retired after the dispatch: the queue holds the entry of the victim, next to the disposed and restored ones.
+            const retired = victim.subMeshes[0];
+            scene.onBeforeRenderingGroupObservable.addOnce(() => victim.setIndices([0, 1, 2]));
+            expect(render()).toEqual(others.slice().sort());
+            expect(rendered).not.toContain(retired);
+            // The retired entry was removed from its queue, once; the restored entries and the ones without bounds are still in it.
+            expect(compacted.length).toBe(1);
+            expect(compacted[0]).not.toContain(retired);
+            for (const sub of [...kept.subMeshes, ...keyed.subMeshes]) {
+                expect(compacted[0]).toContain(sub);
+            }
+
+            // The next frame queues the replacement, with nothing to remove.
+            expect(render()).toEqual([...others, "victim 0+3"].sort());
+            expect(compacted.length).toBe(1);
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
@@ -761,8 +805,16 @@ function CreateKeyedGroups() {
     const state = { inTarget: false };
     target.onBeforeRenderObservable.add(() => (state.inTarget = true));
     target.onAfterRenderObservable.add(() => (state.inTarget = false));
-    // The queue checks of the scene and of the target, named after the queue checked.
+    // The queues of the scene and of the target that retired entries are removed from, named after the queue.
     const checks: string[] = [];
+    // The work beyond the read of the flag of each entry drawn: the lookups of a disposed entry in its mesh, the evaluations of the active meshes.
+    const counts = { lookups: 0, evaluations: 0 };
+    const isRetired = SubMesh.prototype._isRetired;
+    vi.spyOn(SubMesh.prototype, "_isRetired").mockImplementation(function (this: SubMesh) {
+        counts.lookups++;
+        return isRetired.call(this);
+    });
+    scene.onBeforeActiveMeshesEvaluationObservable.add(() => counts.evaluations++);
     const removeRetired = (RenderingGroup as any)._RemoveRetired;
     vi.spyOn(RenderingGroup as any, "_RemoveRetired").mockImplementation((queue: unknown) => {
         const managers = { scene: (scene as any)._renderingManager, target: (target as any)._objectRenderer._renderingManager };
@@ -786,13 +838,16 @@ function CreateKeyedGroups() {
         }
         return originalRender.call(this, enableAlphaMode);
     });
-    return { engine, scene, boxes, checks, draws, state };
+    return { engine, scene, boxes, checks, counts, draws, state };
 }
 
 it.each([{ queues: "queues emptied each frame" }, { queues: "frozen active meshes", frozen: true }])(
-    "checks no queue for retired entries on steady frames with submeshes keyed from their world matrix ($queues)",
+    "does no retirement work on steady frames with submeshes keyed from their world matrix, nor after an unrelated disposal ($queues)",
     async ({ frozen }) => {
-        const { engine, scene, checks, draws } = CreateKeyedGroups();
+        const { engine, scene, checks, counts, draws } = CreateKeyedGroups();
+        // Not rendered: its submeshes are in no queue.
+        const unrelated = CreateBox("unrelated", {}, scene);
+        unrelated.setEnabled(false);
         try {
             scene.render();
             await scene.whenReadyAsync();
@@ -802,7 +857,12 @@ it.each([{ queues: "queues emptied each frame" }, { queues: "frozen active meshe
                 scene.render();
             }
             checks.length = 0;
-            for (let frame = 0; frame < 5; frame++) {
+            counts.lookups = counts.evaluations = 0;
+            for (let frame = 0; frame < 6; frame++) {
+                if (frame === 3) {
+                    // A disposal that concerns no queue, between two draws of the queues (which stay frozen in the second case).
+                    unrelated.setIndices([0, 1, 2]);
+                }
                 draws.length = 0;
                 scene.render();
                 expect(draws).toEqual([
@@ -816,7 +876,11 @@ it.each([{ queues: "queues emptied each frame" }, { queues: "frozen active meshe
                     "transparent1 18+18",
                 ]);
             }
+            // No queue is scanned, no disposed entry is looked up, and frozen active meshes are not evaluated again.
             expect(checks).toEqual([]);
+            expect(counts.lookups).toBe(0);
+            expect(counts.evaluations).toBe(frozen ? 0 : 6);
+            expect(scene._activeMeshesFrozen).toBe(!!frozen);
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
@@ -829,25 +893,20 @@ it.each([
     {
         stage: "the opaque sort of the first group",
         observed: 0,
-        // The queue being keyed, then the ones not drawn yet. The depth only queue of the first group is already drawn.
-        checked: ["target opaque 0", "target alphaTest 0", "target transparent 0", "target depthOnly 1", "target opaque 1", "target alphaTest 1", "target transparent 1"],
         drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
     },
     {
         stage: "the transparent sort of the first group",
         observed: 1,
-        // The opaque and alpha test queues of the first group are already drawn: they are not checked again.
-        checked: ["target transparent 0", "target depthOnly 1", "target opaque 1", "target alphaTest 1", "target transparent 1"],
         drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
     },
     {
         stage: "the opaque sort of the second group",
         observed: 2,
-        checked: ["target opaque 1", "target alphaTest 1", "target transparent 1"],
         drawn: ["material0 0+18", "material0 18+18", "transparent0 0+18", "transparent0 18+18", "material1 0+18", "material1 18+18"],
     },
-])("checks only the queues still to draw, once, when a sort key observer retires a submesh during $stage", async ({ observed, checked, drawn }) => {
-    const { engine, scene, boxes, checks, draws, state } = CreateKeyedGroups();
+])("touches only the queue that holds the retired entries, once, when a sort key observer retires a submesh during $stage", async ({ observed, drawn }) => {
+    const { engine, scene, boxes, checks, counts, draws, state } = CreateKeyedGroups();
     try {
         scene.render();
         await scene.whenReadyAsync();
@@ -864,27 +923,292 @@ it.each([
         });
         boxes[observed].position.y = 1;
         checks.length = 0;
+        counts.lookups = 0;
         draws.length = 0;
         scene.blockfreeActiveMeshesAndRenderingGroups = true;
         scene.render();
         scene.blockfreeActiveMeshesAndRenderingGroups = false;
         expect(retirements).toBe(1);
         expect(retired.every((sub) => sub._isDisposed)).toBe(true);
-        expect(checks).toEqual(checked);
+        // The retired entries are met where they would be drawn, whatever the stage that retired them: no other queue is scanned, drawn
+        // already or not. Each of the two is looked up in its mesh for its key (it has no bounds), when met by the draw loop and when removed.
+        expect(checks).toEqual(["target transparent 1"]);
+        expect(counts.lookups).toBe(6);
         expect(draws).toEqual(drawn);
 
         // The following frames queue the replacement, with no check.
         boxes[observed].onAfterWorldMatrixUpdateObservable.remove(observer);
         checks.length = 0;
+        counts.lookups = 0;
         for (let frame = 0; frame < 3; frame++) {
             draws.length = 0;
             scene.render();
             expect(draws).toEqual([...drawn, "transparent1 0+3"]);
         }
         expect(checks).toEqual([]);
+        expect(counts.lookups).toBe(0);
     } finally {
         vi.restoreAllMocks();
         scene.blockfreeActiveMeshesAndRenderingGroups = false;
+        scene.dispose();
+        engine.dispose();
+    }
+});
+
+// Order independent transparency: depth peeling returns the entries it does not handle, which the rendering group then draws.
+// It captures that list before it draws, so an observer of one of its draws can retire an entry of the list.
+const PeelingHandoffs = [
+    { path: "the scene", bounds: true },
+    { path: "the scene", bounds: false },
+    { path: "a frame graph object renderer task", bounds: true },
+    { path: "a frame graph object renderer task", bounds: false },
+].flatMap((handoff) => [
+    { ...handoff, reason: "gives its mesh fewer indices", retire: (mesh: Mesh) => mesh.setIndices([0, 1, 2]) },
+    { ...handoff, reason: "gives its mesh more indices", retire: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!, 0, 1, 2]) },
+    { ...handoff, reason: "disposes its mesh", retire: (mesh: Mesh) => mesh.dispose() },
+]);
+
+it.each(PeelingHandoffs)(
+    "draws no stale range from the list depth peeling excludes when a callback of the peeling $reason, through $path (retired submeshes with bounds: $bounds)",
+    async ({ path, bounds, retire }) => {
+        const { engine, scene, material } = CreateSortedScene(Material.MATERIAL_ALPHABLEND, null);
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((enabled) => enabled.map((value, index) => (value ? index + 1 : 0)));
+        try {
+            const draws: string[] = [];
+            const rendered: SubMesh[] = [];
+            let drawing = "";
+            const record = (_fillMode: number, start: number, count: number) => {
+                draws.push(`${drawing} ${start}+${count}`);
+            };
+            vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+            vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+            const originalRender = SubMesh.prototype.render;
+            vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+                drawing = this.getMesh().name;
+                rendered.push(this);
+                return originalRender.call(this, enableAlphaMode);
+            });
+            // Three transparent boxes, each with two partial submeshes. Those of the first one have no bounds: its key comes from its world matrix.
+            const boxes = [3, 0, -3].map((x, index) => {
+                const box = CreateBox(["far", "changed", "near"][index], {}, scene);
+                box.material = material;
+                box.position.x = x;
+                box.alwaysSelectAsActiveMesh = true;
+                const vertices = box.getTotalVertices();
+                box.releaseSubMeshes();
+                const createBounds = index === 1 ? bounds : index !== 0;
+                new SubMesh(0, 0, vertices, 0, 18, box, undefined, createBounds);
+                new SubMesh(0, 0, vertices, 18, 18, box, undefined, createBounds);
+                return box;
+            });
+            const changed = boxes[1];
+            const retired = [...changed.subMeshes];
+            // Stands for depth peeling with every mesh excluded: the list is captured, then the peeling draws (here, only their callback runs).
+            const excluded = new SmartArray<SubMesh>(8);
+            let onPeel: Nullable<() => void> = null;
+            const peel = (queue: SmartArray<SubMesh>) => {
+                excluded.reset();
+                for (let index = 0; index < queue.length; index++) {
+                    excluded.push(queue.data[index]);
+                }
+                onPeel?.();
+                return excluded;
+            };
+            const all = ["far 0+18", "far 18+18", "changed 0+18", "changed 18+18", "near 0+18", "near 18+18"];
+
+            let render: () => string[];
+            let dispose = () => {};
+            if (path === "the scene") {
+                Object.defineProperty(scene, "depthPeelingRenderer", { value: { render: peel, bind: () => {}, isReady: () => true }, configurable: true });
+                Object.defineProperty(scene, "useOrderIndependentTransparency", { value: true, configurable: true });
+                render = () => {
+                    draws.length = 0;
+                    rendered.length = 0;
+                    scene.render();
+                    return draws;
+                };
+            } else {
+                // The task hands the transparent queue of a rendering group to its own peeling renderer, then the excluded list back to the group.
+                const frameGraph = new FrameGraph(scene);
+                const task = new FrameGraphObjectRendererTask("renderer", frameGraph, scene);
+                vi.spyOn((task as any)._oitRenderer, "render").mockImplementation(peel as any);
+                const group = new RenderingGroup(0, scene);
+                dispose = () => {
+                    task.dispose();
+                    frameGraph.dispose();
+                };
+                scene.render();
+                render = () => {
+                    draws.length = 0;
+                    rendered.length = 0;
+                    group.prepare();
+                    for (const box of boxes) {
+                        if (!box.isDisposed()) {
+                            for (const sub of box.subMeshes) {
+                                group.dispatch(sub);
+                            }
+                        }
+                    }
+                    (task as any)._renderTransparentMeshesWithOIT(group._transparentSubMeshes, group);
+                    return draws;
+                };
+            }
+            try {
+                render();
+                await scene.whenReadyAsync();
+                expect(render()).toEqual(all);
+
+                // Keeps the queues filled when a mesh is disposed, as an application disposing many meshes at once does.
+                scene.blockfreeActiveMeshesAndRenderingGroups = true;
+                onPeel = () => retire(changed);
+                expect(render()).toEqual(all.filter((draw) => !draw.startsWith("changed")));
+                for (const sub of retired) {
+                    expect(sub._isDisposed).toBe(true);
+                    expect(!!sub.getBoundingInfo()).toBe(bounds);
+                    expect(rendered).not.toContain(sub);
+                }
+                // The entries are gone from the list the group was handed.
+                expect(excluded.data.slice(0, excluded.length).some((sub) => retired.includes(sub))).toBe(false);
+
+                // The next frame queues what replaced them.
+                onPeel = null;
+                scene.blockfreeActiveMeshesAndRenderingGroups = false;
+                const replaced = changed.isDisposed() ? [] : [`changed 0+${changed.getTotalIndices()}`];
+                expect(render().slice().sort()).toEqual([...all.filter((draw) => !draw.startsWith("changed")), ...replaced].sort());
+            } finally {
+                dispose();
+            }
+        } finally {
+            vi.restoreAllMocks();
+            scene.blockfreeActiveMeshesAndRenderingGroups = false;
+            scene.dispose();
+            engine.dispose();
+        }
+    }
+);
+
+it("draws no retired submesh in the passes of depth peeling", () => {
+    const { engine, scene, material } = CreateSortedScene(Material.MATERIAL_ALPHABLEND, null);
+    vi.spyOn(engine, "buildTextureLayout").mockImplementation((enabled) => enabled.map((value, index) => (value ? index + 1 : 0)));
+    try {
+        const boxes = ["kept", "changed"].map((name) => {
+            const box = CreateBox(name, {}, scene);
+            box.material = material;
+            return box;
+        });
+        const peeling = new ThinDepthPeelingRenderer(scene);
+        const queue = new SmartArray<SubMesh>(4);
+        const retired = boxes[1].subMeshes[0];
+        queue.push(boxes[0].subMeshes[0]);
+        queue.push(retired);
+        const rendered: SubMesh[] = [];
+        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh) {
+            rendered.push(this);
+            return this;
+        });
+
+        (peeling as any)._renderSubMeshes(queue);
+        expect(rendered).toEqual([boxes[0].subMeshes[0], retired]);
+
+        // Retired between two passes, by an observer of a draw for instance.
+        boxes[1].setIndices([0, 1, 2]);
+        rendered.length = 0;
+        (peeling as any)._renderSubMeshes(queue);
+        expect(rendered).toEqual([boxes[0].subMeshes[0]]);
+        peeling.dispose();
+    } finally {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    }
+});
+
+// Frozen active meshes: the queues are kept from frame to frame and nothing dispatches the submeshes that replace a released one.
+const FrozenQueues = [{ queue: "opaque, default material order", mode: Material.MATERIAL_OPAQUE, compare: null }, ...SortedQueues];
+const FrozenReplacements = [
+    { change: "indices of the same length", replace: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!].reverse()), expected: ["changed 0+36"] },
+    { change: "fewer indices", replace: (mesh: Mesh) => mesh.setIndices([0, 1, 2]), expected: ["changed 0+3"] },
+    { change: "more indices", replace: (mesh: Mesh) => mesh.setIndices([...mesh.getIndices()!, 0, 1, 2]), expected: ["changed 0+39"] },
+    { change: "two submeshes", replace: (mesh: Mesh) => mesh.subdivide(2), expected: ["changed 0+18", "changed 18+18"] },
+];
+
+it.each(
+    FrozenQueues.flatMap((queue) =>
+        FrozenReplacements.flatMap((replacement) => [
+            { ...queue, ...replacement, when: "between two frames", duringRender: false },
+            { ...queue, ...replacement, when: "after the queues are filled, in the frame", duringRender: true },
+        ])
+    )
+)("keeps drawing a mesh of frozen active meshes that receives $change $when ($queue)", async ({ mode, compare, replace, expected, duringRender }) => {
+    const { engine, scene, material } = CreateSortedScene(mode, compare);
+    try {
+        const draws: string[] = [];
+        const rendered: SubMesh[] = [];
+        let drawing = "";
+        const record = (_fillMode: number, start: number, count: number) => {
+            draws.push(`${drawing} ${start}+${count}`);
+        };
+        vi.spyOn(engine, "drawElementsType").mockImplementation(record);
+        vi.spyOn(engine, "drawArraysType").mockImplementation(record);
+        const originalRender = SubMesh.prototype.render;
+        vi.spyOn(SubMesh.prototype, "render").mockImplementation(function (this: SubMesh, enableAlphaMode: boolean) {
+            drawing = this.getMesh().name;
+            rendered.push(this);
+            return originalRender.call(this, enableAlphaMode);
+        });
+        let evaluations = 0;
+        scene.onBeforeActiveMeshesEvaluationObservable.add(() => evaluations++);
+        const lookups = vi.spyOn(SubMesh.prototype, "_isRetired");
+        const [, changed] = [3, 0, -3].map((x) => {
+            const mesh = CreateBox(x === 0 ? "changed" : x < 0 ? "near" : "far", {}, scene);
+            mesh.material = material;
+            mesh.position.x = x;
+            return mesh;
+        });
+        const render = () => {
+            draws.length = 0;
+            rendered.length = 0;
+            scene.render();
+            return draws.slice().sort();
+        };
+        render();
+        await scene.whenReadyAsync();
+        // The list of active meshes is frozen, not the draw state of each mesh (freezeMeshes): a mesh frozen that way draws no submesh
+        // created afterwards, whatever queues it.
+        scene.freezeActiveMeshes(false, undefined, undefined, false);
+        expect(scene._activeMeshesFrozen).toBe(true);
+        expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
+        evaluations = 0;
+        expect(render()).toEqual(["changed 0+36", "far 0+36", "near 0+36"]);
+        expect(evaluations).toBe(0);
+
+        const retired = changed.subMeshes[0];
+        const others = ["far 0+36", "near 0+36"];
+        if (duringRender) {
+            // The frozen queues hold the released entry for this frame: it is not drawn, and the others are.
+            scene.onBeforeRenderingGroupObservable.addOnce(() => replace(changed));
+            expect(render()).toEqual(others);
+        } else {
+            replace(changed);
+        }
+        expect(retired._isDisposed).toBe(true);
+
+        // The replacement draws on the first frame that follows, and on the next ones, from frozen queues again.
+        lookups.mockClear();
+        evaluations = 0;
+        for (let frame = 0; frame < 4; frame++) {
+            expect(render()).toEqual([...expected, ...others].sort());
+            expect(rendered).not.toContain(retired);
+            for (const sub of changed.subMeshes) {
+                expect(rendered).toContain(sub);
+            }
+        }
+        // One evaluation queued the replacement; the active meshes stay frozen and the frames after it look up no entry.
+        expect(evaluations).toBe(1);
+        expect(scene._activeMeshesFrozen).toBe(true);
+        expect(lookups).not.toHaveBeenCalled();
+    } finally {
+        vi.restoreAllMocks();
         scene.dispose();
         engine.dispose();
     }

@@ -354,6 +354,10 @@ export class ThinDepthPeelingRenderer {
             mapMaterialContext = {};
         }
         for (let j = 0; j < transparentSubMeshes.length; j++) {
+            if (transparentSubMeshes.data[j]._isDisposed && transparentSubMeshes.data[j]._isRetired()) {
+                // released by its mesh after it was queued (see SubMesh._isRetired): as in the rendering groups, it is not drawn
+                continue;
+            }
             const material = transparentSubMeshes.data[j].getMaterial();
             let previousShaderHotSwapping = true;
             let previousBFC = false;
