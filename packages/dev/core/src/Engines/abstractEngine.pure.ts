@@ -1888,24 +1888,47 @@ export abstract class AbstractEngine {
             if (subTarget !== this._lazyClearSubTarget) {
                 this._flushLazyClear();
             }
-        } else if (target) {
-            // the attachments are compared by what they wrap: two wrappers can wrap the same texture
-            const depthStencilTexture = renderTarget._depthStencilTexture;
-            let shared = !!depthStencilTexture && this._lazyClearUsesTexture(depthStencilTexture);
-            const textures = renderTarget.textures;
-            if (!shared && textures) {
-                for (let index = 0; index < textures.length; index++) {
-                    const texture = textures[index];
-                    if (texture && this._lazyClearUsesTexture(texture)) {
-                        shared = true;
-                        break;
-                    }
+        } else if (target && this._lazyClearSharesAttachmentWith(target, renderTarget)) {
+            this._flushLazyClear();
+        }
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear if its target is the given render target, or shares an attachment with it: for what reads or writes
+     * the attachments of a render target without binding it (a resolve writes its textures). To be called while a clear is recorded
+     * (_lazyClearPending).
+     * @param renderTarget the render target whose attachments are read or written
+     */
+    public _flushLazyClearOfAttachments(renderTarget: RenderTargetWrapper): void {
+        const target = this._lazyClearTarget;
+        if (target === renderTarget || (target && this._lazyClearSharesAttachmentWith(target, renderTarget))) {
+            this._flushLazyClear();
+        }
+    }
+
+    /**
+     * Whether a render target shares an attachment with the target of the recorded clear
+     * @param target the target of the recorded clear
+     * @param renderTarget the other render target
+     * @returns true if it does
+     */
+    private _lazyClearSharesAttachmentWith(target: RenderTargetWrapper, renderTarget: RenderTargetWrapper): boolean {
+        // the attachments are compared by what they wrap: two wrappers can wrap the same texture
+        const depthStencilTexture = renderTarget._depthStencilTexture;
+        if (depthStencilTexture && this._lazyClearUsesTexture(depthStencilTexture)) {
+            return true;
+        }
+        const textures = renderTarget.textures;
+        if (textures) {
+            for (let index = 0; index < textures.length; index++) {
+                const texture = textures[index];
+                if (texture && this._lazyClearUsesTexture(texture)) {
+                    return true;
                 }
             }
-            if (shared || this._lazyClearSharesBuffersWith(target, renderTarget)) {
-                this._flushLazyClear();
-            }
         }
+        return this._lazyClearSharesBuffersWith(target, renderTarget);
     }
 
     /**

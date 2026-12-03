@@ -889,6 +889,7 @@ export class ThinEngine extends AbstractEngine {
 
         // Texture maps
         this._maxSimultaneousTextures = this._caps.maxCombinedTexturesImageUnits;
+        this._boundTexturesByTarget = new Array(this._maxSimultaneousTextures * ThinEngine._TextureTargetCount).fill(null);
         for (let slot = 0; slot < this._maxSimultaneousTextures; slot++) {
             this._nextFreeTextureSlots.push(slot);
         }
@@ -1205,11 +1206,12 @@ export class ThinEngine extends AbstractEngine {
         if (!this._lazyClearTarget || !effect) {
             return;
         }
-        // the samplers of an effect use the units 0 to n-1
-        const boundTextures = this._boundTexturesCache;
-        const samplerCount = effect._samplerList.length;
-        for (let channel = 0; channel < samplerCount; channel++) {
-            const texture = boundTextures[channel];
+        // The samplers of an effect use the units 0 to n-1. A sampler reads the texture bound to the target its type names, which
+        // may be another one than the last texture bound to its unit: every target of the unit is checked
+        const boundTextures = this._boundTexturesByTarget;
+        const count = Math.min(effect._samplerList.length * ThinEngine._TextureTargetCount, boundTextures.length);
+        for (let index = 0; index < count; index++) {
+            const texture = boundTextures[index];
             if (texture) {
                 this._flushLazyClearOfTexture(texture);
                 if (!this._lazyClearPending) {
@@ -1217,6 +1219,22 @@ export class ThinEngine extends AbstractEngine {
                 }
             }
         }
+    }
+
+    // The targets a texture is bound to: TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_2D_ARRAY and TEXTURE_3D
+    private static readonly _TextureTargetCount = 4;
+
+    /**
+     * The texture bound to each target of each unit (index: unit * 4 + target, see _getTextureTargetIndex). WebGL keeps a binding per
+     * unit and target (OpenGL ES 3.0, 3.8.1): binding a texture to one target of a unit leaves the textures of its other targets bound,
+     * while _boundTexturesCache keeps the last one bound to the unit. Allocated once, written only when a texture is bound.
+     */
+    private _boundTexturesByTarget: Nullable<InternalTexture>[] = [];
+
+    private _getTextureTargetIndex(target: number): number {
+        const gl = this._gl;
+        // TEXTURE_2D_ARRAY and TEXTURE_3D are undefined in a WebGL 1 context
+        return target === gl.TEXTURE_CUBE_MAP ? 1 : target === gl.TEXTURE_2D_ARRAY ? 2 : target === gl.TEXTURE_3D ? 3 : 0;
     }
 
     /**
@@ -4168,6 +4186,13 @@ export class ThinEngine extends AbstractEngine {
 
         // Unbind channels
         this.unbindAllTextures();
+        // a deleted texture is unbound from the targets it was bound to (OpenGL ES 3.0, 3.8.1)
+        const boundTexturesByTarget = this._boundTexturesByTarget;
+        for (let slot = 0; boundTexturesByTarget && slot < boundTexturesByTarget.length; slot++) {
+            if (boundTexturesByTarget[slot] === texture) {
+                boundTexturesByTarget[slot] = null;
+            }
+        }
 
         const index = this._internalTexturesCache.indexOf(texture);
         if (index !== -1) {
@@ -4259,6 +4284,10 @@ export class ThinEngine extends AbstractEngine {
                 throw "_bindTextureDirectly called with a multiview texture!";
             } else {
                 this._gl.bindTexture(target, texture?._hardwareTexture?.underlyingResource ?? null);
+                const index = this._activeChannel * ThinEngine._TextureTargetCount + this._getTextureTargetIndex(target);
+                if (index < this._boundTexturesByTarget.length) {
+                    this._boundTexturesByTarget[index] = texture;
+                }
             }
 
             this._boundTexturesCache[this._activeChannel] = texture;

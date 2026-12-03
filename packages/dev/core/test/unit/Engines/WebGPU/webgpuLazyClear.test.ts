@@ -72,7 +72,16 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
     // what each texture view holds: a color, or a depth and a stencil
     const buffers = (name: string): IBuffers => (contents[name] ||= { color: [], depth: [], stencil: [] });
     let sampled: string | null = null;
-    let currentPass: { index: number; color: string | null; depth: string | null; draws: string[]; state: string } | null = null;
+    let currentPass: {
+        index: number;
+        color: string | null;
+        depth: string | null;
+        depthReadOnly: boolean;
+        stencilReadOnly: boolean;
+        resolves: boolean;
+        draws: string[];
+        state: string;
+    } | null = null;
 
     const viewName = (view: { name: string } | undefined | null): string | null => (view ? view.name : null);
     const describe = () => {
@@ -102,7 +111,18 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
                 buffers(depthName!).stencil = [`cleared to ${depthStencil.stencilClearValue}`];
                 clears.push("stencil");
             }
-            currentPass = { index: passes.length, color: colorName, depth: depthName, draws: [], state: `${colorName}${clears.length ? ` (clears ${clears.join(" ")})` : ""}` };
+            currentPass = {
+                index: passes.length,
+                color: colorName,
+                depth: depthName,
+                // a read-only aspect is neither loaded nor cleared, and is not written by the draws (WebGPU, GPURenderPassDepthStencilAttachment)
+                depthReadOnly: !!depthStencil?.depthReadOnly,
+                stencilReadOnly: !!depthStencil?.stencilReadOnly,
+                // the multisampled color is resolved into the resolve target when the render pass ends
+                resolves: !!color?.resolveTarget,
+                draws: [],
+                state: `${colorName}${clears.length ? ` (clears ${clears.join(" ")})` : ""}`,
+            };
             passes.push("");
             describe();
             const pass = currentPass;
@@ -124,8 +144,12 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
                     const drawn = `draw ${what}${sampling}`;
                     buffers(pass.color!).color.push(drawn);
                     if (pass.depth) {
-                        buffers(pass.depth).depth.push(drawn);
-                        buffers(pass.depth).stencil.push(drawn);
+                        if (!pass.depthReadOnly) {
+                            buffers(pass.depth).depth.push(drawn);
+                        }
+                        if (!pass.stencilReadOnly) {
+                            buffers(pass.depth).stencil.push(drawn);
+                        }
                     }
                     pass.draws.push(what);
                     describe();
@@ -133,6 +157,9 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
                 end: () => {
                     if (queryOpen) {
                         reads.push("error: a render pass ends with an open occlusion query");
+                    }
+                    if (pass.resolves) {
+                        buffers(`${pass.color} resolved`).color = [...buffers(pass.color!).color];
                     }
                     currentPass = null;
                 },
@@ -740,6 +767,85 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
         target: "multisampled",
         steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.draw("b"), (c) => c.engine.bindFramebuffer(c.multisampled), (c) => c.draw()],
     },
+    // The flags of a render target its render passes are started with: a clear issued at once starts its render pass with the ones
+    // it has then, and the draws that follow go into that render pass until a render pass ends
+    "makes its depth and stencil read-only before its first draw": {
+        target: "a",
+        steps: [(c) => c.clearLazily(), (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = true), (c) => c.draw(), (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = false)],
+    },
+    "makes its depth and stencil read-only while another target renders": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = true),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+            (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = false),
+        ],
+    },
+    "makes its depth read-only while another target renders, and is sampled by it": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.a.depthReadOnly = true),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.sample(c.a),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+            (c) => (c.a.depthReadOnly = false),
+        ],
+    },
+    "is cleared with its depth and stencil read-only, which are made writable while another target renders": {
+        target: "a",
+        steps: [
+            (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = true),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => (c.a.depthReadOnly = c.a.stencilReadOnly = false),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "is cleared with its depth read-only, which is made writable before its first draw": {
+        target: "a",
+        steps: [(c) => (c.a.depthReadOnly = true), (c) => c.clearLazily(), (c) => (c.a.depthReadOnly = false), (c) => c.draw()],
+    },
+    "is cleared twice, with its depth made read-only in between": {
+        target: "a",
+        steps: [
+            (c) => c.clearLazily(Blue, false, false),
+            (c) => (c.a.depthReadOnly = true),
+            (c) => c.clearLazily(null, true, true),
+            (c) => c.draw(),
+            (c) => (c.a.depthReadOnly = false),
+        ],
+    },
+    "is multisampled, and stops resolving its colors automatically while another target renders": {
+        target: "multisampled",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => (c.multisampled.disableAutomaticMSAAResolve = true),
+            (c) => c.engine.bindFramebuffer(c.multisampled),
+            (c) => c.draw(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => (c.multisampled.disableAutomaticMSAAResolve = false),
+        ],
+    },
+    "is multisampled, and stops resolving its colors before its first draw": {
+        target: "multisampled",
+        steps: [
+            (c) => c.clearLazily(),
+            (c) => (c.multisampled.resolveMSAAColors = false),
+            (c) => c.draw(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => (c.multisampled.resolveMSAAColors = true),
+        ],
+    },
     "is multisampled, and resolved by the application while another target is bound": {
         target: "multisampled",
         steps: [(c) => c.clearLazily(), (c) => c.engine.bindFramebuffer(c.b), (c) => c.multisampled.resolveMSAATextures(), (c) => c.draw("b")],
@@ -757,6 +863,9 @@ function RunScenario(name: string, lazy: boolean): IContext {
     }
     // as a scene does once the camera has rendered
     context.engine._flushLazyClear();
+    // as the frame does before its commands are submitted: the render pass in progress ends, and resolves its colors (a resolve
+    // writes the whole resolve target, so only the last one before a read is seen)
+    context.engine._endCurrentRenderPass();
     return context;
 }
 

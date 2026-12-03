@@ -107,7 +107,7 @@ interface IContext {
     /** Samples a texture as a material does, with a draw into the bound framebuffer: the texture stays bound */
     sampleAsMaterial: (target: RenderTargetWrapper) => void;
     /** Draws with an effect that samples the texture bound to its unit, as a material that does not bind its texture again */
-    drawWithBoundTexture: () => void;
+    drawWithBoundTexture: (samplers?: ISampler[]) => void;
     /** Another InternalTexture, which wraps the WebGL texture of a: it is created before any clear is recorded */
     aAlias: InternalTexture;
     /** What the browser shows of the canvas, were the frame presented now */
@@ -733,9 +733,9 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             engine._setTexture(0, new ThinTexture(target.texture));
             draw("material", [{ unit: 0, type: "2D" }]);
         },
-        drawWithBoundTexture: () => {
+        drawWithBoundTexture: (samplers = [{ unit: 0, type: "2D" }]) => {
             (engine as any)._currentEffect = { _samplerList: ["sampler"] };
-            draw("material again", [{ unit: 0, type: "2D" }]);
+            draw("material again", samplers);
         },
         aAlias,
         present: () => {
@@ -1116,6 +1116,69 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.draw(),
         ],
     },
+    // A unit keeps a texture per target: binding a texture to another target of the unit leaves the first one bound to its own
+    // (OpenGL ES 3.0, 3.8.1), and a later draw whose sampler reads that target samples it without the engine binding it again
+    "is sampled by another target as a 2D array, through a unit given a 2D texture since": {
+        target: "views",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.viewsAlias, "sampler"),
+            (c) => c.draw("other", [{ unit: 0, type: "2D array" }]),
+            (c) => c.engine.bindMultiviewFramebuffer(c.views),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.engine.emptyTexture, "other sampler"),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "2D array" }]),
+            (c) => c.engine.bindMultiviewFramebuffer(c.views),
+            (c) => c.draw(),
+        ],
+    },
+    "is sampled by another target as a 2D texture, through a unit given a 2D array texture since": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.a.texture, "sampler"),
+            (c) => c.draw("other", [{ unit: 0, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.engine.emptyTexture2DArray, "other sampler"),
+            (c) => c.drawWithBoundTexture([{ unit: 0, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    // A resolve writes the textures of the multisampled render target: one shared with the target of the clear is written after the
+    // clear, as with a clear issued at once
+    "shares its texture with a multisampled render target resolved before the camera draws": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.multisampled),
+            (c) => c.multisampled.setTexture(c.a.texture!, 0, false),
+            (c) => c.draw("multisampled"),
+            (c) => c.engine.unBindFramebuffer(c.multisampled),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    "shares its texture with a multisampled render target resolved while it is bound": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.multisampled),
+            (c) => c.multisampled.setTexture(c.a.texture!, 0, false),
+            (c) => c.draw("multisampled"),
+            (c) => c.engine.unBindFramebuffer(c.multisampled),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.draw(),
+        ],
+    },
     "renders another target first, with an effect that samples another texture": {
         target: "a",
         steps: [
@@ -1397,6 +1460,25 @@ describe("Lazy clear with WebGL", () => {
             expect(clear).toBeGreaterThan(other);
             expect(lazy.calls.slice(-2)).toEqual(["clear views", "draw mesh into views"]);
         }
+    });
+
+    it("keeps the texture of each target of each unit in an array allocated once, and forgets a texture that is released", () => {
+        const context = CreateContext(true);
+        const engine = context.engine as any;
+        const bound = engine._boundTexturesByTarget;
+        // 16 units, 4 targets each
+        expect(bound.length).toBe(64);
+        engine._bindTexture(1, context.a.texture, "sampler");
+        engine._bindTexture(1, engine.emptyTexture2DArray, "sampler");
+        engine._bindTexture(1, engine.emptyCubeTexture, "sampler");
+        // binding a texture to a target of a unit leaves the textures of the other targets bound
+        expect(bound.slice(4, 8).filter((texture: unknown) => texture !== null)).toEqual([context.a.texture, engine.emptyCubeTexture, engine.emptyTexture2DArray]);
+        expect(engine._boundTexturesByTarget).toBe(bound);
+
+        const texture = context.a.texture!;
+        context.a.dispose();
+        expect(bound.includes(texture)).toBe(false);
+        expect(engine._boundTexturesByTarget).toBe(bound);
     });
 
     it("keeps the clear recorded for a draw whose effect samples another texture", () => {

@@ -285,7 +285,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             return;
         }
 
-        this._flushLazyClear();
+        // the resolve writes the textures of this render target, which the target of a recorded clear may share
+        this._flushLazyClearOfAttachments();
 
         const engine = this._engine as ThinEngine;
         const currentFramebuffer = engine._currentFramebuffer;
