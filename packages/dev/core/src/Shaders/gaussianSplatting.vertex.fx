@@ -46,6 +46,7 @@ uniform sampler2D colorsTexture;
 uniform sampler2D sogQuatsTexture;
 uniform vec3 sogMeansMin;
 uniform vec3 sogMeansMax;
+uniform float sogSplatCount;
 #ifdef USE_SOG_V2
 uniform sampler2D sogCodebookTexture; // 768x1 R32F, packed [scales|sh0|shN]
 #else
@@ -122,6 +123,15 @@ void main () {
 
     float splatIndex = getSplatIndex(int(position.z + 0.5));
     Splat splat = readSplat(splatIndex);
+#ifdef USE_SOG
+    // Padded draw slots are not real splats: cull them before any SH label texture access (same clip position gaussianSplatting() returns for culled splats)
+    if (splatIndex >= sogSplatCount) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        vColor = vec4(0.0);
+        vPosition = position.xy;
+        return;
+    }
+#endif
     vec3 covA = splat.covA.xyz;
     vec3 covB = vec3(splat.covA.w, splat.covB.xy);
 

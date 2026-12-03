@@ -73,6 +73,7 @@ export class SplatReaderBlock extends NodeMaterialBlock {
         state._excludeVariableName("centersTexture");
         state._excludeVariableName("colorsTexture");
         state._excludeVariableName("dataTextureSize");
+        state._excludeVariableName("gsOpacityScale");
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         this._initShaderSourceAsync(state.shaderLanguage);
     }
@@ -110,6 +111,10 @@ export class SplatReaderBlock extends NodeMaterialBlock {
         }
         const scene = mesh.getScene();
         GaussianSplattingMaterial.BindEffect(mesh, effect, scene);
+        // Node materials do not support compound parts, so the mesh-level scale is the whole story (a compound's own scale is 1).
+        // The bound mesh is the per-camera render mesh; the scale lives on the source splat mesh.
+        const source = (mesh.reservedDataStore?._gaussianSplattingSourceMesh ?? mesh) as { opacityScale?: number };
+        effect.setFloat("gsOpacityScale", source.opacityScale ?? 1);
     }
 
     protected override _buildBlock(state: NodeMaterialBuildState) {
@@ -135,6 +140,7 @@ export class SplatReaderBlock extends NodeMaterialBlock {
         state._emitFunctionFromInclude("gaussianSplatting", comments);
         state._emitVaryingFromString("vPosition", NodeMaterialBlockConnectionPointTypes.Vector2);
         state._emitUniformFromString("dataTextureSize", NodeMaterialBlockConnectionPointTypes.Vector2);
+        state._emitUniformFromString("gsOpacityScale", NodeMaterialBlockConnectionPointTypes.Float);
         const splatPosition = this.splatPosition;
         const splatColor = this.splatColor;
 
@@ -151,6 +157,8 @@ export class SplatReaderBlock extends NodeMaterialBlock {
             state.compilationString += `vec3 covA = splat.covA.xyz; vec3 covB = vec3(splat.covA.w, splat.covB.xy);\n`;
             state.compilationString += "vPosition = position.xy;\n";
         }
+        // SOG v3 opacity can exceed 1: apply the mesh range here, the final blend alpha is clamped after the Gaussian falloff.
+        state.compilationString += `${splatVariablename}.color.w *= ${state.shaderLanguage === ShaderLanguage.WGSL ? "uniforms." : ""}gsOpacityScale;\n`;
         state.compilationString += `${state._declareOutput(splatPosition)} = ${splatVariablename}.center.xyz;\n`;
         state.compilationString += `${state._declareOutput(splatColor)} = ${splatVariablename}.color;\n`;
 

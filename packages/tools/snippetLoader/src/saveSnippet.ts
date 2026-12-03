@@ -7,32 +7,11 @@ import {
     type SaveSnippetInput,
 } from "./types";
 import { DEFAULT_SNIPPET_URL } from "./fetchSnippet";
+import { EncodeUnicode } from "./unicode";
 
 // -----------------------------------------------------------------------
 // Payload builders
 // -----------------------------------------------------------------------
-
-/**
- * Encodes a string to Base64 via UTF-8, returning `undefined` when the
- * round-trip is lossless (i.e. the string contains only ASCII-safe chars
- * and Base64 encoding is unnecessary).
- *
- * @param source - The string to encode.
- * @returns The Base64-encoded string, or `undefined` if encoding is unnecessary.
- */
-function EncodeUnicode(source: string): string | undefined {
-    const encoder = new TextEncoder();
-    const buffer = encoder.encode(source);
-    let testData = "";
-    for (let i = 0; i < buffer.length; i++) {
-        testData += String.fromCharCode(buffer[i]);
-    }
-    if (testData === source) {
-        return undefined;
-    }
-    // btoa-safe: the Uint8Array → string step above produces a Latin-1 string.
-    return btoa(testData);
-}
 
 /**
  * Builds the outer snippet envelope that the server expects.
