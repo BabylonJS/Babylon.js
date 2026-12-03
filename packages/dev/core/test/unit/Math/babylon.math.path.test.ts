@@ -95,6 +95,13 @@ describe("Path3D.slice", () => {
         expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
     });
 
+    it("keeps one endpoint when interpolation rounds back to the previous vertex", () => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(7, 0, 0), new Vector3(100, 0, 0)]);
+        const sliced = path.slice(0, 0.07);
+        expect(sliced.getPoints().map((point) => point.x)).toEqual([0, 7]);
+        expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
+    });
+
     it("keeps a two-point path when the slice starts and ends at the same vertex", () => {
         const path = new Path3D([new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(4, 0, 0)]);
         expect(
