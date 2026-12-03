@@ -136,7 +136,7 @@ variable group) because they contain credentials:
 | ----------------- | ----------------------------------------- | -------------------------------------------------------------------------------- |
 | `GitHubPAT`       | cd-publish (retired)                      | GitHub Personal Access Token for git push and version scripts                    |
 | `GitHubReadToken` | cd-cdn-deploy, cd-mcp-registry (optional) | Read-only GitHub token for polling the release API without anonymous rate limits |
-| `MCP_PRIVATE_KEY` | cd-mcp-registry                           | Hex Ed25519 private key for MCP Registry DNS authentication of `babylonjs.com`   |
+| `MCP_PRIVATE_KEY` | cd-mcp-registry                           | Hex Ed25519 private key for MCP Registry HTTP authentication of `babylonjs.com`  |
 | `SEARCH_KEY`      | ci-documentation                          | Search API key for documentation builds                                          |
 
 ### Manual YAML Configuration
@@ -171,7 +171,9 @@ match.
    deploys the tools (including the Playground), and Monorepo CI builds and
    deploys the general CDN (`cdn/master`). Runs triggered from a release tag
    (`refs/tags/X`) use the `refs/heads/master` snapshot path and deploy to
-   `cdn/master`.
+   `cdn/master`. Before deploying, Monorepo CI re-runs the unit tests and the
+   full ES6 checks on the checked-out tag (`DeployUnitTests` and
+   `DeployES6Checks`). For pull requests these checks run in GitHub Actions.
 
 `cd-publish` ("Publish pipeline") has no automatic trigger and is kept only as
 a manual emergency fallback.
@@ -194,7 +196,7 @@ each stable tag `X` it:
    versions are available on npm.
 5. Re-checks the checkout and runs the publisher directly with Node. Only this
    step receives `MCP_PRIVATE_KEY`, and the publisher passes it only to its
-   `mcp-publisher login dns --domain babylonjs.com` process.
+   `mcp-publisher login http --domain babylonjs.com` process.
 
 The publisher validates all seven `server.json` manifests, skips versions
 already published with identical metadata, and publishes the rest. A version
@@ -210,18 +212,31 @@ which entries are pending.
 
 One-time setup:
 
-- Generate an Ed25519 key pair with OpenSSL 3 and add the TXT record
-  `v=MCPv1; k=ed25519; p=<public key>` at the `babylonjs.com` apex.
+- Generate an Ed25519 key pair with OpenSSL 3 and serve the proof line
+  `v=MCPv1; k=ed25519; p=<public key>` as plain text at
+  `https://babylonjs.com/.well-known/mcp-registry-auth`. The registry fetches
+  it on every login, so it must stay published.
 - Store the hex private key as the secret pipeline variable `MCP_PRIVATE_KEY` on
   `cd-mcp-registry` only. Never store it in the repository.
+- Before cutting the first tag that uses HTTP login, confirm that the proof URL
+  returns the proof line with HTTP 200 and no redirect. Then confirm a
+  successful `login http` with the pinned publisher. Unit tests and the dry run
+  do not exercise a real login.
 
-`npm run verify:mcp-packages` is a required check that runs in Monorepo CI
-(`ci-monorepo`, job "ES6 tools") on every PR and master commit, because the
-network-isolated release pipeline cannot run extra steps. It validates the
-manifests, packs each standalone package, checks the packed `server.json`,
-`mcpName`, bin, and Node shebang, and completes an MCP `initialize` handshake
-with each packed entry point. A release is cut from master, so a broken package
-fails CI before it can be released.
+The pipeline runs the publisher from the exact tag, so the login method follows
+the tag. A tag that contains the standalone MCP packages but predates the switch
+to HTTP login still runs `mcp-publisher login dns`. Retrying or backfilling such
+a tag needs a DNS TXT proof for `babylonjs.com` with the same key.
+
+`npm run verify:mcp-packages` is a required check because the network-isolated
+release pipeline cannot run extra steps. It runs in the GitHub Actions `CI`
+workflow (`.github/workflows/ci.yml`, job "ES6 build, tree-shaking, and package
+checks", reported through the required `CI result` check) on every PR and
+master push. Monorepo CI runs it again in `DeployES6Checks` before a deployment.
+It validates the manifests, packs each standalone package, checks the packed
+`server.json`, `mcpName`, bin, and Node shebang, and completes an MCP
+`initialize` handshake with each packed entry point. A release is cut from
+master, so a broken package fails CI before it can be released.
 
 ## Linking the Variable Group
 

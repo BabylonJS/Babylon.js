@@ -398,6 +398,8 @@ export class MaterialPluginManager {
                         continue;
                     }
                     if (plugin.resolveIncludes) {
+                        // This runs again when an effect prepares its sources again for a define fallback, and resolves the includes from the
+                        // store as it is then: the includes the effect recorded, and its policy for a missing one, do not apply here.
                         if (processorOptions === null) {
                             processorOptions = {
                                 defines: [], // not used by _ProcessIncludes
