@@ -323,6 +323,15 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     public _prePassPreparesFrame = false;
 
     /**
+     * True during a render of this texture that its scheduler asked for (the scene, a camera, the frame graph), false during a render by
+     * hand (render() called by the app, from an observer say, even during the render of another texture)
+     * @internal
+     */
+    public get _isRenderScheduled(): boolean {
+        return this._objectRenderer._renderScheduled;
+    }
+
+    /**
      * An event triggered before the texture is bound to the output.
      */
     public onBeforeBindObservable = new Observable<RenderTargetTexture>();
@@ -700,9 +709,11 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 }
             }
 
-            // (the prepass does not render this draw after all: no enabled prepass target, or opted out since: prepared as without a prepass)
+            // The prepass does not render this draw after all (the stages above created its target and updated the prepass, and left that
+            // target disabled; or opted out since): prepared as without a prepass
             if (this._prePassPreparesFrame && (!this._prePassEnabled || this.noPrePassRenderer)) {
                 this._prePassPreparesFrame = false;
+                scene.prePassRenderer?._unlinkCameraInput();
                 this._prepareFrame(scene, this._currentFaceIndex, this._currentLayer, true);
             }
 
@@ -1386,21 +1397,17 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
 
         // With a prepass that renders this draw, the prepass renderer prepares the post-processes of the camera before the texture draws, with
         // its prepass target as their input: preparing them here too would activate them twice per render, the first time with whatever input
-        // they last had. A texture without a prepass target yet gets one before it draws if the scene renders a prepass (see the clear stage).
-        const prePassTarget = this._prePassRenderTarget;
-        this._prePassPreparesFrame =
-            !!this.useCameraPostProcesses &&
-            !this._postProcessManager &&
-            !this._disableEngineStages &&
-            !this.noPrePassRenderer &&
-            (prePassTarget ? prePassTarget.enabled : !!scene.prePassRenderer?.enabled);
-        if (prePassTarget?._outputPostProcess && this.noPrePassRenderer) {
-            // (opted out after rendering with its prepass: the post-process its prepass target was the input of gets its own input back)
-            prePassTarget._outputPostProcess.autoClear = true;
-            prePassTarget._outputPostProcess.restoreDefaultInputTexture();
-            prePassTarget._outputPostProcess = null;
-        }
+        // they last had. Whether the prepass renders it is known once the clear stage has created its target and updated the prepass (in the
+        // first render of the scene, its targets start disabled): until then, the preparation is left to it; the clear stage prepares the
+        // texture as without a prepass if it does not. The fast path of snapshot rendering runs none of these stages: prepared here.
+        const prePass = scene.prePassRenderer;
+        const fastPath = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+        this._prePassPreparesFrame = !!prePass && !!this.useCameraPostProcesses && !this._postProcessManager && !this._disableEngineStages && !this.noPrePassRenderer && !fastPath;
         if (!this._prePassPreparesFrame) {
+            // (drawn without its prepass, into the input of the first post-process of the camera: its own, not a prepass target linked to it)
+            if (useCameraPostProcess && !this._postProcessManager && !fastPath) {
+                prePass?._unlinkCameraInput();
+            }
             this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
         }
 

@@ -18,10 +18,12 @@ import { type RenderTargetTexture } from "../Materials/Textures/renderTargetText
 import { type SmartArrayNoDuplicate } from "../Misc/smartArray";
 import {
     type IPrePassTexturePlan,
+    ChangesPrePassLayout,
     CollectPlannedPostProcesses,
     CountsIn,
     CreatePrePassTexturePlan,
     FollowsPlannedCameras,
+    GetPlannedCamera,
     GetPlannedCameraCount,
     GetPlannedPostProcesses,
     IsListedBy,
@@ -29,6 +31,7 @@ import {
     KeepsSizedState,
     PlannedCamerasKeepSizedState,
     PlanPrePassTexture,
+    ReleaseManualRenders,
     ReleasePrePassTarget,
     ReleasePrePassTextures,
 } from "./prePassTexturePlan";
@@ -353,7 +356,7 @@ export class PrePassRenderer {
         if (scene.frameGraph) {
             // (the frame graph renders the cameras: the scene schedules nothing for them)
             if (this._plan) {
-                ReleasePrePassTextures(this._plan, Infinity);
+                ReleasePrePassTextures(this._plan, Infinity, null);
             }
             return;
         }
@@ -371,7 +374,7 @@ export class PrePassRenderer {
             }
         }
         if (this._plan) {
-            ReleasePrePassTextures(this._plan, this._sceneRenderId);
+            ReleasePrePassTextures(this._plan, this._sceneRenderId, this._sceneTextureCamera);
             this._updateForPlan();
         }
     }
@@ -409,7 +412,7 @@ export class PrePassRenderer {
             }
         }
         if (this._plan) {
-            ReleasePrePassTextures(this._plan, this._sceneRenderId + 1, camera);
+            ReleasePrePassTextures(this._plan, this._sceneRenderId + 1, this._sceneTextureCamera, camera);
             this._updateForPlan();
         }
     }
@@ -428,28 +431,33 @@ export class PrePassRenderer {
             // longer takes part (read without advancing its scheduler). Under snapshot rendering, the recorded frame renders it every frame.
             return;
         }
-        PlanPrePassTexture(this._plan!, target, camera, last, gathered, FollowsPlannedCameras(target));
+        PlanPrePassTexture(this._plan!, target, camera, last, gathered, true, this._sceneTextureCamera);
     }
 
     // The render targets of the scene render before the render of the scene starts (see _setRenderTarget): they count in it from their
     // render, with the camera they render with (the camera left active by the previous render, unless they have their own). A texture
-    // rendered by hand (texture.render() from an observer) with a camera that nothing scheduling it in this render renders it with counts
-    // with that camera from that render until it is disposed (or the camera is), however sparse its renders are: every camera scheduling
-    // it or rendering it by hand counts.
+    // rendered by hand (texture.render() from an observer, also from an observer of a texture of the scene as it renders) with a camera
+    // that nothing scheduling it in this render renders it with counts with that camera from that render until it is disposed (or the
+    // camera is, or releaseManualRenders is called), however sparse its renders are: every camera scheduling it or rendering it by hand counts.
     private _onTextureRender(target: PrePassRenderTarget, plan: IPrePassTexturePlan): void {
         const scene = this._scene;
+        const texture = target.renderTargetTexture!;
         // (a target created for this render has the layout of the camera rendering it, see _createRenderTarget)
-        const changesLayout = FollowsPlannedCameras(target) && (target._renderId >= 0 || target._planIndex !== -1);
-        if (scene._intermediateRendering && this._sceneRenderFrameId !== scene.getFrameId()) {
-            const index = PlanPrePassTexture(plan, target, null, this._sceneRenderId + 1, false, changesLayout);
+        const mayChangeLayout = target._renderId >= 0 || target._planIndex !== -1;
+        // (the render the scene asked for of this texture, not a render by hand nested in it)
+        if (texture._isRenderScheduled && this._sceneRenderFrameId !== scene.getFrameId()) {
+            const index = PlanPrePassTexture(plan, target, null, this._sceneRenderId + 1, false, false, null);
             if (plan.renderers[index] !== scene.activeCamera) {
+                // (the layout changes if the post-processes of the camera it renders with change it, before or after)
+                const moved = mayChangeLayout && GetPlannedCamera(plan, index, 0, this._sceneTextureCamera) !== scene.activeCamera;
+                plan.changed ||= moved && ChangesPrePassLayout(plan, index, this._sceneTextureCamera);
                 plan.renderers[index] = scene.activeCamera;
-                plan.changed ||= changesLayout;
+                plan.changed ||= moved && ChangesPrePassLayout(plan, index, this._sceneTextureCamera);
             }
         } else {
-            const camera = target.renderTargetTexture!.activeCamera ?? scene.activeCamera;
+            const camera = texture.activeCamera ?? scene.activeCamera;
             if (!IsPlannedWith(plan, target, this._sceneRenderId, camera, this._sceneTextureCamera)) {
-                PlanPrePassTexture(plan, target, camera, Infinity, false, changesLayout);
+                PlanPrePassTexture(plan, target, camera, Infinity, false, mayChangeLayout, this._sceneTextureCamera);
             }
         }
         // (before the texture draws, with the post-processes of the camera it renders with)
@@ -751,9 +759,10 @@ export class PrePassRenderer {
         if (!plan || !KeepsSizedState(postProcesses, "perCamera")) {
             return false;
         }
-        for (let i = 0; i < plan.count; i++) {
-            const texture = plan.targets[i]?.renderTargetTexture;
-            for (let eye = 0; texture && !texture.noPrePassRenderer && CountsIn(plan, i, this._sceneRenderId) && eye < GetPlannedCameraCount(plan, i); eye++) {
+        for (let k = 0; k < plan.live.length; k++) {
+            const i = plan.live[k];
+            const texture = plan.targets[i]!.renderTargetTexture!;
+            for (let eye = 0; !texture.noPrePassRenderer && CountsIn(plan, i, this._sceneRenderId) && eye < GetPlannedCameraCount(plan, i); eye++) {
                 // (a texture without post-processes renders none of the camera)
                 const source = GetPlannedPostProcesses(plan, i, eye, this._sceneTextureCamera);
                 if (source && KeepsSizedState(postProcesses, "perCamera", source)) {
@@ -805,6 +814,39 @@ export class PrePassRenderer {
         }
         if (renderTarget.renderTargetTexture && this._plan) {
             ReleasePrePassTarget(this._plan, renderTarget);
+        }
+    }
+
+    /**
+     * Stops counting the renders by hand of a render target texture (texture.render() called by the app, from an observer say). Such a
+     * texture counts with the camera it renders with from its first render until the texture or the camera is disposed, however sparse its
+     * renders are: its prepass, and that camera when its post-processes keep state sized from their input (TAA), keep the size of the
+     * canvas. Call this when the app stops rendering it by hand without disposing it (it is scheduled by another camera now, say). A later
+     * render by hand counts again. The cameras scheduling it (lists of render targets, materials) are not affected.
+     * @param texture the render target texture
+     * @param camera the camera it was rendered with by hand (default: every camera)
+     */
+    public releaseManualRenders(texture: RenderTargetTexture, camera?: Camera): void {
+        if (texture._prePassRenderTarget && this._plan) {
+            ReleaseManualRenders(this._plan, texture._prePassRenderTarget, camera, this._sceneTextureCamera);
+        }
+    }
+
+    /**
+     * @internal
+     * Called before a render target texture draws without its prepass, rendering the post-processes of the active camera: their first one
+     * takes its own input back if a prepass target is its input (one of the scene, linked by the camera's last render of the scene, or the
+     * texture's own), so that the texture clears and draws there, not into that prepass target. Linked again by the next pass using it.
+     */
+    public _unlinkCameraInput(): void {
+        const first = this._scene.activeCamera ? this._getFirstPostProcess(this._scene.activeCamera._postProcesses) : null;
+        if (first?._forcedOutputTexture) {
+            // (every target linked to it lets it go)
+            for (let i = 0; i < this.renderTargets.length; i++) {
+                if (this.renderTargets[i]._outputPostProcess === first) {
+                    this._unlinkInternalTexture(this.renderTargets[i]);
+                }
+            }
         }
     }
 

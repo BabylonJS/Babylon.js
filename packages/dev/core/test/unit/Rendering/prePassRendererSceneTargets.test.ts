@@ -2358,10 +2358,18 @@ describe("PrePassRenderer targets of the scene", () => {
                         expect(watched.clears.length).toBeGreaterThan(0);
                         expect(watched.clears.every((bound) => bound === drawnInto)).toBe(true);
                         expect(watched.boundAfterDraw[watched.boundAfterDraw.length - 1]).toBe(texture.renderTarget);
+                        // in every opted-out render, its own input: no prepass target, neither its own nor the one of the scene that
+                        // the camera drawing the scene in the previous frame linked to the same post-process
+                        expect(alive.has(drawnInto!)).toBe(false);
                         if (only) {
-                            // (nothing else gives it an input: its own)
+                            // (nothing else gives it an input)
                             expect(first._forcedOutputTexture).toBeFalsy();
-                            expect(alive.has(drawnInto!)).toBe(false);
+                        } else {
+                            // (the scene still renders the camera through a prepass target, linked to that post-process again)
+                            const pass = passes.find((rendered) => rendered.camera === owner.name)!;
+                            expect(alive.has(pass.bound)).toBe(true);
+                            expect(pass.isSceneRT).toBe(true);
+                            expect(first._forcedOutputTexture).toBe(pass.bound);
                         }
                     } else {
                         expect(watched.drawnInto).toEqual([prePassTarget.renderTarget]);
@@ -2370,6 +2378,37 @@ describe("PrePassRenderer targets of the scene", () => {
                 }
             }
         });
+    });
+
+    // A texture that never renders with its prepass (opted out from its first render), rendering the TAA of a camera the scene renders: in
+    // every render, it clears and draws into the input of the TAA, not into the prepass target of the scene that the render of the scene by
+    // that camera links to the TAA
+    it("draws a texture opted out of its prepass from its first render into the input of the first post-process of a camera the scene renders", async () => {
+        const main = camera("main", [64, 32]);
+        await setup([main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+        const first = main._postProcesses.find((postProcess) => !!postProcess)!;
+        const box = CreateBox("drawn", {}, scene);
+        const texture = auxiliary(main);
+        texture.renderList = [box];
+        texture.noPrePassRenderer = true;
+        const watched = watchTextureRender(texture, box, first, () => []);
+        scene.customRenderTargets.push(texture);
+        await settle();
+        for (let i = 0; i < 3; i++) {
+            frame();
+            expect(watched.events.map((event) => event[0])).toEqual(["activate", "draw"]);
+            const [drawnInto] = watched.drawnInto;
+            expect(watched.drawnInto).toEqual(watched.activatedInto);
+            expect(alive.has(drawnInto!)).toBe(false);
+            expect(watched.clears.length).toBeGreaterThan(0);
+            expect(watched.clears.every((bound) => bound === drawnInto)).toBe(true);
+            expect(watched.boundAfterDraw[watched.boundAfterDraw.length - 1]).toBe(texture.renderTarget);
+            // (the scene renders the camera through its prepass target, linked to the TAA)
+            const pass = passes.find((rendered) => rendered.camera === "main")!;
+            expect(alive.has(pass.bound)).toBe(true);
+            expect(first._forcedOutputTexture).toBe(pass.bound);
+        }
+        expect(texture._prePassRenderTarget).toBeFalsy();
     });
 
     // A texture rendering post-processes of its camera that need no prepass, in a scene rendering one: its prepass target, created at its
@@ -2395,6 +2434,37 @@ describe("PrePassRenderer targets of the scene", () => {
             expect(watched.drawnInto).toEqual(watched.activatedInto);
             expect(watched.drawnInto[0]).not.toBe(texture._prePassRenderTarget!.renderTarget);
             expect(watched.boundAfterDraw[watched.boundAfterDraw.length - 1]).toBe(texture.renderTarget);
+        }
+    });
+
+    // The fast path of snapshot rendering replays the draws of a texture without the stages of its render, the prepass ones included: the
+    // texture is prepared as without a prepass, so that its clear and its replayed draws go to the input of the first post-process
+    it("prepares a texture rendering the TAA of its camera through its prepass under the fast path of snapshot rendering", async () => {
+        const main = camera("main", [64, 32]);
+        await setup([main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+        const first = main._postProcesses.find((postProcess) => !!postProcess)!;
+        const box = CreateBox("drawn", {}, scene);
+        const texture = auxiliary(main);
+        texture.renderList = [box];
+        const watched = watchTextureRender(texture, box, first, () => []);
+        scene.customRenderTargets.push(texture);
+        await settle();
+        frames(2);
+        expect(watched.events.map((event) => event[0])).toEqual(["activate", "draw"]);
+        expect(texture._prePassRenderTarget!.enabled).toBe(true);
+
+        // (the null engine replays no recorded frame: only the render of the texture sees the fast path)
+        let replayed = false;
+        texture.onBeforeBindObservable.add(() => (replayed = true));
+        texture.onAfterUnbindObservable.add(() => (replayed = false));
+        vi.spyOn(engine, "snapshotRendering", "get").mockImplementation(() => replayed);
+        vi.spyOn(engine, "snapshotRenderingMode", "get").mockImplementation(() => (replayed ? Constants.SNAPSHOTRENDERING_FAST : Constants.SNAPSHOTRENDERING_STANDARD));
+        for (let i = 0; i < 2; i++) {
+            frame();
+            expect(watched.events.map((event) => event[0])).toEqual(["activate"]);
+            expect(watched.activatedInto.length).toBe(1);
+            expect(watched.clears.length).toBeGreaterThan(0);
+            expect(watched.clears.every((bound) => bound === watched.activatedInto[0])).toBe(true);
         }
     });
 
@@ -2668,11 +2738,18 @@ describe("PrePassRenderer targets of the scene", () => {
         const main = camera("main", [64, 32]);
         const other = camera("other", [48, 80]);
         const { prePass } = await setup([main, other], { pipeline: taaOnEach([main]) });
+        const populated: { texture: RenderTargetTexture; unschedule?: () => void }[] = [];
         const add = (count: number) => {
             for (let i = 0; i < count; i++) {
                 const listed = cameraless();
                 main.customRenderTargets.push(listed);
-                throughMaterial(cameraless());
+                const gathered = cameraless();
+                const material = new StandardMaterial("mirror", scene);
+                material.reflectionTexture = gathered;
+                const mesh = CreateBox("mirror", {}, scene);
+                mesh.material = material;
+                // (the scene no longer schedules it once the mesh and its material are disposed)
+                populated.push({ texture: listed }, { texture: gathered, unschedule: () => (mesh.dispose(), material.dispose()) });
             }
         };
         let reads = 0;
@@ -2719,5 +2796,214 @@ describe("PrePassRenderer targets of the scene", () => {
         // 4 times the textures: about 4 times the reads (16 times if each texture scanned the plan or the lists)
         expect(many).toBeLessThan(few * 6);
         expect(many).toBeGreaterThan(few * 2);
+
+        // Once the textures are disposed (a room unloaded), the steady frames read only what is left, not every entry the plan ever had
+        const highWater = (prePass as unknown as { _plan: { count: number } })._plan.count;
+        for (const { texture, unschedule } of populated) {
+            unschedule?.();
+            texture.dispose();
+        }
+        const none = await steadyReads();
+        // (the plan had an entry per texture, gathered or listed, at least)
+        expect(highWater).toBeGreaterThanOrEqual(48);
+        // (the reads a frame makes without any texture: the sweeps visit no entry)
+        expect(none).toBeLessThan(few / 4);
+    }, 20000);
+
+    // The first render of a scene, before its prepass renderer updated (its targets start disabled): a texture of the render targets of the
+    // scene rendering the TAA of its camera renders before the scene clears, and its prepass target is created and enabled as it renders.
+    // The TAA is prepared once, before the texture draws, with that target already its input.
+    it.each([
+        ["reprojecting TAA", true],
+        ["TAA jittering the projection, followed by SSAO2", false],
+    ])("prepares the %s of the camera of a texture of the scene once, with its prepass as input, in the first render of the scene", async (_name, reprojectHistory) => {
+        const main = camera("main", [64, 32]);
+        scene.activeCameras = [main, camera("other", [48, 80])];
+        const taa = new TAARenderingPipeline("taa", scene, [main]);
+        taa.reprojectHistory = reprojectHistory;
+        if (!reprojectHistory) {
+            new SSAO2RenderingPipeline("ssao", scene, 1, [main]);
+        }
+        const first = main._postProcesses.find((postProcess) => !!postProcess)!;
+        expect(first.name).toBe("TAA");
+        const box = CreateBox("drawn", {}, scene);
+        const texture = auxiliary(main);
+        texture.renderList = [box];
+        const watched = watchTextureRender(texture, box, first, () => []);
+        scene.customRenderTargets.push(texture);
+        expect(scene.prePassRenderer!.enabled).toBe(false);
+        expect(texture._prePassRenderTarget).toBeFalsy();
+
+        frame();
+        const target = texture._prePassRenderTarget!;
+        expect(scene.prePassRenderer!.enabled).toBe(true);
+        expect(target.enabled).toBe(true);
+        expect(watched.events.filter((event) => event[0] === "activate").length).toBe(1);
+        expect(watched.events[0][0]).toBe("activate");
+        expect(watched.activatedInto).toEqual([target.renderTarget]);
+        expect(watched.drawnInto.every((bound) => bound === target.renderTarget)).toBe(true);
+        expect(watched.clears.every((bound) => bound === target.renderTarget)).toBe(true);
+
+        await settle();
+        for (let i = 0; i < 3; i++) {
+            frame();
+            expect(watched.events.map((event) => event[0])).toEqual(["activate", "draw"]);
+            expect(watched.activatedInto).toEqual([target.renderTarget]);
+            expect(watched.drawnInto).toEqual([target.renderTarget]);
+        }
+    });
+
+    // A texture taking the post-processes of the camera drawing it, scheduled through a material that only one camera sees: when that camera's
+    // post-processes use no prepass (a pass post-process), scheduling it and no longer scheduling it changes no layout of the prepass, which is
+    // not updated. When they use it (TAA with reprojection), the prepass updates for each change.
+    describe.each([
+        ["a pass post-process", false],
+        ["TAA with reprojection", true],
+    ])("a texture scheduled through a material that only a camera with %s sees", (_name, usesPrePass) => {
+        it(`${usesPrePass ? "updates" : "does not update"} the prepass when the mesh of the material is hidden and shown`, async () => {
+            const main = camera("main", [64, 32]);
+            const other = camera("other", [48, 80]);
+            const { prePass } = await setup([main, other], {
+                pipeline: (cameras) => {
+                    const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [cameras[0]]);
+                    if (usesPrePass) {
+                        new TAARenderingPipeline("taa", scene, [cameras[1]]).reprojectHistory = true;
+                    } else {
+                        new PassPostProcess("pass", 1, cameras[1]);
+                    }
+                    return ssao;
+                },
+            });
+            const texture = cameraless();
+            const rendered = vi.fn();
+            texture.onAfterRenderObservable.add(rendered);
+            const material = new StandardMaterial("mirror", scene);
+            material.reflectionTexture = texture;
+            const mesh = CreateBox("mirror", {}, scene);
+            mesh.material = material;
+            other.layerMask = 0x10000000;
+            mesh.layerMask = 0x10000000;
+            await settle();
+            frames(2);
+            const update = vi.spyOn(prePass as unknown as { _update: () => void }, "_update");
+            for (let cycle = 0; cycle < 3; cycle++) {
+                mesh.setEnabled(false);
+                rendered.mockClear();
+                frames(2);
+                expect(rendered).not.toHaveBeenCalled();
+                mesh.setEnabled(true);
+                frames(2);
+                expect(rendered).toHaveBeenCalledTimes(2);
+                expect(boundSizes()).toEqual([
+                    ["main", 64, 32],
+                    ["other", ...(usesPrePass ? CanvasSize : [48, 80])],
+                ]);
+            }
+            // (each hiding and each showing updates it, or none does)
+            expect(update.mock.calls.length).toBe(usesPrePass ? Math.max(6, update.mock.calls.length) : 0);
+        });
+    });
+
+    // A texture rendered by hand from an observer, every third frame, while a texture of the render targets of the scene renders (from an
+    // observer of that texture): it is a render by hand, not one the scene schedules, and counts with the camera it renders with until it is
+    // disposed. The camera whose TAA it renders keeps the size of the canvas between its renders, and one history.
+    it("keeps the size and the TAA history of a camera whose TAA a texture renders by hand inside the render of a texture of the scene", async () => {
+        const main = camera("main", [64, 32]);
+        let taa!: TAARenderingPipeline;
+        await setup([main, camera("other", [48, 80])], {
+            pipeline: (cameras) => {
+                taa = new TAARenderingPipeline("taa", scene, [cameras[0]]);
+                taa.reprojectHistory = true;
+                return taa;
+            },
+        });
+        const listed = new RenderTargetTexture("listed", { width: 32, height: 32 }, scene);
+        listed.renderList = [];
+        scene.customRenderTargets.push(listed);
+        const nested = auxiliary(main);
+        const rendered = vi.fn();
+        nested.onAfterRenderObservable.add(rendered);
+        let frameIndex = 0;
+        listed.onBeforeBindObservable.add(() => {
+            if (frameIndex++ % 3 === 0) {
+                nested.render();
+            }
+        });
+        await settle();
+        frames(UnusedRenders + 2);
+        while (frameIndex % 3 !== 0) {
+            frame();
+        }
+        rendered.mockClear();
+        const watched = watchTaa();
+        const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
+        take(created);
+        take(disposed);
+        for (let i = 0; i < 12; i++) {
+            frame();
+            expect(boundSizes()[0]).toEqual(["main", ...CanvasSize]);
+        }
+        expect(rendered).toHaveBeenCalledTimes(4);
+        // the camera and the texture feed one history, at one size, blended with the configured factor in every pass
+        expect(watched.textures().length).toBe(12 + 4);
+        expect(new Set(watched.textures()).size).toBe(2);
+        expect(new Set(watched.textures().map((bound) => `${bound!.width}x${bound!.height}`))).toEqual(new Set([CanvasSize.join("x")]));
+        expect(watched.weights()).toEqual(watched.textures().map(() => taa.factor));
+        expect(createRenderTargetTexture).not.toHaveBeenCalled();
+        expect(take(created)).toEqual([]);
+        expect(take(disposed)).toEqual([]);
+    });
+
+    // A texture rendered by hand from one camera (its TAA keeps that camera at the size of the canvas), then listed by another one, with a TAA
+    // of its own: when the app stops rendering it by hand and releases those renders, the first camera returns to the size of its output; when
+    // it keeps rendering it by hand, both cameras keep the size of the canvas.
+    describe.each([
+        ["moves to the other camera", true],
+        ["is drawn by both cameras", false],
+    ])("a texture rendered by hand from a camera that %s", (_name, moves) => {
+        it(`${moves ? "returns the first camera to the size of its output once its renders by hand are released" : "keeps both cameras at the size of the canvas"}`, async () => {
+            const first = camera("first", [64, 32]);
+            const second = camera("second", [48, 80]);
+            const { prePass } = await setup([first, second], { pipeline: taaOnEach([first, second]) });
+            const texture = cameraless();
+            const observer = scene.onBeforeCameraRenderObservable.add((rendered) => rendered === first && texture.render());
+            await settle();
+            frames(2);
+            expect(boundSizes()).toEqual([
+                ["first", ...CanvasSize],
+                ["second", 48, 80],
+            ]);
+
+            second.customRenderTargets.push(texture);
+            if (moves) {
+                scene.onBeforeCameraRenderObservable.remove(observer);
+                frames(3);
+                // (nothing tells that its renders by hand stopped rather than became sparse: it still counts with the first camera)
+                expect(boundSizes()[0]).toEqual(["first", ...CanvasSize]);
+                prePass.releaseManualRenders(texture, first);
+            }
+            frame();
+            const watched = watchTaa();
+            const createRenderTargetTexture = vi.spyOn(engine, "createRenderTargetTexture");
+            take(created);
+            take(disposed);
+            for (let i = 0; i < 6; i++) {
+                frame();
+                expect(boundSizes()).toEqual([
+                    ["first", ...(moves ? [64, 32] : CanvasSize)],
+                    ["second", ...CanvasSize],
+                ]);
+            }
+            expect(createRenderTargetTexture).not.toHaveBeenCalled();
+            expect(take(created)).toEqual([]);
+            expect(take(disposed)).toEqual([]);
+            // each camera blends its history at one size with the configured factor
+            for (const name of ["first", "second"]) {
+                const histories = watched.histories.filter((history) => history.camera === name).map((history) => history.texture!);
+                expect(histories.length).toBeGreaterThanOrEqual(6);
+                expect(new Set(histories.map((bound) => `${bound.width}x${bound.height}`)).size).toBe(1);
+            }
+            expect(new Set(watched.weights()).size).toBe(1);
+        });
     });
 });

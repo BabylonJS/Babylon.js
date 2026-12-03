@@ -23,6 +23,10 @@ export interface IPrePassTexturePlan {
     readonly gathered: boolean[];
     /** The next entry of the same target (-1: none), or the next free entry */
     readonly next: number[];
+    /** The entries in use, in no order: what the sweeps visit, however many entries the plan had before */
+    readonly live: number[];
+    /** The position of each entry in use in `live` */
+    readonly slots: number[];
     /** The number of entries, free ones included */
     count: number;
     /** The first free entry (-1: none) */
@@ -36,7 +40,7 @@ export interface IPrePassTexturePlan {
  * @internal
  */
 export function CreatePrePassTexturePlan(): IPrePassTexturePlan {
-    return { targets: [], cameras: [], renderers: [], last: [], gathered: [], next: [], count: 0, free: -1, changed: false };
+    return { targets: [], cameras: [], renderers: [], last: [], gathered: [], next: [], live: [], slots: [], count: 0, free: -1, changed: false };
 }
 
 /**
@@ -51,13 +55,35 @@ export function FollowsPlannedCameras(target: PrePassRenderTarget): boolean {
 }
 
 /**
+ * @param plan the plan
+ * @param index an entry of the plan
+ * @param sceneCamera see GetPlannedCamera
+ * @returns true if the entry takes part in the layout of the prepass of its texture: the texture follows the cameras it is planned with
+ * (see FollowsPlannedCameras), and a post-process of the camera of the entry uses the prepass or applies the image processing (which a
+ * pass post-process, say, does not: adding or removing such an entry leaves the layout as it is)
+ * @internal
+ */
+export function ChangesPrePassLayout(plan: IPrePassTexturePlan, index: number, sceneCamera: Nullable<Camera>): boolean {
+    for (let eye = 0; FollowsPlannedCameras(plan.targets[index]!) && eye < GetPlannedCameraCount(plan, index); eye++) {
+        const postProcesses = GetPlannedPostProcesses(plan, index, eye, sceneCamera);
+        for (let i = 0; postProcesses && i < postProcesses.length; i++) {
+            if (postProcesses[i]?._prePassEffectConfiguration || postProcesses[i]?.getClassName() === "ImageProcessingPostProcess") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
  * Plans the texture of a target with what schedules it, up to a render of the scene
  * @param plan the plan
  * @param target the prepass target of a render target texture
  * @param camera the camera scheduling it (null: the scene), or the camera rendering it by hand
  * @param last the last render of the scene the entry counts in (Infinity: rendered by hand)
  * @param gathered true if the texture is scheduled for the camera as it is rendered
- * @param changesLayout true if a new entry changes the layout of the prepass (see FollowsPlannedCameras)
+ * @param mayChangeLayout false if a new entry cannot change the layout of the prepass (its target is created with that layout)
+ * @param sceneCamera see GetPlannedCamera
  * @returns the entry
  * @internal
  */
@@ -67,7 +93,8 @@ export function PlanPrePassTexture(
     camera: Nullable<Camera>,
     last: number,
     gathered: boolean,
-    changesLayout: boolean
+    mayChangeLayout: boolean,
+    sceneCamera: Nullable<Camera>
 ): number {
     const manual = last === Infinity;
     if (!manual) {
@@ -91,7 +118,9 @@ export function PlanPrePassTexture(
         plan.last[index] = last;
         plan.next[index] = target._planIndex;
         target._planIndex = index;
-        plan.changed ||= changesLayout;
+        plan.slots[index] = plan.live.length;
+        plan.live.push(index);
+        plan.changed ||= mayChangeLayout && ChangesPrePassLayout(plan, index, sceneCamera);
     }
     plan.last[index] = Math.max(plan.last[index], last);
     plan.gathered[index] = gathered;
@@ -114,6 +143,12 @@ function Release(plan: IPrePassTexturePlan, index: number): void {
     plan.renderers[index] = null;
     plan.next[index] = plan.free;
     plan.free = index;
+    // (the last entry in use takes its place)
+    const moved = plan.live.pop()!;
+    if (moved !== index) {
+        plan.live[plan.slots[index]] = moved;
+        plan.slots[moved] = plan.slots[index];
+    }
 }
 
 /**
@@ -121,21 +156,42 @@ function Release(plan: IPrePassTexturePlan, index: number): void {
  * @param plan the plan
  * @param renderId the entries counting up to an earlier render are released, and the entries of textures rendered by hand from a camera
  * since disposed
+ * @param sceneCamera see GetPlannedCamera
  * @param camera if given, only its gathered entries are released (the camera is rendered again, and has scheduled its textures)
  * @internal
  */
-export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: number, camera?: Camera): void {
-    for (let i = 0; i < plan.count; i++) {
-        const target = plan.targets[i];
+export function ReleasePrePassTextures(plan: IPrePassTexturePlan, renderId: number, sceneCamera: Nullable<Camera>, camera?: Camera): void {
+    // (visits the entries in use only; the one released is replaced by the last one, already visited)
+    for (let k = plan.live.length - 1; k >= 0; k--) {
+        const i = plan.live[k];
         if (
-            target &&
-            (camera
+            camera
                 ? plan.last[i] < renderId && plan.cameras[i] === camera && plan.gathered[i]
-                : plan.last[i] < renderId || (plan.last[i] === Infinity && !!plan.cameras[i]?.isDisposed()))
+                : plan.last[i] < renderId || (plan.last[i] === Infinity && !!plan.cameras[i]?.isDisposed())
         ) {
-            plan.changed ||= FollowsPlannedCameras(target);
+            // (a texture rendered by hand from a camera since disposed: the post-processes of that camera are no longer known)
+            plan.changed ||= (plan.last[i] === Infinity && FollowsPlannedCameras(plan.targets[i]!)) || ChangesPrePassLayout(plan, i, sceneCamera);
             Release(plan, i);
         }
+    }
+}
+
+/**
+ * Releases the entries of a texture rendered by hand (not the ones scheduling it): it no longer counts with the cameras that rendered it
+ * @param plan the plan
+ * @param target the prepass target of a render target texture
+ * @param camera if given, only the entry of its renders with that camera is released
+ * @param sceneCamera see GetPlannedCamera
+ * @internal
+ */
+export function ReleaseManualRenders(plan: IPrePassTexturePlan, target: PrePassRenderTarget, camera: Nullable<Camera> | undefined, sceneCamera: Nullable<Camera>): void {
+    for (let index = target._planIndex; index !== -1;) {
+        const next = plan.next[index];
+        if (plan.last[index] === Infinity && (!camera || plan.cameras[index] === camera)) {
+            plan.changed ||= ChangesPrePassLayout(plan, index, sceneCamera);
+            Release(plan, index);
+        }
+        index = next;
     }
 }
 
