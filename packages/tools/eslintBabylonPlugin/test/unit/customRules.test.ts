@@ -19,6 +19,15 @@ const ruleTester = new RuleTester({
 const packageSourceFile = (packageName: "core" | "gui" | "loaders" | "serializers", filename = "probe.pure.ts") =>
     path.join(process.cwd(), "packages", "dev", packageName, "src", filename);
 
+ruleTester.run("no-inner-html", plugin.rules["no-inner-html"], {
+    valid: ['const innerHTML = "textContent"; element[innerHTML] = "";', 'element["textContent"] = "";', "element[`innerHTML${suffix}`];"],
+    invalid: [
+        { code: "const value = element.innerHTML;", errors: [{ messageId: "useDomApis" }] },
+        { code: 'element["innerHTML"] = "";', errors: [{ messageId: "useDomApis" }] },
+        { code: "const value = element[`innerHTML`];", errors: [{ messageId: "useDomApis" }] },
+    ],
+});
+
 ruleTester.run("no-side-effect-imports-in-pure", plugin.rules["no-side-effect-imports-in-pure"], {
     valid: [
         {

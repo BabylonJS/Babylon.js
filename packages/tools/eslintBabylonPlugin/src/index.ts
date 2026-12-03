@@ -829,8 +829,15 @@ const plugin: IPlugin = {
             },
             create(context: eslint.Rule.RuleContext) {
                 return {
-                    "MemberExpression[property.name=innerHTML]"(node: ESTree.MemberExpression) {
-                        context.report({ node: node.property, messageId: "useDomApis" });
+                    MemberExpression(node: ESTree.MemberExpression) {
+                        const { computed, property } = node;
+                        const matches = computed
+                            ? (property.type === "Literal" && property.value === "innerHTML") ||
+                              (property.type === "TemplateLiteral" && property.expressions.length === 0 && property.quasis[0].value.cooked === "innerHTML")
+                            : property.type === "Identifier" && property.name === "innerHTML";
+                        if (matches) {
+                            context.report({ node: property, messageId: "useDomApis" });
+                        }
                     },
                 };
             },
