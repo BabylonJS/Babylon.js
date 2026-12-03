@@ -787,6 +787,7 @@ describe("GaussianSplattingStream coarse-first startup", () => {
                     plain._baseLayerReady = true;
                     host.setPartVisibility(1, 1);
                     plain._onLodFrame();
+                    expect(hostMaterial).toEqual({ kernelSize: 0.5, compensation: false });
 
                     plain.dispose();
                     aa.dispose();

@@ -805,6 +805,7 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
 
     /**
      * Tracks the mesh's per-part opacity scales, which the opacity ranges are divided by in the LUT.
+     * Rows without an effective opacity filter are tracked as 1, since their scale does not affect the LUT.
      * Allocation-free unless the part count changes.
      * @param gsMesh the mesh: a compound uses each part's opacity scale, a standalone mesh uses its own opacityScale; null means all scales are 1
      * @param partCount number of parts to track
@@ -818,7 +819,9 @@ ${GetPartIndexVaryingDeclaration(ShaderLanguage.WGSL)}
             changed = true;
         }
         for (let i = 0; i < partCount; i++) {
-            const scale = gsMesh ? (gsMesh.isCompound ? gsMesh.getPartOpacityScale(i) : gsMesh.opacityScale) : 1;
+            // Only rows with an effective opacity filter depend on the scale; others must not be invalidated by scale animation.
+            const hasFilter = !!(this._partOpacityCullings[i] ?? this._opacityCulling);
+            const scale = gsMesh && hasFilter ? (gsMesh.isCompound ? gsMesh.getPartOpacityScale(i) : gsMesh.opacityScale) : 1;
             if (scales[i] !== scale) {
                 scales[i] = scale;
                 changed = true;
