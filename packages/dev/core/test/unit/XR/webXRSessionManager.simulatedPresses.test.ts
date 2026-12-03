@@ -191,6 +191,24 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect(ran).toEqual(["in the next frame", "first thing on the next session"]);
     });
 
+    it("runs the runInXRFrame callbacks queued after one that throws on the next frame, once each", async () => {
+        await startSession();
+        const ran: string[] = [];
+        const failure = new Error("callback");
+        sessionManager.runInXRFrame(() => ran.push("first"));
+        sessionManager.runInXRFrame(() => {
+            ran.push("throws");
+            throw failure;
+        });
+        sessionManager.runInXRFrame(() => ran.push("after it"));
+
+        expect(() => frame()).toThrow(failure);
+        frame();
+        frame();
+
+        expect(ran).toEqual(["first", "throws", "after it"]);
+    });
+
     /**
      * A far pointer held by its trigger when the session ends, the features detached once XR is no longer active (as the
      * features manager does), and a mouse press held throughout. Session after session on the same scene: one canceled
