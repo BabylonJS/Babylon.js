@@ -1137,5 +1137,27 @@ describe("glTF exporter", () => {
             expect(imageBytes[resolved[1]!]).toEqual(twoPixelRgbaPng);
             expect(warnings).toEqual([leftOut("color", "color", linear)]);
         });
+
+        it("resolves a graph reference to a texture without a scene to that texture, not to another one exported for the graph", async () => {
+            // Textures created with an engine rather than a scene, which have no uniqueId.
+            const createEngineMap = (name: string) => {
+                const map = new Texture(`${name}.png`, testScene.scene.getEngine(), { buffer: twoPixelRgbaPng, mimeType: "image/png", invertY: false });
+                map.getInternalTexture()!._buffer = twoPixelRgbaPng;
+                map.name = name;
+                return map;
+            };
+            const base = createEngineMap("base");
+            const weight = createEngineMap("weight");
+            expect(base.uniqueId).toBeUndefined();
+            material.baseColorTexture = base;
+            material.specularWeightTexture = weight;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(base, [base, weight], resolved));
+
+            // The weight map is exported for the graph, but the graph resolves the base color map to its own texture.
+            expect(gltf.textures).toHaveLength(2);
+            expect(resolved[0]).toBe(baseColorTextureIndex(gltf));
+        });
     });
 });

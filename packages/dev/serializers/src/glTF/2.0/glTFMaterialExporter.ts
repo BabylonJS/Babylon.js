@@ -234,6 +234,10 @@ export class GLTFMaterialExporter {
     // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage.
     private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string }>();
 
+    // The texture info of each texture exported for a KHR_interactivity graph (see _exportTextureForGraphAsync), by the
+    // texture itself, as a texture created without a scene has no uniqueId.
+    private _graphTextureMap = new Map<BaseTexture, ITextureInfo>();
+
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
@@ -248,19 +252,22 @@ export class GLTFMaterialExporter {
      * @internal
      */
     public _getTextureInfoForGraph(babylonTexture: BaseTexture): Nullable<ITextureInfo> {
-        return this._textureMap.get(`graph:${babylonTexture.uniqueId}`) ?? this.getTextureInfo(babylonTexture);
+        return this._graphTextureMap.get(babylonTexture) ?? this.getTextureInfo(babylonTexture);
     }
 
     /**
      * Exports a texture for a KHR_interactivity graph to reference, apart from its exports for materials, which can use
      * another sampler or read its texels with display gamma: with the given sampling mode, and its channels as stored
-     * (see exportTextureAsync). It shares the glTF texture, image and sampler of another export when they are the same.
+     * (see _exportTextureInfoAsync). It shares the glTF texture, image and sampler of another export when they are the
+     * same.
      * @param babylonTexture The texture
      * @param samplingMode The sampling mode to export
      * @internal
      */
     public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number): Promise<void> {
-        await this.exportTextureAsync(babylonTexture, `graph:${babylonTexture.uniqueId}`, { samplingMode, preserveChannels: true });
+        if (!this._graphTextureMap.has(babylonTexture)) {
+            this._graphTextureMap.set(babylonTexture, await this._exportTextureInfoAsync(babylonTexture, { samplingMode, preserveChannels: true }));
+        }
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -1084,31 +1091,31 @@ export class GLTFMaterialExporter {
         return materials.length - 1;
     }
 
-    /**
-     * Exports a texture, once: a texture exported before keeps the texture info it was exported with.
-     * @param babylonTexture The texture
-     * @param overrideId The key to keep the texture info under, instead of the uniqueId of the texture
-     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and whether
-     * to keep its channels as stored, so that a texture read back is read without display gamma (which a texture in
-     * linear space that must be rendered to be read, such as a compressed one, otherwise gets) and written as PNG
-     * @returns The texture info
-     */
-    public async exportTextureAsync(
-        babylonTexture: BaseTexture,
-        overrideId: Nullable<number | string> = null,
-        options?: { samplingMode?: number; preserveChannels?: boolean }
-    ): Promise<Nullable<ITextureInfo>> {
+    public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
         let textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
         if (textureInfo) {
             return textureInfo;
         }
 
+        textureInfo = await this._exportTextureInfoAsync(babylonTexture);
+        this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
+        return textureInfo;
+    }
+
+    /**
+     * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
+     * other export of the same image and sampler.
+     * @param babylonTexture The texture
+     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and whether
+     * to keep its channels as stored, so that a texture read back is read without display gamma (which a texture in
+     * linear space that must be rendered to be read, such as a compressed one, otherwise gets) and written as PNG
+     * @returns The texture info
+     */
+    private async _exportTextureInfoAsync(babylonTexture: BaseTexture, options?: { samplingMode?: number; preserveChannels?: boolean }): Promise<ITextureInfo> {
         const samplerIndex = this._exportTextureSampler(babylonTexture, options?.samplingMode);
         const imageIndex = await this._exportTextureImageAsync(babylonTexture, options?.preserveChannels);
 
-        textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
-        this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
-
+        const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
     }
