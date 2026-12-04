@@ -757,6 +757,9 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         await scene.whenReadyAsync();
         const target = helper.getOpaqueTarget();
         const isTranslucent = vi.spyOn(helper._getOrCreateAdapter(glass), "isTranslucent");
+        // No instance is skipped, so no LOD selection is restored, and the selections are not iterated as each pass is dispatched.
+        const unsetSelections = helper._lodSelectionsUnsetInPass;
+        const iterateUnsetSelections = [vi.spyOn(unsetSelections, "entries"), vi.spyOn(unsetSelections, "forEach")];
 
         for (let capture = 0; capture < 2; capture++) {
             isTranslucent.mockClear();
@@ -765,6 +768,10 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
             expect(isTranslucent).toHaveBeenCalledTimes(1);
         }
         isTranslucent.mockRestore();
+        for (const iterate of iterateUnsetSelections) {
+            expect(iterate).not.toHaveBeenCalled();
+            iterate.mockRestore();
+        }
     });
 
     it("should find the translucent submeshes of an LOD level again after a selection callback, which may change its materials, and draw it only with the instances that draw some", async () => {

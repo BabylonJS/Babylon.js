@@ -541,18 +541,27 @@ export class TransmissionHelper {
      * that may change their materials (see _getMeshDrawnInCapture).
      */
     private _restoreLODSubMeshesAndSelections(): void {
-        const swappedEntries = this._lodSubMeshesSwappedInPass.entries();
-        for (let swappedEntry = swappedEntries.next(); !swappedEntry.done; swappedEntry = swappedEntries.next()) {
-            swappedEntry.value[0].subMeshes = swappedEntry.value[1];
+        // Called for each pass and again once the target is unbound: nothing is allocated when there is nothing to restore.
+        if (this._lodSubMeshesSwappedInPass.size) {
+            this._lodSubMeshesSwappedInPass.forEach(TransmissionHelper._RestoreSubMeshes);
+            this._lodSubMeshesSwappedInPass.clear();
         }
-        const unsetEntries = this._lodSelectionsUnsetInPass.entries();
-        for (let unsetEntry = unsetEntries.next(); !unsetEntry.done; unsetEntry = unsetEntries.next()) {
-            unsetEntry.value[0][0] = unsetEntry.value[1];
+        if (this._lodSelectionsUnsetInPass.size) {
+            this._lodSelectionsUnsetInPass.forEach(TransmissionHelper._RestoreSelection);
+            this._lodSelectionsUnsetInPass.clear();
         }
-        this._lodSubMeshesSwappedInPass.clear();
-        this._lodSelectionsUnsetInPass.clear();
-        this._lodMeshesResolvedInPass.clear();
+        if (this._lodMeshesResolvedInPass.size) {
+            this._lodMeshesResolvedInPass.clear();
+        }
     }
+
+    private static readonly _RestoreSubMeshes = (subMeshes: SubMesh[], mesh: AbstractMesh): void => {
+        mesh.subMeshes = subMeshes;
+    };
+
+    private static readonly _RestoreSelection = (drawnMesh: AbstractMesh, selected: [Nullable<AbstractMesh>, number]): void => {
+        selected[0] = drawnMesh;
+    };
 
     /**
      * Bind the capture to a translucent material. The helper binds the materials the meshes are given. The scene's default
