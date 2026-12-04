@@ -1117,12 +1117,17 @@ export class GLTFMaterialExporter {
     private async _exportSRGBImageAsync(babylonTexture: BaseTexture): Promise<Nullable<number>> {
         // A delayed texture has no internal texture, whose engine is checked below, until it starts loading
         babylonTexture.delayLoad();
+        const internalTexture = babylonTexture.getInternalTexture();
         // A NullEngine cannot read texels back, and may never finish loading a texture
-        const engine = babylonTexture.getInternalTexture()?.getEngine() ?? babylonTexture.getScene()?.getEngine();
+        const engine = internalTexture?.getEngine() ?? babylonTexture.getScene()?.getEngine();
         const readable = !(engine instanceof NullEngine);
         let readError: unknown;
         if (readable) {
             try {
+                // A texture that has no internal texture once its delayed load has started, such as one created without a URL, never loads
+                if (!internalTexture) {
+                    throw new Error("it has nothing to load");
+                }
                 // A loader can set the color space of a texture once it has loaded
                 await WhenTextureReadyAsync(babylonTexture);
             } catch (error) {

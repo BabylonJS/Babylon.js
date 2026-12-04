@@ -235,6 +235,23 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(gltf.meshes![0].primitives[0].attributes.TEXCOORD_0).toBeDefined();
     });
 
+    it("does not wait for a texture that has nothing to load", async () => {
+        // A texture created without a URL has no internal texture and no load to wait for.
+        const texture = new Texture(null, scene);
+        texture.gammaSpace = false;
+        createMaterial("specular", texture);
+        // On an engine that can read texels back
+        vi.spyOn(texture, "getScene").mockReturnValue({ getEngine: () => ({}) } as unknown as Scene);
+        const warn = vi.spyOn(Logger, "Warn");
+        try {
+            // The export fails as it does for such a texture in any other slot, rather than waiting forever.
+            await expect(exportAsync()).rejects.toThrow();
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("it has nothing to load"));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
     it("exports a delayed linear texture that has no internal texture yet", async () => {
         scene.useDelayedTextureLoading = true;
         const texture = new Texture("delayed.png", scene, { invertY: false });
