@@ -6,11 +6,11 @@ import { Mesh } from "core/Meshes";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Vector3 } from "core/Maths/math.vector";
 import { Scene } from "core/scene";
-import { FreeCamera } from "core/Cameras/freeCamera";
-import { Vector3 } from "core/Maths/math.vector";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { Viewport } from "core/Maths/math.viewport";
 import { Tags } from "core/Misc";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { vi } from "vitest";
 
 describe("Babylon Scene", () => {
@@ -182,6 +182,25 @@ describe("Babylon Scene", () => {
         scene.render();
 
         expect(drawn).toEqual(["first", "replacing"]);
+    });
+
+    it("Checks the readiness of the material that a camera with an output render target draws with", () => {
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        const output = new RenderTargetTexture("output", 16, scene);
+        camera.outputRenderTarget = output;
+        const box = CreateBox("box", {}, scene);
+        const ready = new StandardMaterial("ready", scene);
+        vi.spyOn(ready, "isReadyForSubMesh").mockReturnValue(true);
+        box.material = ready;
+        expect(scene.isReady(false)).toBe(true);
+
+        // The camera draws to its output render target with another material, which is not ready.
+        const unready = new StandardMaterial("unready", scene);
+        vi.spyOn(unready, "isReadyForSubMesh").mockReturnValue(false);
+        output.setMaterialForRendering(box, unready);
+
+        expect(camera.renderPassId).not.toBe(output.renderPassId);
+        expect(scene.isReady(false)).toBe(false);
     });
 
     describe("isReady with customRenderTargets", () => {

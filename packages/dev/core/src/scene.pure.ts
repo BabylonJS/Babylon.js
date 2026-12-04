@@ -2575,7 +2575,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         const currentRenderPassId = engine.currentRenderPassId;
 
-        engine.currentRenderPassId = this.activeCamera?.renderPassId ?? currentRenderPassId;
+        // The render pass the active camera draws its materials with: that of its output render target, if it has one.
+        engine.currentRenderPassId = this.activeCamera ? this._getCameraRenderPassId(this.activeCamera) : currentRenderPassId;
 
         let isReady = true;
 
