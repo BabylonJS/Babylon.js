@@ -295,7 +295,7 @@ export class Effect implements IDisposable {
      */
     public _isShaderCodeProcessingPending = false;
 
-    private static _BaseCache: { [key: number]: DataBuffer } = {};
+    private static _BaseCache: { [key: number]: DataBuffer | undefined } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
 
     private _processCodeAfterIncludes: ShaderCustomProcessingFunction | undefined = undefined;
@@ -1067,6 +1067,30 @@ export class Effect implements IDisposable {
         }
         Effect._BaseCache[bufferName] = buffer;
         this._engine.bindUniformBufferBase(buffer, bufferName, name);
+    }
+
+    /**
+     * Forgets the buffer bound to a uniform block of the effect, so that its next binding is not skipped by the binding cache, and
+     * _getBoundUniformBuffer returns undefined until a buffer is bound to the block again
+     * @param name Name of the uniform block
+     * @internal
+     */
+    public _forgetUniformBufferBinding(name: string): void {
+        const bufferName = this._uniformBuffersNames[name];
+        if (bufferName !== undefined) {
+            Effect._BaseCache[bufferName] = undefined;
+        }
+    }
+
+    /**
+     * Gets the buffer last bound to a uniform block of the effect
+     * @param name Name of the uniform block
+     * @returns the buffer, or undefined if none has been bound since _forgetUniformBufferBinding
+     * @internal
+     */
+    public _getBoundUniformBuffer(name: string): DataBuffer | undefined {
+        const bufferName = this._uniformBuffersNames[name];
+        return bufferName === undefined ? undefined : Effect._BaseCache[bufferName];
     }
 
     /**

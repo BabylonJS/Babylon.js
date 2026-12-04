@@ -1520,7 +1520,10 @@ export class ShadowGenerator implements IShadowGenerator {
                 effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, this._opacityTexture?.getAlphaFromRGB ? 1 : 0);
             }
 
+            // a buffer bound to the Material block of the depth effect by an observer of the draw is checked once they have run
+            let checkMaterialBlock = false;
             if (shadowDepthWrapper) {
+                checkMaterialBlock = shadowDepthWrapper._startMaterialBlockCheck(subMesh, effect);
                 subMesh._setMainDrawWrapperOverride(drawWrapper);
                 if (shadowDepthWrapper.standalone) {
                     shadowDepthWrapper.baseMaterial.bindForSubMesh(effectiveMesh.getWorldMatrix(), renderingMesh, subMesh);
@@ -1577,16 +1580,21 @@ export class ShadowGenerator implements IShadowGenerator {
             this.onBeforeShadowMapRenderMeshObservable.notifyObservers(renderingMesh);
             this.onBeforeShadowMapRenderObservable.notifyObservers(effect);
 
+            // without a buffer bound to its Material block, the depth effect would read the one of another draw
+            const drawn = !checkMaterialBlock || shadowDepthWrapper!._endMaterialBlockCheck(subMesh, effect);
+
             // Draw
-            renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
-                if (effectiveMesh !== renderingMesh && !isInstance) {
-                    renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    renderingMesh.transferToEffect(worldOverride);
-                } else {
-                    effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
-                }
-            });
+            if (drawn) {
+                renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
+                    if (effectiveMesh !== renderingMesh && !isInstance) {
+                        renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        renderingMesh.transferToEffect(worldOverride);
+                    } else {
+                        effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
+                    }
+                });
+            }
 
             if (this.forceBackFacesOnly) {
                 engine.setState(true, 0, false, false, material.cullBackFaces);
@@ -1598,7 +1606,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
             // as Mesh.render and the replay path: a caster still rendered for its instances or its batch but not drawn itself
             // submits nothing, so its slot keeps last frame's bytes and must not become this frame's reference
-            if (replayable && batch.renderSelf[subMesh._id]) {
+            if (drawn && replayable && batch.renderSelf[subMesh._id]) {
                 renderingMesh._keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState);
             }
         } else {
