@@ -1141,21 +1141,26 @@ export class GLTFMaterialExporter {
         // A NullEngine cannot read texels back, and may never finish loading a texture
         const engine = babylonTexture.getInternalTexture()?.getEngine() ?? babylonTexture.getScene()?.getEngine();
         const readable = !(engine instanceof NullEngine);
-        let reason = "a NullEngine cannot read it back";
-        try {
-            if (readable) {
+        let readError: unknown = null;
+        if (readable) {
+            try {
                 // A loader can set the color space of a texture once it has loaded
                 await WhenTextureReadyAsync(babylonTexture);
+            } catch (error) {
+                readError = error;
             }
-            if (StoresSRGB(babylonTexture)) {
-                return null;
-            }
-            if (readable) {
-                return await ReadTexelsAsSRGBAsync(babylonTexture);
-            }
-        } catch (error) {
-            reason = `it could not be read back (${error instanceof Error ? error.message : error})`;
         }
+        if (StoresSRGB(babylonTexture)) {
+            return null;
+        }
+        if (readable && !readError) {
+            try {
+                return await ReadTexelsAsSRGBAsync(babylonTexture);
+            } catch (error) {
+                readError = error;
+            }
+        }
+        const reason = readable ? `it could not be read back (${readError instanceof Error ? readError.message : readError})` : "a NullEngine cannot read it back";
         Tools.Warn(`Texture "${babylonTexture.name}" stores linear RGB, which glTF reads as sRGB here, but ${reason}. It is exported as stored.`);
         return null;
     }
