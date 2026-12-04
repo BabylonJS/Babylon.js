@@ -2,6 +2,7 @@ import { Engine } from "core/Engines/engine";
 import { type WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 import { Effect } from "core/Materials/effect";
 import { EffectWrapper } from "core/Materials/effectRenderer";
+import { generatePipelineContext } from "core/Materials/effect.webgl.functions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateMockWebGL2Canvas } from "../Engines/mockWebGL2Canvas";
 
@@ -77,5 +78,16 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
 
         wrapper.dispose(true);
         expect(deletedPrograms.has(program)).toBe(true);
+    });
+    it("finds a pipeline precompiled with the same key when the key has carriage returns", async () => {
+        const key = "precompiled\r\n#define VARIANT_A\r\n#define VARIANT_B";
+        const gl = (engine as any)._gl;
+        const pipeline = await generatePipelineContext({ shaderNameOrContent: shaderName, key }, gl);
+
+        const effect = new Effect(shaderName, ["position"], [], [], engine, "#define VARIANT_A\r\n#define VARIANT_B", null, null, null, undefined, key);
+        await effect.whenCompiledAsync();
+
+        expect(effect.getPipelineContext()).toBe(pipeline);
+        effect.dispose();
     });
 });
