@@ -31,10 +31,16 @@ const BabylonPackages = [
     "babylonjs-gltf2interface",
 ] as const;
 
+const ClassicGlobals = "declare var engine: BABYLON.Engine;\ndeclare var canvas: HTMLCanvasElement;";
+
+/** Browser assets and ambient declarations for one runtime and framework pin. */
 export interface IBabylonTypingSet {
+    /** Identifies equivalent typing sets across edits. */
     readonly key: string;
+    /** URLs of the framework's published declaration files. */
     readonly declarationUrls: readonly string[];
-    readonly moduleDeclarations: string;
+    /** Globals or package adapters for the active runtime. */
+    readonly runtimeDeclarations: string;
 }
 
 function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>): string | undefined {
@@ -57,6 +63,12 @@ function CreateModuleDeclarations(): string {
     return BabylonPackages.map((packageName) => `declare module "${packageName}" { export = BABYLON; }\ndeclare module "${packageName}/*" { export = BABYLON; }`).join("\n");
 }
 
+/**
+ * Selects declarations for the document's runtime and the same framework pin passed into resolution.
+ * @param runtime - The document's runtime profile.
+ * @param framework - The document's framework pin.
+ * @returns The typing set, or undefined when Babylon typings do not apply.
+ */
 export function GetBabylonTypingSet(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>): IBabylonTypingSet | undefined {
     if (runtime === "esm-module") {
         return undefined;
@@ -72,6 +84,6 @@ export function GetBabylonTypingSet(runtime: RuntimeProfile, framework: Readonly
     return {
         key: `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}`,
         declarationUrls,
-        moduleDeclarations: runtime === "babylon-esm" ? CreateModuleDeclarations() : "",
+        runtimeDeclarations: runtime === "babylon-esm" ? CreateModuleDeclarations() : ClassicGlobals,
     };
 }

@@ -27,12 +27,14 @@ const DiagnosticsOptions = {
     noSyntaxValidation: false,
 } satisfies typescript.DiagnosticsOptions;
 
+/** Owns Monaco's JavaScript and TypeScript declarations for the active Playground document. */
 export class BabylonTypeEnvironment {
     private _abortController: AbortController | undefined;
     private _disposables: monaco.IDisposable[] = [];
     private _generation = 0;
     private _key: string | undefined;
 
+    /** Configures the Monaco language workers for Playground snippets. */
     public constructor() {
         typescript.typescriptDefaults.setCompilerOptions(CompilerOptions);
         typescript.javascriptDefaults.setCompilerOptions(CompilerOptions);
@@ -42,6 +44,11 @@ export class BabylonTypeEnvironment {
         typescript.javascriptDefaults.setEagerModelSync(true);
     }
 
+    /**
+     * Replaces the active libraries when a document's runtime or framework changes.
+     * @param runtime - The active runtime profile.
+     * @param framework - The framework pin used by the document.
+     */
     public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>): void {
         const typingSet = GetBabylonTypingSet(runtime, framework);
         if (typingSet?.key === this._key) {
@@ -61,6 +68,7 @@ export class BabylonTypeEnvironment {
         void this._loadAsync(typingSet, generation, abortController.signal);
     }
 
+    /** Cancels pending fetches and removes the registered declarations. */
     public dispose(): void {
         this._key = undefined;
         this._generation++;
@@ -105,12 +113,10 @@ export class BabylonTypeEnvironment {
                       ]
                     : []
             );
-            if (typingSet.moduleDeclarations) {
-                libraries.push({
-                    content: typingSet.moduleDeclarations,
-                    uri: "file:///playground-next/babylon/module-aliases.d.ts",
-                });
-            }
+            libraries.push({
+                content: typingSet.runtimeDeclarations,
+                uri: "file:///playground-next/babylon/runtime.d.ts",
+            });
             for (const { content, uri } of libraries) {
                 this._disposables.push(typescript.typescriptDefaults.addExtraLib(content, uri), typescript.javascriptDefaults.addExtraLib(content, uri));
             }
