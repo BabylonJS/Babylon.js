@@ -827,4 +827,61 @@ describe("PrePassRenderer camera requirements", () => {
 
         expect(atDraw).toEqual({ camera: "other", enabled: true, normal: true, depth: true, target: true });
     });
+
+    it("keeps the prepass of existing render targets that inherit the scene's camera when a new one is rendered directly with another camera", () => {
+        // The viewport's effect needs depth, and the other camera has no effect.
+        const viewport = scene.activeCamera!;
+        addEffect(viewport, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        const createTarget = (name: string) => {
+            const target = new RenderTargetTexture(name, 16, scene);
+            target.renderList = [];
+            target.useCameraPostProcesses = true;
+            return target;
+        };
+        scene.render();
+        const existing = createTarget("existing");
+        existing.render();
+        expect(existing._prePassRenderTarget?.enabled).toBe(true);
+
+        // A new render target is rendered directly with the other camera, then the existing one with the viewport.
+        scene.activeCamera = other;
+        const target = createTarget("target");
+        target.render();
+        expect(target._prePassRenderTarget?.enabled).toBe(false);
+        scene.activeCamera = viewport;
+        let existingAtDraw: boolean | undefined;
+        existing.onAfterRenderObservable.addOnce(() => {
+            existingAtDraw = existing._prePassRenderTarget?.enabled;
+        });
+        existing.render();
+
+        expect(existingAtDraw).toBe(true);
+    });
+
+    it("updates the prepass at the next check for a new render target configured for another camera than the camera it inherits at that check", () => {
+        // The camera that the render targets inherit, which is not the scene's first camera, has an effect that needs depth, and the camera
+        // active when the render target is created has none.
+        const viewport = scene.activeCamera!;
+        const inherited = new FreeCamera("inherited", Vector3.Zero(), scene);
+        addEffect(inherited, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        prePassRenderer._updateForFrame(viewport, inherited);
+        expect(prePassRenderer.enabled).toBe(false);
+
+        // Created while the other camera is active, as by a direct render(), the render target needs nothing and the prepass stays disabled.
+        scene.activeCamera = other;
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+        expect(target._prePassRenderTarget.enabled).toBe(false);
+
+        // The next check for the same cameras prepares it for the camera it inherits.
+        prePassRenderer._updateForFrame(viewport, inherited);
+
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(target._prePassRenderTarget.enabled).toBe(true);
+    });
 });
