@@ -601,7 +601,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * is left out with a warning rather than failing the export. On any other engine, every texture can be exported.
      * The export checks before it waits for the texture to load, as a texture known to need a bake, or with an internal
      * texture not loaded from a URL, such as a raw texture, which a NullEngine never makes ready, cannot be exported
-     * whether it loads or not. Once the texture has loaded, it also checks that the exporter has its image bytes.
+     * whether it loads or not. Once the texture has loaded, it also checks that the exporter can write its image
+     * without reading it back.
      * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
@@ -626,7 +627,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         const internalTexture = texture.getInternalTexture();
         const isNotFromURL = !!internalTexture && internalTexture.source !== InternalTextureSource.Url;
-        if (isNotFromURL || (hasLoaded && !(await this._exporter._materialExporter._getCachedImageToExportAsync(texture)))) {
+        if (isNotFromURL || (hasLoaded && !(await this._exporter._materialExporter._canWriteImageWithoutReadbackAsync(texture)))) {
             Logger.Warn(`${description} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`);
             return false;
         }

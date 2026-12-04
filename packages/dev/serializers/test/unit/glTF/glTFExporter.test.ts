@@ -817,5 +817,32 @@ describe("glTF exporter", () => {
             expect(imageBytes).toEqual([twoPixelRgbaPng]);
             expect(warnings).toEqual([]);
         });
+
+        it("keeps the image bytes it looks up only until it writes the image", async () => {
+            const url = "https://example.invalid/color.png";
+            const loadBytesAsync = async () => twoPixelRgbaPng.slice().buffer;
+            const load = vi.spyOn(Tools, "LoadFileAsync").mockImplementation(loadBytesAsync as unknown as typeof Tools.LoadFileAsync);
+            // A map loaded from a URL without keeping its bytes, shared by two materials, so that the second checks it
+            // once the first has looked it up, and an ordinary texture, which no specular map check looks up.
+            const color = new Texture(url, testScene.scene);
+            color.name = "color";
+            material.specularColorTexture = color;
+            material.baseColorTexture = createMap("base");
+            const other = new OpenPBRMaterial("other", testScene.scene);
+            other.specularColorTexture = color;
+            CreateBox("other", {}, testScene.scene).material = other;
+
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                await exporter.generateGLTFAsync("test");
+
+                expect(load.mock.calls.filter(([loaded]) => loaded === url)).toHaveLength(1);
+                expect(exporter._images).toHaveLength(2);
+                const lookups = (exporter._materialExporter as unknown as { _cachedImageLookups: Map<string, unknown> })._cachedImageLookups;
+                expect(lookups.size).toBe(0);
+            } finally {
+                exporter.dispose();
+            }
+        });
     });
 });

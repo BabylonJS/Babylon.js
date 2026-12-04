@@ -221,8 +221,9 @@ export class GLTFMaterialExporter {
     // Mapping of internal textures to images to avoid exporting duplicate images
     private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
 
-    // The image bytes looked up for each internal texture and requested MIME type, shared by whatever asks for them
-    // during the export, so that the bytes of a texture loaded from a URL without keeping them are loaded only once
+    // The image bytes looked up for an image not written yet, by internal texture and requested MIME type, which the
+    // image writer takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once.
+    // The writer drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
@@ -1069,14 +1070,38 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
-     * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
-     * The bytes are looked up once per internal texture and requested MIME type for the export.
+     * Gets whether the exporter can write the image of a texture without reading the texture back, as on a NullEngine,
+     * which cannot: whether it has image bytes for it that it writes as they are, or whether it has written the image
+     * already, or is writing it, which needs no new lookup (an image it fails to write fails the export).
      * @param babylonTexture The texture
-     * @returns The bytes and their MIME type, or null when the exporter reads the texture back
+     * @returns Whether the image can be written without reading the texture back
      * @internal
      */
-    public async _getCachedImageToExportAsync(babylonTexture: BaseTexture): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
+    public async _canWriteImageWithoutReadbackAsync(babylonTexture: BaseTexture): Promise<boolean> {
+        const internalTexture = babylonTexture.getInternalTexture();
+        if (!internalTexture) {
+            return false;
+        }
+        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+        const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
+        if (image !== undefined) {
+            return await image.then(
+                () => true,
+                () => false
+            );
+        }
+        return !!(await this._lookUpCachedImageAsync(babylonTexture));
+    }
+
+    /**
+     * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
+     * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
+     * The lookup is kept until the image writer takes it (see _cachedImageLookups).
+     * @param babylonTexture The texture
+     * @param take Whether the image writer takes the lookup, which drops it
+     * @returns The bytes and their MIME type, or null when the exporter reads the texture back
+     */
+    private async _lookUpCachedImageAsync(babylonTexture: BaseTexture, take = false): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
         const internalTexture = babylonTexture.getInternalTexture();
         if (!internalTexture) {
             return null;
@@ -1094,7 +1119,13 @@ export class GLTFMaterialExporter {
             })();
             this._cachedImageLookups.set(key, lookup);
         }
-        return await lookup;
+        try {
+            return await lookup;
+        } finally {
+            if (take) {
+                this._cachedImageLookups.delete(key);
+            }
+        }
     }
 
     private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
@@ -1110,7 +1141,7 @@ export class GLTFMaterialExporter {
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
                 // Try to get the image from memory first, if applicable
-                const cache = await this._getCachedImageToExportAsync(babylonTexture);
+                const cache = await this._lookUpCachedImageAsync(babylonTexture, true);
                 if (cache) {
                     return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
                 }
