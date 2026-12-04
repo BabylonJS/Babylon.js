@@ -1223,6 +1223,67 @@ describe("glTF exporter", () => {
             expect(resolved).toEqual([0, 0]);
         });
 
+        // An OpenPBR material whose metallic-roughness map is exported as it is, with an occlusion map of its own that has
+        // another image and the same sampler: the metallic-roughness map does not hold that occlusion.
+        it("exports the occlusion map of an OpenPBR material whose metallic-roughness map is exported as it is", async () => {
+            const metallicRoughness = createMap("metallicRoughness");
+            const occlusion = createMap("occlusion");
+            const occlusionBytes = twoPixelRgbaPng.slice();
+            // A byte of the CRC of the last chunk, which nothing here decodes.
+            occlusionBytes[occlusionBytes.length - 1] ^= 0xff;
+            occlusion.getInternalTexture()!._buffer = occlusionBytes;
+            material.baseMetalnessTexture = metallicRoughness;
+            material.specularRoughnessTexture = metallicRoughness;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material.ambientOcclusionTexture = occlusion;
+            const resolved: (number | undefined)[] = [];
+            const options: IExportOptions = {
+                exportWithoutWaitingForScene: true,
+                khrInteractivity: {
+                    required: false,
+                    additionalExtensionsUsed: [],
+                    additionalExtensionsRequired: [],
+                    build: (context) => {
+                        resolved.push(context.getRootIndex!("textures", metallicRoughness), context.getRootIndex!("textures", occlusion));
+                        return { graphs: [{}] };
+                    },
+                    getReferencedMaterials: () => [material],
+                    getReferencedTextures: () => [metallicRoughness, occlusion],
+                },
+            };
+
+            const { gltf, imageBytes } = await exportWithGraphAsync(options);
+
+            const exported = (gltf.materials as IMaterial[])[0];
+            const metallicRoughnessIndex = exported.pbrMetallicRoughness!.metallicRoughnessTexture!.index;
+            const occlusionIndex = exported.occlusionTexture!.index;
+            expect(occlusionIndex).not.toBe(metallicRoughnessIndex);
+            expect(imageBytes[gltfTextures(gltf)[occlusionIndex].source]).toEqual(occlusionBytes);
+            expect(imageBytes[gltfTextures(gltf)[metallicRoughnessIndex].source]).toEqual(twoPixelRgbaPng);
+            expect(resolved).toEqual([metallicRoughnessIndex, occlusionIndex]);
+        });
+
+        it("exports one glTF texture for a WEBP metallic-roughness map that holds occlusion", async () => {
+            const packed = createMap("packed", "image/webp");
+            const occlusion = packed.clone();
+            material.baseMetalnessTexture = packed;
+            material.specularRoughnessTexture = packed;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material.ambientOcclusionTexture = occlusion;
+            material._useAmbientOcclusionFromMetallicTextureRed = true;
+
+            const { gltf } = await exportGltfAsync();
+
+            // One glTF texture, whose image EXT_texture_webp references.
+            expect(gltf.textures).toHaveLength(1);
+            expect((gltf.textures as { extensions?: object }[])[0].extensions).toEqual({ EXT_texture_webp: { source: 0 } });
+            const exported = (gltf.materials as IMaterial[])[0];
+            expect(exported.pbrMetallicRoughness!.metallicRoughnessTexture!.index).toBe(0);
+            expect(exported.occlusionTexture!.index).toBe(0);
+        });
+
         // Internal textures of one image source flipped as they load, which a NullEngine writes from the bytes they keep:
         // a texture created with an engine has no scene to tell the engine, which the check must not need.
         it("writes the bytes of one image source for a texture created with an engine and one created with a scene", async () => {

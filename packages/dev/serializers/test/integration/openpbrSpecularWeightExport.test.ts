@@ -2383,70 +2383,171 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
     // An imported glTF texture that an OpenPBR material uses for both its metallic-roughness and its occlusion, for
     // which the loader makes a texture for each slot. The graph references the glTF texture through both, so they must
-    // resolve to one exported glTF texture.
-    test("resolves an imported texture used for metallic-roughness and occlusion for KHR_interactivity", async () => {
-        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
-        const result = await page.evaluate(async () => {
-            const scene = window.scene!;
-            const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGM4oRH1X+6OzX+GKK4t/39NE/kPAE6MCTm/Un00AAAAAElFTkSuQmCC";
-            const vertices = new Uint8Array(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1]).buffer);
-            const gltf = {
-                asset: { version: "2.0" },
-                extensionsUsed: ["KHR_interactivity"],
-                buffers: [{ byteLength: vertices.length, uri: `data:application/octet-stream;base64,${btoa(String.fromCharCode(...vertices))}` }],
-                bufferViews: [
-                    { buffer: 0, byteLength: 36 },
-                    { buffer: 0, byteOffset: 36, byteLength: 24 },
-                ],
-                accessors: [
-                    { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
-                    { bufferView: 1, componentType: 5126, count: 3, type: "VEC2" },
-                ],
-                images: [{ uri: `data:image/png;base64,${png}` }],
-                samplers: [{}],
-                textures: [{ source: 0, sampler: 0 }],
-                materials: [{ name: "packed", pbrMetallicRoughness: { metallicRoughnessTexture: { index: 0 } }, occlusionTexture: { index: 0 } }],
-                meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
-                nodes: [{ name: "triangle", mesh: 0 }],
-                scenes: [{ nodes: [0] }],
-                scene: 0,
-                extensions: {
-                    KHR_interactivity: {
-                        graphs: [{ types: [{ signature: "ref" }], variables: [{ type: 0, value: ["/textures/0"] }] }],
-                        graph: 0,
+    // resolve to one exported glTF texture. Separate, the occlusion has a glTF texture and image of its own with the
+    // same sampler, which the graph references apart.
+    for (const occlusion of ["shared", "separate"] as const) {
+        test(`resolves an imported texture used for metallic-roughness and occlusion for KHR_interactivity (${occlusion})`, async () => {
+            await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+            const result = await page.evaluate(async (occlusion) => {
+                const scene = window.scene!;
+                const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGM4oRH1X+6OzX+GKK4t/39NE/kPAE6MCTm/Un00AAAAAElFTkSuQmCC";
+                const vertices = new Uint8Array(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1]).buffer);
+                const gltf = {
+                    asset: { version: "2.0" },
+                    extensionsUsed: ["KHR_interactivity"],
+                    buffers: [{ byteLength: vertices.length, uri: `data:application/octet-stream;base64,${btoa(String.fromCharCode(...vertices))}` }],
+                    bufferViews: [
+                        { buffer: 0, byteLength: 36 },
+                        { buffer: 0, byteOffset: 36, byteLength: 24 },
+                    ],
+                    accessors: [
+                        { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
+                        { bufferView: 1, componentType: 5126, count: 3, type: "VEC2" },
+                    ],
+                    images: occlusion === "shared" ? [{ uri: `data:image/png;base64,${png}` }] : [{ uri: `data:image/png;base64,${png}` }, { uri: `data:image/png;base64,${png}` }],
+                    samplers: [{}],
+                    textures:
+                        occlusion === "shared"
+                            ? [{ source: 0, sampler: 0 }]
+                            : [
+                                  { source: 0, sampler: 0 },
+                                  { source: 1, sampler: 0 },
+                              ],
+                    materials: [
+                        {
+                            name: "packed",
+                            pbrMetallicRoughness: { metallicRoughnessTexture: { index: 0 } },
+                            occlusionTexture: { index: occlusion === "shared" ? 0 : 1 },
+                        },
+                    ],
+                    meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+                    nodes: [{ name: "triangle", mesh: 0 }],
+                    scenes: [{ nodes: [0] }],
+                    scene: 0,
+                    extensions: {
+                        KHR_interactivity: {
+                            graphs: [
+                                {
+                                    types: [{ signature: "ref" }],
+                                    variables: (occlusion === "shared" ? ["/textures/0"] : ["/textures/0", "/textures/1"]).map((reference) => ({ type: 0, value: [reference] })),
+                                },
+                            ],
+                            graph: 0,
+                        },
                     },
-                },
-            };
-            await BABYLON.AppendSceneAsync(`data:${JSON.stringify(gltf)}`, scene, {
-                pluginExtension: ".gltf",
-                pluginOptions: { gltf: { useOpenPBR: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
-            });
-            const extensions = (BABYLON as unknown as { GLTF2: { Loader: { Extensions: Record<string, (...args: unknown[]) => any> } } }).GLTF2.Loader.Extensions;
-            const imported = extensions.GetKHRInteractivityImportResult(scene);
-            const plan = extensions.CreateKHRInteractivityExportPlan(
-                imported.graphs.map((graph: { flowGraph: unknown }) => graph.flowGraph),
-                { document: imported.document, sourceGLTF: imported.glTF, defaultGraphIndex: imported.document.defaultGraphIndex, required: false }
+                };
+                await BABYLON.AppendSceneAsync(`data:${JSON.stringify(gltf)}`, scene, {
+                    pluginExtension: ".gltf",
+                    pluginOptions: { gltf: { useOpenPBR: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
+                });
+                const extensions = (BABYLON as unknown as { GLTF2: { Loader: { Extensions: Record<string, (...args: unknown[]) => any> } } }).GLTF2.Loader.Extensions;
+                const imported = extensions.GetKHRInteractivityImportResult(scene);
+                const plan = extensions.CreateKHRInteractivityExportPlan(
+                    imported.graphs.map((graph: { flowGraph: unknown }) => graph.flowGraph),
+                    { document: imported.document, sourceGLTF: imported.glTF, defaultGraphIndex: imported.document.defaultGraphIndex, required: false }
+                );
+                let json;
+                try {
+                    const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { khrInteractivity: plan });
+                    json = JSON.parse(exported.files["rt.gltf"] as string);
+                } catch (e) {
+                    return { error: String(e) };
+                }
+                const exportedMaterial = json.materials[0];
+                const textures = json.textures as { source: number }[];
+                return {
+                    references: (json.extensions.KHR_interactivity.graphs[0].variables as { value: string[] }[]).map((variable) => variable.value[0]),
+                    metallicRoughnessTexture: exportedMaterial.pbrMetallicRoughness.metallicRoughnessTexture.index as number,
+                    occlusionTexture: exportedMaterial.occlusionTexture.index as number,
+                    sameImage: textures[exportedMaterial.occlusionTexture.index].source === textures[exportedMaterial.pbrMetallicRoughness.metallicRoughnessTexture.index].source,
+                    textureCount: json.textures.length as number,
+                };
+            }, occlusion);
+
+            expect(result.error).toBeUndefined();
+            expect(result.textureCount).toBe(occlusion === "shared" ? 1 : 2);
+            expect(result.occlusionTexture === result.metallicRoughnessTexture).toBe(occlusion === "shared");
+            expect(result.sameImage).toBe(occlusion === "shared");
+            expect(result.references).toEqual(
+                occlusion === "shared" ? [`/textures/${result.metallicRoughnessTexture}`] : [`/textures/${result.metallicRoughnessTexture}`, `/textures/${result.occlusionTexture}`]
             );
-            let json;
-            try {
-                const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { khrInteractivity: plan });
-                json = JSON.parse(exported.files["rt.gltf"] as string);
-            } catch (e) {
-                return { error: String(e) };
-            }
-            const exportedMaterial = json.materials[0];
-            return {
-                reference: json.extensions.KHR_interactivity.graphs[0].variables[0].value[0] as string,
-                metallicRoughnessTexture: exportedMaterial.pbrMetallicRoughness.metallicRoughnessTexture.index as number,
-                occlusionTexture: exportedMaterial.occlusionTexture.index as number,
-                textureCount: json.textures.length as number,
-            };
         });
+    }
+
+    // A weight map read from red that two materials share, which the export reads back for the graph, and whose first
+    // readback fails. The second material reads it back again, and the graph resolves the map.
+    test("exports a specular map for KHR_interactivity when a later material reads it back after a readback failed", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+        const result = await page.evaluate(
+            async ({ weightTexels }) => {
+                const scene = window.scene!;
+                const texture = new BABYLON.RawTexture(
+                    new Uint8Array(weightTexels.flat()),
+                    2,
+                    2,
+                    BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                    scene,
+                    false,
+                    false,
+                    BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                );
+                texture.name = "weight";
+                const materials = ["first", "second"].map((name) => {
+                    const material = new BABYLON.OpenPBRMaterial(name, scene);
+                    material.specularWeight = 0.5;
+                    material.specularWeightTexture = texture;
+                    BABYLON.MeshBuilder.CreateBox(name, { size: 1 }, scene).material = material;
+                    return material;
+                });
+                // The first readback of the map itself fails.
+                let failures = 0;
+                const readPixels = texture.readPixels.bind(texture);
+                texture.readPixels = (...args: Parameters<typeof texture.readPixels>) => {
+                    if (failures++ === 0) {
+                        return null;
+                    }
+                    return readPixels(...args);
+                };
+                const warnings: string[] = [];
+                const warn = BABYLON.Logger.Warn;
+                BABYLON.Logger.Warn = (message, limit) => {
+                    warnings.push(String(message));
+                    warn(message, limit);
+                };
+                let resolved: number | undefined;
+                try {
+                    await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", {
+                        khrInteractivity: {
+                            required: false,
+                            additionalExtensionsUsed: [],
+                            additionalExtensionsRequired: [],
+                            build: (context) => {
+                                resolved = context.getRootIndex!("textures", texture);
+                                return { graphs: [{}] };
+                            },
+                            getReferencedMaterials: () => materials,
+                            getReferencedTextures: () => [texture],
+                        },
+                    });
+                } catch (e) {
+                    return { error: String(e) };
+                } finally {
+                    BABYLON.Logger.Warn = warn;
+                }
+                return {
+                    resolved,
+                    readbacks: failures,
+                    warnings: warnings.filter((message) => message.includes("is not exported for the graph")),
+                };
+            },
+            { weightTexels: WeightTexels }
+        );
 
         expect(result.error).toBeUndefined();
-        expect(result.textureCount).toBe(1);
-        expect(result.occlusionTexture).toBe(result.metallicRoughnessTexture);
-        expect(result.reference).toBe(`/textures/${result.metallicRoughnessTexture}`);
+        // The second material read the map back again rather than reuse the failed readback.
+        expect(result.readbacks).toBe(2);
+        expect(result.warnings).toHaveLength(1);
+        expect(result.resolved).toBeDefined();
     });
 
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or

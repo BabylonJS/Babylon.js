@@ -87,6 +87,21 @@ function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
 }
 
 /**
+ * Forgets an image that fails to be written, so that a later export of its texture, as for another material, tries
+ * again, while an image that is written, or being written, is kept for every export.
+ * @param images The images, by key
+ * @param key The key of the image
+ * @param image The image being written
+ */
+function ForgetOnFailure(images: { [key: string]: Promise<Nullable<number>> }, key: string, image: Promise<Nullable<number>>): void {
+    image.catch(() => {
+        if (images[key] === image) {
+            delete images[key];
+        }
+    });
+}
+
+/**
  * Computes the metallic factor from specular glossiness values.
  * @param diffuse diffused value
  * @param specular specular value
@@ -253,6 +268,9 @@ export class GLTFMaterialExporter {
     // internal texture share a glTF texture, as two internal textures share an image only when loaded from one image
     // source, and a graph can tell the textures of an import apart even when they sample it the same way.
     private _textureInternalTextures = new Map<number, InternalTexture>();
+
+    // The texture infos of the metallic-roughness textures merged with an occlusion texture, which holds occlusion in red.
+    private _occlusionMetallicRoughnessTextureInfos = new Set<ITextureInfo>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
@@ -773,6 +791,9 @@ export class GLTFMaterialExporter {
                             ).then(async (mergedTexture) => {
                                 const glTFTexture = await this.exportTextureAsync(mergedTexture, mergedId);
                                 if (glTFTexture) {
+                                    if (babylonPBRMaterial.ambientOcclusionTexture) {
+                                        this._occlusionMetallicRoughnessTextureInfos.add(glTFTexture);
+                                    }
                                     glTFPbrMetallicRoughness.metallicRoughnessTexture = glTFTexture;
                                 }
                             })
@@ -1045,12 +1066,19 @@ export class GLTFMaterialExporter {
             if (ambientTexture) {
                 promises.push(
                     new Promise<Nullable<ITextureInfo>>(async (resolve) => {
-                        if (babylonPBRMaterial instanceof OpenPBRMaterial && glTFPbrMetallicRoughness.metallicRoughnessTexture) {
-                            // The metallicRoughnessTexture already contains the ambient occlusion data in its red channel, we don't need to export it again
-                            // However, we still need to set the texture info on the material.
+                        const metallicRoughnessTexture = glTFPbrMetallicRoughness.metallicRoughnessTexture;
+                        if (
+                            babylonPBRMaterial instanceof OpenPBRMaterial &&
+                            metallicRoughnessTexture &&
+                            this._occlusionMetallicRoughnessTextureInfos.has(metallicRoughnessTexture)
+                        ) {
+                            // The metallicRoughnessTexture was merged with the ambient occlusion, which it holds in its red channel, we don't need to export it again
+                            // However, we still need to set the texture info on the material. A metallicRoughnessTexture exported as it is
+                            // holds occlusion only if the ambient texture is the same texture, which exporting the ambient texture finds.
                             const samplerIndex = this._exportTextureSampler(ambientTexture);
-                            const metallicRoughnessIndex = glTFPbrMetallicRoughness.metallicRoughnessTexture.index;
-                            const imageIndex = this._exporter._textures[metallicRoughnessIndex].source!;
+                            const metallicRoughnessIndex = metallicRoughnessTexture.index;
+                            // An extension can hold the image of a texture instead of its source (see GetTextureImageSource).
+                            const imageIndex = GetTextureImageSource(this._exporter._textures[metallicRoughnessIndex])!;
                             // The same image of the same internal texture, so the same glTF texture when it has the same sampler.
                             const textureInfo = this._exportTextureInfo(
                                 imageIndex,
@@ -1307,9 +1335,14 @@ export class GLTFMaterialExporter {
             const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
             if (isSource) {
                 this._imageSourceToImage.set(key, encoded);
+                const failed = encoded;
+                failed.catch(() => this._imageSourceToImage.get(key) === failed && this._imageSourceToImage.delete(key));
             }
         }
-        images[requestedMimeType] = encoded;
+        if (images[requestedMimeType] !== encoded) {
+            images[requestedMimeType] = encoded;
+            ForgetOnFailure(images, requestedMimeType, encoded);
+        }
         const encodedIndex = await encoded;
         if (encodedIndex !== null) {
             return encodedIndex;
@@ -1339,6 +1372,7 @@ export class GLTFMaterialExporter {
                 return await this._exportImageAsync(babylonTexture.name, imageData);
             })();
             images[readbackKey] = readback;
+            ForgetOnFailure(images, readbackKey, readback);
         }
         return (await readback)!;
     }
