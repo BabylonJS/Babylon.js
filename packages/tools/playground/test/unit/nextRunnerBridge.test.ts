@@ -43,7 +43,7 @@ describe("next runner bridge validation", () => {
         expect(IsHostToRunnerMessage({ ...Envelope, type: "stop" }, Context)).toBe(true);
         expect(IsHostToRunnerMessage({ ...Envelope, nonce: "other", type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, runId: "stale", type: "stop" }, Context)).toBe(false);
-        expect(IsHostToRunnerMessage({ ...Envelope, protocol: 2, type: "stop" }, Context)).toBe(false);
+        expect(IsHostToRunnerMessage({ ...Envelope, protocol: RunnerProtocolVersion + 1, type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, channel: "other", type: "stop" }, Context)).toBe(false);
         expect(IsHostToRunnerMessage({ ...Envelope, type: "setInspectorVisible", visible: "yes" }, Context)).toBe(false);
     });

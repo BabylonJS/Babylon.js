@@ -158,6 +158,9 @@ export class RunService implements IRunService, IDisposable {
             if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
                 throw new Error("The Playground runner requires an HTTP(S) URL without credentials.");
             }
+            if (url.origin !== host.location.origin) {
+                throw new Error("Cross-origin Playground runners are not supported until their final document origin can be verified.");
+            }
 
             const runId = String(++this._nextRunId);
             const nonce = Array.from(host.crypto.getRandomValues(new Uint32Array(4)), (word) => word.toString(16).padStart(8, "0")).join("");

@@ -41,7 +41,8 @@ Relevant browser requirements:
 
 ### Dedicated runner subdomain (planned)
 
-- Keep the current implementation in opaque mode until the deployment enforces and tests the framing policy below; merely configuring a cross-origin URL does not enable `allow-same-origin`.
+- The current host rejects cross-origin runner URLs before mounting because an opaque frame cannot prove its final network origin before receiving source modules.
+- Enable this mode only after the deployment enforces and tests the framing policy below; do not restore `allow-same-origin` merely from configuration.
 - `sandbox="allow-scripts allow-same-origin allow-pointer-lock"`
 - The same explicit `allow` policy.
 - Validate the exact runner origin in addition to source window, channel, protocol, run ID, and nonce.

@@ -143,7 +143,16 @@ describe("Playground next run service", () => {
     });
 
     it.each(["runner error", "post failure", "timeout"])("removes the frame after a disposal %s", async (failure) => {
-        vi.useFakeTimers();
+        if (failure === "timeout") {
+            const setTimeout = globalThis.setTimeout;
+            vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, timeout?: number, ...args: unknown[]) => {
+                if (timeout === 1_000) {
+                    queueMicrotask(() => (callback as (...callbackArgs: unknown[]) => void)(...args));
+                    return 1;
+                }
+                return setTimeout(callback, timeout, ...args);
+            }) as typeof globalThis.setTimeout);
+        }
         const { service, container } = Setup();
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
@@ -160,8 +169,6 @@ describe("Playground next run service", () => {
         const stop = service.stopAsync();
         if (failure === "runner error") {
             frame.send({ type: "error", error: { phase: "dispose", message: "Failed to clean up" } });
-        } else if (failure === "timeout") {
-            await vi.runAllTimersAsync();
         }
         await stop;
 
@@ -250,6 +257,20 @@ describe("Playground next run service", () => {
         expect(frame.element.isConnected).toBe(false);
     });
 
+    it("rejects a portless readiness message from the previous protocol without waiting for startup timeout", async () => {
+        const { service, container } = Setup();
+        const start = service.runAsync(Snapshot);
+        await Promise.resolve();
+        const frame = GetFrame(container);
+        frame.send({ type: "ready" }, { data: { ...frame.envelope, protocol: RunnerProtocolVersion - 1, type: "ready" }, ports: [] });
+        await start;
+
+        expect(service.state).toBe("failed");
+        expect(service.errors).toEqual([{ phase: "load", message: expect.stringContaining(`expected ${RunnerProtocolVersion}, received ${RunnerProtocolVersion - 1}`) }]);
+        expect(frame.post).not.toHaveBeenCalled();
+        expect(frame.element.isConnected).toBe(false);
+    });
+
     it("keeps the newest console entries and retires a run that reports failure", async () => {
         const { service, container } = Setup();
         const start = service.runAsync(Snapshot);
@@ -280,23 +301,16 @@ describe("Playground next run service", () => {
         expect(service.errors.at(-1)).toEqual(error);
     });
 
-    it("resolves a scheme-relative runner URL but keeps it in the opaque sandbox", async () => {
+    it("rejects a scheme-relative cross-origin runner URL before mounting a frame", async () => {
         const container = CreateContainer();
         const runnerOrigin = `${location.protocol}//runner.invalid`;
         const service = new RunService("//runner.invalid/runner.html?preview=1");
         service.attach(container);
-        const start = service.runAsync(Snapshot);
-        await Promise.resolve();
-        const frame = GetFrame(container);
-        expect(frame.element.src).toMatch(`${runnerOrigin}/runner.html?preview=1#`);
-        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
-        expect(frame.element.getAttribute("allow")).toBe("autoplay; fullscreen; gamepad; xr-spatial-tracking");
-        frame.send({ type: "ready" });
-        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "run", snapshot: Snapshot });
+        await service.runAsync(Snapshot);
 
-        service.dispose();
-        frame.send({ type: "disposed" });
-        await Promise.all([start, service.stopAsync()]);
-        expect(frame.element.isConnected).toBe(false);
+        expect(runnerOrigin).not.toBe(location.origin);
+        expect(container.querySelector("iframe")).toBeNull();
+        expect(service.state).toBe("failed");
+        expect(service.errors).toEqual([{ phase: "load", message: expect.stringContaining("Cross-origin Playground runners are not supported") }]);
     });
 });
