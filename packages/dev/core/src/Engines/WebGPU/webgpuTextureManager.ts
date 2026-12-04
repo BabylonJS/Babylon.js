@@ -523,6 +523,9 @@ export const renderableTextureFormatToIndex: { [name: string]: number } = {
 
 /** @internal */
 export class WebGPUTextureManager {
+    // Largest raw data upload of updateTexture that goes through queue.writeTexture even when its rows could be copied from a staging buffer
+    private static readonly _MaxQueueWriteByteLength = 64 * 1024;
+
     private _engine: WebGPUEngine;
     private _device: GPUDevice;
     private _bufferManager: WebGPUBufferManager;
@@ -1714,8 +1717,9 @@ export class WebGPUTextureManager {
             const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
-            // Compressed mip chains often have aligned block rows. Queue writes avoid a separate staging buffer and submission for each mip.
-            if (aligned && !WebGPUTextureHelper.IsCompressedFormat(format)) {
+            // Up to this size, a staging buffer and a submission per upload (one per level of a compressed mip chain) cost more than
+            // the queue's copy of the data. Above it, the queue's copy costs more main-thread time in Chromium than writing a mapped buffer.
+            if (aligned && imageBitmap.byteLength > WebGPUTextureManager._MaxQueueWriteByteLength) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(
