@@ -1,6 +1,12 @@
 import { NullEngine } from "core/Engines/nullEngine";
+import { ThinEngine } from "core/Engines/thinEngine";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import type { Effect } from "core/Materials/effect";
 import type { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import type { EventState } from "core/Misc/observable";
 import { PrecisionDate } from "core/Misc/precisionDate";
+import { SmartArray } from "core/Misc/smartArray";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -643,5 +649,363 @@ describe("Scene readiness polling", () => {
 
         expect(armed).toBe(false);
         expect(vi.getTimerCount()).toBe(1);
+    });
+
+    // NullEngine reports every effect ready: use the WebGL check, and let the first probe of a render target start an effect that stays pending
+    const renderTargetStartingAnEffect = () => {
+        const state = { ready: false, probes: 0 };
+        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
+        vi.spyOn(engine, "areAllEffectsReady").mockImplementation(() => ThinEngine.prototype.areAllEffectsReady.call(engine));
+        scene.customRenderTargets.push({
+            isReadyForRendering: () => {
+                state.probes++;
+                compiledEffects["renderTargetOnly"] ??= { isReady: () => state.ready } as unknown as Effect;
+                return state.ready;
+            },
+            dispose: () => {},
+        } as unknown as RenderTargetTexture);
+        return {
+            state,
+            release: () => {
+                delete compiledEffects["renderTargetOnly"];
+                scene.customRenderTargets.length = 0;
+            },
+        };
+    };
+
+    it.each([
+        ["the wait on the render targets starts first", true],
+        ["the ordinary wait starts first", false],
+    ])("does not hold an ordinary wait back for an effect that only a render target started, when %s", (_, strictFirst) => {
+        const target = renderTargetStartingAnEffect();
+        readyAfter(50);
+        const probesWhenOrdinaryRan: number[] = [];
+        const ordinary = vi.fn(() => probesWhenOrdinaryRan.push(target.state.probes));
+        const strict = vi.fn();
+
+        if (strictFirst) {
+            scene.executeWhenReady(strict, true);
+            scene.executeWhenReady(ordinary);
+        } else {
+            scene.executeWhenReady(ordinary);
+            scene.executeWhenReady(strict, true);
+        }
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+        // the effect was started by the first probe and was still pending when the ordinary check passed, on a later poll
+        expect(probesWhenOrdinaryRan[0]).toBeGreaterThan(1);
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        target.release();
+    });
+
+    it("keeps a strict wait pending when an isReady override accepts false and refuses true", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => true } as unknown as RenderTargetTexture);
+        let strictAnswer = false;
+        scene.isReady = (checkRenderTargets = true) => (checkRenderTargets ? strictAnswer : true);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+
+        strictAnswer = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("serves a strict wait when an isReady override accepts true and refuses false", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => true } as unknown as RenderTargetTexture);
+        scene.isReady = (checkRenderTargets = true) => checkRenderTargets;
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(ordinary);
+        scene.executeWhenReady(strict, true);
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("does not hold an ordinary wait back for an effect that a render target started when isReady is overridden", () => {
+        const target = renderTargetStartingAnEffect();
+        const isReady = scene.isReady.bind(scene);
+        scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets);
+        readyAfter(50);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        target.release();
+    });
+
+    it("gives the direct observers the ordinary result when a callback cancels the last strict wait on the last check", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => false } as unknown as RenderTargetTexture);
+        readyAfter(99);
+        scene.onReadyTimeoutDuration = 100;
+        const strict = vi.fn();
+        const direct = vi.fn();
+        const onTimeout = vi.fn();
+        scene.onReadyTimeoutObservable.add(onTimeout);
+        scene.executeWhenReady(() => scene.onReadyObservable.removeCallback(strict));
+        scene.executeWhenReady(strict, true);
+        scene.onReadyObservable.add(direct);
+        vi.advanceTimersByTime(300);
+
+        expect(direct).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+        expect(onTimeout).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it.each([
+        ["an ordinary callback on the last check", false],
+        ["a timeout observer", true],
+    ])("keeps the timeout observer of a wait that %s starts for the deadline of that wait", (_, fromTimeoutObserver) => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => false } as unknown as RenderTargetTexture);
+        let ready = false;
+        scene.addIsReadyCheck({ isReady: () => ready });
+        scene.onReadyTimeoutDuration = 100;
+        const firstTimeout = vi.fn();
+        const secondTimeout = vi.fn();
+        const startNextWait = () => {
+            ready = false;
+            scene.onReadyTimeoutObservable.addOnce(secondTimeout);
+            scene.executeWhenReady(() => {});
+        };
+        scene.onReadyTimeoutObservable.addOnce(() => {
+            firstTimeout();
+            if (fromTimeoutObserver) {
+                startNextWait();
+            }
+        });
+        scene.executeWhenReady(() => {
+            if (!fromTimeoutObserver) {
+                startNextWait();
+            }
+        });
+        scene.executeWhenReady(() => {}, true);
+        vi.advanceTimersByTime(99);
+        ready = !fromTimeoutObserver;
+        vi.advanceTimersByTime(1);
+
+        expect(firstTimeout).toHaveBeenCalledTimes(1);
+        expect(secondTimeout).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(99);
+        expect(secondTimeout).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+
+        expect(secondTimeout).toHaveBeenCalledTimes(1);
+        expect(firstTimeout).toHaveBeenCalledTimes(1);
+        // removed observers are unregistered on a zero delay timer
+        vi.advanceTimersByTime(10);
+        expect(vi.getTimerCount()).toBe(0);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it.each([
+        ["removes it", (_state: EventState, remove: () => void) => remove()],
+        ["skips the observers after itself", (state: EventState) => (state.skipNextObservers = true)],
+    ])("does not call a later timeout observer when an earlier one %s", (_, stop) => {
+        readyAfter(Infinity);
+        scene.onReadyTimeoutDuration = 100;
+        const later = vi.fn();
+        const earlier = vi.fn((_scene: Scene, state: EventState) => {
+            stop(state, () => scene.onReadyTimeoutObservable.removeCallback(later));
+        });
+        scene.onReadyTimeoutObservable.add(earlier);
+        scene.onReadyTimeoutObservable.add(later);
+        scene.executeWhenReady(() => {});
+        vi.advanceTimersByTime(100);
+
+        expect(earlier).toHaveBeenCalledTimes(1);
+        expect(later).not.toHaveBeenCalled();
+    });
+
+    it("runs the shared checks once for each probe of the render targets while a mixed wait stays busy", () => {
+        let probes = 0;
+        scene.customRenderTargets.push({
+            isReadyForRendering: () => {
+                probes++;
+                return false;
+            },
+        } as unknown as RenderTargetTexture);
+        readyAfter(Infinity);
+        scene.onReadyTimeoutDuration = 0;
+        scene.executeWhenReady(() => {});
+        scene.executeWhenReady(() => {}, true);
+        const probesAtStart = probes;
+        const checksAtStart = checks;
+        vi.advanceTimersByTime(1000);
+
+        expect(probes).toBeGreaterThan(probesAtStart);
+        expect(checks - checksAtStart).toBeLessThanOrEqual(probes - probesAtStart);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("holds a strict wait back for a render target of a material", () => {
+        const material = new StandardMaterial("material", scene);
+        const box = CreateBox("box", {}, scene);
+        box.material = material;
+        // keeps the shader of the material from being loaded and compiled
+        vi.spyOn(box, "isReady").mockReturnValue(true);
+        let ready = false;
+        const targets = new SmartArray<RenderTargetTexture>(1);
+        targets.push({ isReadyForRendering: () => ready } as unknown as RenderTargetTexture);
+        Object.defineProperty(material, "hasRenderTargetTextures", { get: () => true });
+        material.getRenderTargetTextures = () => targets;
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        vi.advanceTimersByTime(200);
+        expect(strict).not.toHaveBeenCalled();
+
+        ready = true;
+        vi.advanceTimersByTime(200);
+        expect(strict).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not probe the render targets of a material while its mesh is not ready", () => {
+        const material = new StandardMaterial("material", scene);
+        const box = CreateBox("box", {}, scene);
+        box.material = material;
+        let meshReady = false;
+        vi.spyOn(box, "isReady").mockImplementation(() => meshReady);
+        const probe = vi.fn(() => true);
+        const targets = new SmartArray<RenderTargetTexture>(1);
+        targets.push({ isReadyForRendering: probe } as unknown as RenderTargetTexture);
+        Object.defineProperty(material, "hasRenderTargetTextures", { get: () => true });
+        material.getRenderTargetTextures = () => targets;
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        vi.advanceTimersByTime(200);
+        expect(probe).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+
+        meshReady = true;
+        vi.advanceTimersByTime(200);
+        expect(probe).toHaveBeenCalled();
+        expect(strict).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps every effect in an isReady(false) call of the application during a wait on the render targets", () => {
+        const target = renderTargetStartingAnEffect();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        vi.advanceTimersByTime(100);
+
+        expect(strict).not.toHaveBeenCalled();
+        expect(scene.isReady(false)).toBe(false);
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(100);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        expect(scene.isReady(false)).toBe(true);
+        target.release();
+    });
+
+    it("holds an ordinary wait back for a render target effect that another object of the scene checks itself", () => {
+        const target = renderTargetStartingAnEffect();
+        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
+        // a mesh, a particle system or a layer reports the effect it was given, which is the cached object when the key is shared
+        scene.addIsReadyCheck({ isReady: () => compiledEffects["renderTargetOnly"]?.isReady() ?? true });
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).toHaveBeenCalledTimes(1);
+        target.release();
+    });
+
+    it("leaves a pending render target effect out of the ordinary wait that a callback starts after a nested strict wait", () => {
+        const target = renderTargetStartingAnEffect();
+        const strict = vi.fn();
+        const ordinary = vi.fn();
+        scene.executeWhenReady(() => {
+            // the strict wait polls at once and starts the effect before the outer poll has finished
+            scene.executeWhenReady(strict, true);
+            scene.executeWhenReady(ordinary);
+        });
+
+        vi.advanceTimersByTime(200);
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it("leaves a pending render target effect out of the ordinary wait that a strict timeout callback starts with a new strict wait", () => {
+        const target = renderTargetStartingAnEffect();
+        scene.onReadyTimeoutDuration = 100;
+        const strict = vi.fn();
+        const ordinary = vi.fn();
+        scene.onReadyTimeoutObservable.addOnce(() => {
+            scene.executeWhenReady(strict, true);
+            scene.executeWhenReady(ordinary);
+        });
+        scene.executeWhenReady(vi.fn(), true);
+
+        vi.advanceTimersByTime(170);
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+        target.release();
+    });
+
+    it("keeps the condition of an isReady override on both kinds of waiters", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => true } as unknown as RenderTargetTexture);
+        const isReady = scene.isReady.bind(scene);
+        let allowed = false;
+        scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets) && allowed;
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(ordinary);
+        scene.executeWhenReady(strict, true);
+        vi.advanceTimersByTime(200);
+        expect(ordinary).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+
+        allowed = true;
+        vi.advanceTimersByTime(200);
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).toHaveBeenCalledTimes(1);
+        scene.customRenderTargets.length = 0;
     });
 });
