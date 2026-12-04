@@ -367,6 +367,8 @@ describe("PrePassRenderer camera requirements", () => {
 
     it("draws the last camera checked after four camera switches by an observer of the check after the render targets, and selects the observer's camera after the frame", () => {
         const viewport = scene.activeCamera!;
+        // The viewport draws to an output render target, whose render pass is the one its materials are read with.
+        viewport.outputRenderTarget = new RenderTargetTexture("viewportOutput", 16, scene);
         const other = new FreeCamera("other", Vector3.Zero(), scene);
         const frame = recordFrameCameras();
         // An observer that switches between the two cameras on every check, so that the check never settles.
@@ -398,8 +400,9 @@ describe("PrePassRenderer camera requirements", () => {
         expect(names(frame.bound)).toEqual(["other"]);
         expect(names(frame.cleared)).toEqual(["other"]);
         expect(changes).toEqual(["other", "viewport", "other", "viewport", "viewport"]);
-        expect(other.renderPassId).not.toBe(viewport.renderPassId);
-        expect(lastChange).toEqual({ camera: "viewport", renderPassId: viewport.renderPassId });
+        expect(other.renderPassId).not.toBe(viewport.outputRenderTarget.renderPassId);
+        expect(viewport.renderPassId).not.toBe(viewport.outputRenderTarget.renderPassId);
+        expect(lastChange).toEqual({ camera: "viewport", renderPassId: viewport.outputRenderTarget.renderPassId });
         expect(scene.activeCamera).toBe(viewport);
     });
 
@@ -806,6 +809,9 @@ describe("PrePassRenderer camera requirements", () => {
     it("keeps a camera selected during the frame, or the camera that drew, rather than a camera that an observer of the fourth check after the render targets selected", () => {
         const viewport = scene.activeCamera!;
         const other = new FreeCamera("other", Vector3.Zero(), scene);
+        // The other camera draws to an output render target, whose render pass is the one its materials are read with.
+        const otherOutput = new RenderTargetTexture("otherOutput", 16, scene);
+        other.outputRenderTarget = otherOutput;
         const third = new FreeCamera("third", Vector3.Zero(), scene);
         // An observer that switches between the viewport and the other camera on every check, so that the check never settles.
         const updateForFrame = prePassRenderer._updateForFrame;
@@ -833,7 +839,8 @@ describe("PrePassRenderer camera requirements", () => {
         });
         scene.render();
         expect(scene.activeCamera).toBe(other);
-        expect(notified[notified.length - 1]).toEqual({ camera: other, renderPassId: other.renderPassId });
+        expect(other.renderPassId).not.toBe(otherOutput.renderPassId);
+        expect(notified[notified.length - 1]).toEqual({ camera: other, renderPassId: otherOutput.renderPassId });
     });
 
     it("keeps active cameras changed in place during the frame rather than the cameras that an observer of the fourth check after the render targets selected", () => {
