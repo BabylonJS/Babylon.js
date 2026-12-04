@@ -11,7 +11,7 @@ const buildScript = resolve(__dirname, "../scripts/build-esm-bundles.mjs");
 const serverScript = resolve(__dirname, "../scripts/serve-esm-bundles.mjs");
 const frameworkExternalFixture = resolve(__dirname, "fixtures/esm-framework-external/public.js");
 const frameworkExternalMaterialsFixture = resolve(__dirname, "fixtures/esm-framework-external/materials.js");
-const namespaceAliasOrderFixtures = ["alias-order.js", "alias-order-reversed.js"].map((file) => resolve(__dirname, "fixtures/esm-framework-external", file));
+const reversedNamespaceAliasOrderFixture = resolve(__dirname, "fixtures/esm-framework-external/alias-order-reversed.js");
 const execFileAsync = promisify(execFile);
 let server: ChildProcess | undefined;
 let testRoot: string | undefined;
@@ -145,23 +145,25 @@ test("module export inspection preserves aliases through a cyclic barrel", async
 });
 
 test("namespace export names do not depend on alias discovery order", async () => {
-    const exportNames = [];
-    for (const fixture of namespaceAliasOrderFixtures) {
-        const outputRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-order-test-"));
-        try {
-            await execFileAsync(process.execPath, [buildScript, "--outdir", outputRoot, "--extra-public-module", `@babylonjs/gui=${fixture}`], {
-                cwd: process.cwd(),
-                timeout: 45_000,
-            });
-            const coreBundle = await readFile(resolve(outputRoot, "esm/babylon.esm.js"), "utf8");
-            exportNames.push([...new Set(coreBundle.match(/__namespace_Maths_index_js_[0-9a-f]{8}/g))]);
-        } finally {
-            await rm(outputRoot, { recursive: true, force: true });
-        }
+    if (!testRoot) {
+        throw new Error("The shared ESM build did not complete.");
     }
 
-    expect(exportNames[0]).toHaveLength(1);
-    expect(exportNames[1]).toEqual(exportNames[0]);
+    const forwardCoreBundle = await readFile(resolve(testRoot, "esm/babylon.esm.js"), "utf8");
+    const forwardExportNames = [...new Set(forwardCoreBundle.match(/__namespace_Maths_index_js_[0-9a-f]{8}/g))];
+    const reversedOutputRoot = await mkdtemp(resolve(tmpdir(), "babylon-esm-order-test-"));
+    try {
+        await execFileAsync(process.execPath, [buildScript, "--outdir", reversedOutputRoot, "--extra-public-module", `@babylonjs/gui=${reversedNamespaceAliasOrderFixture}`], {
+            cwd: process.cwd(),
+            timeout: 45_000,
+        });
+        const reversedCoreBundle = await readFile(resolve(reversedOutputRoot, "esm/babylon.esm.js"), "utf8");
+        const reversedExportNames = [...new Set(reversedCoreBundle.match(/__namespace_Maths_index_js_[0-9a-f]{8}/g))];
+        expect(forwardExportNames).toHaveLength(1);
+        expect(reversedExportNames).toEqual(forwardExportNames);
+    } finally {
+        await rm(reversedOutputRoot, { recursive: true, force: true });
+    }
 });
 
 test("module-shaped Babylon bundles share one core and preserve registrations", async ({ page }) => {
