@@ -21,6 +21,7 @@ import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type Animation } from "../Animations/animation.pure";
 import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type PrePassEffectConfiguration } from "../Rendering/prePassEffectConfiguration";
+import { type PrePassRenderTarget } from "../Materials/Textures/prePassRenderTarget";
 import { AbstractEngine } from "../Engines/abstractEngine.pure";
 import { GetExponentOfTwo } from "../Misc/tools.functions";
 import { type IAssetContainer } from "core/IAssetContainer";
@@ -332,6 +333,16 @@ export class PostProcess {
      * @internal
      */
     public _prePassSizedState?: "shared" | "perCamera";
+
+    /**
+     * The prepass target linked as the input of this post process, and the input the prepass renderer installed (that target's, or a
+     * custom output): the renderer takes back only that input, not one the app has set since
+     * @internal
+     */
+    public _prePassLink?: Nullable<PrePassRenderTarget>;
+
+    /** @internal */
+    public _prePassInput?: Nullable<RenderTargetWrapper>;
 
     /**
      * Returns the fragment url or shader name used in the post process.

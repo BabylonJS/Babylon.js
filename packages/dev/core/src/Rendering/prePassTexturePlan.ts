@@ -55,19 +55,34 @@ export function FollowsPlannedCameras(target: PrePassRenderTarget): boolean {
 }
 
 /**
+ * @param postProcess a post-process
+ * @returns true if its class (or the post-process itself) overrides `setPrePassRenderer`, through which a post-process declares what
+ * it needs of the prepass: the base implementation, defined by the root of its prototype chain, declares its configuration field only
+ */
+function OverridesPrePassHook(postProcess: PostProcess): boolean {
+    let base = postProcess.setPrePassRenderer;
+    for (let prototype = Object.getPrototypeOf(postProcess); prototype; prototype = Object.getPrototypeOf(prototype)) {
+        base = Object.prototype.hasOwnProperty.call(prototype, "setPrePassRenderer") ? prototype.setPrePassRenderer : base;
+    }
+    return postProcess.setPrePassRenderer !== base;
+}
+
+/**
  * @param plan the plan
  * @param index an entry of the plan
  * @param sceneCamera see GetPlannedCamera
  * @returns true if the entry takes part in the layout of the prepass of its texture: the texture follows the cameras it is planned with
- * (see FollowsPlannedCameras), and a post-process of the camera of the entry uses the prepass or applies the image processing (which a
- * pass post-process, say, does not: adding or removing such an entry leaves the layout as it is)
+ * (see FollowsPlannedCameras), and a post-process of the camera of the entry uses the prepass (it has a configuration, or overrides
+ * the hook declaring one) or applies the image processing (which a pass post-process, say, does not: adding or removing such an entry
+ * leaves the layout as it is). Called when the plan changes, not in steady frames.
  * @internal
  */
 export function ChangesPrePassLayout(plan: IPrePassTexturePlan, index: number, sceneCamera: Nullable<Camera>): boolean {
     for (let eye = 0; FollowsPlannedCameras(plan.targets[index]!) && eye < GetPlannedCameraCount(plan, index); eye++) {
         const postProcesses = GetPlannedPostProcesses(plan, index, eye, sceneCamera);
         for (let i = 0; postProcesses && i < postProcesses.length; i++) {
-            if (postProcesses[i]?._prePassEffectConfiguration || postProcesses[i]?.getClassName() === "ImageProcessingPostProcess") {
+            const postProcess = postProcesses[i];
+            if (postProcess && (postProcess._prePassEffectConfiguration || postProcess.getClassName() === "ImageProcessingPostProcess" || OverridesPrePassHook(postProcess))) {
                 return true;
             }
         }

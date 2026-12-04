@@ -28,6 +28,7 @@ import { DepthPeelingRenderer } from "core/Rendering/depthPeelingRenderer";
 // the final effect of the depth peeling renderer (it loads the shader of its thin base class)
 import "core/Shaders/oitFinal.fragment";
 import { PrePassRenderer } from "core/Rendering/prePassRenderer";
+import { type PrePassEffectConfiguration } from "core/Rendering/prePassEffectConfiguration";
 import { Scene } from "core/scene";
 import { type Nullable } from "core/types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -79,12 +80,12 @@ describe("PrePassRenderer targets of the scene", () => {
             );
             created.push([wrapper.width, wrapper.height]);
             alive.add(wrapper);
-            const dispose = wrapper.dispose.bind(wrapper);
+            const dispose = wrapper.dispose;
             wrapper.dispose = (disposeOnlyFramebuffers?: boolean) => {
                 if (alive.delete(wrapper)) {
                     disposed.push([wrapper.width, wrapper.height]);
                 }
-                dispose(disposeOnlyFramebuffers);
+                dispose.call(wrapper, disposeOnlyFramebuffers);
             };
             return wrapper;
         });
@@ -845,19 +846,19 @@ describe("PrePassRenderer targets of the scene", () => {
         // what the prepass does with its targets, in order
         const calls: string[] = [];
         const isTarget = (wrapper: unknown) => alive.has(wrapper as RenderTargetWrapper);
-        const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+        const bindFramebuffer = engine.bindFramebuffer;
         vi.spyOn(engine, "bindFramebuffer").mockImplementation((wrapper, ...args) => {
             if (isTarget(wrapper)) {
                 calls.push(`bind ${wrapper.width}x${wrapper.height}`);
             }
-            bindFramebuffer(wrapper, ...args);
+            bindFramebuffer.call(engine, wrapper, ...args);
         });
-        const clear = engine.clear.bind(engine);
+        const clear = engine.clear;
         vi.spyOn(engine, "clear").mockImplementation((color, backBuffer, depth, stencil) => {
             if (isTarget(engine._currentRenderTarget)) {
                 calls.push(`clear${color ? " color" : ""}${backBuffer ? " back" : ""}${depth ? " depth" : ""}${stencil ? " stencil" : ""}`);
             }
-            clear(color, backBuffer, depth, stencil);
+            clear.call(engine, color, backBuffer, depth, stencil);
         });
         vi.mocked(engine.bindAttachments).mockImplementation((attachments) => void calls.push(`attachments ${attachments.join("")}`));
         vi.mocked(engine.restoreSingleAttachment).mockImplementation(() => void calls.push("single attachment"));
@@ -2250,19 +2251,19 @@ describe("PrePassRenderer targets of the scene", () => {
                 boundAfterDraw.length = 0;
             }
         });
-        const clear = engine.clear.bind(engine);
+        const clear = engine.clear;
         vi.spyOn(engine, "clear").mockImplementation((...args: Parameters<NullEngine["clear"]>) => {
             if (inside && !drawn) {
                 clears.push(engine._currentRenderTarget);
             }
-            return clear(...args);
+            return clear.apply(engine, args);
         });
-        const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+        const bindFramebuffer = engine.bindFramebuffer;
         vi.spyOn(engine, "bindFramebuffer").mockImplementation((...args: Parameters<NullEngine["bindFramebuffer"]>) => {
             if (inside && drawn) {
                 boundAfterDraw.push(args[0]);
             }
-            return bindFramebuffer(...args);
+            return bindFramebuffer.apply(engine, args);
         });
         return { events, clears, boundAfterDraw, activatedInto, drawnInto };
     };
@@ -2411,6 +2412,46 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(texture._prePassRenderTarget).toBeFalsy();
     });
 
+    // The same texture, whose app gives the first post-process an input of its own as the texture binds: the prepass takes back only the
+    // input it installed, so the texture draws into the app's input, which the post-process keeps (with its clear setting) until the scene
+    // links its prepass target again
+    it("leaves to the first post-process of its camera the input that the app gives it as a texture opted out of its prepass binds", async () => {
+        const main = camera("main", [64, 32]);
+        await setup([main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+        const first = main._postProcesses.find((postProcess) => !!postProcess)!;
+        const box = CreateBox("drawn", {}, scene);
+        const texture = auxiliary(main);
+        texture.renderList = [box];
+        texture.noPrePassRenderer = true;
+        const watched = watchTextureRender(texture, box, first, () => []);
+        const custom = new RenderTargetTexture("app input", { width: 64, height: 32 }, scene).renderTarget!;
+        const forced: Nullable<RenderTargetWrapper>[] = [];
+        // (the input the TAA had as the texture bound: the prepass target that the scene linked to it in the previous frame)
+        const linked: Nullable<RenderTargetWrapper>[] = [];
+        texture.onBeforeBindObservable.add(() => {
+            linked.push(first._forcedOutputTexture);
+            first.inputTexture = custom;
+        });
+        texture.onAfterRenderObservable.add(() => forced.push(first._forcedOutputTexture));
+        scene.customRenderTargets.push(texture);
+        await settle();
+        for (let i = 0; i < 3; i++) {
+            forced.length = 0;
+            linked.length = 0;
+            frame();
+            expect(linked.length).toBe(1);
+            expect(alive.has(linked[0]!)).toBe(true);
+            expect(watched.events.map((event) => event[0])).toEqual(["activate", "draw"]);
+            expect(watched.activatedInto).toEqual([custom]);
+            expect(watched.drawnInto).toEqual([custom]);
+            expect(forced).toEqual([custom]);
+            expect(first.autoClear).toBe(false);
+            // (and the scene renders the camera through its prepass target, linked to the TAA again)
+            const pass = passes.find((rendered) => rendered.camera === "main")!;
+            expect(first._forcedOutputTexture).toBe(pass.bound);
+        }
+    });
+
     // A texture rendering post-processes of its camera that need no prepass, in a scene rendering one: its prepass target, created at its
     // first render, stays disabled, and the texture is prepared as without a prepass, from that first render on
     it("prepares a texture whose prepass target stays disabled as without a prepass, also in its first render", async () => {
@@ -2540,10 +2581,10 @@ describe("PrePassRenderer targets of the scene", () => {
             type ViewportState = Nullable<{ x: number; y: number; width: number; height: number }>;
             let viewport: ViewportState = null;
             const viewports: ViewportState[] = [];
-            const setViewport = engine.setViewport.bind(engine);
+            const setViewport = engine.setViewport;
             vi.spyOn(engine, "setViewport").mockImplementation((...args: Parameters<NullEngine["setViewport"]>) => {
                 viewport = { x: args[0].x, y: args[0].y, width: args[0].width, height: args[0].height };
-                return setViewport(...args);
+                return setViewport.apply(engine, args);
             });
             box.onBeforeRenderObservable.add(() => {
                 if (inside) {
@@ -2551,7 +2592,7 @@ describe("PrePassRenderer targets of the scene", () => {
                     viewports.push(viewport);
                 }
             });
-            const bindFramebuffer = engine.bindFramebuffer.bind(engine);
+            const bindFramebuffer = engine.bindFramebuffer;
             vi.spyOn(engine, "bindFramebuffer").mockImplementation((...args: Parameters<NullEngine["bindFramebuffer"]>) => {
                 if (args[4]) {
                     viewport = { x: 0, y: 0, width: 1, height: 1 };
@@ -2561,7 +2602,7 @@ describe("PrePassRenderer targets of the scene", () => {
                     counts[drawn ? "bindsAfter" : "bindsBefore"] += args[0] === target ? 1 : 0;
                     counts[drawn ? "resolvesAfter" : "resolvesBefore"] += engine._currentRenderTarget === target ? 1 : 0;
                 }
-                return bindFramebuffer(...args);
+                return bindFramebuffer.apply(engine, args);
             });
             for (let i = 0; i < 3; i++) {
                 Object.assign(counts, { bindsBefore: 0, resolvesBefore: 0, bindsAfter: 0, resolvesAfter: 0 });
@@ -2695,6 +2736,60 @@ describe("PrePassRenderer targets of the scene", () => {
         expect(take(disposed)).toEqual([]);
     });
 
+    // A texture listed by the first camera (SSAO2) moves to the render targets of the scene, which render it with the last camera (reprojecting
+    // TAA). Its scene entry is new although its target is not, and the camera it renders with is the one the scene would assume for it: the
+    // velocity the TAA samples is in the layout from its first render there, and steady frames after it do not update the prepass.
+    it("plans a texture moved from the render targets of a camera to those of the scene with the camera it renders with from its first render there", async () => {
+        const first = camera("first", [64, 32]);
+        const second = camera("second", [48, 80]);
+        scene.activeCameras = [first, second];
+        new SSAO2RenderingPipeline("ssao", scene, 1, [first]);
+        new TAARenderingPipeline("taa", scene, [second]).reprojectHistory = true;
+        await settle();
+        const prePass = scene.prePassRenderer!;
+        const texture = cameraless();
+        first.customRenderTargets.push(texture);
+        let inside = false;
+        texture.onBeforeBindObservable.add(() => (inside = true));
+        texture.onAfterRenderObservable.add(() => (inside = false));
+        const velocities: (InternalTexture | null | undefined)[] = [];
+        // (setTexture is already spied on, see beforeEach)
+        const setTexture = vi.mocked(Effect.prototype.setTexture);
+        const sample = setTexture.getMockImplementation()!;
+        setTexture.mockImplementation(function (this: Effect, name: string, bound: Nullable<ThinTexture>) {
+            if (inside && name === "velocitySampler") {
+                velocities.push(bound?.getInternalTexture());
+            }
+            sample.call(this, name, bound);
+        });
+        await settle();
+        frames(2);
+        // (warmed with the first camera, which needs no velocity)
+        expect(texture._prePassRenderTarget!.enabled).toBe(true);
+        expect(prePass.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE)).toBe(-1);
+
+        first.customRenderTargets.splice(first.customRenderTargets.indexOf(texture), 1);
+        scene.customRenderTargets.push(texture);
+        const update = vi.spyOn(prePass as unknown as { _update: () => void }, "_update");
+        // (the first frame after the transfer updates the prepass before the texture draws; the entry the first camera left is released
+        // once after it: at most one more update, none in steady frames)
+        const updates: number[] = [];
+        for (let i = 0; i < 4; i++) {
+            velocities.length = 0;
+            update.mockClear();
+            frame();
+            updates.push(update.mock.calls.length);
+            const velocityIndex = prePass.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE);
+            expect(velocityIndex).not.toBe(-1);
+            expect(velocities).toEqual([texture._prePassRenderTarget!.textures[velocityIndex].getInternalTexture()]);
+        }
+        expect(updates[0]).toBeGreaterThan(0);
+        expect(updates.slice(1).reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(1);
+        update.mockClear();
+        frames(4);
+        expect(update).not.toHaveBeenCalled();
+    });
+
     // A texture listed by one camera and rendered by hand from another one renders the post-processes of each in turn: both count, so its
     // prepass keeps one size in both renders (the size of the canvas, for the TAA of the second camera), and the second camera keeps its
     // history at that size
@@ -2763,6 +2858,92 @@ describe("PrePassRenderer targets of the scene", () => {
         frames(2);
         expect(heldBeyond(prePass, extra, before)).toEqual([]);
         expect(heldBeyond(prePass, main, before)).toEqual([]);
+    });
+
+    // One prepass target at a time is linked to a post-process, the one whose input it has: a texture whose prepass target the TAA of its
+    // camera had as input before the scene linked its own target leaves that input alone when it is disposed
+    it("keeps the input that the scene linked to the first post-process of a camera when a texture linked to it before is disposed", async () => {
+        const main = camera("main", [64, 32]);
+        await setup([main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+        const first = main._postProcesses.find((postProcess) => !!postProcess)!;
+        const texture = auxiliary(main);
+        scene.customRenderTargets.push(texture);
+        const linked: Nullable<RenderTargetWrapper>[] = [];
+        texture.onAfterRenderObservable.add(() => linked.push(first._forcedOutputTexture));
+        await settle();
+        frame();
+        // (the texture linked its target to the TAA, then the scene linked its own)
+        expect(linked[linked.length - 1]).toBe(texture._prePassRenderTarget!.renderTarget);
+        const pass = passes.find((rendered) => rendered.camera === "main")!;
+        expect(first._forcedOutputTexture).toBe(pass.bound);
+        scene.customRenderTargets.length = 0;
+        texture.dispose();
+        expect(first._forcedOutputTexture).toBe(pass.bound);
+        expect(first.autoClear).toBe(false);
+    });
+
+    // Textures rendering the TAA of one camera, alternately with their prepass and opted out of it: each draw with the prepass links its
+    // target to the TAA, and each draw without it takes that link back. Taking it back finds the link from the TAA directly, without reading
+    // the prepass targets, however many there are; each texture draws into its own prepass target or into the TAA's own input.
+    it("takes back the input of the first post-process for each draw without the prepass without reading the prepass targets", async () => {
+        const main = camera("main", [64, 32]);
+        const { prePass } = await setup([main, camera("other", [48, 80])], { pipeline: taaOnEach([main]) });
+        const box = CreateBox("drawn", {}, scene);
+        let current: Nullable<RenderTargetTexture> = null;
+        const drawn: { texture: RenderTargetTexture; bound: Nullable<RenderTargetWrapper> }[] = [];
+        box.onBeforeRenderObservable.add(() => current && drawn.push({ texture: current, bound: engine._currentRenderTarget }));
+        const textures: RenderTargetTexture[] = [];
+        const add = (pairs: number) => {
+            for (let i = 0; i < 2 * pairs; i++) {
+                const texture = auxiliary(main);
+                texture.renderList = [box];
+                texture.noPrePassRenderer = i % 2 === 1;
+                texture.onBeforeBindObservable.add(() => (current = texture));
+                texture.onAfterRenderObservable.add(() => (current = null));
+                scene.customRenderTargets.push(texture);
+                textures.push(texture);
+            }
+        };
+        const unlink = prePass._unlinkCameraInput;
+        let unlinking = false;
+        const unlinks = vi.spyOn(prePass, "_unlinkCameraInput").mockImplementation(() => {
+            unlinking = true;
+            unlink.call(prePass);
+            unlinking = false;
+        });
+        let reads = 0;
+        const steady = async () => {
+            await settle();
+            frames(2);
+            prePass.renderTargets = new Proxy(prePass.renderTargets, {
+                get: (target, key, receiver) => {
+                    if (unlinking && typeof key === "string" && /^\d+$/.test(key)) {
+                        reads++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            });
+            for (let i = 0; i < 3; i++) {
+                reads = 0;
+                unlinks.mockClear();
+                drawn.length = 0;
+                frame();
+                expect(reads).toBe(0);
+                expect(unlinks).toHaveBeenCalledTimes(textures.length / 2);
+                expect(drawn.map((draw) => draw.texture)).toEqual(textures);
+                // (without the prepass: into the TAA's own input, neither a prepass target nor the texture)
+                const optedOut = drawn.filter((draw) => draw.texture.noPrePassRenderer);
+                expect(optedOut.length).toBe(textures.length / 2);
+                expect(optedOut.every((draw) => !alive.has(draw.bound!) && draw.bound !== draw.texture.renderTarget)).toBe(true);
+                const withPrePass = drawn.filter((draw) => !draw.texture.noPrePassRenderer);
+                expect(withPrePass.every((draw) => draw.bound === draw.texture._prePassRenderTarget!.renderTarget)).toBe(true);
+            }
+            prePass.renderTargets = prePass.renderTargets.slice();
+        };
+        add(2);
+        await steady();
+        add(6);
+        await steady();
     });
 
     // The plan finds the entries of a texture from its prepass target: the work of a steady frame grows with the number of textures, not
@@ -2886,21 +3067,38 @@ describe("PrePassRenderer targets of the scene", () => {
         }
     });
 
+    // A pass post-process overriding the hook through which a post-process declares its prepass needs: it requests the velocity without
+    // setting the configuration field of the base implementation
+    class VelocityRequestingPostProcess extends PassPostProcess {
+        private _velocity: PrePassEffectConfiguration = { name: "velocityRequest", texturesRequired: [Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE], enabled: false };
+
+        public override setPrePassRenderer(prePassRenderer: PrePassRenderer): boolean {
+            this._velocity = prePassRenderer.addEffectConfiguration(this._velocity);
+            this._velocity.enabled = true;
+            return true;
+        }
+    }
+
     // A texture taking the post-processes of the camera drawing it, scheduled through a material that only one camera sees: when that camera's
     // post-processes use no prepass (a pass post-process), scheduling it and no longer scheduling it changes no layout of the prepass, which is
-    // not updated. When they use it (TAA with reprojection), the prepass updates for each change.
+    // not updated. When they use it (TAA with reprojection, or a post-process overriding setPrePassRenderer), the prepass updates for each
+    // change, and the texture renders with the velocity they request.
     describe.each([
-        ["a pass post-process", false],
-        ["TAA with reprojection", true],
-    ])("a texture scheduled through a material that only a camera with %s sees", (_name, usesPrePass) => {
+        ["a pass post-process", "pass"],
+        ["TAA with reprojection", "taa"],
+        ["a post-process overriding setPrePassRenderer", "override"],
+    ] as const)("a texture scheduled through a material that only a camera with %s sees", (_name, kind) => {
+        const usesPrePass = kind !== "pass";
         it(`${usesPrePass ? "updates" : "does not update"} the prepass when the mesh of the material is hidden and shown`, async () => {
             const main = camera("main", [64, 32]);
             const other = camera("other", [48, 80]);
             const { prePass } = await setup([main, other], {
                 pipeline: (cameras) => {
                     const ssao = new SSAO2RenderingPipeline("ssao", scene, 1, [cameras[0]]);
-                    if (usesPrePass) {
+                    if (kind === "taa") {
                         new TAARenderingPipeline("taa", scene, [cameras[1]]).reprojectHistory = true;
+                    } else if (kind === "override") {
+                        new VelocityRequestingPostProcess("requesting", 1, cameras[1]);
                     } else {
                         new PassPostProcess("pass", 1, cameras[1]);
                     }
@@ -2929,11 +3127,17 @@ describe("PrePassRenderer targets of the scene", () => {
                 expect(rendered).toHaveBeenCalledTimes(2);
                 expect(boundSizes()).toEqual([
                     ["main", 64, 32],
-                    ["other", ...(usesPrePass ? CanvasSize : [48, 80])],
+                    ["other", ...(kind === "taa" ? CanvasSize : [48, 80])],
                 ]);
+                // (the velocity is in the layout while the texture is scheduled, whoever requests it)
+                expect(prePass.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1).toBe(usesPrePass);
             }
             // (each hiding and each showing updates it, or none does)
             expect(update.mock.calls.length).toBe(usesPrePass ? Math.max(6, update.mock.calls.length) : 0);
+            // (steady frames with the mesh shown do not update it)
+            update.mockClear();
+            frames(4);
+            expect(update).not.toHaveBeenCalled();
         });
     });
 

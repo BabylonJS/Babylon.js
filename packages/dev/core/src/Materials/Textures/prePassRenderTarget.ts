@@ -176,6 +176,7 @@ export class PrePassRenderTarget extends MultiRenderTarget {
         if (this._outputPostProcess) {
             this._outputPostProcess.autoClear = true;
             this._outputPostProcess.restoreDefaultInputTexture();
+            this._outputPostProcess._prePassLink = null;
         }
     }
 }

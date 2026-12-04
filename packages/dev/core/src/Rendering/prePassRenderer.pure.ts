@@ -446,11 +446,14 @@ export class PrePassRenderer {
         const mayChangeLayout = target._renderId >= 0 || target._planIndex !== -1;
         // (the render the scene asked for of this texture, not a render by hand nested in it)
         if (texture._isRenderScheduled && this._sceneRenderFrameId !== scene.getFrameId()) {
+            const live = plan.live.length;
             const index = PlanPrePassTexture(plan, target, null, this._sceneRenderId + 1, false, false, null);
-            if (plan.renderers[index] !== scene.activeCamera) {
+            // (a new entry of an existing target has no layout installed yet, whatever camera the scene would assume for it)
+            const added = plan.live.length > live;
+            if (added || plan.renderers[index] !== scene.activeCamera) {
                 // (the layout changes if the post-processes of the camera it renders with change it, before or after)
-                const moved = mayChangeLayout && GetPlannedCamera(plan, index, 0, this._sceneTextureCamera) !== scene.activeCamera;
-                plan.changed ||= moved && ChangesPrePassLayout(plan, index, this._sceneTextureCamera);
+                const moved = mayChangeLayout && (added || GetPlannedCamera(plan, index, 0, this._sceneTextureCamera) !== scene.activeCamera);
+                plan.changed ||= moved && !added && ChangesPrePassLayout(plan, index, this._sceneTextureCamera);
                 plan.renderers[index] = scene.activeCamera;
                 plan.changed ||= moved && ChangesPrePassLayout(plan, index, this._sceneTextureCamera);
             }
@@ -840,13 +843,10 @@ export class PrePassRenderer {
      */
     public _unlinkCameraInput(): void {
         const first = this._scene.activeCamera ? this._getFirstPostProcess(this._scene.activeCamera._postProcesses) : null;
-        if (first?._forcedOutputTexture) {
-            // (every target linked to it lets it go)
-            for (let i = 0; i < this.renderTargets.length; i++) {
-                if (this.renderTargets[i]._outputPostProcess === first) {
-                    this._unlinkInternalTexture(this.renderTargets[i]);
-                }
-            }
+        const linked = first?._prePassLink;
+        // (the target linked to it, found from it; only while it has the input the prepass installed: the app may have set another since)
+        if (linked && linked._outputPostProcess === first && first._forcedOutputTexture && first._forcedOutputTexture === first._prePassInput) {
+            this._unlinkInternalTexture(linked);
         }
     }
 
@@ -1064,7 +1064,7 @@ export class PrePassRenderer {
             return false;
         }
 
-        firstPP.inputTexture = rt.renderTarget!;
+        firstPP.inputTexture = firstPP._prePassInput = rt.renderTarget!;
 
         return true;
     }
@@ -1333,7 +1333,13 @@ export class PrePassRenderer {
     private _linkInternalTexture(prePassRenderTarget: PrePassRenderTarget, postProcess: Nullable<PostProcess>) {
         if (postProcess) {
             postProcess.autoClear = false;
-            postProcess.inputTexture = prePassRenderTarget.renderTarget!;
+            postProcess.inputTexture = postProcess._prePassInput = prePassRenderTarget.renderTarget!;
+            // (one target is linked to a post-process at a time, the one whose input it has: the one before lets it go)
+            const previous = postProcess._prePassLink;
+            if (previous && previous !== prePassRenderTarget && previous._outputPostProcess === postProcess) {
+                previous._outputPostProcess = null;
+            }
+            postProcess._prePassLink = prePassRenderTarget;
         }
 
         if (prePassRenderTarget._outputPostProcess !== postProcess) {
@@ -1359,6 +1365,7 @@ export class PrePassRenderer {
         if (prePassRenderTarget._outputPostProcess) {
             prePassRenderTarget._outputPostProcess.autoClear = true;
             prePassRenderTarget._outputPostProcess.restoreDefaultInputTexture();
+            prePassRenderTarget._outputPostProcess._prePassLink = null;
             prePassRenderTarget._outputPostProcess = null;
         }
     }
