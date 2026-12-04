@@ -703,9 +703,9 @@ export class UniformBuffer {
         return words;
     }
 
-    // Copies the packed words, so a NaN word (an integer such as -1) reaches the CPU copy bit for bit
+    // Same-type TypedArray.set copies the bytes, so a NaN word (an integer such as -1) and -0 reach the CPU copy bit for bit
     private _copyBuffer(src: Float32Array, dst: Float32Array): void {
-        UniformBuffer._GetWordView(dst).set(UniformBuffer._GetWordView(src));
+        dst.set(src);
     }
 
     /**

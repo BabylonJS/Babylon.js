@@ -168,10 +168,13 @@ describe("UniformBuffer integer staging", () => {
     it("keeps a single slot's CPU copy in step, so reusing it for its initial NaN word uploads (WebGPU tracking)", () => {
         engine = createEngine(true);
         const ubo = new UniformBuffer(engine as any, undefined, false, "int-staging-test");
-        ubo.addUniform("u", [NaN]); // slot 0 is created holding the NaN word 0x7fc00000
+        ubo.addUniform("u", [NaN]); // slot 0 is created holding a NaN word (its encoding is up to the engine)
         ubo.create();
+        const staged: Float32Array = (ubo as any)._bufferData;
+        const initialWord = new Uint32Array(staged.buffer, staged.byteOffset, staged.length)[(ubo as any)._uniformLocations["u"]];
+        expect(Number.isNaN(new Float32Array(new Uint32Array([initialWord]).buffer)[0])).toBe(true);
         ubo.update();
-        expect(gpuUInt32(ubo, "u")).toBe(0x7fc00000);
+        expect(gpuUInt32(ubo, "u")).toBe(initialWord);
         // frame 2: slot 0 is still the only slot and is overwritten, then a second write in the frame moves to slot 1
         engine.frameId++;
         ubo.updateUInt("u", 5);
@@ -183,10 +186,10 @@ describe("UniformBuffer integer staging", () => {
         expect(ubo._numBuffers).toBe(2);
         // frame 3: back to slot 0, which holds 5 on the GPU, with its initial word staged
         engine.frameId++;
-        ubo.updateUInt("u", 0x7fc00000);
+        ubo.updateUInt("u", initialWord);
         ubo.update();
         expect((ubo as any)._bufferIndex).toBe(0);
-        expect(gpuUInt32(ubo, "u")).toBe(0x7fc00000);
+        expect(gpuUInt32(ubo, "u")).toBe(initialWord);
     });
 
     it("copies dynamic int arrays word for word for flat uniforms and already padded input", () => {
