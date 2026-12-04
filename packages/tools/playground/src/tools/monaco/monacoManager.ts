@@ -53,6 +53,7 @@ export class MonacoManager {
     private _lastRunConfigHash: string | null = null;
 
     private _hydrating = false;
+    private _skipDiagnosticsNextRun = false;
     private _initialized = false;
     private _skipOnceLocal = false;
 
@@ -161,6 +162,8 @@ export class MonacoManager {
             // Sync ATA after hydration to ensure types are loaded
             await this._syncBareImportStubsAsync();
 
+            // Preserve skipDiagnostics across async engine-support checks in RenderingComponent
+            this._skipDiagnosticsNextRun = true;
             globalState.onRunRequiredObservable.notifyObservers();
             this._hydrating = false;
             this._files.setDirty(false);
@@ -214,8 +217,8 @@ export class MonacoManager {
             // Prevent worker restart during hydration to avoid race conditions
             if (!this._hydrating) {
                 this._tsPipeline.forceSyncModels();
+                this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             }
-            this._tsPipeline.addWorkspaceFileDeclarations(this.globalState.files || {});
             this.invalidateRunnerCache();
         });
 
@@ -402,11 +405,14 @@ export class MonacoManager {
     public async getRunnableAsync() {
         const manifest = this.manifest;
 
+        const skipDiagnostics = this._hydrating || this._skipDiagnosticsNextRun;
+        this._skipDiagnosticsNextRun = false;
+
         const options: V2RunnerOptions = {
             monaco,
             createModelsIfMissing: true,
             importMapId: "pg-v2-import-map",
-            skipDiagnostics: this._hydrating, // Skip diagnostics during hydration to avoid timeouts
+            skipDiagnostics, // Skip diagnostics during hydration to avoid timeouts
             onDiagnosticError: ({ path, message, line, column }) => {
                 const err = new CompilationError();
                 err.message = `${path}:${line}:${column} ${message}`;

@@ -87,6 +87,23 @@ function SanitizeCode(code: string): string {
     return result;
 }
 
+function FlattenDiagnosticMessage(messageText: unknown): string {
+    if (typeof messageText === "string") {
+        return messageText;
+    }
+    if (messageText && typeof messageText === "object" && "messageText" in messageText) {
+        const chain = messageText as { messageText: string; next?: unknown[] };
+        const parts = [chain.messageText];
+        if (Array.isArray(chain.next)) {
+            for (const next of chain.next) {
+                parts.push(FlattenDiagnosticMessage(next));
+            }
+        }
+        return parts.join("\n");
+    }
+    return String(messageText);
+}
+
 /**
  * @param manifest
  * @param opts
@@ -151,22 +168,22 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
             ensureModel(p, manifest.files[p]);
         }
 
-        // Use the worker manager for coordinated access
-        const modelsToCheck = monaco.editor.getModels().filter((m) => /[.]tsx?$/.test(m.uri.path));
+        const runDiagnosticsAsync = async () => {
+            // Use the worker manager for coordinated access
+            const modelsToCheck = monaco.editor.getModels().filter((m) => /[.]tsx?$/.test(m.uri.path));
 
-        // Wait for ATA completion before running diagnostics to avoid race conditions
-        const worker = await typescript.getTypeScriptWorker();
+            // Wait for ATA completion before running diagnostics to avoid race conditions
+            const worker = await typescript.getTypeScriptWorker();
 
-        // Process models sequentially to avoid worker contention
-        for (let i = 0; i < modelsToCheck.length; i++) {
-            const model = modelsToCheck[i];
+            // Process models sequentially to avoid worker contention
+            for (let i = 0; i < modelsToCheck.length; i++) {
+                const model = modelsToCheck[i];
 
-            // Check if model still exists and is valid before processing
-            if (model.isDisposed()) {
-                Logger.Warn(`Skipping disposed model: ${model.uri.path}`);
-                continue;
-            }
-            for (const model of monaco.editor.getModels().filter((m) => /[.]tsx?$/.test(m.uri.path))) {
+                // Check if model still exists and is valid before processing
+                if (model.isDisposed()) {
+                    Logger.Warn(`Skipping disposed model: ${model.uri.path}`);
+                    continue;
+                }
                 const svc = await worker(model.uri);
                 const uriStr = model.uri.toString();
                 const [syn, sem] = await Promise.all([svc.getSyntacticDiagnostics(uriStr), svc.getSemanticDiagnostics(uriStr)]);
@@ -175,13 +192,12 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     const pos = model.getPositionAt(first.start ?? 0);
                     const errObj = {
                         path: model.uri.path.split("/pg/")[1] || model.uri.path,
-                        message: String(first.messageText),
+                        message: FlattenDiagnosticMessage(first.messageText),
                         line: pos.lineNumber,
                         column: pos.column,
                     };
                     if (opts.onDiagnosticError) {
                         opts.onDiagnosticError(errObj);
-                        // throw new Error("Aborted run due to diagnostics.");
                     } else {
                         const e = new Error(`${errObj.path}:${errObj.line}:${errObj.column} ${errObj.message}`);
                         (e as any).__pgDiag = errObj;
@@ -189,6 +205,16 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                     }
                 }
             }
+        };
+
+        if (opts.onDiagnosticError) {
+            // Non-blocking: diagnostics only notify the callback and should not stall
+            // runnable creation on Monaco's TS worker (which can exceed the run timeout
+            // on large TS snippets / mobile CPUs).
+            // eslint-disable-next-line github/no-then
+            void runDiagnosticsAsync().catch(() => {});
+        } else {
+            await runDiagnosticsAsync();
         }
     } else if (opts.skipDiagnostics && tsPaths.length) {
         Logger.Log(`Skipping TypeScript diagnostics for ${tsPaths.length} files (skipDiagnostics=true)`);
@@ -251,7 +277,7 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
         }
         let code = src;
         if (/[.]tsx?$/i.test(path) && ts) {
-            code = (await pipeline.emitOneAsync(path)).js;
+            code = (await pipeline.emitOneAsync(path, src)).js;
         } else {
             code += `\n//# sourceURL=file:///pg/${path}`;
         }

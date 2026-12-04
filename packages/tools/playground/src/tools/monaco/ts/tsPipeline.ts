@@ -2,6 +2,16 @@
 import { typescript } from "monaco-editor/esm/vs/languages/features/register.all";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
 
+let CachedTsCompilerPromise: Promise<typeof import("typescript")> | null = null;
+
+async function LoadTsCompilerAsync(): Promise<typeof import("typescript")> {
+    if (!CachedTsCompilerPromise) {
+        // eslint-disable-next-line github/no-then
+        CachedTsCompilerPromise = import("monaco-editor/languages/features/typescript/lib/typescriptServices").then((m) => m.typescript);
+    }
+    return await CachedTsCompilerPromise;
+}
+
 /**
  *
  */
@@ -156,26 +166,44 @@ declare module "blob:*";`;
         return monaco.editor.createModel(code, "typescript", uri);
     }
 
-    async emitOneAsync(path: string): Promise<{
+    async emitOneAsync(
+        path: string,
+        source?: string
+    ): Promise<{
         js: string;
         map?: string;
     }> {
         const clean = path.replace(/^\//, "");
         const uri = monaco.Uri.parse(`file:///pg/${clean}`);
-        const wf = await typescript.getTypeScriptWorker();
-        const svc = await wf(uri);
-        const out = await svc.getEmitOutput(uri.toString());
-        if (out.emitSkipped) {
-            throw new Error(`Emit skipped for ${clean}`);
+        const code = source ?? monaco.editor.getModel(uri)?.getValue();
+        if (code === undefined) {
+            throw new Error(`No source available for ${clean}`);
         }
 
-        const jsFile = out.outputFiles.find((f) => f.name.endsWith(".js"));
-        if (!jsFile) {
-            throw new Error(`No JS output for ${clean}`);
-        }
+        // Single-file transpilation under isolatedModules avoids blocking runnable creation
+        // on Monaco's TS worker building a full Program over all global .d.ts declarations.
+        const ts = await LoadTsCompilerAsync();
+        const result = ts.transpileModule(code, {
+            fileName: uri.toString(),
+            reportDiagnostics: false,
+            compilerOptions: {
+                allowJs: true,
+                allowSyntheticDefaultImports: true,
+                esModuleInterop: true,
+                module: ts.ModuleKind.ESNext,
+                target: ts.ScriptTarget.ESNext,
+                isolatedModules: true,
+                allowUmdGlobalAccess: true,
+                inlineSourceMap: true,
+                inlineSources: true,
+                sourceRoot: "file:///pg/",
+                jsx: clean.endsWith(".tsx") ? ts.JsxEmit.ReactJSX : undefined,
+                jsxFactory: "JSXAlone.createElement",
+                strict: false,
+            },
+        });
 
-        const mapFile = out.outputFiles.find((f) => f.name.endsWith(".js.map"));
-        return { js: jsFile.text, map: mapFile?.text };
+        return { js: result.outputText, map: result.sourceMapText };
     }
 
     /**
