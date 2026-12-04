@@ -198,6 +198,8 @@ interface IDeferredCameraSelection {
     preparedCamera: Camera;
     /** The active cameras the frame drew */
     preparedCameras: Nullable<Camera[]>;
+    /** A copy of the active cameras the frame drew, as they were when it selected them, to notice changes made in place */
+    preparedCameraList: Camera[];
 }
 
 /**
@@ -5703,13 +5705,24 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Applies, at the end of a frame, the camera selection that observers of its prepass checks made after the last check, when the frame drew
-     * the camera that check prepared instead. The selection is dropped if the scene's selection changed since, or if one of its cameras is no
-     * longer in the scene.
+     * the camera that check prepared instead. The selection is dropped if the scene's selection changed since, by assignment or by a change of
+     * the active cameras in place, or if one of its cameras is no longer in the scene.
      * @param selection The observers' selection, and the one the frame drew
      */
     private _applyDeferredCameraSelection(selection: IDeferredCameraSelection): void {
-        if (this.activeCameras !== selection.preparedCameras || (!this.activeCameras?.length && this._activeCamera !== selection.preparedCamera)) {
+        const activeCameras = this.activeCameras;
+        const prepared = selection.preparedCameraList;
+        if (
+            activeCameras !== selection.preparedCameras ||
+            (activeCameras?.length ?? 0) !== prepared.length ||
+            (!prepared.length && this._activeCamera !== selection.preparedCamera)
+        ) {
             return;
+        }
+        for (let index = 0; index < prepared.length; index++) {
+            if (activeCameras![index] !== prepared[index]) {
+                return;
+            }
         }
 
         if (selection.cameras) {
@@ -6244,7 +6257,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 if (check >= 4 && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
                     const cameras = this.activeCameras?.length ? this.activeCameras : null;
                     this._selectPreparedCamera(drawCamera);
-                    deferredCameraSelection = { camera: selectedCamera, cameras, preparedCamera: drawCamera, preparedCameras: this.activeCameras };
+                    deferredCameraSelection = {
+                        camera: selectedCamera,
+                        cameras,
+                        preparedCamera: drawCamera,
+                        preparedCameras: this.activeCameras,
+                        preparedCameraList: this.activeCameras ? this.activeCameras.slice() : [],
+                    };
                     break;
                 }
                 drawCamera = selectedCamera;
