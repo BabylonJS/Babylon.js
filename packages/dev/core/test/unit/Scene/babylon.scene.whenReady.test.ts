@@ -1,4 +1,6 @@
+import { FreeCamera } from "core/Cameras/freeCamera";
 import { NullEngine } from "core/Engines/nullEngine";
+import { Vector3 } from "core/Maths/math.vector";
 import { ThinEngine } from "core/Engines/thinEngine";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import type { Effect } from "core/Materials/effect";
@@ -782,6 +784,72 @@ describe("Scene readiness polling", () => {
         scene.customRenderTargets.length = 0;
     });
 
+    it("keeps the direct observers skipped when the callback that cancels the last strict wait skips the observers after itself", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => false } as unknown as RenderTargetTexture);
+        readyAfter(50);
+        const before = vi.fn();
+        const after = vi.fn();
+        const strict = vi.fn();
+        scene.executeWhenReady(strict, true);
+        scene.onReadyObservable.add(before);
+        scene.executeWhenReady((...args: unknown[]) => {
+            scene.onReadyObservable.removeCallback(strict);
+            (args[1] as EventState).skipNextObservers = true;
+        });
+        scene.onReadyObservable.add(after);
+        vi.advanceTimersByTime(100);
+
+        expect(before).toHaveBeenCalledTimes(1);
+        expect(after).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+        expect(scene.onReadyObservable.hasObservers()).toBe(false);
+        // the removed observers are unregistered on a zero delay timer
+        expect(vi.getTimerCount()).toBe(0);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("keeps the direct observers waiting for the strict wait when an ordinary callback skips without cancelling it", () => {
+        let targetReady = false;
+        scene.customRenderTargets.push({ isReadyForRendering: () => targetReady } as unknown as RenderTargetTexture);
+        const strict = vi.fn();
+        const direct = vi.fn();
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady((...args: unknown[]) => ((args[1] as EventState).skipNextObservers = true));
+        scene.onReadyObservable.add(direct);
+        vi.advanceTimersByTime(100);
+
+        expect(direct).not.toHaveBeenCalled();
+        targetReady = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        expect(direct).toHaveBeenCalledTimes(1);
+        scene.customRenderTargets.length = 0;
+    });
+
+    it("does not leave a skipped direct observer for a wait that the skipping callback starts", () => {
+        scene.customRenderTargets.push({ isReadyForRendering: () => false } as unknown as RenderTargetTexture);
+        const strict = vi.fn();
+        const after = vi.fn();
+        const next = vi.fn();
+        let ready = false;
+        scene.addIsReadyCheck({ isReady: () => ready });
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady((...args: unknown[]) => {
+            scene.onReadyObservable.removeCallback(strict);
+            scene.executeWhenReady(next);
+            (args[1] as EventState).skipNextObservers = true;
+        });
+        scene.onReadyObservable.add(after);
+        ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(after).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        scene.customRenderTargets.length = 0;
+    });
+
     it.each([
         ["an ordinary callback on the last check", false],
         ["a timeout observer", true],
@@ -845,6 +913,94 @@ describe("Scene readiness polling", () => {
 
         expect(earlier).toHaveBeenCalledTimes(1);
         expect(later).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        [
+            "the override itself, after the built-in check",
+            (_: { probes: number }, create: () => void) => {
+                const isReady = scene.isReady.bind(scene);
+                scene.isReady = (checkRenderTargets) => {
+                    const ready = isReady(checkRenderTargets);
+                    if (checkRenderTargets) {
+                        create();
+                    }
+                    return ready;
+                };
+            },
+        ],
+        [
+            "a shared check that runs after the probes",
+            (state: { probes: number }, create: () => void) => {
+                const isReady = scene.isReady.bind(scene);
+                scene.isReady = (checkRenderTargets) => isReady(checkRenderTargets);
+                scene.addIsReadyCheck({
+                    isReady: () => {
+                        if (state.probes > 0) {
+                            create();
+                        }
+                        return true;
+                    },
+                });
+            },
+        ],
+    ])("holds an ordinary wait back for an effect of the strict check that no render target probe created: %s", (_, install) => {
+        const target = renderTargetStartingAnEffect();
+        const compiledEffects = (engine as unknown as { _compiledEffects: { [key: string]: Effect } })._compiledEffects;
+        let sharedReady = false;
+        install(target.state, () => (compiledEffects["shared"] ??= { isReady: () => sharedReady } as unknown as Effect));
+        // the first ordinary check fails, so that the shared effect exists before an ordinary check can pass
+        readyAfter(50);
+        const ordinary = vi.fn();
+        const strict = vi.fn();
+
+        scene.executeWhenReady(strict, true);
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        expect(strict).not.toHaveBeenCalled();
+
+        sharedReady = true;
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).toHaveBeenCalledTimes(1);
+        expect(strict).not.toHaveBeenCalled();
+
+        target.state.ready = true;
+        vi.advanceTimersByTime(200);
+
+        expect(strict).toHaveBeenCalledTimes(1);
+        delete compiledEffects["shared"];
+        target.release();
+    });
+
+    it("restores the render pass id and stops recording effects when an isReady override throws in the strict check", () => {
+        const target = renderTargetStartingAnEffect();
+        const camera = new FreeCamera("camera", Vector3.Zero(), scene);
+        camera.renderPassId = 7;
+        const isReady = scene.isReady.bind(scene);
+        let fail = true;
+        scene.isReady = (checkRenderTargets) => {
+            if (checkRenderTargets && fail) {
+                throw new Error("strict check failed");
+            }
+            return isReady(checkRenderTargets);
+        };
+        engine.currentRenderPassId = 3;
+
+        expect(() => scene.executeWhenReady(vi.fn(), true)).toThrow("strict check failed");
+        expect(engine.currentRenderPassId).toBe(3);
+
+        // the effect that this call of the application starts must not be left out of a later wait
+        fail = false;
+        scene.isReady(true);
+        const ordinary = vi.fn();
+        scene.executeWhenReady(ordinary);
+        vi.advanceTimersByTime(200);
+
+        expect(ordinary).not.toHaveBeenCalled();
+        target.release();
     });
 
     it("runs the shared checks once for each probe of the render targets while a mixed wait stays busy", () => {

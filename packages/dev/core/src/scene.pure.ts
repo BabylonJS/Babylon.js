@@ -2889,9 +2889,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _renderTargetEffects = new Set<Effect>();
     private _shouldCollectMaterialRenderTargets = false;
     private _isPollingReadiness = false;
+    private _isRecordingRenderTargetEffects = false;
 
     // Probes the custom render targets and those of the materials collected by the last isReady call that looked for them
     private _probeRenderTargets(): boolean {
+        if (!this._isRecordingRenderTargetEffects) {
+            return this._areProbedRenderTargetsReady();
+        }
+
+        let isReady = false;
+        for (const effect of this.getEngine()._collectCreatedEffects(() => (isReady = this._areProbedRenderTargetsReady()))) {
+            this._renderTargetEffects.add(effect);
+        }
+
+        return isReady;
+    }
+
+    private _areProbedRenderTargetsReady(): boolean {
         let isReady = true;
 
         for (let index = 0; index < this._materialsRenderTargets.length; ++index) {
@@ -2909,21 +2923,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return isReady;
     }
 
-    // Probes the render targets for a wait that includes them, and records the effects that the probes create.
+    // Runs the check of a wait on the render targets, and records the effects that its render target probes create.
     // The ordinary check of the poll has to run first, so that the effects it creates are never recorded.
     private _areRenderTargetsReady(check: () => boolean): boolean {
         const engine = this.getEngine();
         const currentRenderPassId = engine.currentRenderPassId;
+        const wasRecording = this._isRecordingRenderTargetEffects;
         engine.currentRenderPassId = this.activeCamera?.renderPassId ?? currentRenderPassId;
+        this._isRecordingRenderTargetEffects = true;
 
-        let isReady = false;
-        for (const effect of engine._collectCreatedEffects(() => (isReady = check()))) {
-            this._renderTargetEffects.add(effect);
+        try {
+            return check();
+        } finally {
+            this._isRecordingRenderTargetEffects = wasRecording;
+            engine.currentRenderPassId = currentRenderPassId;
         }
-
-        engine.currentRenderPassId = currentRenderPassId;
-
-        return isReady;
     }
 
     private _clearReadynessChecksData() {
@@ -2996,14 +3010,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
                 return observer.mask === OrdinaryWaiterMask || !renderTargetsWaiting ? ordinaryReady : renderTargetsReady;
             });
-            this._notifyReadyObservers(eligible);
+            const skipper = this._notifyReadyObservers(eligible);
 
             // If the callbacks cancelled the last wait on the render targets, the observers added directly only need the ordinary check
             if (renderTargetsWaiting && !renderTargetsReady && !this._isDisposed) {
                 const remaining = this._getObservers((observer) => known.has(observer));
                 if (!remaining.some((observer) => observer.mask === RenderTargetsWaiterMask)) {
                     const direct = remaining.filter((observer) => observer.mask !== OrdinaryWaiterMask);
-                    this._notifyReadyObservers(direct);
+                    // The direct observers listed after a callback that set skipNextObservers are served without being called
+                    const end = skipper ? observers.indexOf(skipper) : observers.length;
+                    this._notifyReadyObservers(direct.filter((observer) => observers.indexOf(observer) < end));
+                    for (const observer of direct) {
+                        this.onReadyObservable.remove(observer);
+                    }
                     eligible.push(...direct);
                 }
             }
@@ -3053,7 +3072,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this.onReadyObservable.observers.filter((observer) => !observer._willBeUnregistered && filter(observer));
     }
 
-    private _notifyReadyObservers(observers: Observer<Scene>[]) {
+    // Returns the observer that set skipNextObservers, if one did
+    private _notifyReadyObservers(observers: Observer<Scene>[]): Nullable<Observer<Scene>> {
+        let skipper: Nullable<Observer<Scene>> = null;
         // The observers are called through an Observable, to keep its notification contract (mask, scope, last return value, skipNextObservers)
         const notification = new Observable<Scene>();
         for (const observer of observers) {
@@ -3064,7 +3085,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
                 // Take the observer out before calling it, so that a wait registered by its callback never calls it again
                 this.onReadyObservable.remove(observer);
-                return observer.callback.apply(observer.scope, [scene, state]);
+                const result = observer.callback.apply(observer.scope, [scene, state]);
+                if (state.skipNextObservers) {
+                    skipper = observer;
+                }
+                return result;
             }, observer.mask);
         }
         notification.notifyObservers(this);
@@ -3075,6 +3100,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.onReadyObservable.remove(observer);
             }
         }
+
+        return skipper;
     }
 
     // An observer added since the poll started belongs to the next wait, so only the given ones are called
