@@ -550,8 +550,8 @@ export class RenderingGroup {
 
     /**
      * @internal
-     * After a refresh of frozen queues: a group is empty, as after an evaluation, when it has nothing to draw (it does not clear then). The
-     * sprites, dispatched after the refresh, set it again.
+     * After a refresh of frozen queues: a group is empty, as after an evaluation, when it has nothing to draw (it does not clear then). Its
+     * sprites count: with maintainStateBetweenFrames, they stay dispatched and are not dispatched again.
      */
     public _updateEmpty(): void {
         this._empty =
@@ -559,7 +559,8 @@ export class RenderingGroup {
             this._alphaTestSubMeshes.length === 0 &&
             this._transparentSubMeshes.length === 0 &&
             this._depthOnlySubMeshes.length === 0 &&
-            this._particleSystems.length === 0;
+            this._particleSystems.length === 0 &&
+            this._spriteManagers.length === 0;
     }
 
     /**

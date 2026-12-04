@@ -182,12 +182,33 @@ export class RenderingManager {
         // set when maintainStateBetweenFrames claimed the queues while a refresh merged into them: they are claimed once it ends
         claimDeferred: boolean;
         // reused storage: the lengths of the queues, the entries a refresh added to a queue and those it kept, the groups each edges
-        // renderer was registered in before a refresh (a bit per group)
+        // renderer was registered in before a refresh (its slot in edgeMasks, which holds a bit per group, in words of 32 groups)
         lengths: number[];
         added: SubMesh[];
         kept: SubMesh[];
         edgeGroups: Map<IEdgesRenderer, number>;
+        edgeMasks: number[];
+        // the answer of the readiness check of each source in the refresh in progress, and whether it rejected the source the last time the
+        // mesh of the source was evaluated. A mesh evaluated with a rejected source waits (partial) until one of these is accepted.
+        ready: boolean[];
+        rejected: boolean[];
+        partial: Set<AbstractMesh>;
+        // the mesh being evaluated, until its evaluation completes: an exception leaves it waiting
+        incomplete: Nullable<AbstractMesh>;
+        // the batch each mesh with instances draws from these queues once a refresh evaluated it (see _beginMeshReplacement): its instance
+        // storage (of the render pass of the refresh), the instances accepted, and whether a source that is not an instance was accepted
+        batchMeshes: Mesh[];
+        batchStorages: Array<ReturnType<Mesh["_getInstanceDataStorage"]>>;
+        batchInstances: InstancedMesh[][];
+        batchSelf: boolean[];
+        batchIndex: Map<AbstractMesh, number>;
     }> = null;
+    // the mesh the evaluation that records itself draws for each mesh it activates (see _recordRendered), and their count
+    private readonly _recorded: AbstractMesh[] = [];
+    private _recordedCount = 0;
+    // the key of the instances of the batches of this manager in the instance storage of a mesh, unique to the manager (a render id is not negative)
+    private readonly _batchKey = -2 - RenderingManager._BatchKeys++;
+    private static _BatchKeys = 0;
     // the rank of the next submesh dispatched while _recordsEvaluation is set (SubMesh._queueRank)
     private _dispatchRank = 0;
     /**
@@ -464,14 +485,15 @@ export class RenderingManager {
         if (mesh === undefined) {
             mesh = subMesh.getMesh();
         }
+        if (this._recordsEvaluation) {
+            // also for an entry kept since an earlier frame (maintainStateBetweenFrames): the rank is the order of this evaluation
+            subMesh._queueRank = this._dispatchRank++;
+        }
         if (this.maintainStateBetweenFrames && subMesh._wasDispatched) {
             return;
         }
         subMesh._wasDispatched = true;
         subMesh._queuedMask |= this._releaseMask;
-        if (this._recordsEvaluation) {
-            subMesh._queueRank = this._dispatchRank++;
-        }
         this.getRenderingGroup(mesh.renderingGroupId).dispatch(subMesh, mesh, material);
     }
 
@@ -528,13 +550,11 @@ export class RenderingManager {
      * Records the frozen evaluation: its sources (the active meshes, in their order) and the mesh each one dispatched the submeshes of (itself, a
      * level of detail, the mesh a custom selector chose, a mirrored instance itself). The entries of a mesh have the place of its first source in
      * the queues, as in an evaluation. Then claims the queues (see _claimQueues).
-     * The mesh of a source is the selection the evaluation made in this frame (the level of detail cache, stamped with the frame): the one
-     * of the given camera, which the owner reads as its evaluation does, or the one made with another camera if an observer switched the
-     * camera of the scene during the evaluation.
+     * The mesh of a source is the one the evaluation recorded when it activated the source (see _recordRendered), whatever camera it selected
+     * it with; the source itself if the evaluation recorded nothing.
      * @param activeMeshes the active meshes of the evaluation
-     * @param lodCamera the camera the evaluation selected the levels of detail with
      */
-    public _freezeQueues(activeMeshes: SmartArray<AbstractMesh>, lodCamera: Nullable<Camera>): void {
+    public _freezeQueues(activeMeshes: SmartArray<AbstractMesh>): void {
         const frozen = (this._frozen ??= {
             sources: [],
             rendered: [],
@@ -551,38 +571,50 @@ export class RenderingManager {
             added: [],
             kept: [],
             edgeGroups: new Map(),
+            edgeMasks: [],
+            ready: [],
+            rejected: [],
+            partial: new Set(),
+            incomplete: null,
+            batchMeshes: [],
+            batchStorages: [],
+            batchInstances: [],
+            batchSelf: [],
+            batchIndex: new Map(),
         });
+        const recorded = this._recordedCount === activeMeshes.length ? this._recorded : null;
+        this._recordedCount = 0;
         this._unfreezeQueues();
         this._refreshesReleases = true;
         this._recordsEvaluation = true;
-        const { sources, rendered, next, first } = frozen;
+        const { sources, rendered, next, first, ready, rejected } = frozen;
         const length = activeMeshes.length;
-        const frameId = this._scene.getFrameId();
-        sources.length = rendered.length = next.length = length;
+        sources.length = rendered.length = next.length = ready.length = rejected.length = length;
         for (let index = length - 1; index >= 0; index--) {
             const source = activeMeshes.data[index];
-            let mesh: AbstractMesh = source;
-            if (lodCamera && !(source.isAnInstance && source._internalAbstractMeshDataInfo._actAsRegularMesh)) {
-                const selections = source._internalAbstractMeshDataInfo._currentLOD;
-                let selection = selections.get(lodCamera);
-                if (!selection || selection[1] !== frameId) {
-                    selection = undefined;
-                    for (const other of selections.values()) {
-                        if (other[1] === frameId) {
-                            selection = other;
-                            break;
-                        }
-                    }
-                }
-                mesh = selection?.[0] ?? source;
-            }
+            // a mirrored instance draws itself (InstancedMesh._activate)
+            const mesh = source.isAnInstance && source._internalAbstractMeshDataInfo._actAsRegularMesh ? source : (recorded?.[index] ?? source);
             sources[index] = source;
             rendered[index] = mesh;
+            ready[index] = rejected[index] = false;
             next[index] = first.get(mesh) ?? -1;
             first.set(mesh, index);
         }
+        this._recorded.length = 0;
         this._claimQueues();
         frozen.searched = this._scene._releasedSubMeshCounts[this._releaseBit];
+    }
+
+    /**
+     * @internal
+     * The evaluation that records itself (_recordsEvaluation) activated the mesh at this index of its active meshes, and draws the given mesh
+     * for it: itself, a level of detail, the mesh a custom selector chose (see _freezeQueues)
+     * @param mesh the mesh drawn
+     * @param index the index of the activated mesh in the active meshes
+     */
+    public _recordRendered(mesh: AbstractMesh, index: number): void {
+        this._recorded[index] = mesh;
+        this._recordedCount = index + 1;
     }
 
     /**
@@ -598,10 +630,14 @@ export class RenderingManager {
         const frozen = this._frozen;
         if (frozen) {
             frozen.sources.length = frozen.rendered.length = frozen.next.length = frozen.added.length = frozen.kept.length = 0;
+            frozen.ready.length = frozen.rejected.length = frozen.edgeMasks.length = 0;
             frozen.first.clear();
             frozen.replaced.clear();
             frozen.evaluated.clear();
             frozen.edgeGroups.clear();
+            frozen.partial.clear();
+            frozen.incomplete = null;
+            this._releaseFrozenBatches();
             frozen.changed = false;
             if (frozen.claimDeferred) {
                 // a refresh that did not end (an exception in a readiness check) deferred a claim
@@ -621,6 +657,7 @@ export class RenderingManager {
             this._frozen.claimDeferred = false;
         }
         this._unfreezeQueues();
+        this._recorded.length = this._recordedCount = 0;
     }
 
     /**
@@ -632,6 +669,8 @@ export class RenderingManager {
     public _recordReleased(entry: SubMesh): void {
         const frozen = this._frozen!;
         const mesh = entry.getMesh();
+        // a mesh waiting for a rejected source is evaluated again at the next refresh
+        frozen.partial.delete(mesh);
         if (!frozen.replaced.has(mesh)) {
             frozen.replaced.add(mesh);
             this._replacedMeshes.push(mesh);
@@ -673,6 +712,7 @@ export class RenderingManager {
             return false;
         }
         this._refreshing = true;
+        frozen.incomplete = null;
         frozen.removed = ++RenderingManager._QueueStamp;
         frozen.claimed = ++RenderingManager._QueueStamp;
         frozen.evaluated.clear();
@@ -724,8 +764,8 @@ export class RenderingManager {
     /**
      * @internal
      * The owner evaluates a mesh of _replacedMeshes again, as its evaluation does: all its entries leave the queues at _endReplacement, and what
-     * it dispatches for the mesh (see _claimReplacement) takes their place. Called once the readiness check accepts a source of the mesh, or
-     * when no source draws it anymore. Nothing once the queues were unfrozen or released during the refresh.
+     * it dispatches for the mesh (see _claimReplacement) takes their place. Called by _beginMeshReplacement, or by the owner when no source
+     * draws the mesh anymore. Nothing once the queues were unfrozen or released during the refresh.
      * @param mesh the mesh
      */
     public _replaceMesh(mesh: AbstractMesh): void {
@@ -739,6 +779,194 @@ export class RenderingManager {
         for (let index = 0; subMeshes && index < subMeshes.length; index++) {
             subMeshes[index]._queueStamp = frozen.removed;
         }
+    }
+
+    /**
+     * @internal
+     * Records the answer of the readiness check of a source of a mesh of _replacedMeshes in this refresh: the owner checks each source of the
+     * mesh, then calls _beginMeshReplacement
+     * @param source the index of the source
+     * @param ready the answer, false for a disposed source
+     */
+    public _setSourceReady(source: number, ready: boolean): void {
+        if (this._refreshing) {
+            this._frozen!.ready[source] = ready;
+        }
+    }
+
+    /**
+     * @internal
+     * @param source the index of a source of the mesh being evaluated
+     * @returns true if the readiness check accepted the source in this refresh
+     */
+    public _isSourceAccepted(source: number): boolean {
+        return this._refreshing && this._frozen!.ready[source];
+    }
+
+    /**
+     * @internal
+     * Starts the evaluation of a mesh of _replacedMeshes for its accepted sources (see _replaceMesh), once the owner checked the readiness of
+     * each one (_setSourceReady). A mesh evaluated with a rejected source waits until one of these is accepted or disposed, or until a new
+     * release: meanwhile its accepted sources draw what was dispatched for them. Until _endMeshReplacement, the mesh is incomplete: an
+     * exception in its evaluation leaves it waiting.
+     * @param mesh the mesh
+     * @returns true if the owner evaluates the mesh (and dispatches it) for its accepted sources
+     */
+    public _beginMeshReplacement(mesh: AbstractMesh): boolean {
+        if (!this._refreshing) {
+            return false;
+        }
+        const frozen = this._frozen!;
+        const { ready, rejected, sources, next } = frozen;
+        let accepted = false;
+        let recovered = !frozen.partial.has(mesh);
+        for (let source = frozen.first.get(mesh) ?? -1; source !== -1; source = next[source]) {
+            accepted ||= ready[source];
+            recovered ||= rejected[source] && (ready[source] || !sources[source]);
+        }
+        if (!accepted || !recovered) {
+            return false;
+        }
+        this._replaceMesh(mesh);
+        frozen.incomplete = mesh;
+        const batch = frozen.batchIndex.get(mesh);
+        if (batch !== undefined) {
+            frozen.batchInstances[batch].length = 0;
+        } else if ((mesh as Mesh)._getInstanceDataStorage?.().visibleInstances) {
+            // it batched instances when the queues were frozen
+            this._batchOf(mesh);
+        }
+        return true;
+    }
+
+    /**
+     * @internal
+     * The readiness check accepted an instance (not a mirrored one) of the mesh being evaluated: the batch of the mesh draws it
+     * @param mesh the mesh being evaluated
+     * @param instance the instance
+     */
+    public _addFrozenInstance(mesh: AbstractMesh, instance: AbstractMesh): void {
+        if (this._refreshing) {
+            this._frozen!.batchInstances[this._batchOf(mesh)].push(instance as InstancedMesh);
+        }
+    }
+
+    /**
+     * @internal
+     * Ends the evaluation of a mesh (see _beginMeshReplacement): its batch draws the mesh itself only if a source that is not an instance was
+     * accepted, and the instances accepted, as after an evaluation
+     * @param mesh the mesh evaluated
+     * @param drawsItself true if a source that is not an instance was accepted
+     * @param intermediate true for an object renderer, false for the scene
+     */
+    public _endMeshReplacement(mesh: AbstractMesh, drawsItself: boolean, intermediate: boolean): void {
+        const frozen = this._frozen!;
+        if (!this._refreshing || frozen.incomplete !== mesh) {
+            return;
+        }
+        frozen.incomplete = null;
+        const batch = frozen.batchIndex.get(mesh);
+        if (batch === undefined) {
+            const info = mesh._internalAbstractMeshDataInfo;
+            if (intermediate) {
+                info._onlyForInstancesIntermediate = !drawsItself;
+            } else {
+                info._onlyForInstances = !drawsItself;
+            }
+            return;
+        }
+        frozen.batchSelf[batch] = drawsItself;
+        this._applyFrozenBatch(batch, intermediate);
+    }
+
+    /**
+     * @internal
+     * An object renderer with frozen queues calls it before it draws them: the batch of each mesh a refresh evaluated draws the sources this
+     * renderer accepted, whatever another renderer that draws the mesh set since (on WebGL, the renderers share the instance storage of a
+     * mesh). Nothing until a refresh evaluates a mesh that batches instances.
+     */
+    public _applyFrozenBatches(): void {
+        const frozen = this._frozen;
+        for (let batch = 0; frozen && batch < frozen.batchMeshes.length; batch++) {
+            this._applyFrozenBatch(batch, true);
+        }
+    }
+
+    private _batchOf(mesh: AbstractMesh): number {
+        const frozen = this._frozen!;
+        let batch = frozen.batchIndex.get(mesh);
+        if (batch === undefined) {
+            batch = frozen.batchMeshes.length;
+            frozen.batchIndex.set(mesh, batch);
+            frozen.batchMeshes.push(mesh as Mesh);
+            frozen.batchStorages.push((mesh as Mesh)._getInstanceDataStorage());
+            frozen.batchInstances.push([]);
+            frozen.batchSelf.push(true);
+        }
+        return batch;
+    }
+
+    // The batch of the mesh reads the instances of its default render id and whether the mesh renders itself (Mesh._getInstancesRenderList):
+    // they are those of this manager, under a key of its own
+    private _applyFrozenBatch(batch: number, intermediate: boolean): void {
+        const frozen = this._frozen!;
+        const info = frozen.batchMeshes[batch]._internalAbstractMeshDataInfo;
+        const instances = frozen.batchInstances[batch];
+        if (intermediate) {
+            info._onlyForInstancesIntermediate = !frozen.batchSelf[batch];
+        } else {
+            info._onlyForInstances = !frozen.batchSelf[batch];
+        }
+        const storage = frozen.batchStorages[batch];
+        let visible = storage.visibleInstances;
+        if (!visible) {
+            if (instances.length === 0) {
+                return;
+            }
+            visible = storage.visibleInstances = { defaultRenderId: -1, selfDefaultRenderId: -1, intermediateDefaultRenderId: -1 };
+        }
+        if (intermediate) {
+            visible.intermediateDefaultRenderId = this._batchKey;
+        } else {
+            visible.defaultRenderId = this._batchKey;
+        }
+        visible[this._batchKey] = instances.length ? instances : null;
+    }
+
+    // The instance storages reference none of the instances of the batches of this manager anymore: an evaluation registers them again
+    private _releaseFrozenBatches(): void {
+        const frozen = this._frozen!;
+        for (let batch = 0; batch < frozen.batchMeshes.length; batch++) {
+            const visible = frozen.batchStorages[batch].visibleInstances;
+            if (visible?.[this._batchKey]) {
+                visible[this._batchKey] = null;
+            }
+        }
+        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = 0;
+        frozen.batchIndex.clear();
+    }
+
+    // A disposed mesh leaves the batches (the last one takes its place)
+    private _dropBatch(mesh: AbstractMesh): void {
+        const frozen = this._frozen!;
+        const batch = frozen.batchIndex.get(mesh);
+        if (batch === undefined) {
+            return;
+        }
+        const visible = frozen.batchStorages[batch].visibleInstances;
+        if (visible?.[this._batchKey]) {
+            visible[this._batchKey] = null;
+        }
+        const last = frozen.batchMeshes.length - 1;
+        frozen.batchIndex.delete(mesh);
+        if (batch !== last) {
+            frozen.batchMeshes[batch] = frozen.batchMeshes[last];
+            frozen.batchStorages[batch] = frozen.batchStorages[last];
+            frozen.batchInstances[batch] = frozen.batchInstances[last];
+            frozen.batchSelf[batch] = frozen.batchSelf[last];
+            frozen.batchIndex.set(frozen.batchMeshes[batch], batch);
+        }
+        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = last;
     }
 
     /**
@@ -785,25 +1013,45 @@ export class RenderingManager {
 
     private _mergeReplacements(): boolean {
         const frozen = this._frozen!;
-        const { replaced, evaluated, sources, rendered, next } = frozen;
+        const { replaced, evaluated, sources, rendered, next, ready, rejected, partial } = frozen;
         const meshes = this._replacedMeshes;
         let kept = 0;
         for (let index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
             if (evaluated.has(mesh)) {
+                // an evaluation interrupted by an exception is made again; a source rejected by the readiness check waits on its own
+                let waits = mesh === frozen.incomplete;
+                if (waits) {
+                    partial.delete(mesh);
+                } else if (!mesh.isDisposed()) {
+                    for (let source = frozen.first.get(mesh) ?? -1; source !== -1; source = next[source]) {
+                        rejected[source] = !!sources[source] && !ready[source];
+                        waits ||= rejected[source];
+                    }
+                    if (waits) {
+                        partial.add(mesh);
+                    }
+                }
+                if (waits) {
+                    meshes[kept++] = mesh;
+                    continue;
+                }
                 replaced.delete(mesh);
+                partial.delete(mesh);
                 if (mesh.isDisposed()) {
                     // nothing of a disposed mesh stays referenced until the unfreeze
                     for (let source = frozen.first.get(mesh) ?? -1; source !== -1; source = next[source]) {
                         sources[source] = rendered[source] = null;
                     }
                     frozen.first.delete(mesh);
+                    this._dropBatch(mesh);
                 }
             } else {
                 meshes[kept++] = mesh;
             }
         }
         meshes.length = kept;
+        frozen.incomplete = null;
         if (!frozen.changed) {
             return false;
         }
@@ -891,11 +1139,12 @@ export class RenderingManager {
     // submeshes in the order they were dispatched), and the edges renderers of each group are those an evaluation registers, in its order: at a
     // dispatch (RenderingGroup.dispatch), the one of a mesh evaluated again if it draws in the group, the one the group had for another mesh
     // that still draws in it; at the activation of a source (Mesh._postActivate, InstancedMesh._postActivate), the one it registered, which a
-    // refresh does not activate again. The groups the renderers were registered in are read in constant time, from a reused map.
+    // refresh does not activate again. The groups the renderers were registered in are read in constant time, from reused storage.
     private _orderEntries(): void {
         const frozen = this._frozen!;
-        const { sources, rendered, first, evaluated, edgeGroups } = frozen;
+        const { sources, rendered, first, evaluated, edgeGroups, edgeMasks, kept } = frozen;
         const groupCount = RenderingManager.MAX_RENDERINGGROUPS - RenderingManager.MIN_RENDERINGGROUPS;
+        const words = (groupCount + 31) >>> 5;
         // the group of each entry, in its stamp
         const stamp = RenderingManager._QueueStamp + 1;
         RenderingManager._QueueStamp += groupCount;
@@ -912,7 +1161,15 @@ export class RenderingManager {
             const groupEdges = renderingGroup._edgesRenderers;
             for (let index = 0; index < groupEdges.length; index++) {
                 const edgesRenderer = groupEdges.data[index];
-                edgeGroups.set(edgesRenderer, (edgeGroups.get(edgesRenderer) ?? 0) | (1 << group));
+                let slot = edgeGroups.get(edgesRenderer);
+                if (slot === undefined) {
+                    slot = edgeMasks.length;
+                    edgeGroups.set(edgesRenderer, slot);
+                    for (let word = 0; word < words; word++) {
+                        edgeMasks.push(0);
+                    }
+                }
+                edgeMasks[slot + (group >>> 5)] |= 1 << (group & 31);
             }
             groupEdges.reset();
         }
@@ -925,27 +1182,36 @@ export class RenderingManager {
             const subMeshes = mesh?.subMeshes;
             if (mesh && subMeshes && first.get(mesh) === index) {
                 const start = count;
+                let ranked = true;
                 for (let subIndex = 0; subIndex < subMeshes.length; subIndex++) {
                     const subMesh = subMeshes[subIndex];
                     const group = subMesh._queueStamp - stamp;
                     if (group < 0 || group >= groupCount) {
                         continue;
                     }
-                    // in the order of the dispatch (Scene.getActiveSubMeshCandidates can reorder the submeshes): a few entries
-                    let at = count++;
-                    for (; at > start && order[at - 1]._queueRank > subMesh._queueRank; at--) {
-                        order[at] = order[at - 1];
+                    ranked &&= count === start || order[count - 1]._queueRank <= subMesh._queueRank;
+                    order[count] = subMesh;
+                    orderSources[count++] = sources[index] ?? mesh;
+                }
+                if (!ranked) {
+                    // in the order of the dispatch (Scene.getActiveSubMeshCandidates can reorder the submeshes): sorted in reused storage
+                    kept.length = count - start;
+                    for (let at = start; at < count; at++) {
+                        kept[at - start] = order[at];
                     }
-                    order[at] = subMesh;
-                    orderSources[at] = sources[index] ?? mesh;
+                    kept.sort(RenderingManager._CompareQueueRank);
+                    for (let at = start; at < count; at++) {
+                        order[at] = kept[at - start];
+                    }
+                    kept.length = 0;
                 }
                 const edgesRenderer = mesh._edgesRenderer;
                 if (edgesRenderer && count > start) {
-                    const registered = edgeGroups.get(edgesRenderer) ?? 0;
+                    const slot = edgeGroups.get(edgesRenderer);
                     const drawn = evaluated.has(mesh) && mesh.isEnabled() && mesh.isVisible && edgesRenderer.isEnabled;
                     for (let at = start; at < count; at++) {
                         const group = order[at]._queueStamp - stamp;
-                        if (evaluated.has(mesh) ? drawn : (registered & (1 << group)) !== 0) {
+                        if (evaluated.has(mesh) ? drawn : this._edgesRegistered(slot, group)) {
                             this._renderingGroups[group + RenderingManager.MIN_RENDERINGGROUPS]._edgesRenderers.pushNoDuplicate(edgesRenderer);
                         }
                     }
@@ -953,39 +1219,60 @@ export class RenderingManager {
             }
             const source = sources[index];
             if (source) {
-                this._keepActivationEdges(source, edgeGroups);
+                this._keepActivationEdges(index, source);
             }
         }
         order.length = orderSources.length = count;
         edgeGroups.clear();
+        edgeMasks.length = 0;
         for (let group = 0; group < groupCount; group++) {
             this._renderingGroups[group + RenderingManager.MIN_RENDERINGGROUPS]?._updateEmpty();
         }
     }
 
-    // The edges renderer the activation of a source registered (an instance: its own, or the one its source mesh shares with its instances; a
-    // mesh that shares its own) goes back where it was, or to the group of its mesh if a refresh dispatched that mesh again elsewhere.
-    private _keepActivationEdges(source: AbstractMesh, edgeGroups: Map<IEdgesRenderer, number>): void {
+    // whether an edges renderer was registered in a group before the refresh (see _orderEntries)
+    private _edgesRegistered(slot: number | undefined, group: number): boolean {
+        return slot !== undefined && (this._frozen!.edgeMasks[slot + (group >>> 5)] & (1 << (group & 31))) !== 0;
+    }
+
+    // The edges renderer the activation of a source registers (an instance: the one its source mesh shares with its instances if it is enabled,
+    // else its own; a mesh: the one it shares) goes back where it was. If a refresh dispatched the mesh of the source again, it goes to the
+    // group of that mesh as the activation puts it there: only if the readiness check accepted the source.
+    private _keepActivationEdges(index: number, source: AbstractMesh): void {
+        const frozen = this._frozen!;
+        const { evaluated, edgeGroups } = frozen;
         let owner = source as Mesh;
         let edgesRenderer: Nullable<IEdgesRenderer> = null;
         if (source.isAnInstance) {
             owner = (source as InstancedMesh).sourceMesh;
-            edgesRenderer = owner.edgesShareWithInstances ? owner._edgesRenderer : source._edgesRenderer;
-        } else if (owner.edgesShareWithInstances && !this._frozen!.evaluated.has(owner)) {
+            const shared = owner.edgesShareWithInstances ? owner._edgesRenderer : null;
+            if (evaluated.has(owner)) {
+                edgesRenderer = shared?.isEnabled ? shared : source._edgesRenderer?.isEnabled ? source._edgesRenderer : null;
+            } else {
+                edgesRenderer = shared && edgeGroups.has(shared) ? shared : source._edgesRenderer;
+            }
+        } else if (owner.edgesShareWithInstances && !evaluated.has(owner)) {
             edgesRenderer = owner._edgesRenderer;
         }
-        const registered = edgesRenderer ? (edgeGroups.get(edgesRenderer) ?? 0) : 0;
-        if (registered === 0) {
+        if (!edgesRenderer) {
             return;
         }
         const group = owner._renderingGroup;
-        if (group && this._frozen!.evaluated.has(owner) && this._renderingGroups[group.index] === group) {
-            group._edgesRenderers.pushNoDuplicate(edgesRenderer!);
+        if (evaluated.has(owner)) {
+            const rendered = frozen.rendered[index];
+            const accepted = !rendered || !evaluated.has(rendered) || frozen.ready[index];
+            if (accepted && group && this._renderingGroups[group.index] === group) {
+                group._edgesRenderers.pushNoDuplicate(edgesRenderer);
+            }
+            return;
+        }
+        const slot = edgeGroups.get(edgesRenderer);
+        if (slot === undefined) {
             return;
         }
         for (let index = 0; index < RenderingManager.MAX_RENDERINGGROUPS - RenderingManager.MIN_RENDERINGGROUPS; index++) {
-            if (registered & (1 << index)) {
-                this._renderingGroups[index + RenderingManager.MIN_RENDERINGGROUPS]._edgesRenderers.pushNoDuplicate(edgesRenderer!);
+            if (this._edgesRegistered(slot, index)) {
+                this._renderingGroups[index + RenderingManager.MIN_RENDERINGGROUPS]?._edgesRenderers.pushNoDuplicate(edgesRenderer);
             }
         }
     }
@@ -994,50 +1281,13 @@ export class RenderingManager {
         return a._queueOrder - b._queueOrder;
     }
 
+    private static _CompareQueueRank(a: SubMesh, b: SubMesh): number {
+        return a._queueRank - b._queueRank;
+    }
+
     // the order of an evaluation: the source each entry is drawn for, then the order of the dispatch (SubMesh._queueRank)
     private static _CompareEvaluationOrder(a: SubMesh, b: SubMesh): number {
         return a._queueOrder - b._queueOrder || a._queueRank - b._queueRank;
-    }
-
-    /**
-     * @internal
-     * A refresh evaluates a mesh again for the sources the readiness check accepts: in the frozen frames its batch draws the instances among
-     * them, as an evaluation registers them (InstancedMesh._activate), not the ones registered when the queues were frozen. Empties the list
-     * of the render pass that the frozen draws of the mesh read (Mesh._getInstancesRenderList); the owner then adds each accepted instance.
-     * @param mesh the mesh evaluated again
-     * @param intermediate true for an object renderer (the list of its renderings), false for the scene
-     * @returns the emptied list, null if the mesh batches no instance
-     */
-    public static _ResetFrozenInstances(mesh: AbstractMesh, intermediate: boolean): Nullable<AbstractMesh[]> {
-        const visible = (mesh as Mesh)._getInstanceDataStorage?.().visibleInstances;
-        const instances = visible?.[intermediate ? visible.intermediateDefaultRenderId : visible.defaultRenderId];
-        if (!instances) {
-            return null;
-        }
-        instances.length = 0;
-        return instances;
-    }
-
-    /**
-     * @internal
-     * Ends the evaluation of a mesh for its accepted sources (see _ResetFrozenInstances): the mesh draws itself only if a source that is not an
-     * instance was accepted, and batches instances only if one was accepted, as after an evaluation.
-     * @param mesh the mesh evaluated again
-     * @param intermediate true for an object renderer, false for the scene
-     * @param drawsItself true if a source that is not an instance was accepted
-     */
-    public static _EndFrozenInstances(mesh: AbstractMesh, intermediate: boolean, drawsItself: boolean): void {
-        const info = mesh._internalAbstractMeshDataInfo;
-        if (intermediate) {
-            info._onlyForInstancesIntermediate = !drawsItself;
-        } else {
-            info._onlyForInstances = !drawsItself;
-        }
-        const visible = (mesh as Mesh)._getInstanceDataStorage?.().visibleInstances;
-        const renderId = visible ? (intermediate ? visible.intermediateDefaultRenderId : visible.defaultRenderId) : -1;
-        if (visible && visible[renderId]?.length === 0) {
-            delete visible[renderId];
-        }
     }
 
     /**
