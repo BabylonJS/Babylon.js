@@ -246,6 +246,33 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
     });
 
+    it("keeps the prepass across frames of active cameras whose first camera is not the camera that a scene render target without a camera inherits", () => {
+        const material = new StandardMaterial("material", scene);
+        // The first camera's effect needs depth, and the second camera, active at the start of each frame after the first, has no effect.
+        const first = new FreeCamera("first", Vector3.Zero(), scene);
+        addEffect(first, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        scene.activeCameras = [first, second];
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        target.useCameraPostProcesses = true;
+        scene.customRenderTargets.push(target);
+        scene.render();
+        scene.render();
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
+
+        // The check after the render targets prepares the prepass for the camera the render target was drawn with, and the clear that follows
+        // keeps it rather than checking the cameras again with the first camera.
+        scene.render();
+        scene.render();
+
+        expect(markAsDirty).not.toHaveBeenCalled();
+        expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+        expect(target._prePassRenderTarget?.enabled).toBe(false);
+    });
+
     const recordFrameCameras = () => {
         const sceneInternals = scene as unknown as { _bindFrameBuffer: (camera: Nullable<Camera>) => void; _clearFrameBuffer: (camera: Nullable<Camera>) => void };
         const frame = { checked: [] as Nullable<Camera>[], bound: [] as Nullable<Camera>[], cleared: [] as Nullable<Camera>[], drawn: [] as Camera[] };

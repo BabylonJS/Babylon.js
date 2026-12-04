@@ -1127,6 +1127,18 @@ export class PrePassRenderer {
     }
 
     /**
+     * Updates the prepass if it is dirty, as the scene clears for the cameras of a frame. The check after the render targets has already
+     * prepared the prepass for those cameras, with the camera the render targets without a camera were drawn with: checking the cameras again
+     * here would configure those render targets for the camera drawing first instead, and the next frame back.
+     * @internal
+     */
+    public _updateIfDirty(): void {
+        if (this._isDirty) {
+            this._update();
+        }
+    }
+
+    /**
      * Checks prepass requirements for a render where a single camera is active, such as a screenshot.
      * @internal
      * @param camera The camera used for the scene prepass and by render targets without a camera of their own
