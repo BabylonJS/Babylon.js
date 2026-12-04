@@ -254,6 +254,47 @@ describe("UniformBuffer checks for recorded draws", () => {
         expect((shared.getBuffer() as unknown as MockGpuBuffer).gpu[0]).toBe(0);
     });
 
+    it("compares integer uniforms as packed words, so 0 staged after 0x80000000 (a float -0) is flushed to another buffer", () => {
+        const shared = new UniformBuffer(engine as any, undefined, false, "shared-test");
+        shared.addUniform("mask", [5]); // nonzero initial word, so 0x80000000 is a change for the staging cache
+        shared.create();
+        const words = (buffer: MockGpuBuffer) => new Uint32Array(buffer.gpu.buffer, buffer.gpu.byteOffset, buffer.gpu.length);
+        // one frame: 0x80000000 flushed while the first buffer is the only one, then 2, which goes to a second buffer
+        shared.updateUInt("mask", 0x80000000);
+        shared.update();
+        shared.updateUInt("mask", 2);
+        shared.update();
+        const first = (shared as any)._buffers[0][0] as MockGpuBuffer;
+        // the next frame: 0 staged, a draw encoded again binds the first buffer, then a flush and a later draw
+        engine.frameId = 2;
+        shared.updateUInt("mask", 0);
+        shared._markBufferUsed();
+        shared.update();
+        expect(words(first)[0]).toBe(0x80000000);
+        expect(shared._isFirstBufferBound()).toBe(false);
+        expect(words(shared.getBuffer() as unknown as MockGpuBuffer)[0]).toBe(0);
+    });
+
+    it("keeps the first buffer bound, without an upload, when it holds an integer whose word is a float NaN (-1)", () => {
+        const shared = new UniformBuffer(engine as any, undefined, false, "shared-test");
+        shared.addUniform("index", 1);
+        shared.create();
+        // one frame: -1 (0xFFFFFFFF, a NaN as a float) flushed while the first buffer is the only one, then 2 to a second buffer
+        shared.updateInt("index", -1);
+        shared.update();
+        shared.updateInt("index", 2);
+        shared.update();
+        const first = (shared as any)._buffers[0][0] as MockGpuBuffer;
+        // the next frame: -1 staged again, then a flush
+        engine.frameId = 2;
+        shared.updateInt("index", -1);
+        const upload = vi.spyOn(engine, "updateUniformBuffer");
+        shared.update();
+        expect(upload).not.toHaveBeenCalled();
+        expect(shared._isFirstBufferBound()).toBe(true);
+        expect(new Int32Array(first.gpu.buffer, first.gpu.byteOffset, first.gpu.length)[0]).toBe(-1);
+    });
+
     describe("a draw encoded again from its recorded commands, which references the slot of its draw context", () => {
         const slotOf = (owner: WebGPUDrawContext) => (ubo as any)._buffers[(ubo as any)._slotByOwner.get(owner)][0] as MockGpuBuffer;
 
