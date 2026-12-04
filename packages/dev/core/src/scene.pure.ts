@@ -185,6 +185,21 @@ export const enum ScenePerformancePriority {
 }
 
 /**
+ * A camera selection that observers of the prepass checks of a frame made after its last check, applied at the end of the frame, and the
+ * selection the frame drew instead.
+ */
+interface IDeferredCameraSelection {
+    /** The active camera the observers selected, without active cameras */
+    camera: Nullable<Camera>;
+    /** The active cameras the observers selected, if any */
+    cameras: Nullable<Camera[]>;
+    /** The camera the last check prepared, which the frame drew first */
+    preparedCamera: Camera;
+    /** The active cameras the frame drew */
+    preparedCameras: Nullable<Camera[]>;
+}
+
+/**
  * Represents a scene to be rendered by the engine.
  * @see https://doc.babylonjs.com/features/featuresDeepDive/scene
  */
@@ -5380,15 +5395,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     /**
-     * Makes a camera the scene's selection: the camera that the last of the prepass checks after the render targets prepared, when observers of
-     * those checks still switch cameras after it. With active cameras, it comes first and each camera stays once in them: it moves to the front if
-     * they list it, or takes the place of the first one otherwise. They are replaced by a new array, as the observers may keep the arrays they set.
+     * Makes a camera the scene's selection for the rest of the frame: the camera that the last of the prepass checks after the render targets
+     * prepared, when observers of those checks still switch cameras after it. With active cameras, it comes first and each camera stays once in
+     * them: it moves to the front if they list it, or takes the place of the first one otherwise. They are replaced by a new array, as the
+     * observers may keep the arrays they set. Without them, it is set without onActiveCameraChanged, as for the cameras of the frame's render
+     * passes, so that no observer runs between this selection and the draw.
      * @param camera The camera prepared by the last check
      */
     private _selectPreparedCamera(camera: Camera): void {
         const activeCameras = this.activeCameras;
         if (!activeCameras?.length) {
-            this.activeCamera = camera;
+            this._activeCamera = camera;
             return;
         }
 
@@ -5402,6 +5419,33 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         }
         this.activeCameras = cameras;
+    }
+
+    /**
+     * Applies, at the end of a frame, the camera selection that observers of its prepass checks made after the last check, when the frame drew
+     * the camera that check prepared instead. The selection is dropped if the scene's selection changed since, or if one of its cameras is no
+     * longer in the scene.
+     * @param selection The observers' selection, and the one the frame drew
+     */
+    private _applyDeferredCameraSelection(selection: IDeferredCameraSelection): void {
+        if (this.activeCameras !== selection.preparedCameras || (!this.activeCameras?.length && this._activeCamera !== selection.preparedCamera)) {
+            return;
+        }
+
+        if (selection.cameras) {
+            for (const camera of selection.cameras) {
+                if (!this._isCameraInScene(camera)) {
+                    return;
+                }
+            }
+            this.activeCameras = selection.cameras;
+        } else if (this._isCameraInScene(selection.camera)) {
+            this.activeCamera = selection.camera;
+        }
+    }
+
+    private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {
+        return !!camera && !camera.isDisposed() && this.cameras.indexOf(camera) !== -1;
     }
 
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
@@ -5796,6 +5840,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this._frameId++;
         this._defaultFrameBufferCleared = false;
+        let deferredCameraSelection: Nullable<IDeferredCameraSelection> = null;
         this._checkCameraRenderTarget(this.activeCamera);
         if (this.activeCameras?.length) {
             for (const c of this.activeCameras) {
@@ -5904,19 +5949,22 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._engine.currentRenderPassId = firstCamera?.renderPassId ?? Constants.RENDERPASS_MAIN;
             // The render targets can change the prepass requirements, which decide the framebuffer to bind: check them again for the cameras that draw next.
             // An observer of that check (such as onUpdateParameters of the image processing configuration) can change the camera that draws first, or
-            // disable the prepass, so the check runs again for that camera with the scene's current prepass renderer. It runs four times at most so
-            // that observers switching cameras back and forth cannot loop: if they still switch cameras after the fourth check, the camera that check
-            // prepared becomes the scene's selection, and is bound, cleared and drawn first.
+            // disable the prepass, so the check runs again for that camera with the scene's current prepass renderer. Observers switching cameras
+            // back and forth must not loop: if they still switch cameras after the fourth check, the camera that check prepared is the scene's
+            // selection for this frame, and is bound, cleared and drawn first. The observers' last selection is applied at the end of the frame.
+            // A camera that the observers disposed or removed from the scene meanwhile is not drawn: the check runs for the camera selected instead,
+            // four more times at most.
             let drawCamera = firstCamera;
-            for (let check = 1; check <= 4; check++) {
+            for (let check = 1; check <= 8; check++) {
                 this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
                 const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
                 if (selectedCamera === drawCamera) {
                     break;
                 }
-                // A camera that an observer disposed or removed from the scene meanwhile does not draw: the camera selected then draws instead.
-                if (check === 4 && drawCamera && this.prePassRenderer && this.cameras.indexOf(drawCamera) !== -1) {
+                if (check >= 4 && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                    const cameras = this.activeCameras?.length ? this.activeCameras : null;
                     this._selectPreparedCamera(drawCamera);
+                    deferredCameraSelection = { camera: selectedCamera, cameras, preparedCamera: drawCamera, preparedCameras: this.activeCameras };
                     break;
                 }
                 drawCamera = selectedCamera;
@@ -6008,6 +6056,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._activeParticles.addCount(0, true);
 
         this._engine.restoreDefaultFramebuffer();
+
+        if (deferredCameraSelection) {
+            this._applyDeferredCameraSelection(deferredCameraSelection);
+        }
     }
 
     /**
