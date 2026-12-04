@@ -2233,12 +2233,13 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // The color pass alpha tests the geometry opacity times the red channel of the geometry opacity texture and that
         // texture's level, or else times the base color alpha. Report the constants that a pass sampling the texture
         // alone cannot read. Keep 1, the texture alone as before, when the alpha test debug view (88) skips the alpha
-        // test, with a custom shader, or when parallax or texture repetition moves the color pass's sample away from the
-        // plain UV that the depth passes sample. Both follow the define preparation's checks.
+        // test, with a custom shader, or when texture repetition moves the color pass's sample away from the plain UV
+        // that the depth passes sample, following the define preparation's check. Parallax does not move it: OpenPBR
+        // does not apply the parallax offset yet (uvOffset stays zero in openpbrNormalMapFragment), so with parallax the
+        // color pass samples the plain UV and still multiplies in the constants.
         const engine = this.getScene().getEngine();
-        const usesParallax = this._useParallax && !!this.geometryNormalTexture && !!this.baseColorTexture && MaterialFlags.DiffuseTextureEnabled;
         const usesTextureRepetition = this.textureRepetitionMode !== Constants.TEXTURE_REPETITION_NONE && (engine.version > 1 || engine.isWebGPU);
-        const testsConstantTimesTexture = !this.customShaderNameResolve && !usesParallax && !usesTextureRepetition && this.debugMode !== 88;
+        const testsConstantTimesTexture = !this.customShaderNameResolve && !usesTextureRepetition && this.debugMode !== 88;
         if (!testsConstantTimesTexture) {
             return 1;
         }

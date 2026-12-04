@@ -180,21 +180,6 @@ describe("OpenPBRMaterial alpha test texture", () => {
         it.each([
             ["a custom shader", (material: OpenPBRMaterial) => (material.customShaderNameResolve = (shaderName) => shaderName)],
             ["the alpha test debug view, which skips the alpha test", (material: OpenPBRMaterial) => (material.debugMode = 88)],
-            [
-                "parallax",
-                (material: OpenPBRMaterial) => {
-                    material.geometryNormalTexture = createTexture();
-                    material.useParallax = true;
-                },
-            ],
-            [
-                "parallax occlusion",
-                (material: OpenPBRMaterial) => {
-                    material.geometryNormalTexture = createTexture();
-                    material.useParallax = true;
-                    material.useParallaxOcclusion = true;
-                },
-            ],
             ["texture repetition", (material: OpenPBRMaterial) => (material.textureRepetitionMode = Constants.TEXTURE_REPETITION_HEX_TILING)],
         ])("is 1 with %s", (_name, configure) => {
             const material = alphaTestedMaterial();
@@ -203,11 +188,24 @@ describe("OpenPBRMaterial alpha test texture", () => {
             expect(material._getAlphaTestFactor()).toBe(1);
         });
 
-        it("is the geometry opacity with parallax but no geometry normal texture, which the color pass then does not use", () => {
+        // OpenPBR does not apply the parallax offset, so with parallax the color pass still alpha tests the geometry
+        // opacity times the texture at the plain UV: a geometry opacity of 0.25 and a texture alpha of 1 fall under a
+        // cutoff of 0.5, and the depth passes must cut the surface out too.
+        it.each([
+            ["parallax", false],
+            ["parallax occlusion", true],
+        ])("is the geometry opacity with %s, which does not move the color pass's sample", (_name, useParallaxOcclusion) => {
             const material = alphaTestedMaterial();
+            material.geometryOpacity = 0.25;
             withBaseColorAlpha(material);
+            material.geometryNormalTexture = createTexture();
             material.useParallax = true;
-            expect(material._getAlphaTestFactor()).toBe(0.5);
+            material.useParallaxOcclusion = useParallaxOcclusion;
+            expect(material._getAlphaTestFactor()).toBe(0.25);
+
+            material.geometryOpacityTexture = createTexture(false);
+            material.geometryOpacityTexture.level = 0.5;
+            expect(material._getAlphaTestFactor()).toBe(0.125);
         });
 
         it("is the geometry opacity with texture repetition on WebGL1, which does not support it", () => {

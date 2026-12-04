@@ -293,6 +293,23 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
                     },
                 },
                 {
+                    name: "base color alpha, under a geometry opacity of 0.5, with parallax",
+                    alphaTested: true,
+                    translucent: true,
+                    opaqueSide: -1,
+                    configure: (material, scene) => {
+                        // OpenPBR does not apply the parallax offset, so the color pass still tests the geometry opacity
+                        // times the texture at the plain UV. A pass that dropped the geometry opacity under parallax would
+                        // keep the cut-out half.
+                        fromBaseColor(material, scene, [255, 0, 0, halfTexels[0], 255, 0, 0, halfTexels[1]]);
+                        // A flat normal map.
+                        material.geometryNormalTexture = rawTexture(scene, [128, 128, 255, 255, 128, 128, 255, 255]);
+                        material.useParallax = true;
+                        material.geometryOpacity = 0.5;
+                        alphaTested(material, halfCutOff);
+                    },
+                },
+                {
                     name: "geometry opacity texture",
                     alphaTested: true,
                     opaqueSide: -1,
