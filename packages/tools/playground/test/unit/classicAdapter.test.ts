@@ -10,6 +10,8 @@ class FakeEngine {
     public disposed = false;
     public resized = false;
     public rendering = false;
+    public renderLoopStarts = 0;
+    public renderLoopStops = 0;
 
     public dispose() {
         this.disposed = true;
@@ -25,10 +27,12 @@ class FakeEngine {
 
     public runRenderLoop() {
         this.rendering = true;
+        this.renderLoopStarts++;
     }
 
     public stopRenderLoop() {
         this.rendering = false;
+        this.renderLoopStops++;
     }
 }
 
@@ -105,6 +109,7 @@ describe("classic Playground adapter", () => {
         expect(handle.getFps()).toBe(60);
         expect(scenes[0].frames).toBe(1);
         expect(engines[0].rendering).toBe(true);
+        expect(engines[0].renderLoopStarts).toBe(1);
         handle.resize();
         expect(engines[0].resized).toBe(true);
 
@@ -113,6 +118,7 @@ describe("classic Playground adapter", () => {
         expect(scenes[0].disposed).toBe(true);
         expect(engines[0].disposed).toBe(true);
         expect(engines[0].rendering).toBe(false);
+        expect(engines[0].renderLoopStops).toBe(1);
         expect(document.querySelectorAll("script, base")).toHaveLength(0);
     });
 

@@ -9,6 +9,8 @@ test("classic Playground renders the default scene", async ({ page }) => {
     test.setTimeout(120_000);
     await page.goto(nextUrl!, { waitUntil: "load" });
     await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30_000 });
+    const root = await page.locator("#root").boundingBox();
+    expect(root).toMatchObject({ x: 0, y: 0, width: page.viewportSize()!.width, height: page.viewportSize()!.height });
 
     await page.getByRole("button", { name: "Run" }).click();
     await expect(page.getByText("Running", { exact: true })).toBeVisible({ timeout: 30_000 });
