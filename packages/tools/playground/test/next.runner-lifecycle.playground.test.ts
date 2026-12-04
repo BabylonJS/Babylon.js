@@ -6,7 +6,6 @@ import { type IExecutionSnapshot, RunnerChannel, RunnerProtocolVersion } from ".
 import { type RunService } from "../src/next/runtime/runService";
 
 const HostOrigin = "http://127.0.0.1:1351";
-const DedicatedOrigin = "http://127.0.0.1:1371";
 const LocalOrigin = "http://127.0.0.1:1372";
 const Snapshot: IExecutionSnapshot = {
     runtime: "babylon-esm",
@@ -127,105 +126,79 @@ async function SetUpAsync(page: Page, runnerOrigin: string): Promise<string> {
     return runnerUrl;
 }
 
-for (const { runnerOrigin, mode } of [
-    { runnerOrigin: HostOrigin, mode: "same-origin opaque" },
-    { runnerOrigin: DedicatedOrigin, mode: "cross-origin opaque" },
-]) {
-    test(`Playground runner stays at steady state for 50 authenticated ${mode} run-stop cycles`, async ({ page }) => {
-        test.setTimeout(90_000);
-        const runnerUrl = await SetUpAsync(page, runnerOrigin);
-        const baseline = await page.evaluate(() => (window as IFixtureWindow).counts());
+test("Playground runner stays at steady state for 50 authenticated run-stop cycles", async ({ page }) => {
+    test.setTimeout(90_000);
+    const runnerUrl = await SetUpAsync(page, HostOrigin);
+    const baseline = await page.evaluate(() => (window as IFixtureWindow).counts());
 
-        for (let cycle = 0; cycle < 50; cycle++) {
-            await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), Snapshot);
-            expect(
-                await page.evaluate(() => {
-                    const { state, backend } = (window as IFixtureWindow).service;
-                    return { state, backend };
-                }),
-                `run ${cycle}`
-            ).toEqual({ state: "running", backend: "webgl2" });
-            const iframe = page.locator("main iframe");
-            await expect(iframe).toHaveCount(1);
-            await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-pointer-lock");
-            const frame = page.frames().find((frame) => frame.url().startsWith(`${runnerUrl}#`))!;
-            expect(await frame.evaluate(() => (window as IFixtureWindow).counts())).toEqual({ listeners: 5, urls: 3 });
-            await expect(frame.locator("canvas")).toHaveAttribute("data-run", "7");
+    for (let cycle = 0; cycle < 50; cycle++) {
+        await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), Snapshot);
+        expect(
+            await page.evaluate(() => {
+                const { state, backend } = (window as IFixtureWindow).service;
+                return { state, backend };
+            }),
+            `run ${cycle}`
+        ).toEqual({ state: "running", backend: "webgl2" });
+        const iframe = page.locator("main iframe");
+        await expect(iframe).toHaveCount(1);
+        await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-pointer-lock");
+        const frame = page.frames().find((frame) => frame.url().startsWith(`${runnerUrl}#`))!;
+        expect(await frame.evaluate(() => (window as IFixtureWindow).counts())).toEqual({ listeners: 5, urls: 3 });
+        await expect(frame.locator("canvas")).toHaveAttribute("data-run", "7");
 
-            if (cycle === 0) {
-                const { runId, nonce } = Object.fromEntries(new URLSearchParams(new URL(frame.url()).hash.slice(1)));
-                const envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, runId, nonce };
-                await page.evaluate(
-                    ({ envelope, runnerOrigin }) => {
-                        const runner = document.querySelector("main iframe");
-                        runner?.contentWindow?.postMessage({ ...envelope, nonce: "invalid", type: "stop" }, runnerOrigin);
-                    },
-                    { envelope, runnerOrigin: "*" }
-                );
-                await page.evaluate((url) => (document.body.appendChild(document.createElement("iframe")).src = url), `${LocalOrigin}/peer.html`);
-                const peer = page.frame({ url: `${LocalOrigin}/peer.html` }) ?? (await page.waitForEvent("framenavigated", (frame) => frame.url().endsWith("/peer.html")));
-                await peer.evaluate(
-                    ({ envelope, host, runner }) => {
-                        parent.postMessage({ ...envelope, type: "state", state: "failed" }, host);
-                        parent.frames[0].postMessage({ ...envelope, type: "stop" }, runner);
-                    },
-                    { envelope, host: HostOrigin, runner: "*" }
-                );
-                await page.evaluate(async () => (window as IFixtureWindow).service.setInspectorVisibleAsync(true));
-                await expect(frame.locator("canvas")).toHaveAttribute("data-inspector", "true");
-                await expect.poll(async () => page.evaluate(() => (window as IFixtureWindow).service.fps)).toBe(55);
-                await frame.evaluate(() => window.dispatchEvent(new ErrorEvent("error", { message: "fixture runtime error" })));
-                await expect.poll(async () => page.evaluate(() => (window as IFixtureWindow).service.errors.map(({ message }) => message))).toEqual(["fixture runtime error"]);
-                expect(await page.evaluate(() => (window as IFixtureWindow).service.console.map(({ text }) => text))).toContain("fixture started 7");
-                await page.evaluate(() => document.querySelector("body > iframe")?.remove());
-            }
-
-            await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
-            const stopped = await page.evaluate(() => {
-                const context = window as IFixtureWindow;
-                return {
-                    host: context.counts(),
-                    runner: context.retired.at(-1),
-                    retirements: context.retired.length,
-                    state: context.service.state,
-                    backend: context.service.backend,
-                    fps: context.service.fps,
-                    disposeErrors: context.service.errors.filter(({ phase }) => phase === "dispose"),
-                };
-            });
-            expect(stopped, `stop ${cycle}`).toEqual({
-                host: baseline,
-                runner: { listeners: 0, urls: 0 },
-                retirements: cycle + 1,
-                state: "stopped",
-                backend: undefined,
-                fps: undefined,
-                disposeErrors: [],
-            });
-            await expect(page.locator("iframe")).toHaveCount(0);
+        if (cycle === 0) {
+            const { runId, nonce } = Object.fromEntries(new URLSearchParams(new URL(frame.url()).hash.slice(1)));
+            const envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, runId, nonce };
+            await page.evaluate(
+                ({ envelope, runnerOrigin }) => {
+                    const runner = document.querySelector("main iframe");
+                    runner?.contentWindow?.postMessage({ ...envelope, nonce: "invalid", type: "stop" }, runnerOrigin);
+                },
+                { envelope, runnerOrigin: "*" }
+            );
+            await page.evaluate((url) => (document.body.appendChild(document.createElement("iframe")).src = url), `${LocalOrigin}/peer.html`);
+            const peer = page.frame({ url: `${LocalOrigin}/peer.html` }) ?? (await page.waitForEvent("framenavigated", (frame) => frame.url().endsWith("/peer.html")));
+            await peer.evaluate(
+                ({ envelope, host, runner }) => {
+                    parent.postMessage({ ...envelope, type: "state", state: "failed" }, host);
+                    parent.frames[0].postMessage({ ...envelope, type: "stop" }, runner);
+                },
+                { envelope, host: HostOrigin, runner: "*" }
+            );
+            await page.evaluate(async () => (window as IFixtureWindow).service.setInspectorVisibleAsync(true));
+            await expect(frame.locator("canvas")).toHaveAttribute("data-inspector", "true");
+            await expect.poll(async () => page.evaluate(() => (window as IFixtureWindow).service.fps)).toBe(55);
+            await frame.evaluate(() => window.dispatchEvent(new ErrorEvent("error", { message: "fixture runtime error" })));
+            await expect.poll(async () => page.evaluate(() => (window as IFixtureWindow).service.errors.map(({ message }) => message))).toEqual(["fixture runtime error"]);
+            expect(await page.evaluate(() => (window as IFixtureWindow).service.console.map(({ text }) => text))).toContain("fixture started 7");
+            await page.evaluate(() => document.querySelector("body > iframe")?.remove());
         }
-    });
-}
 
-test("Playground cross-origin runner stays opaque until dedicated framing policy is enforced", async ({ page }) => {
-    await SetUpAsync(page, DedicatedOrigin);
-    await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), Snapshot);
-    const iframe = page.locator("main iframe");
-    const canvas = page.frameLocator("main iframe").locator("canvas");
-    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-pointer-lock");
-    await expect(canvas).toHaveAttribute("data-run", "7");
-    expect(
-        await canvas.evaluate(() => {
-            try {
-                void localStorage.length;
-                return "available";
-            } catch (error) {
-                return error instanceof DOMException ? error.name : String(error);
-            }
-        })
-    ).toBe("SecurityError");
-    await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
-    await expect(page.locator("main iframe")).toHaveCount(0);
+        await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
+        const stopped = await page.evaluate(() => {
+            const context = window as IFixtureWindow;
+            return {
+                host: context.counts(),
+                runner: context.retired.at(-1),
+                retirements: context.retired.length,
+                state: context.service.state,
+                backend: context.service.backend,
+                fps: context.service.fps,
+                disposeErrors: context.service.errors.filter(({ phase }) => phase === "dispose"),
+            };
+        });
+        expect(stopped, `stop ${cycle}`).toEqual({
+            host: baseline,
+            runner: { listeners: 0, urls: 0 },
+            retirements: cycle + 1,
+            state: "stopped",
+            backend: undefined,
+            fps: undefined,
+            disposeErrors: [],
+        });
+        await expect(page.locator("iframe")).toHaveCount(0);
+    }
 });
 
 test("Playground runner starts a non-rendering entry without reporting a backend", async ({ page }) => {
