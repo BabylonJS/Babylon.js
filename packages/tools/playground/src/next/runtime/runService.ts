@@ -158,14 +158,13 @@ export class RunService implements IRunService, IDisposable {
             if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
                 throw new Error("The Playground runner requires an HTTP(S) URL without credentials.");
             }
-            if (url.origin !== host.location.origin) {
-                throw new Error("Cross-origin Playground runners are not supported until their final document origin can be verified.");
-            }
 
+            const separateOrigin = url.origin !== host.location.origin;
+            const runnerOrigin = separateOrigin ? url.origin : "null";
             const runId = String(++this._nextRunId);
             const nonce = Array.from(host.crypto.getRandomValues(new Uint32Array(4)), (word) => word.toString(16).padStart(8, "0")).join("");
             url.hash = new URLSearchParams({ hostOrigin: host.location.origin, runId, nonce }).toString();
-            element.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
+            element.setAttribute("sandbox", separateOrigin ? "allow-scripts allow-same-origin allow-pointer-lock" : "allow-scripts allow-pointer-lock");
             element.setAttribute("allow", "autoplay; fullscreen; gamepad; xr-spatial-tracking");
             element.referrerPolicy = "no-referrer";
             element.title = "Playground preview";
@@ -181,7 +180,7 @@ export class RunService implements IRunService, IDisposable {
                 nonce,
                 eventWindow: host,
                 runnerWindow,
-                runnerOrigin: "null",
+                runnerOrigin,
                 onMessage: (message) => this._onMessage(run, message),
                 onProtocolMismatch: (version) => this._onProtocolMismatch(run, version),
             });

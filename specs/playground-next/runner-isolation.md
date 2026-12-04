@@ -41,8 +41,7 @@ Relevant browser requirements:
 
 ### Dedicated runner subdomain (planned)
 
-- The current host rejects cross-origin runner URLs before mounting because an opaque frame cannot prove its final network origin before receiving source modules.
-- Enable this mode only after the deployment enforces and tests the framing policy below; do not restore `allow-same-origin` merely from configuration.
+- Release builds configure the dedicated runner URL only after the deployment enforces and tests the framing policy below.
 - `sandbox="allow-scripts allow-same-origin allow-pointer-lock"`
 - The same explicit `allow` policy.
 - Validate the exact runner origin in addition to source window, channel, protocol, run ID, and nonce.
@@ -62,7 +61,7 @@ Same-origin-enabled snippets on the runner can also write parent-domain cookies 
 - Send `X-Content-Type-Options: nosniff` and serve `.js` with a JavaScript MIME type.
 - Serve `runner.html` with `Cache-Control: no-cache` and hashed assets with immutable caching. The host must refuse incompatible runner protocol versions.
 
-Enable the dedicated origin only after deployment verifies these requirements. No hosting or pipeline change is part of this implementation.
+Enable the dedicated origin only after deployment verifies these requirements. The release build packages the runner separately; hosting configuration remains outside this implementation.
 
 ## Runner browser tests
 

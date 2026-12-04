@@ -33,6 +33,13 @@ test("The standalone Playground runner serves only its own script and sets no co
     expect(await context.cookies(origin)).toEqual(cookies);
 });
 
+test("The production Playground runner restricts framing to the production Playground", async ({ page }) => {
+    test.skip(!runnerUrl || new URL(runnerUrl).protocol !== "https:", "Set PLAYGROUND_RUNNER_URL to the deployed HTTPS runner.");
+    const response = await page.request.get(runnerUrl!, { maxRedirects: 0 });
+    expect(response.ok()).toBe(true);
+    expect(await response.headerValue("content-security-policy")).toContain("frame-ancestors https://playground.babylonjs.com");
+});
+
 test("The standalone Playground runner accepts a bootstrap on its configured origin", async ({ page }) => {
     test.skip(!runnerUrl, "Set PLAYGROUND_RUNNER_URL to test the standalone runner artifact.");
     const url = new URL(runnerUrl!);
