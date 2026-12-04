@@ -6250,9 +6250,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // back and forth must not loop: if they still switch cameras after the fourth check, the camera that check prepared is the scene's
             // selection for this frame, and is bound, cleared and drawn first. The observers' last selection is applied at the end of the frame.
             // A camera that the observers disposed or removed from the scene meanwhile is not drawn: the check runs for the camera selected instead,
-            // four more times at most.
+            // four more times at most. If the observers still select another camera then, no camera that a check prepared remains to draw: the
+            // frame draws no camera, and the camera selected is checked and drawn in the next frame.
             let drawCamera = firstCamera;
-            for (let check = 1; check <= 8; check++) {
+            let check = 1;
+            for (; check <= 8; check++) {
                 this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
                 const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
                 if (selectedCamera === drawCamera) {
@@ -6280,53 +6282,56 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     break;
                 }
             }
+            const drawsCameras = check <= 8;
             this._activeCamera = drawCamera;
-            if (drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
+            if (drawsCameras && drawCamera && drawCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(drawCamera, false);
             }
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
-            for (const step of this._beforeClearStage) {
-                step.action();
-            }
-
-            // Clear
-            if (!this.prePass) {
-                if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
-                    // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
-                    // it otherwise)
-                    this._clearFrameBuffer(this.activeCamera);
-                } else {
-                    this._clearFrameBufferLazily(this.activeCamera);
+            if (drawsCameras) {
+                for (const step of this._beforeClearStage) {
+                    step.action();
                 }
-            }
 
-            // Collects render targets from external components.
-            for (const step of this._gatherRenderTargetsStage) {
-                step.action(this._renderTargets);
-            }
-
-            // Multi-cameras? The cameras are rendered again in the next frames: their mesh draws may wait for their pipelines, unless this
-            // frame is rendered once (a screenshot)
-            const drawsMayWait = this._engine._drawsMayWait;
-            this._engine._drawsMayWait = this._engine._renderingOnce === 0;
-            try {
-                if (this.activeCameras && this.activeCameras.length > 0) {
-                    for (let cameraIndex = 0; cameraIndex < this.activeCameras.length; cameraIndex++) {
-                        this._processSubCameras(this.activeCameras[cameraIndex], cameraIndex > 0);
+                // Clear
+                if (!this.prePass) {
+                    if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
+                        // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
+                        // it otherwise)
+                        this._clearFrameBuffer(this.activeCamera);
+                    } else {
+                        this._clearFrameBufferLazily(this.activeCamera);
                     }
-                } else {
-                    if (!this.activeCamera) {
-                        throw new Error("No camera defined");
-                    }
-
-                    this._processSubCameras(this.activeCamera, !!this.activeCamera.outputRenderTarget);
                 }
-            } finally {
-                this._engine._drawsMayWait = drawsMayWait;
-                // The cameras have rendered: their target is cleared, were no camera rendered into it
-                if (this._engine._lazyClearPending) {
-                    this._engine._flushLazyClear();
+
+                // Collects render targets from external components.
+                for (const step of this._gatherRenderTargetsStage) {
+                    step.action(this._renderTargets);
+                }
+
+                // Multi-cameras? The cameras are rendered again in the next frames: their mesh draws may wait for their pipelines, unless this
+                // frame is rendered once (a screenshot)
+                const drawsMayWait = this._engine._drawsMayWait;
+                this._engine._drawsMayWait = this._engine._renderingOnce === 0;
+                try {
+                    if (this.activeCameras && this.activeCameras.length > 0) {
+                        for (let cameraIndex = 0; cameraIndex < this.activeCameras.length; cameraIndex++) {
+                            this._processSubCameras(this.activeCameras[cameraIndex], cameraIndex > 0);
+                        }
+                    } else {
+                        if (!this.activeCamera) {
+                            throw new Error("No camera defined");
+                        }
+
+                        this._processSubCameras(this.activeCamera, !!this.activeCamera.outputRenderTarget);
+                    }
+                } finally {
+                    this._engine._drawsMayWait = drawsMayWait;
+                    // The cameras have rendered: their target is cleared, were no camera rendered into it
+                    if (this._engine._lazyClearPending) {
+                        this._engine._flushLazyClear();
+                    }
                 }
             }
         }

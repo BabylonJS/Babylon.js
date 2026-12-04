@@ -753,6 +753,56 @@ describe("PrePassRenderer camera requirements", () => {
         ]);
     });
 
+    it("draws no camera in a frame whose eighth check after the render targets ends with a camera not checked, after an observer disposes each camera checked from the fourth on, and draws that camera with its prepass in the next frame", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        // The cameras that the observer selects from the fourth check on. The last one is selected on the eighth check, and its effect needs the
+        // normal and depth attachments, as SSAO2 does, while the cameras checked need no prepass.
+        const replacements = [0, 1, 2, 3, 4].map((index) => new FreeCamera(`replacement${index}`, Vector3.Zero(), scene));
+        const last = replacements[4];
+        addEffect(last, "effect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE, Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        const frame = recordFrameCameras();
+        // An observer that switches between the viewport and the other camera on the first three checks of the first frame. From the fourth on,
+        // it selects a new camera and disposes the camera checked, so that no camera checked can draw.
+        let switching = true;
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            frame.checked.push(camera);
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            if (!switching) {
+                return;
+            }
+            const check = frame.checked.length;
+            if (check < 4) {
+                scene.activeCamera = camera === viewport ? other : viewport;
+            } else {
+                scene.activeCamera = replacements[check - 4];
+                camera!.dispose();
+            }
+        });
+        const atDraw: ReturnType<typeof readPrePass>[] = [];
+        scene.onBeforeCameraRenderObservable.add((camera) => {
+            atDraw.push(readPrePass(camera));
+        });
+
+        scene.render();
+
+        // The checks stop after the eighth, and the camera selected then, which no check prepared, does not draw in that frame. It stays active.
+        expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other", "replacement0", "replacement1", "replacement2", "replacement3"]);
+        expect(names(frame.drawn)).toEqual([]);
+        expect(names(frame.bound)).toEqual([]);
+        expect(names(frame.cleared)).toEqual([]);
+        expect(scene.activeCamera).toBe(last);
+
+        // The next frame checks it and draws it with its prepass.
+        switching = false;
+        scene.render();
+
+        expect(atDraw).toEqual([{ camera: "replacement4", enabled: true, normal: true, depth: true }]);
+    });
+
     it("keeps a camera selected during the frame, or the camera that drew, rather than a camera that an observer of the fourth check after the render targets selected", () => {
         const viewport = scene.activeCamera!;
         const other = new FreeCamera("other", Vector3.Zero(), scene);
