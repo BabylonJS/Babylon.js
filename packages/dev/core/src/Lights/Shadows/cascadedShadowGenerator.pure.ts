@@ -1001,7 +1001,7 @@ export class CascadedShadowGenerator extends ShadowGenerator {
         this._shadowMap.onBeforeBindObservable.clear();
         this._shadowMap.onBeforeRenderObservable.clear();
 
-        this._shadowMap.onBeforeRenderObservable.add((layer: number) => {
+        const onBeforeRenderObserver = this._shadowMap.onBeforeRenderObservable.add((layer: number) => {
             if (this._sceneUBOs) {
                 this._scene.setSceneUniformBuffer(this._sceneUBOs[layer]);
             }
@@ -1016,8 +1016,10 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 this._scene.finalizeSceneUbo();
             }
         });
+        // sets the cascade's transform and UBO for the pass, and does not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
 
-        this._shadowMap.onBeforeBindObservable.add(() => {
+        const onBeforeBindObserver = this._shadowMap.onBeforeBindObservable.add(() => {
             this._currentSceneUBO = this._scene.getSceneUniformBuffer();
             if (engine._enableGPUDebugMarkers) {
                 engine._debugPushGroup?.(`Cascaded shadow map generation for pass id ${engine.currentRenderPassId}`);
@@ -1030,8 +1032,29 @@ export class CascadedShadowGenerator extends ShadowGenerator {
                 this._updateCascadesUbo();
             }
         });
+        // does not draw into the camera's target, but computes the matrices of the cameras the cascades cover
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => this._cascadeCamerasMatrixObserversMayDraw());
 
         this._splitFrustum();
+    }
+
+    // Whether the matrix observers of the cameras whose matrices the cascades are computed from may draw (into the target of the
+    // camera rendering): the generator's camera, or each eye of its stereo rig, whichever eye renders
+    private _cascadeCamerasMatrixObserversMayDraw(): boolean {
+        const camera = this._getCamera();
+        if (!camera) {
+            return false;
+        }
+        const rig = camera.rigParent ?? camera;
+        if (rig._rigCameras.length > 1) {
+            for (let eyeIndex = 0; eyeIndex < rig._rigCameras.length; ++eyeIndex) {
+                if (this._scene._cameraMatrixObserversMayDraw(rig._rigCameras[eyeIndex])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return this._scene._cameraMatrixObserversMayDraw(camera);
     }
 
     protected override _bindCustomEffectForRenderSubMeshForShadowMap(subMesh: SubMesh, effect: Effect): void {

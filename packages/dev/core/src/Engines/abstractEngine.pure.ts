@@ -1424,6 +1424,29 @@ export abstract class AbstractEngine {
     ): void;
 
     /**
+     * @internal
+     * Called right after bindFramebuffer binds a render target while a scene renders the render targets of a camera whose clear it
+     * defers: the scene issues that clear when the camera's target is bound. A multiview target is reported by bindMultiviewFramebuffer
+     * once its texture arrays are attached. The layer is the array layer, cube face or 3D slice of the texture that the bind targets,
+     * as this engine binds it (0 when it binds none in particular), and the level is the mip level.
+     */
+    public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void> = null;
+
+    /**
+     * @internal
+     * The scissor test that enableScissor and disableScissor set last: whether it is enabled, and its rectangle
+     */
+    public _currentScissorEnabled = false;
+    /** @internal */
+    public _currentScissorX = 0;
+    /** @internal */
+    public _currentScissorY = 0;
+    /** @internal */
+    public _currentScissorWidth = 0;
+    /** @internal */
+    public _currentScissorHeight = 0;
+
+    /**
      * Update the sampling mode of a given texture
      * @param texture defines the texture to update
      * @param wrapU defines the texture wrap mode of the u coordinates

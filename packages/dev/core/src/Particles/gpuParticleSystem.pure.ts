@@ -424,6 +424,10 @@ export class GPUParticleSystem extends BaseParticleSystem implements IDisposable
             return;
         }
 
+        if (this.onStoppedObservable.hasObservers()) {
+            // they may draw into a camera's target: a clear of it still deferred comes first
+            this._scene?._clearCameraFrameBufferBeforeCallback();
+        }
         this.onStoppedObservable.notifyObservers(this);
 
         this._stopped = true;

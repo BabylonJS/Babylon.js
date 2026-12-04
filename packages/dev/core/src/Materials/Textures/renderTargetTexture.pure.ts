@@ -410,6 +410,12 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     /** @internal */
     public _cleared = false;
     /**
+     * @internal
+     * Whether only the cameras that render into this texture use it (the target of a WebXR view): no material samples it, so that a
+     * camera may clear it after the camera's render targets have rendered
+     */
+    public _usedOnlyAsCameraOutput = false;
+    /**
      * Skip the initial clear of the rtt at the beginning of the frame render loop
      */
     public skipInitialClear = false;
@@ -424,14 +430,22 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
     }
 
     protected _objectRenderer: ObjectRenderer;
+
+    /** @internal */
+    public get _renderer(): ObjectRenderer {
+        return this._objectRenderer;
+    }
+
     protected _doNotChangeAspectRatio: boolean;
     protected _textureMatrix: Matrix;
     protected _samples = 1;
     protected _renderTargetOptions: RenderTargetCreationOptions;
     private _canRescale = true;
     protected _renderTarget: Nullable<RenderTargetWrapper> = null;
-    private _currentFaceIndex: number;
-    private _currentLayer: number;
+    /** @internal the face and the layer of the pass being rendered */
+    public _currentFaceIndex: number;
+    /** @internal */
+    public _currentLayer: number;
     private _currentUseCameraPostProcess: boolean;
     private _currentDumpForDebug: boolean;
     private _dontDisposeObjectRenderer = false;
@@ -783,6 +797,10 @@ export class RenderTargetTexture extends Texture implements IRenderTargetTexture
                 }
             }
         });
+
+        // the render target's own clear, stages and post processes, into its target
+        scene._observersDrawingIntoCameraTarget.set(this._onBeforeRenderingManagerRenderObserver, () => false);
+        scene._observersDrawingIntoCameraTarget.set(this._onAfterRenderingManagerRenderObserver, () => false);
 
         this._resizeObserver = engine.onResizeObservable.add(() => {});
 

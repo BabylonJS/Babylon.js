@@ -31,13 +31,20 @@ export class RefractionTexture extends RenderTargetTexture {
     constructor(name: string, size: number, scene?: Scene, generateMipMaps?: boolean) {
         super(name, size, scene, generateMipMaps, true);
 
-        this.onBeforeRenderObservable.add(() => {
+        const onBeforeRenderObserver = this.onBeforeRenderObservable.add(() => {
             this.getScene()!.clipPlane = this.refractionPlane;
         });
 
-        this.onAfterRenderObservable.add(() => {
+        const onAfterRenderObserver = this.onAfterRenderObservable.add(() => {
             this.getScene()!.clipPlane = null;
         });
+
+        // set and reset the clip plane, and do not draw into the camera's target
+        const sceneOfTexture = this.getScene();
+        if (sceneOfTexture) {
+            sceneOfTexture._observersDrawingIntoCameraTarget.set(onBeforeRenderObserver, () => false);
+            sceneOfTexture._observersDrawingIntoCameraTarget.set(onAfterRenderObserver, () => false);
+        }
     }
 
     /**

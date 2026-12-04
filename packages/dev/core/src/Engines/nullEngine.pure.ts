@@ -1096,8 +1096,18 @@ export class NullEngine extends Engine {
      * @param requiredWidth The width of the target to render to
      * @param requiredHeight The height of the target to render to
      * @param forceFullscreenViewport Forces the viewport to be the entire texture/screen if true
+     * @param lodLevel defines the lod level to bind to the frame buffer
+     * @param layer defines the 2d array index to bind to frame buffer to
      */
-    public override bindFramebuffer(rtWrapper: RenderTargetWrapper, faceIndex?: number, requiredWidth?: number, requiredHeight?: number, forceFullscreenViewport?: boolean): void {
+    public override bindFramebuffer(
+        rtWrapper: RenderTargetWrapper,
+        faceIndex = 0,
+        requiredWidth?: number,
+        requiredHeight?: number,
+        forceFullscreenViewport?: boolean,
+        lodLevel = 0,
+        layer = 0
+    ): void {
         if (this._currentRenderTarget) {
             this.unBindFramebuffer(this._currentRenderTarget);
         }
@@ -1106,6 +1116,30 @@ export class NullEngine extends Engine {
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         }
+        // the layer as WebGPU binds it
+        this._onFramebufferBound?.(rtWrapper, rtWrapper?.isCube ? layer * 6 + faceIndex : layer, lodLevel);
+    }
+
+    /**
+     * Enable scissor test on a specific rectangle (ie. render will only be executed on a specific portion of the screen)
+     * @param x defines the x-coordinate of the bottom left corner of the scissor rectangle
+     * @param y defines the y-coordinate of the bottom left corner of the scissor rectangle
+     * @param width defines the width of the scissor rectangle
+     * @param height defines the height of the scissor rectangle
+     */
+    public override enableScissor(x: number, y: number, width: number, height: number): void {
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
+    }
+
+    /**
+     * Disable previously set scissor test rectangle
+     */
+    public override disableScissor(): void {
+        this._currentScissorEnabled = false;
     }
 
     /**

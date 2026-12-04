@@ -3,7 +3,7 @@
 import { type DeepImmutable, type Nullable } from "../types";
 import { serialize, serializeAsVector3, serializeAsQuaternion } from "../Misc/decorators";
 import { SerializationHelper } from "../Misc/decorators.serialization";
-import { Observable } from "../Misc/observable.pure";
+import { type Observable, _RegisteredObservable } from "../Misc/observable.pure";
 
 import { type Camera } from "../Cameras/camera.pure";
 import { type Scene } from "../scene.pure";
@@ -169,7 +169,10 @@ export class TransformNode extends Node {
     /**
      * An event triggered after the world matrix is updated
      */
-    public onAfterWorldMatrixUpdateObservable = new Observable<TransformNode>();
+    public onAfterWorldMatrixUpdateObservable: Observable<TransformNode> = new _RegisteredObservable<TransformNode>(this);
+
+    /** The observable the node registers with its scene, which dispose unregisters even if the field above was replaced */
+    private readonly _registeredWorldMatrixObservable = this.onAfterWorldMatrixUpdateObservable as _RegisteredObservable<TransformNode>;
 
     /** @internal */
     constructor(name: string, scene: Nullable<Scene> = null, isPure = true) {
@@ -1525,7 +1528,14 @@ export class TransformNode extends Node {
             this._parentContainer = null;
         }
 
-        this.onAfterWorldMatrixUpdateObservable.clear();
+        // its scene forgets its observers for good: one added from now on (from a dispose callback) does not register it again
+        this._registeredWorldMatrixObservable._detach();
+        const worldMatrixObservable = this.onAfterWorldMatrixUpdateObservable;
+        if (worldMatrixObservable instanceof _RegisteredObservable) {
+            worldMatrixObservable._detach();
+        } else {
+            worldMatrixObservable.clear();
+        }
 
         if (doNotRecurse) {
             const transformNodes = this.getChildTransformNodes(true);

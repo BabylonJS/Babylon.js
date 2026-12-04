@@ -1706,6 +1706,30 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
+    /**
+     * @internal
+     * Whether a sort request (a part's matrix changed) may run observers that may draw into the target bound when it is made: it
+     * reads the view matrix of each active camera, which runs its view matrix observers (and its parent camera's) when that camera
+     * is dirty, and adds a mesh to the scene for an active camera it has no view info for yet.
+     * @returns true if an observer may draw
+     */
+    public _sortRequestMayRunDrawingObservers(): boolean {
+        const activeCameras = this._scene.activeCameras;
+        if (activeCameras && activeCameras.length) {
+            for (let i = 0; i < activeCameras.length; i++) {
+                if (this._sortRequestForCameraMayRunDrawingObservers(activeCameras[i])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return this._sortRequestForCameraMayRunDrawingObservers(this._scene.activeCamera);
+    }
+
+    private _sortRequestForCameraMayRunDrawingObservers(camera: Nullable<Camera>): boolean {
+        return !!camera && (!this._cameraViewInfos.has(camera.uniqueId) || this._scene._cameraMatrixObserversMayDraw(camera));
+    }
+
     // Fills `out` with the view infos of the active cameras, creating the missing ones.
     private _collectActiveViewInfos(frameId: number, stampFrame: boolean, out: ICameraViewInfo[]): void {
         out.length = 0;

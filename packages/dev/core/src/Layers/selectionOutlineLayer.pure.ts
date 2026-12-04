@@ -222,7 +222,7 @@ export class SelectionOutlineLayer extends EffectLayer {
         this._postProcesses = [];
 
         this._mainTexture.samples = this._options.mainTextureSamples;
-        this._mainTexture.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._mainTexture.onAfterUnbindObservable.add(() => {
             // glow layer and highlight layer both call this._scene.postProcessManager.directRender
             // when you call this._scene.postProcessManager.directRender, it has 4 side effects:
             // 1. binds the framebuffer
@@ -233,6 +233,8 @@ export class SelectionOutlineLayer extends EffectLayer {
             // but for now 3 and 4 are not needed to resolve the state management issue, so we just restore alpha mode
             this._scene.getEngine().setAlphaMode(Constants.ALPHA_DISABLE);
         });
+        // restores a state and does not draw
+        this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
     }
 
     /**
