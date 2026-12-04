@@ -358,8 +358,10 @@ export class Effect implements IDisposable {
     ) {
         this.name = baseName;
         this._key = key;
-        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps
-        const pipelineName = this._key.replace(/\r/g, "").split("\n").join("|");
+        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps.
+        // Carriage returns stay in the name: the WebGL2 pipeline cache must not give two effects with different keys the same
+        // program, as the first one released would delete the program the other one draws with.
+        const pipelineName = this._key.split("\n").join("|");
         let cachedPipeline: IPipelineContext | undefined = undefined;
 
         if ((<IEffectCreationOptions>attributesNamesOrOptions).attributes) {
@@ -896,7 +898,7 @@ export class Effect implements IDisposable {
                     ) => this._rebuildProgram(vertexSourceCode, fragmentSourceCode, onCompiled, onError),
                     defines,
                     transformFeedbackVaryings: this._transformFeedbackVaryings,
-                    name: this._key.replace(/\r/g, "").split("\n").join("|"),
+                    name: this._key.split("\n").join("|"),
                     createAsRaw: overrides,
                     disableParallelCompilation: this._disableParallelShaderCompilation,
                     shaderProcessingContext: this._processingContext,

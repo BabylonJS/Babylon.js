@@ -597,8 +597,25 @@ export class EffectWrapper {
         // The wrapper holds one reference to its current effect (createEffect counts every caller that gets a cached effect)
         const previousEffect = this._drawWrapper.effect;
 
+        // The new effect can call onCompiled before it is returned (shaders prepared synchronously, a cached WebGL2 pipeline).
+        // The callback then runs once the new effect is committed and the previous one released, so that an updateEffect()
+        // call from the callback starts from the current effect of the wrapper.
+        const userOnCompiled = this.options.useShaderStore ? (onCompiled ?? this.options.onCompiled) : onCompiled || this.options.onCompiled;
+        let isCreatingEffect = true;
+        let compiledWhileCreating: Nullable<Effect> = null;
+        const onEffectCompiled = userOnCompiled
+            ? (effect: Effect) => {
+                  if (isCreatingEffect) {
+                      compiledWhileCreating = effect;
+                  } else {
+                      userOnCompiled(effect);
+                  }
+              }
+            : null;
+        let effect: Effect;
+
         if (this.options.useShaderStore) {
-            this._drawWrapper.effect = this.options.engine.createEffect(
+            effect = this.options.engine.createEffect(
                 { vertex: vertexUrl ?? this._shaderPath.vertex, fragment: fragmentUrl ?? this._shaderPath.fragment },
                 {
                     attributes: this.options.attributeNames,
@@ -607,7 +624,7 @@ export class EffectWrapper {
                     samplers: samplers || this.options.samplers,
                     defines: defines !== null ? defines : "",
                     fallbacks: null,
-                    onCompiled: onCompiled ?? this.options.onCompiled,
+                    onCompiled: onEffectCompiled,
                     onError: onError ?? this.options.onError,
                     indexParameters: indexParameters || this.options.indexParameters,
                     processCodeAfterIncludes: customShaderCodeProcessing?.processCodeAfterIncludes
@@ -622,7 +639,7 @@ export class EffectWrapper {
                 this.options.engine
             );
         } else {
-            this._drawWrapper.effect = new Effect(
+            effect = new Effect(
                 this._shaderPath,
                 this.options.attributeNames,
                 uniforms || this.options.uniforms,
@@ -630,7 +647,7 @@ export class EffectWrapper {
                 this.options.engine,
                 defines,
                 undefined,
-                onCompiled || this.options.onCompiled,
+                onEffectCompiled,
                 onError ?? this.options.onError,
                 undefined,
                 undefined,
@@ -639,12 +656,60 @@ export class EffectWrapper {
             );
         }
 
+        isCreatingEffect = false;
+        this._drawWrapper.effect = effect;
+
         // Release the replaced effect, else it stays in the engine's compiled effects for good. When the defines did not change,
         // createEffect returned the same effect with one more reference, so this only balances the count.
-        previousEffect?.dispose();
+        if (previousEffect) {
+            EffectWrapper._ReleaseReplacedEffect(previousEffect, effect);
+        }
 
-        this.onEffectCreatedObservable.notifyObservers(this._drawWrapper.effect);
+        if (compiledWhileCreating) {
+            userOnCompiled!(compiledWhileCreating);
+        }
+
+        // An updateEffect() call from onCompiled already notified the observers with the effect that replaced this one
+        if (this._drawWrapper.effect === effect) {
+            this.onEffectCreatedObservable.notifyObservers(effect);
+        }
     }
+
+    /**
+     * Gives back the reference a wrapper held on an effect it replaced. An effect still preparing its shaders is released once its
+     * compilation settles: disposing it earlier stops the preparation, and the callers waiting for its compilation would never be called.
+     * @param previousEffect the replaced effect
+     * @param effect the effect that replaced it
+     */
+    private static _ReleaseReplacedEffect(previousEffect: Effect, effect: Effect) {
+        if (previousEffect === effect || previousEffect.isDisposed || previousEffect.isReady() || previousEffect.getCompilationError()) {
+            previousEffect.dispose();
+            return;
+        }
+
+        // Wrappers switching back and forth while the effect compiles only count the references to give back
+        const pendingReleases = EffectWrapper._PendingReleases.get(previousEffect);
+        if (pendingReleases !== undefined) {
+            EffectWrapper._PendingReleases.set(previousEffect, pendingReleases + 1);
+            return;
+        }
+
+        EffectWrapper._PendingReleases.set(previousEffect, 1);
+        const release = () => {
+            const count = EffectWrapper._PendingReleases.get(previousEffect);
+            if (count === undefined) {
+                return;
+            }
+            EffectWrapper._PendingReleases.delete(previousEffect);
+            for (let i = 0; i < count; i++) {
+                previousEffect.dispose();
+            }
+        };
+        previousEffect.executeWhenCompiled(release);
+        previousEffect.onErrorObservable.addOnce(release);
+    }
+
+    private static _PendingReleases = /*#__PURE__*/ new WeakMap<Effect, number>();
 
     /**
      * Binds the data to the effect.

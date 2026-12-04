@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
+import { type Effect } from "core/Materials/effect";
 import { Scene } from "core/scene";
 import { ArcRotateCamera } from "core/Cameras/arcRotateCamera";
 import { Vector3 } from "core/Maths/math.vector";
@@ -26,6 +27,16 @@ describe("FluidRenderingTargetRenderer with a fixed thickness", () => {
         engine.dispose();
     });
 
+    const compilationSettled = async (effect: Effect) =>
+        await new Promise<void>((resolve) => {
+            if (effect.isReady() || effect.getCompilationError()) {
+                resolve();
+                return;
+            }
+            effect.onCompileObservable.addOnce(() => resolve());
+            effect.onErrorObservable.addOnce(() => resolve());
+        });
+
     const createRenderer = () => {
         const renderer = new FluidRenderingTargetRenderer(scene, camera);
         renderer.useFixedThickness = true;
@@ -33,7 +44,7 @@ describe("FluidRenderingTargetRenderer with a fixed thickness", () => {
         return renderer;
     };
 
-    it("keeps the effect shared by two renderers alive while each one switches the depth buffer mode", () => {
+    it("keeps the effect shared by two renderers alive while each one switches the depth buffer mode", async () => {
         const rendererA = createRenderer();
         const rendererB = createRenderer();
         const effectOf = (renderer: FluidRenderingTargetRenderer) => renderer._renderPostProcess!.getEffect();
@@ -41,6 +52,9 @@ describe("FluidRenderingTargetRenderer with a fixed thickness", () => {
 
         for (const useReverse of [true, false, true]) {
             const sharedEffect = effectOf(rendererB);
+            // updateEffect releases an effect still preparing its shaders once its compilation settles (here, with an error: the
+            // shaders cannot load in node)
+            await compilationSettled(sharedEffect);
             engine.useReverseDepthBuffer = useReverse;
 
             rendererA._renderPostProcess!.onActivateObservable.notifyObservers(camera);

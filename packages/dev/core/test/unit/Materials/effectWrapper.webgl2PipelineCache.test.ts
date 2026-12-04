@@ -1,0 +1,81 @@
+import { Engine } from "core/Engines/engine";
+import { type WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
+import { Effect } from "core/Materials/effect";
+import { EffectWrapper } from "core/Materials/effectRenderer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CreateMockWebGL2Canvas } from "../Engines/mockWebGL2Canvas";
+
+// The WebGL2 pipeline cache must not give two effects with different keys the same program: when the wrapper releases the effect
+// it replaced, the program the new effect draws with must stay alive.
+describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
+    const shaderName = "effectWrapperPipelineCacheTest";
+    let engine: Engine;
+    let deletedPrograms: Set<unknown>;
+    let usedPrograms: unknown[];
+
+    beforeEach(() => {
+        vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+        Effect.ShadersStore[shaderName + "VertexShader"] = "attribute vec2 position; void main() { gl_Position = vec4(position, 0., 1.); }";
+        Effect.ShadersStore[shaderName + "PixelShader"] = "void main() { gl_FragColor = vec4(1.); }";
+
+        const { canvas, context } = CreateMockWebGL2Canvas();
+        // Shaders compile and programs link
+        let nextId = 0;
+        deletedPrograms = new Set();
+        usedPrograms = [];
+        Object.assign(context, {
+            createShader: () => ({ shader: nextId++ }),
+            createProgram: () => ({ program: nextId++ }),
+            getShaderParameter: () => true,
+            getProgramParameter: () => true,
+            getUniformLocation: () => ({}),
+            getAttribLocation: () => 0,
+            deleteProgram: (program: unknown) => deletedPrograms.add(program),
+            useProgram: (program: unknown) => usedPrograms.push(program),
+        });
+        engine = new Engine(canvas, false);
+    });
+
+    afterEach(() => {
+        engine.dispose();
+        delete Effect.ShadersStore[shaderName + "VertexShader"];
+        delete Effect.ShadersStore[shaderName + "PixelShader"];
+        vi.unstubAllGlobals();
+    });
+
+    it("keeps the program of the new effect when the defines only differ by their line endings", async () => {
+        expect(engine.shaderPlatformName).toBe("WEBGL2");
+        const wrapper = new EffectWrapper({
+            engine,
+            name: shaderName,
+            vertexShader: shaderName,
+            fragmentShader: shaderName,
+            attributeNames: ["position"],
+            uniformNames: [],
+            samplerNames: [],
+            defines: "#define VARIANT_A\r\n#define VARIANT_B",
+            useShaderStore: true,
+        });
+        const first = wrapper.effect;
+        await first.whenCompiledAsync();
+        expect(first.isReady()).toBe(true);
+
+        wrapper.updateEffect("#define VARIANT_A\n#define VARIANT_B");
+        const effect = wrapper.effect;
+        await effect.whenCompiledAsync();
+
+        expect(effect).not.toBe(first);
+        expect(first.isDisposed).toBe(true);
+        const program = (effect.getPipelineContext() as WebGLPipelineContext).program;
+        expect(program).toBeTruthy();
+        expect(deletedPrograms.has(program)).toBe(false);
+        expect(effect.isReady()).toBe(true);
+
+        // Drawing with the wrapper uses the live program
+        engine.enableEffect(wrapper.drawWrapper);
+        expect(usedPrograms[usedPrograms.length - 1]).toBe(program);
+
+        wrapper.dispose(true);
+        expect(deletedPrograms.has(program)).toBe(true);
+    });
+});

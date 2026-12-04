@@ -329,7 +329,7 @@ describe("ThinSSAO2PostProcess", () => {
         camera.dispose();
     });
 
-    it("should keep the effect of each camera mode while the cameras switch, and release both on dispose", () => {
+    it("should keep the effect of each camera mode while the cameras switch, and release both on dispose", async () => {
         // A pipeline shared by a perspective and an orthographic camera rebuilds its effect on each switch: the variant of the
         // camera that does not render must stay compiled, else each switch would wait for a fresh effect.
         const postProcess = new ThinSSAO2PostProcess("ssao", scene);
@@ -339,11 +339,14 @@ describe("ThinSSAO2PostProcess", () => {
 
         postProcess.updateEffectForCameraMode();
         const perspectiveEffect = postProcess.drawWrapper.effect!;
+        // updateEffect releases an effect still compiling once its compilation settles
+        await perspectiveEffect.whenCompiledAsync();
 
         camera.mode = Camera.ORTHOGRAPHIC_CAMERA;
         postProcess.updateEffectForCameraMode();
         const orthographicEffect = postProcess.drawWrapper.effect!;
         expect(orthographicEffect).not.toBe(perspectiveEffect);
+        await orthographicEffect.whenCompiledAsync();
         expect(perspectiveEffect.isDisposed).toBe(false);
 
         for (let i = 0; i < 3; i++) {
