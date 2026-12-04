@@ -176,8 +176,12 @@ describe("Texture.clone of a shared image", () => {
         expect(clone.irradianceTexture!.getInternalTexture()?.url).toBe("irradiance.png");
     });
 
-    it("keeps the image when an observer disposes the source while the clone is constructed", () => {
+    it("keeps the image and its settings when an observer disposes the source while the clone is constructed", () => {
         const { image, source } = wrapImage();
+        source.gammaSpace = false;
+        source.lodGenerationOffset = 0.3;
+        source.lodGenerationScale = 0.8;
+        source.linearSpecularLOD = true;
         const release = vi.spyOn(engine, "_releaseTexture");
         engine.onBeforeTextureInitObservable.addOnce(() => source.dispose());
 
@@ -186,6 +190,10 @@ describe("Texture.clone of a shared image", () => {
         expect(release).not.toHaveBeenCalled();
         expect(clone.getInternalTexture()).toBe(image);
         expect(clone.isReady()).toBe(true);
+        expect(clone.gammaSpace).toBe(false);
+        expect(clone.lodGenerationOffset).toBe(0.3);
+        expect(clone.lodGenerationScale).toBe(0.8);
+        expect(clone.linearSpecularLOD).toBe(true);
         clone.dispose();
         expect(release).toHaveBeenCalledExactlyOnceWith(image);
     });

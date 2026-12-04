@@ -99,6 +99,9 @@ function NameFrom(root: string, url: string): Nullable<string> {
     return null;
 }
 
+/** The serialized settings, other than irradianceTexture, that BaseTexture stores on its internal texture. */
+const InternalTextureSettings = ["gammaSpace", "lodGenerationOffset", "lodGenerationScale", "linearSpecularLOD", "isCube", "is3D", "is2DArray"];
+
 /**
  * This represents a texture in babylon. It can be easily loaded from a network, base64 or html input.
  * @see https://doc.babylonjs.com/features/featuresDeepDive/materials/using/materials_introduction#texture
@@ -1084,7 +1087,9 @@ export class Texture extends BaseTexture {
                 },
                 this,
                 // The irradiance texture is stored on the internal texture, which the clone may share with this texture.
-                { excludedProperties: ["irradianceTexture"] }
+                // A clone sharing the image also has the other settings stored on it already. Copying them could replace
+                // them with defaults, which this texture returns if an observer disposed it while the clone was constructed.
+                { excludedProperties: internalTexture ? ["irradianceTexture", ...InternalTextureSettings] : ["irradianceTexture"] }
             );
             // A clone sharing this texture's internal texture already has its irradiance texture; copying it would overwrite this texture's.
             const irradianceTexture = clone._texture !== this._texture ? this.irradianceTexture : null;
