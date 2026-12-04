@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import { getGlobalConfig, evaluateInitEngine, evaluateDisposeEngine } from "@tools/test-tools";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 // OpenPBRMaterial is not ready until its blue noise texture loads. Serve a one pixel stand-in, so the test does not
 // depend on the asset host: none of these cases samples it.
@@ -50,6 +51,7 @@ export const renderOpenPBRAlphaTestAsync = async (page: Page, engineName: string
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
+    await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
     await page.evaluate(evaluateInitEngine, { engineName });
 
     try {
