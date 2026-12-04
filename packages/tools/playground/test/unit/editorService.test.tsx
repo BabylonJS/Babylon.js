@@ -281,7 +281,9 @@ describe("PlaygroundEditorService", () => {
         ["attribute position: vec3f;\n@vertex fn main() {}", "wgsl"],
         ["varying uv : vec2f;", "wgsl"],
         ["varying uv\u00e9: vec2f;", "wgsl"],
+        ["varying uv", "wgsl"],
         ["attribute highp vec3 position;", "glsl"],
+        ["varying highp\nvec2 uv[2];\nuniform sampler2D textureSampler;", "glsl"],
         ["#define UV_DECL vec2 vUV\nvarying UV_DECL;\nuniform sampler2D textureSampler;", "glsl"],
     ])("recognizes shader declarations in %s as %s", (source, language) => {
         const documentService = createDocumentService();
@@ -289,6 +291,22 @@ describe("PlaygroundEditorService", () => {
         const service = new PlaygroundEditorService(documentService);
 
         expect(models[0].language).toBe(language);
+        service.dispose();
+    });
+
+    test.each(["@fragment fn main() {}", "fn helper() {}"])("keeps WGSL highlighting while typing a varying above %s", (source) => {
+        const documentService = createDocumentService();
+        documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": source } });
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(models[0].language).toBe("wgsl");
+        models[0].setValue(`varying uv\n${source}`);
+        expect(models[0].language).toBe("wgsl");
+        models[0].setValue(`varying uv:\n${source}`);
+        expect(models[0].language).toBe("wgsl");
+        models[0].setValue(`varying uv: vec2f;\n${source}`);
+        expect(models[0].language).toBe("wgsl");
+
         service.dispose();
     });
 

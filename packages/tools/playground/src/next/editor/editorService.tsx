@@ -155,7 +155,8 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
     return { source: source.join("") + content.slice(start), nestedBlock };
 }
 
-const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)\s+[A-Za-z_]\w*\b(?!\p{XID_Continue}|\s*:))/mu;
+// A declaration needs a delimiter to tell it apart from WGSL with a colon that has not been typed yet.
+const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)(?:\s+[A-Za-z_]\w*)+\s*(?:[;,]|\[))/m;
 const ExplicitWgsl =
     /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\b(?:attribute|varying)\s+[\p{XID_Start}_]\p{XID_Continue}*\s*:|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
 
@@ -181,7 +182,7 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
             return "glsl";
         }
     }
-    return MonacoLanguageFor(path, fallback, source);
+    return "wgsl";
 }
 
 export class PlaygroundEditorService implements IEditorService, IDisposable {
