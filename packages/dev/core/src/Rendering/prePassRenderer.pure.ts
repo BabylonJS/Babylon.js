@@ -1421,7 +1421,8 @@ export class PrePassRenderer {
      * Sets whether image processing is applied by post-process, for an update or for the pass being set up, and notifies the observers of the
      * image processing configuration. They are not notified again while they are notified: a value that an update or a draw they start sets
      * meanwhile applies at once, and once they return they are notified of the value that started the notification, or of the latest update if
-     * an update started it, if it is not the one they last heard of. The render target the prepass draws to, which a draw they start changes, is restored after the notification.
+     * an update started it, if it is not the one they last heard of, a few times at most, after which that value is set without notifying them.
+     * The render target the prepass draws to, which a draw they start changes, is restored after the notification.
      * @param value Whether image processing is applied by post-process
      * @param fromUpdate Whether the value is that of an update, which notifies the observers also when image processing stays applied by
      * post-process, as it always did
@@ -1445,14 +1446,15 @@ export class PrePassRenderer {
                 configuration.applyByPostProcess = false;
                 notified = false;
             }
-            // Observers that keep changing the value through the updates they start stop after a few notifications.
+            // Observers that keep changing the value through the updates they start stop after a few notifications. The value of the latest
+            // update, which its requirements reflect, is set even if they are not notified of it again.
             for (let i = 0; i < 4 && notified !== this._applyByPostProcessToNotify; i++) {
                 notified = this._applyByPostProcessToNotify;
                 // The setter notifies of a change only, from a value that a draw during the last notification may have set already.
                 configuration._applyByPostProcess = !notified;
                 configuration.applyByPostProcess = notified;
             }
-            configuration._applyByPostProcess = notified;
+            configuration._applyByPostProcess = this._applyByPostProcessToNotify;
         } finally {
             this._notifiedApplyByPostProcessFromUpdate = null;
             this._currentTarget = currentTarget;

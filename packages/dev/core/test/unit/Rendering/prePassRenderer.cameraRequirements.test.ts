@@ -1247,4 +1247,33 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.enabled).toBe(true);
         expect(helper!.enabled).toBe(true);
     });
+
+    it("applies the image processing setting of the latest update when observers that switch cameras and update the prepass reach the notification limit", () => {
+        // The viewport has no post-process, and the other camera has image processing.
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        new ImageProcessingPostProcess("otherImageProcessing", 1, other);
+        scene.render();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+
+        // An observer that switches between the two cameras and updates the prepass on each of its first four notifications.
+        let notifications = 0;
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (++notifications <= 4) {
+                scene.activeCamera = scene.activeCamera === viewport ? other : viewport;
+                prePassRenderer.update();
+            }
+        });
+
+        scene.activeCamera = other;
+        prePassRenderer.update();
+
+        // The fourth notification is the last, and the update it started, for the other camera, sets whether image processing is applied by
+        // post-process, also after the next check for that camera.
+        expect(notifications).toBe(4);
+        expect(scene.activeCamera).toBe(other);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        prePassRenderer.update();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+    });
 });
