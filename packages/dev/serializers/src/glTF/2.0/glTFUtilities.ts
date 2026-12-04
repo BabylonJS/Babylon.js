@@ -419,6 +419,9 @@ export function CopyTextureSampling(from: BaseTexture, to: Texture): void {
     to.homogeneousRotationInUVTransform = source.homogeneousRotationInUVTransform ?? false;
 }
 
+// The extensions that hold the image of a glTF texture instead of its source, for an image of their type.
+const TextureImageSourceExtensions = ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"];
+
 /**
  * Gets the image a glTF texture samples: its source, or the source of the extension that holds it instead, as
  * KHR_texture_basisu, EXT_texture_webp and EXT_texture_avif do for an image of their type.
@@ -429,8 +432,14 @@ export function GetTextureImageSource(texture: ITexture | undefined): number | u
     if (!texture) {
         return undefined;
     }
-    for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
-        const source = (texture.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
+    // The exporter compares the image of every glTF texture this way when it exports a texture, so return the source
+    // of a texture without extensions, the common case, right away.
+    const extensions = texture.extensions;
+    if (!extensions) {
+        return texture.source;
+    }
+    for (const extensionName of TextureImageSourceExtensions) {
+        const source = (extensions[extensionName] as { source?: unknown } | undefined)?.source;
         if (typeof source === "number") {
             return source;
         }
