@@ -40,7 +40,7 @@ export async function GetCachedImageAsync(
         // while the glTF loader uploads with invertY=false. Falling back to GPU readback
         // produces bytes that round-trip correctly. NullEngine has no GPU readback path,
         // so the cached URL bytes are the only option.
-        const engine = babylonTexture.getScene()?.getEngine();
+        const engine = internalTexture.getEngine();
         if (!(engine instanceof NullEngine)) {
             return null;
         }

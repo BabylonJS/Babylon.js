@@ -1185,6 +1185,83 @@ describe("glTF exporter", () => {
             }
         });
 
+        // An imported OpenPBR material whose metallic-roughness map also holds occlusion, as the glTF loader makes of one
+        // glTF texture used for both, with a texture for each slot that shares one internal texture.
+        it("exports one glTF texture for a metallic-roughness map that holds occlusion, which a graph references", async () => {
+            const packed = createMap("packed");
+            const occlusion = packed.clone();
+            occlusion.name = "occlusion";
+            expect(occlusion.getInternalTexture()).toBe(packed.getInternalTexture());
+            material.baseMetalnessTexture = packed;
+            material.specularRoughnessTexture = packed;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            material.ambientOcclusionTexture = occlusion;
+            material._useAmbientOcclusionFromMetallicTextureRed = true;
+            const resolved: (number | undefined)[] = [];
+            const options: IExportOptions = {
+                exportWithoutWaitingForScene: true,
+                khrInteractivity: {
+                    required: false,
+                    additionalExtensionsUsed: [],
+                    additionalExtensionsRequired: [],
+                    build: (context) => {
+                        resolved.push(context.getRootIndex!("textures", packed), context.getRootIndex!("textures", occlusion));
+                        return { graphs: [{}] };
+                    },
+                    getReferencedMaterials: () => [material],
+                    getReferencedTextures: () => [packed, occlusion],
+                },
+            };
+
+            const { gltf } = await exportWithGraphAsync(options);
+
+            const exported = (gltf.materials as IMaterial[])[0];
+            expect(gltf.textures).toHaveLength(1);
+            expect(exported.pbrMetallicRoughness!.metallicRoughnessTexture!.index).toBe(0);
+            expect(exported.occlusionTexture!.index).toBe(0);
+            expect(resolved).toEqual([0, 0]);
+        });
+
+        // Internal textures of one image source flipped as they load, which a NullEngine writes from the bytes they keep:
+        // a texture created with an engine has no scene to tell the engine, which the check must not need.
+        it("writes the bytes of one image source for a texture created with an engine and one created with a scene", async () => {
+            const bytes = twoPixelRgbaPng.slice();
+            const engineMap = new Texture("shared.png", testScene.scene.getEngine(), { buffer: bytes, mimeType: "image/png", invertY: true });
+            const sceneMap = new Texture("other.png", testScene.scene, { buffer: bytes, mimeType: "image/png", invertY: true });
+            for (const map of [engineMap, sceneMap]) {
+                map.getInternalTexture()!._buffer = bytes;
+                map.getInternalTexture()!.url = "shared.png";
+                expect(map.getInternalTexture()!.invertY).toBe(true);
+            }
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                const signal = new AbortController().signal;
+                expect(await exporter._materialExporter._canWriteImageWithoutReadbackAsync(engineMap, signal)).toBe(true);
+                expect(await exporter._materialExporter._canWriteImageWithoutReadbackAsync(sceneMap, signal)).toBe(true);
+            } finally {
+                exporter.dispose();
+            }
+        });
+
+        it("exports a map for the graph once its image can be written after it was left out of the graph", async () => {
+            const map = createTrilinearMap("map");
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                const materialExporter = exporter._materialExporter;
+                // As when an earlier material found no image to write for the map.
+                materialExporter._leaveTextureOutOfGraph(map);
+                expect(materialExporter._getTextureInfoForGraph(map)).toBeNull();
+
+                expect(await materialExporter._exportTextureForGraphAsync(map, Texture.BILINEAR_SAMPLINGMODE, testScene.scene)).toBeUndefined();
+
+                expect(materialExporter._getTextureInfoForGraph(map)).toEqual({ index: 0 });
+                expect(exporter._images).toHaveLength(1);
+            } finally {
+                exporter.dispose();
+            }
+        });
+
         it("writes the image bytes a map has when it is exported to a GLB, even if they change before the binary is written", async () => {
             const map = createMap("map");
             const buffer = twoPixelRgbaPng.slice().buffer;

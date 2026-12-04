@@ -274,7 +274,8 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Leaves a texture out of the KHR_interactivity graph, which then resolves it to nothing.
+     * Leaves a texture out of the KHR_interactivity graph, which then resolves it to nothing, until a later export of it
+     * for the graph succeeds.
      * @param babylonTexture The texture
      * @internal
      */
@@ -298,7 +299,8 @@ export class GLTFMaterialExporter {
      * @internal
      */
     public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number, scene: Scene): Promise<unknown> {
-        if (this._graphTextureMap.has(babylonTexture)) {
+        // A texture left out of the graph is exported once its image can be, as for a later material.
+        if (this._graphTextureMap.get(babylonTexture)) {
             return undefined;
         }
         // The sampler is taken as the texture is sampled now, and added only once the image is written.
@@ -1047,8 +1049,15 @@ export class GLTFMaterialExporter {
                             // The metallicRoughnessTexture already contains the ambient occlusion data in its red channel, we don't need to export it again
                             // However, we still need to set the texture info on the material.
                             const samplerIndex = this._exportTextureSampler(ambientTexture);
-                            const imageIndex = this._exporter._textures[glTFPbrMetallicRoughness.metallicRoughnessTexture.index].source!;
-                            const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, ambientTexture.coordinatesIndex);
+                            const metallicRoughnessIndex = glTFPbrMetallicRoughness.metallicRoughnessTexture.index;
+                            const imageIndex = this._exporter._textures[metallicRoughnessIndex].source!;
+                            // The same image of the same internal texture, so the same glTF texture when it has the same sampler.
+                            const textureInfo = this._exportTextureInfo(
+                                imageIndex,
+                                samplerIndex,
+                                ambientTexture.coordinatesIndex,
+                                this._textureInternalTextures.get(metallicRoughnessIndex)
+                            );
                             this._textureMap.set(ambientTexture.uniqueId, textureInfo);
                             this._exporter._extensionsPostExportTextures("exporter", textureInfo, ambientTexture);
                             return resolve(textureInfo);
