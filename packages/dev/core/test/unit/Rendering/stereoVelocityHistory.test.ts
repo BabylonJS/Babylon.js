@@ -318,9 +318,10 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
         function TrackBuffers(onUpdate?: (buffer: DataBuffer) => void): Map<DataBuffer, Float32Array> {
             const held = new Map<DataBuffer, Float32Array>();
             const create = engine.createDynamicVertexBuffer.bind(engine);
-            vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: FloatArray) => {
-                const buffer = create(data);
-                held.set(buffer, Float32Array.from(data as ArrayLike<number>));
+            vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: FloatArray | number) => {
+                const buffer = create(data as FloatArray);
+                // (a buffer recreated by its size after a context loss holds no defined data: zeros)
+                held.set(buffer, typeof data === "number" ? new Float32Array(4096) : Float32Array.from(data));
                 return buffer;
             });
             const update = engine.updateDynamicVertexBuffer.bind(engine);
@@ -351,7 +352,7 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
 
         // Draws the frames of thin instances with automatic previous matrices, and records what each draw reads: the previous and current
         // translations of the instances, and the uploads of the previous matrix buffer, in the order of the draws
-        function driveThinInstances(views: Views) {
+        function driveThinInstances(views: Views, restoreAtFrame = -1) {
             engine.getCaps().instancedArrays = true;
             scene.needsPreviousWorldMatrices = true;
             const events: { frame: number; what: "draw" | "previous upload"; eye?: string; previous?: number[]; current?: number[] }[] = [];
@@ -379,6 +380,10 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             for (frame = 0; frame < Moves.length; frame++) {
                 if (frame > 0 && Moves[frame] !== Moves[frame - 1]) {
                     mesh.thinInstanceSetMatrixAt(0, Matrix.Translation(Moves[frame], 0, 0));
+                }
+                if (frame === restoreAtFrame) {
+                    // the context is lost and restored between two frames: the buffers are created again
+                    engine["_rebuildGraphicsResources"]();
                 }
                 for (const view of views.views(left, right, alone)) {
                     scene.activeCamera = view;
@@ -424,6 +429,45 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
                 expect(mesh._thinInstanceDataStorage.previousMatrixSnapshot).toBeNull();
                 expect(mesh._thinInstanceDataStorage.previousMatrixHistoryBuffer).toBeNull();
             });
+
+            // After a context loss, the buffers are created again by their size only (their data was given by parts): the thin instances, still
+            // after their move, must be drawn with their matrices, and with the matrices of the previous frame as the previous ones
+            it.each([2, 4])("draw static thin instances with their matrices and previous matrices after a context loss (restored at frame %i)", (restoreAtFrame) => {
+                const { events } = driveThinInstances(views, restoreAtFrame);
+                const draws = events.filter((event) => event.what === "draw" && event.frame >= restoreAtFrame);
+                expect(draws.length).toBeGreaterThan(0);
+                for (const draw of draws) {
+                    expect(draw.current).toEqual([Moves[draw.frame], Still]);
+                    expect(draw.previous).toEqual([Moves[draw.frame - 1], Still]);
+                }
+                // and nothing is uploaded again on the steady frames after
+                const uploads = events.filter((event) => event.what === "previous upload" && event.frame > restoreAtFrame + 1 && event.frame > 3);
+                expect(uploads).toEqual([]);
+            });
+        });
+
+        // The previous matrices given by the app (thinInstanceSetBuffer("previousMatrix")) are given again to their buffer after a context loss too
+        it("give thin instance buffers set by the app their matrices again after a context loss", () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+            const matrices = new Float32Array(32);
+            const previousMatrices = new Float32Array(32);
+            Matrix.Translation(3, 0, 0).copyToArray(matrices, 0);
+            Matrix.Translation(Still, 0, 0).copyToArray(matrices, 16);
+            Matrix.Translation(2, 0, 0).copyToArray(previousMatrices, 0);
+            Matrix.Translation(Still, 0, 0).copyToArray(previousMatrices, 16);
+            mesh.thinInstanceSetBuffer("matrix", matrices, 16, false);
+            mesh.thinInstanceSetBuffer("previousMatrix", previousMatrices, 16, false);
+            // (updated by the app: the buffers do not keep their data)
+            mesh.thinInstanceBufferUpdated("matrix");
+            mesh.thinInstanceBufferUpdated("previousMatrix");
+            engine["_rebuildGraphicsResources"]();
+            const storage = mesh._thinInstanceDataStorage;
+            const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+            const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+            expect([current[12], current[28]]).toEqual([3, Still]);
+            expect([previous[12], previous[28]]).toEqual([2, Still]);
         });
 
         // Instance buffers written by the app (manual update of the world matrices) with automatic previous matrices: the previous matrices are

@@ -238,6 +238,19 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
     }
 }
 
+// After a context loss, the buffers of thin instances whose matrices were given by parts (they do not keep their data) are created again by
+// their size only: gives them their matrices again, and the automatic previous matrices on the next draw (the matrices drawn in the last frame)
+function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
+    const instancesCount = storage.instancesCount || undefined;
+    if (storage.matrixData) {
+        storage.matrixBuffer?.updateDirectly(storage.matrixData, 0, instancesCount);
+    }
+    if (storage.previousMatrixData) {
+        storage.previousMatrixBuffer?.updateDirectly(storage.previousMatrixData, 0, instancesCount);
+    }
+    storage.previousMatrixHistoryBuffer = null;
+}
+
 // Writes the previous world matrix of an instance kept by an eye of a rig after the first (see GetEyeIndex) into the instance data (the world
 // matrix itself the first time), and keeps the world matrix for the next frame of that eye, so that no eye reads another eye's frame
 function WriteEyePreviousWorldMatrix(matrices: Matrix[], slot: number, world: Matrix, data: Float32Array, offset: number): void {
@@ -2710,6 +2723,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 this._userInstancedBuffersStorage.vertexArrayObjects = {};
             }
         }
+        RestoreThinInstanceMatrices(this._thinInstanceDataStorage);
         this._internalMeshDataInfo._effectiveMaterial = null;
         super._rebuild(dispose);
     }
