@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { RegisterEnginesWebGPUExtensionsEngineAlpha } from "core/Engines/WebGPU/Extensions/engine.alpha.pure";
+import { RegisterAbstractEngineStates } from "core/Engines/AbstractEngine/abstractEngine.states.pure";
 import { WebGPUCacheRenderPipelineTree } from "core/Engines/WebGPU/webgpuCacheRenderPipelineTree";
 import { WebGPUMaterialContext } from "core/Engines/WebGPU/webgpuMaterialContext";
 import { type WebGPUPipelineContext } from "core/Engines/WebGPU/webgpuPipelineContext";
@@ -106,6 +108,51 @@ function createEngine(textureFloatLinearFiltering: boolean) {
 }
 
 describe("WebGPUEngine.createRenderPipelineAsync", () => {
+    it("reuses blended and opaque pipelines prepared together without changing the live alpha mode or depth mask", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+        engine.setDepthWrite(false); // independent of the current opaque blend mode
+        const entries = [Constants.ALPHA_MULTIPLY, Constants.ALPHA_DISABLE, Constants.ALPHA_ADD].map((alphaMode) => ({ effect, mesh, alphaMode, depthWrite: false }));
+
+        await Promise.all(engine.createRenderPipelineAsync(entries));
+
+        expect(engine.getAlphaMode()).toBe(Constants.ALPHA_DISABLE);
+        expect(engine.getDepthWrite()).toBe(false);
+        for (const entry of entries) {
+            engine.setAlphaMode(entry.alphaMode, true);
+            draw(effect, {});
+        }
+        expect(device.createRenderPipeline).not.toHaveBeenCalled();
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps the current blend equation and other targets' blend state when preparing a different blend mode", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+        engine.setAlphaMode(Constants.ALPHA_ADD, true, 1);
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+        engine.alphaState.setAlphaEquationParameters(Constants.GL_ALPHA_EQUATION_MAX, Constants.GL_ALPHA_EQUATION_MAX);
+
+        await Promise.all(
+            engine.createRenderPipelineAsync([
+                { effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY },
+                { effect, mesh, alphaMode: Constants.ALPHA_COMBINE },
+            ])
+        );
+
+        expect(engine.alphaState._blendEquationParameters[0]).toBe(Constants.GL_ALPHA_EQUATION_MAX);
+        expect(engine.getAlphaMode(1)).toBe(Constants.ALPHA_ADD);
+        draw(effect, {});
+        engine.setAlphaMode(Constants.ALPHA_MULTIPLY, true);
+        draw(effect, {});
+        expect(device.createRenderPipeline).not.toHaveBeenCalled();
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
+    });
+
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {
         const { engine, device, mesh, draw } = createEngine(true);
         const effect = createEffect(["albedoSampler", "shadowTexture0"]);
