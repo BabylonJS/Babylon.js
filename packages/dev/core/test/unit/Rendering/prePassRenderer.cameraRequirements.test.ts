@@ -1172,7 +1172,7 @@ describe("PrePassRenderer camera requirements", () => {
         }
     );
 
-    it("configures at the next check a render target that an effect draws when the prepass creates its post-process", () => {
+    it("configures a render target that an effect draws when the prepass creates its post-process before that draw", () => {
         // The viewport's effect needs depth. When the prepass creates its post-process, it draws a new render target with its own camera, whose
         // effect needs the normal attachment.
         const viewport = scene.activeCamera!;
@@ -1182,25 +1182,39 @@ describe("PrePassRenderer camera requirements", () => {
         // The null engine has no draw buffers to bind the prepass attachments to.
         vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
         let helper: Nullable<RenderTargetTexture> = null;
+        // The state of the prepass when the helper is cleared, before it draws.
+        const atClear: { enabled: boolean; prePass: boolean; normal: boolean; depth: boolean }[] = [];
         configuration.createPostProcess = () => {
             if (!helper) {
-                helper = new RenderTargetTexture("helper", 16, scene);
-                helper.renderList = [];
-                helper.useCameraPostProcesses = true;
-                helper.activeCamera = helperCamera;
-                helper.render();
+                const created = new RenderTargetTexture("helper", 16, scene);
+                helper = created;
+                created.renderList = [];
+                created.useCameraPostProcesses = true;
+                created.activeCamera = helperCamera;
+                created.onClearObservable.add(() => {
+                    atClear.push({
+                        enabled: !!created._prePassRenderTarget?.enabled,
+                        prePass: prePassRenderer.enabled,
+                        normal: prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE) !== -1,
+                        depth: prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE) !== -1,
+                    });
+                });
+                created.render();
             }
             return null as unknown as PostProcess;
         };
 
         scene.render();
-        expect(helper!._prePassRenderTarget).toBeTruthy();
 
-        // The next check for the same camera configures the helper for its camera.
+        // The helper's first draw already has its prepass, with the attachments of both effects.
+        expect(atClear).toEqual([{ enabled: true, prePass: true, normal: true, depth: true }]);
+
+        // So does the next check for the same camera.
         prePassRenderer.update();
 
         expect(helper!._prePassRenderTarget!.enabled).toBe(true);
         expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
     });
 
     it("does not notify an image processing observer again while a render target it draws as image processing stops being applied by post-process draws", () => {

@@ -342,6 +342,10 @@ export class PrePassRenderer {
     private _notifiedApplyByPostProcessFromUpdate: Nullable<boolean> = null;
     /** Whether image processing is applied by post-process according to the latest update, or to the pass that started the notification */
     private _applyByPostProcessToNotify = false;
+    /** The number of updates that configured the prepass, to notice an update started while the effects create their post-processes */
+    private _updateCount = 0;
+    /** Whether the effects are creating their post-processes, which the updates their render targets start do not do again */
+    private _isCreatingPostProcesses = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
     /**
@@ -922,28 +926,61 @@ export class PrePassRenderer {
             if (this.mrtCount !== previousMrtCount || this.renderTargets[i].count !== this.mrtCount) {
                 this.renderTargets[i].updateCount(this.mrtCount, { types: this._mrtTypes, formats: this._mrtFormats }, this._mrtNames.concat("prePass_DepthBuffer"));
             }
-
-            this.renderTargets[i]._resetPostProcessChain();
-
-            for (let j = 0; j < this._effectConfigurations.length; j++) {
-                if (this._effectConfigurations[j].enabled) {
-                    // TODO : subsurface scattering has 1 scene-wide effect configuration
-                    // solution : do not stock postProcess on effectConfiguration, but in the prepassRenderTarget (hashmap configuration => postProcess)
-                    // And call createPostProcess whenever the post process does not exist in the RT
-                    if (!this._effectConfigurations[j].postProcess && this._effectConfigurations[j].createPostProcess) {
-                        this._effectConfigurations[j].createPostProcess!();
-                    }
-
-                    if (this._effectConfigurations[j].postProcess) {
-                        this.renderTargets[i]._beforeCompositionPostProcesses.push(this._effectConfigurations[j].postProcess!);
-                    }
-                }
-            }
         }
+
+        // The post-processes that the effects have not created yet are added once the update has configured the prepass and created them.
+        this._buildPostProcessChains();
 
         this._reinitializeAttachments();
         this._setEnabled(true);
         this._updateGeometryBufferLayout();
+    }
+
+    /**
+     * Sets on each render target the post-processes of the enabled effects, which run before the composition.
+     */
+    private _buildPostProcessChains(): void {
+        for (let i = 0; i < this.renderTargets.length; i++) {
+            this.renderTargets[i]._resetPostProcessChain();
+
+            for (let j = 0; j < this._effectConfigurations.length; j++) {
+                // TODO : subsurface scattering has 1 scene-wide effect configuration
+                // solution : do not stock postProcess on effectConfiguration, but in the prepassRenderTarget (hashmap configuration => postProcess)
+                // And call createPostProcess whenever the post process does not exist in the RT
+                if (this._effectConfigurations[j].enabled && this._effectConfigurations[j].postProcess) {
+                    this.renderTargets[i]._beforeCompositionPostProcesses.push(this._effectConfigurations[j].postProcess!);
+                }
+            }
+        }
+    }
+
+    /**
+     * Creates the post-processes of the enabled effects that have none yet, once an update has configured the prepass. An effect can create and
+     * draw a render target as it creates its post-process: that render target then starts its own update, which configures the prepass for it
+     * before it draws.
+     */
+    private _createEffectPostProcesses(): void {
+        if (this._isCreatingPostProcesses) {
+            return;
+        }
+
+        let created = false;
+        this._isCreatingPostProcesses = true;
+        try {
+            // An update started meanwhile can register more effects, which are created in turn.
+            for (let i = 0; i < this._effectConfigurations.length; i++) {
+                const configuration = this._effectConfigurations[i];
+                if (configuration.enabled && !configuration.postProcess && configuration.createPostProcess) {
+                    configuration.createPostProcess();
+                    created = true;
+                }
+            }
+        } finally {
+            this._isCreatingPostProcesses = false;
+            if (created) {
+                this._buildPostProcessChains();
+            }
+        }
     }
 
     private _disable() {
@@ -1434,6 +1471,14 @@ export class PrePassRenderer {
             this._renderTargetsCreatedDuringUpdate.length = 0;
         }
 
+        // The effects create their post-processes once the prepass is configured, so that a render target they create and draw is configured
+        // before it draws. The update it starts then notifies the observers of its own setting, which is the latest.
+        const updateCount = this._updateCount;
+        this._createEffectPostProcesses();
+        if (this._updateCount !== updateCount) {
+            return;
+        }
+
         // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
         // draw is configured before it draws.
         this._setApplyByPostProcess(applyByPostProcess, true);
@@ -1491,6 +1536,7 @@ export class PrePassRenderer {
      * @returns true if image processing is applied by post-process
      */
     private _updateRenderTargets(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): boolean {
+        this._updateCount++;
         this._cameraForUpdate = camera;
         this._inheritedCameraForUpdate = inheritedCamera;
         this._setCamerasForUpdate(cameras);
@@ -1563,7 +1609,7 @@ export class PrePassRenderer {
             this._enable();
         }
 
-        // A render target created after the requirements were recorded, as an effect created its post-process, is configured by the next check.
+        // A render target created after the requirements were recorded is configured by the next check.
         if (this._cameraRequirements.length !== this.renderTargets.length) {
             this._hasStaleRequirements = true;
         }
