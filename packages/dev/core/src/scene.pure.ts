@@ -5451,9 +5451,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.activeCameras = selection.cameras;
             }
         } else if (this._isCameraInScene(selection.camera)) {
+            // Its observers are notified with its render pass, as for the camera restored after the render targets.
+            this._engine.currentRenderPassId = selection.camera.renderPassId;
             this.activeCamera = selection.camera;
         } else {
-            // The camera the frame drew, selected without onActiveCameraChanged, stays active: its observers are notified now.
+            // The camera the frame drew, selected without onActiveCameraChanged, stays active: its observers are notified now, with its render pass.
+            this._engine.currentRenderPassId = selection.preparedCamera.renderPassId;
             this.onActiveCameraChanged.notifyObservers(this);
         }
     }
