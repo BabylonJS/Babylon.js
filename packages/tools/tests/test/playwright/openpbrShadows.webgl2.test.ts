@@ -2,7 +2,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { expect, test, type Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateInitEngine, getGlobalConfig } from "@tools/test-tools";
-import { expectOpenPBRShadows, renderOpenPBRShadowsAsync } from "./openpbrShadows.shared";
+import { expectOpenPBRShadows, LastPublishedVersionWithoutOpenPBRShadows, renderOpenPBRShadowsAsync } from "./openpbrShadows.shared";
+import { skipOnPublishedBuildsUpToAsync } from "./publishedBuild.utils";
 
 test("OpenPBRMaterial receives every kind of shadow as PBRMaterial does", async ({ page }) => {
     expectOpenPBRShadows(await renderOpenPBRShadowsAsync(page, "webgl2"));
@@ -67,6 +68,9 @@ const renderSamplerLimitAsync = async (page: Page, cascaded: boolean): Promise<S
     await page.route("**/blue_noise_rgb.png", async (route) => await route.fulfill({ contentType: "image/png", body: Buffer.from(BlueNoisePng, "base64") }));
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
+    // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
+    await page.waitForFunction(() => !!window.BABYLON?.Engine);
+    await skipOnPublishedBuildsUpToAsync(page, LastPublishedVersionWithoutOpenPBRShadows);
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName: "webgl2" });
 

@@ -19,6 +19,9 @@ type ShadowCase = {
 };
 
 /** Everything the OpenPBR shadow tests read back. */
+/** The last version published on the production CDN whose OpenPBRMaterial does not receive shadows. */
+export const LastPublishedVersionWithoutOpenPBRShadows = "9.38.1";
+
 export type OpenPBRShadowResults = {
     /** Each kind of shadow, on an OpenPBR floor and on a PBR floor. */
     cases: ShadowCase[];
@@ -43,7 +46,7 @@ export const renderOpenPBRShadowsAsync = async (page: Page, engineName: string):
     await page.waitForSelector("#babylon-canvas");
     // Check the version first: a published build older than OpenPBRMaterial would never pass the wait below.
     await page.waitForFunction(() => !!window.BABYLON?.Engine);
-    await skipOnPublishedBuildsUpToAsync(page, "9.38.0");
+    await skipOnPublishedBuildsUpToAsync(page, LastPublishedVersionWithoutOpenPBRShadows);
     await page.waitForFunction(() => !!window.BABYLON?.OpenPBRMaterial);
     await page.evaluate(evaluateInitEngine, { engineName });
 
