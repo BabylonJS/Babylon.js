@@ -1900,6 +1900,12 @@ export class ShadowGenerator implements IShadowGenerator {
                 }
             }
 
+            // Built-in WGSL can reuse the light direction from the shadow pass scene buffer.
+            // Custom shaders and shadow depth wrappers retain the lightDataSM uniform.
+            if (useNormal && this._shaderLanguage === ShaderLanguage.WGSL && !this.customShaderOptions && this._light.getTypeID() === Light.LIGHTTYPEID_DIRECTIONALLIGHT) {
+                defines.push("#define SM_DIRECTIONFROMVIEW");
+            }
+
             // Get correct effect
             const join = defines.join("\n");
             if (cachedDefines !== join) {

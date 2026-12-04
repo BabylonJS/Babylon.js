@@ -1,4 +1,4 @@
-#if SM_NORMALBIAS == 1
+#if SM_NORMALBIAS == 1 && !defined(SM_DIRECTIONFROMVIEW)
     uniform lightDataSM: vec3f;
 #endif
 
