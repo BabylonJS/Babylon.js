@@ -404,6 +404,15 @@ describe("PrePassRenderer camera requirements", () => {
         expect(viewport.renderPassId).not.toBe(viewport.outputRenderTarget.renderPassId);
         expect(lastChange).toEqual({ camera: "viewport", renderPassId: viewport.outputRenderTarget.renderPassId });
         expect(scene.activeCamera).toBe(viewport);
+
+        // The viewport's meshes draw in the next frame with the render pass its observers were notified with.
+        vi.mocked(prePassRenderer._updateForFrame).mockRestore();
+        const atDrawPhase: { camera?: string; renderPassId: number }[] = [];
+        scene.onBeforeDrawPhaseObservable.add(() => {
+            atDrawPhase.push({ camera: scene.activeCamera?.name, renderPassId: engine.currentRenderPassId });
+        });
+        scene.render();
+        expect(atDrawPhase).toEqual([lastChange]);
     });
 
     it("puts the last camera checked first in new active cameras for the frame when an observer of the check after the render targets keeps replacing the first one, and selects the observer's cameras after it", () => {

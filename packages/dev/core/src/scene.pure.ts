@@ -5463,10 +5463,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /**
      * Gets the render pass that a camera draws its materials with: that of its output render target, if it has one.
+     * @internal
      * @param camera The camera
      * @returns the render pass ID
      */
-    private _getCameraRenderPassId(camera: Camera): number {
+    public _getCameraRenderPassId(camera: Camera): number {
         return camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
     }
 
