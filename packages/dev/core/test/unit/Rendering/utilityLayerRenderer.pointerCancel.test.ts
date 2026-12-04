@@ -358,6 +358,46 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         layer.dispose();
     });
 
+    it.each([
+        ["on the layer's mesh, now behind a mesh of the main scene", -3, 0],
+        ["on a mesh of the main scene, the layer's mesh having moved away", 3, 10],
+    ] as const)(
+        "a depth-tested layer still tells its consumer that the pointer of a press canceled %s left when an observer of the layer's pointer up throws, and the error surfaces",
+        (_, mainZ, layerX) => {
+            const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+            const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+            layer.mainSceneTrackerPredicate = (mesh) => mesh === layerMesh;
+            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const onLayer = layer.utilityLayerScene.pickWithRay(ray)!;
+            expect(onLayer.pickedMesh).toBe(layerMesh);
+            const failure = new Error("pointer up observer");
+            layer.utilityLayerScene.onPointerObservable.add(() => {
+                throw failure;
+            }, PointerEventTypes.POINTERUP);
+            const log: string[] = [];
+            layer.onPointerOutObservable.add((pointerId, eventState) => {
+                const pointerInfo = eventState.userInfo as PointerInfoBase | undefined;
+                log.push(`out #${pointerId}${pointerInfo && (pointerInfo.event as IPointerEvent)._pressCanceled ? " canceled" : ""}`);
+            });
+            scene.simulatePointerMove(onLayer, pointerEventInit);
+            scene.simulatePointerDown(onLayer, pointerEventInit);
+            const mainMesh = createBox("mainMesh", scene);
+            mainMesh.position.z = mainZ;
+            mainMesh.computeWorldMatrix(true);
+            layerMesh.position.x = layerX;
+            layerMesh.computeWorldMatrix(true);
+            const endPick = scene.pickWithRay(ray)!;
+            expect(endPick.pickedMesh).toBe(mainMesh);
+
+            expect(() => scene._inputManager._simulatePointerCancel(endPick, pointerEventInit)).toThrow(failure);
+
+            expect(log).toEqual(["out #200 canceled"]);
+            expect((layer as any)._lastPointerEvents[200]).toBeUndefined();
+            expect(Object.keys((layer as any)._pointerCaptures)).toEqual([]);
+            layer.dispose();
+        }
+    );
+
     /**
      * The layer keeps per-pointer state only while a press is on. XR pointer ids grow with every new input source, so a
      * scene kept across sessions sees many ids: each press below uses a new one, on each kind of layer, pressed on the

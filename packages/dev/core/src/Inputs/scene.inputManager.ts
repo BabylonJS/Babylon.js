@@ -117,9 +117,10 @@ export class InputManager {
     // A canceled press notifies what its own pointer pressed, whatever the other pointers pressed before or since.
     private _simulatedPressedMeshes = new Map<number, Nullable<AbstractMesh>>();
     private _simulatedPressedSpritePicks = new Map<number, PickingInfo>();
-    // The pointer type of each of those presses, in a record of its own: its identity tells the press apart from a later press
-    // of the same pointer (see _cancelSimulatedPresses)
-    private _simulatedPresses = new Map<number, { pointerType: string }>();
+    // Every simulated press, by pointer id, from its simulated pointer down (whether or not a pre-pointer observer consumes
+    // it) until the simulated pointer up or cancel that ends it: its pointer type and its owner, the object that dispatched
+    // it, if any (see _simulatePointerDown). The record's identity tells the press apart from a later press of the same pointer.
+    private _simulatedPresses = new Map<number, { pointerType: string; owner: Nullable<object> }>();
     // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
     // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
     private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
@@ -421,24 +422,40 @@ export class InputManager {
      * @param pointerEventInit - pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
      */
     public simulatePointerDown(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        this._simulatePointerDown(pickResult, pointerEventInit, null);
+    }
+
+    /**
+     * Simulates a pointer down (see simulatePointerDown) whose press belongs to an owner, which can cancel it later (see
+     * _cancelSimulatedPresses). The press is recorded before the pre-pointer observers run, so it lasts until its pointer up
+     * or cancel even if one of them consumes the pointer down (e.g. a GUI control).
+     * @param pickResult the pick of the pointer down
+     * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
+     * @param owner the owner of the press, or null for none
+     * @internal
+     */
+    public _simulatePointerDown(pickResult: PickingInfo, pointerEventInit: PointerEventInit | undefined, owner: Nullable<object>): void {
         const evt = new PointerEvent("pointerdown", pointerEventInit);
         evt.inputIndex = evt.button + 2;
 
         // A new press of this pointer replaces whatever it pressed before, even if an observer skips this pointer down.
         this._endSimulatedPress(evt.pointerId);
+        const press = { pointerType: evt.pointerType, owner };
+        this._simulatedPresses.set(evt.pointerId, press);
 
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
             return;
         }
 
-        this._processPointerDown(pickResult, evt, true);
+        this._processPointerDown(pickResult, evt, press);
     }
 
-    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, simulated = false): void {
+    private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, simulatedPress?: object): void {
         const scene = this._scene;
+        // What the press began on, unless a pre-pointer observer ended it or started another press of this pointer meanwhile
+        const simulated = !!simulatedPress && this._simulatedPresses.get(evt.pointerId) === simulatedPress;
         if (simulated) {
             this._simulatedPressedMeshes.set(evt.pointerId, pickResult?.pickedMesh ?? null);
-            this._simulatedPresses.set(evt.pointerId, { pointerType: evt.pointerType });
         }
         if (pickResult?.pickedMesh) {
             this._pickedDownMesh = pickResult.pickedMesh;
@@ -640,22 +657,22 @@ export class InputManager {
     }
 
     /**
-     * Cancels (see _simulatePointerCancel) the simulated presses that have not ended of the pointers whose ids are in a range,
-     * e.g. those an XR session that is over gave its inputs: a press whose input would have released it on its next frame gets
-     * no such frame. Every other press goes on, whatever its pointer type. Each press is canceled even if an observer of an
-     * earlier one throws; the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
-     * @param firstPointerId the first pointer id of the range
-     * @param endPointerId the pointer id that follows the range
+     * Cancels (see _simulatePointerCancel) the simulated presses of an owner that have not ended, e.g. those the inputs of an
+     * XR session that is over dispatched: a press whose input would have released it on its next frame gets no such frame.
+     * Every other press goes on, whatever its pointer id or type, including a press of another owner or of none that reuses
+     * the pointer id of one of the owner's ended presses. Each press is canceled even if an observer of an earlier one throws;
+     * the first error surfaces afterwards. A press that an observer ends or starts meanwhile is left alone.
+     * @param owner the owner whose presses are canceled
      * @internal
      */
-    public _cancelSimulatedPresses(firstPointerId: number, endPointerId: number): void {
+    public _cancelSimulatedPresses(owner: object): void {
         if (!this._simulatedPresses.size) {
             return;
         }
-        // The presses held now, and only those
-        const presses: Array<[number, { pointerType: string }]> = [];
+        // The owner's presses held now, and only those
+        const presses: Array<[number, { pointerType: string; owner: Nullable<object> }]> = [];
         for (const entry of this._simulatedPresses) {
-            if (entry[0] >= firstPointerId && entry[0] < endPointerId) {
+            if (entry[1].owner === owner) {
                 presses.push(entry);
             }
         }

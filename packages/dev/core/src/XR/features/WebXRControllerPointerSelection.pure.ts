@@ -228,6 +228,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             screenCoordinates?: { x: number; y: number };
             // set from the moment a pointer down is delivered until a pointer up is, so that a teardown releases a held pointer once
             pointerDownTriggered?: boolean;
+            // set while the pointer's last move was over something (see _moveOffEverything)
+            hovering?: boolean;
             finalPointerUpTriggered?: boolean;
             // set when a switch of selection ended the press, until the input's own release of it or its next press
             pressEndedBySwitch?: boolean;
@@ -613,6 +615,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     if (controllerData.pointerDownTriggered) {
                         this._endPressOnNearTakeover(controllerData);
                     }
+                    // Near interaction's pointer is another one: what this pointer hovered hears that it left, before near
+                    // interaction's events, whether or not it was pressed.
+                    this._moveOffEverything(controllerData);
                 }
                 return;
             }
@@ -636,6 +641,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 controllerData.selectionMesh.isVisible = false;
                 controllerData.laserPointer.isVisible = false;
                 controllerData.pick = null;
+                // The pointer moves no more: what it hovered hears that it left
+                this._moveOffEverything(controllerData);
                 continue;
             }
 
@@ -851,7 +858,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 return;
             }
             const pick = controllerData.pick;
-            this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
+            this._pointerMove(controllerData, pick, pointerEventInit);
 
             oldPick = pick;
         });
@@ -887,7 +894,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     this._pointerUp(controllerData, pick, pointerEventInit);
                 }
             } else {
-                this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, controllerData.pick, pointerEventInit);
+                this._pointerMove(controllerData, controllerData.pick, pointerEventInit);
             }
         });
         // A touch ends when its input source is removed during the session: the release that removal schedules waits for the
@@ -911,7 +918,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
             if (controllerData.pick) {
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, controllerData.pick, pointerEventInit);
+                this._pointerMove(controllerData, controllerData.pick, pointerEventInit);
             }
         });
         if (xrController.inputSource.gamepad) {
@@ -1291,7 +1298,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         let firstError: unknown;
         try {
             if (type === PointerEventTypes.POINTERDOWN) {
-                this._scene.simulatePointerDown(pick!, pointerEventInit);
+                // The press belongs to the session: if it ends while the press is held, its cleanup cancels the press, even
+                // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down.
+                this._scene._inputManager._simulatePointerDown(pick!, pointerEventInit, this._xrSessionManager);
             } else if (type === PointerEventTypes.POINTERUP) {
                 if (canceled || !pick) {
                     this._scene._inputManager._simulatePointerCancel(pick || new PickingInfo(), pointerEventInit);
@@ -1372,6 +1381,39 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
+     * Delivers a controller's pointer move.
+     * @param controllerData the controller
+     * @param pick the pick to deliver the event with
+     * @param pointerEventInit the event's init
+     */
+    private _pointerMove(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+        controllerData.hovering = pick.hit;
+        this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
+    }
+
+    /**
+     * Moves a pointer whose last move was over something onto nothing, so that what it hovered hears that it left (Pointer
+     * Events: pointerout), when this feature stops moving it: near interaction takes the input over, or selection switches to
+     * another controller. Its pick hits nothing, and its ray, of length 0, reaches nothing wherever a pre-pointer observer (e.g.
+     * a utility layer) picks along it. During a pointer event this feature is delivering, it waits for the next frame.
+     * @param controllerData the controller
+     */
+    private _moveOffEverything(controllerData: (typeof this._controllers)[string]): void {
+        if (!controllerData.hovering || controllerData.detached || this._pointerDispatchDepth > 0) {
+            return;
+        }
+        controllerData.hovering = false;
+        const pointerEventInit: PointerEventInit = {
+            pointerId: controllerData.id,
+            pointerType: "xr",
+        };
+        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+        const pick = new PickingInfo();
+        pick.ray = new Ray(controllerData.tmpRay.origin.clone(), controllerData.tmpRay.direction.clone(), 0);
+        this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
+    }
+
+    /**
      * Delivers a controller's pointer up. The pointer is released from here on, so a teardown during the up does not release
      * it again.
      * @param controllerData the controller
@@ -1433,6 +1475,11 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         controllerData.pressEndedBySwitch = true;
         const completed = !!controllerData.releasedByInput;
         const pick = completed ? this._pickWithControllerRay(controllerData) : null;
+        if (controllerData.detached || !controllerData.pointerDownTriggered) {
+            // The pick runs the selection predicate, which can detach this feature or the controller: their teardown released
+            // the press, with its one pointer up.
+            return;
+        }
         if (this._pointerDispatchDepth > 0) {
             controllerData.switchEndPending = completed ? 3 : 1;
             controllerData.takeoverPick = pick;

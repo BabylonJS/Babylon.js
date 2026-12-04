@@ -400,19 +400,24 @@ describe("InputManager simulated presses", () => {
     });
 
     /**
-     * The presses of an XR session that is over are canceled, each once, with no target: those of the pointers the session
-     * gave its inputs (a range of ids), and only those, whatever the pointer types (an application's own press with an XR-like
-     * type is not the session's).
+     * The presses of an owner (e.g. an XR session that is over) are canceled, each once, with no target: the presses it
+     * dispatched, and only those, whatever their pointer ids and types. Another owner's press goes on, and so does a press of
+     * no owner that reuses the pointer id of one of the owner's ended presses.
      * A press an observer of one of those cancels starts, or ends, is left to it; a throwing observer does not keep the other
      * presses from being canceled.
      */
-    it("canceling the presses of given pointers cancels each of them once, on nothing, and leaves every other press going", () => {
-        scene.simulatePointerDown(picks.A, { pointerId: 1, pointerType: "xr" });
-        scene.simulatePointerDown(picks.B, { pointerId: 2, pointerType: "xr-near" });
+    it("canceling the presses of an owner cancels each of them once, on nothing, and leaves every other press going", () => {
+        const owner = {};
+        const otherOwner = {};
+        const inputManager = scene._inputManager;
+        inputManager._simulatePointerDown(picks.A, { pointerId: 1, pointerType: "xr" }, owner);
+        inputManager._simulatePointerDown(picks.B, { pointerId: 2, pointerType: "xr-near" }, owner);
+        inputManager._simulatePointerDown(picks.A, { pointerId: 3, pointerType: "xr" }, otherOwner);
         scene.simulatePointerDown(picks.A, { pointerId: 10, pointerType: "mouse" });
-        scene.simulatePointerDown(picks.none, { pointerId: 4, pointerType: "xr" });
+        // The owner's pointer 4 is retired; an application then presses with that id, and with an XR-like pointer type
+        inputManager._simulatePointerDown(picks.none, { pointerId: 4, pointerType: "xr" }, owner);
         scene.simulatePointerUp(picks.none, { pointerId: 4, pointerType: "xr" });
-        // An application's simulated press, with a pointer type of its own
+        scene.simulatePointerDown(picks.B, { pointerId: 4, pointerType: "mouse" });
         scene.simulatePointerDown(picks.B, { pointerId: 11, pointerType: "xr-custom" });
         const canceled: string[] = [];
         scene.onPointerObservable.add((pointerInfo) => {
@@ -421,32 +426,58 @@ describe("InputManager simulated presses", () => {
         }, PointerEventTypes.POINTERUP);
         log.length = 0;
 
-        scene._inputManager._cancelSimulatedPresses(1, 5);
+        inputManager._cancelSimulatedPresses(owner);
 
         expect(canceled).toEqual(["xr#1 on nothing canceled", "xr-near#2 on nothing canceled"]);
         expect(log).toEqual(["A:out", "up#1", "B:out", "up#2"]);
-        expect([...pressedMeshes().keys()]).toEqual([10, 11]);
-        scene._inputManager._cancelSimulatedPresses(1, 5);
+        expect([...pressedMeshes().keys()]).toEqual([3, 10, 4, 11]);
+        inputManager._cancelSimulatedPresses(owner);
         expect(canceled.length).toBe(2);
+        // The other owner's press is its own to cancel
+        inputManager._cancelSimulatedPresses(otherOwner);
+        expect(canceled).toEqual(["xr#1 on nothing canceled", "xr-near#2 on nothing canceled", "xr#3 on nothing canceled"]);
     });
 
-    it("canceling the presses of given pointers: each press even after an observer throws, and not one an observer starts or ends meanwhile", () => {
+    it("a press is its owner's from its pointer down, even when a pre-pointer observer consumes that pointer down", () => {
+        const owner = {};
+        const consume = scene.onPrePointerObservable.add((pointerInfo) => {
+            pointerInfo.skipOnPointerObservable = true;
+        }, PointerEventTypes.POINTERDOWN);
+        scene._inputManager._simulatePointerDown(picks.A, { pointerId: 1, pointerType: "xr-near" }, owner);
+        scene.onPrePointerObservable.remove(consume);
+        expect(log).toEqual([]);
+        const heard: string[] = [];
+        scene.onPrePointerObservable.add((pointerInfo) => {
+            const event = pointerInfo.event as IPointerEvent;
+            heard.push(`pre up#${event.pointerId}${event._pressCanceled ? " canceled" : ""}`);
+        }, PointerEventTypes.POINTERUP);
+
+        scene._inputManager._cancelSimulatedPresses(owner);
+
+        // The canceled pointer up reaches the pre-pointer observer that took the down; the scene never pressed the mesh.
+        expect(heard).toEqual(["pre up#1 canceled"]);
+        expect(log).toEqual(["up#1"]);
+        expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
+    });
+
+    it("canceling the presses of an owner: each press even after an observer throws, and not one an observer starts or ends meanwhile", () => {
+        const owner = {};
         for (const pointerId of [1, 2, 3]) {
-            scene.simulatePointerDown(picks.A, { pointerId, pointerType: "xr" });
+            scene._inputManager._simulatePointerDown(picks.A, { pointerId, pointerType: "xr" }, owner);
         }
         const error = new Error("observer");
         scene.onPointerObservable.add((pointerInfo) => {
             const pointerId = (pointerInfo.event as IPointerEvent).pointerId;
             if (pointerId === 1) {
                 // A new press of the canceled pointer, and the end of another pointer's press
-                scene.simulatePointerDown(picks.B, { pointerId: 1, pointerType: "xr" });
+                scene._inputManager._simulatePointerDown(picks.B, { pointerId: 1, pointerType: "xr" }, owner);
                 scene.simulatePointerUp(picks.A, { pointerId: 2, pointerType: "xr" });
                 throw error;
             }
         }, PointerEventTypes.POINTERUP);
         log.length = 0;
 
-        expect(() => scene._inputManager._cancelSimulatedPresses(1, 4)).toThrow(error);
+        expect(() => scene._inputManager._cancelSimulatedPresses(owner)).toThrow(error);
 
         // Pointer 1 was canceled once and pressed B again; pointer 2's press ended with its own up; pointer 3 was canceled.
         expect(log.filter((entry) => entry.startsWith("up#"))).toEqual(["up#1", "up#2", "up#3"]);

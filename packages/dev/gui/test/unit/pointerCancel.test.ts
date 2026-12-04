@@ -10,7 +10,7 @@ import { NullEngine } from "core/Engines/nullEngine";
 import { type IPointerEvent } from "core/Events/deviceInputEvents";
 import { PointerEventTypes, PointerInfo } from "core/Events/pointerEvents";
 import { StandardMaterial } from "core/Materials/standardMaterial";
-import { Vector3 } from "core/Maths/math.vector";
+import { Quaternion, Vector3 } from "core/Maths/math.vector";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
@@ -18,7 +18,7 @@ import { SceneLoader } from "core/Loading/sceneLoader";
 import { TransformNode } from "core/Meshes/transformNode";
 import { Observable } from "core/Misc/observable";
 import { Scene } from "core/scene";
-import { WebXRControllerPointerSelection, WebXRSessionManager } from "core/XR";
+import { WebXRControllerPointerSelection, WebXRNearInteraction, WebXRSessionManager } from "core/XR";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
 import { Button } from "gui/2D/controls/button";
 import { ColorPicker } from "gui/2D/controls/colorpicker";
@@ -191,7 +191,7 @@ describe("GUI controls and a canceled XR press", () => {
             }
             return pickAtTheEnd!;
         };
-        return { frame, trigger, end, endDuringFrame, pick };
+        return { frame, trigger, end, endDuringFrame, pick, sessionManager, xrInput, feature, controller };
     }
 
     /** Counts a 3D control's pointer notifications. */
@@ -280,6 +280,101 @@ describe("GUI controls and a canceled XR press", () => {
             expect(counts.click).toBe(0);
             expect(counts.up).toBe(1);
             expect(Object.keys(manager._lastControlDown)).toEqual([]);
+        });
+    });
+
+    /**
+     * The far pointer hovers button A, unpressed, and near interaction takes the input over (its own pointer id). What the far
+     * pointer hovered hears that it left, before near interaction's events: A is not left lit, also when near interaction's
+     * pointer lands on A itself. When the fingertip leaves, what near interaction's pointer hovered hears that it left too.
+     */
+    describe("GUI3D hover when near interaction takes the input over", () => {
+        let manager: GUI3DManager;
+
+        beforeEach(() => {
+            manager = new GUI3DManager(scene);
+        });
+
+        afterEach(() => {
+            manager.dispose();
+        });
+
+        function createButton(name: string, x: number) {
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const mesh = MeshBuilder.CreateBox(name, { size: 1 }, utilityLayerScene);
+            mesh.material = new StandardMaterial(name, utilityLayerScene);
+            mesh.position.x = x;
+            mesh.computeWorldMatrix(true);
+            const button = new MeshButton3D(mesh, name);
+            manager.addControl(button);
+            const heard: string[] = [];
+            button.onPointerEnterObservable.add(() => heard.push("enter"));
+            button.onPointerOutObservable.add(() => heard.push("out"));
+            button.onPointerClickObservable.add(() => heard.push("click"));
+            return { mesh, button, heard };
+        }
+
+        it.each([
+            ["another button", "B"],
+            ["the button the far pointer hovered", "A"],
+        ] as const)("near interaction's pointer lands on %s: the far pointer's hover of A ends first, and every hover ends when the fingertip leaves", async (_, landing) => {
+            const a = createButton("A", 0);
+            const b = createButton("B", 3);
+            const xr = await enterXR();
+            xr.frame();
+            xr.frame();
+            expect(xr.pick().pickedMesh).toBe(a.mesh);
+            expect(a.heard).toEqual(["enter"]);
+
+            // A motion controller's interaction point is in front of its pointer
+            xr.controller.pointer.rotationQuaternion = Quaternion.Identity();
+            const near = new WebXRNearInteraction(xr.sessionManager, {
+                xrInput: xr.xrInput,
+                farInteractionFeature: xr.feature,
+                useUtilityLayer: true,
+                customUtilityLayerScene: manager.utilityLayer!.utilityLayerScene,
+            });
+            near.attach();
+            const nearData = (near as any)._controllers["controller"];
+            nearData.touchCollisionMesh.isPickable = false;
+            const landingMesh = landing === "A" ? a.mesh : b.mesh;
+            let reach = true;
+            vi.spyOn(near as any, "_pickWithSphere").mockImplementation((...args: unknown[]) => {
+                // A hover of the landing button, in the utility layer only
+                if (!reach || args[2] !== manager.utilityLayer!.utilityLayerScene || (args[1] as number) < 0.1) {
+                    return null;
+                }
+                const pick = new PickingInfo();
+                pick.hit = true;
+                pick.pickedMesh = landingMesh;
+                // Off the origin, which near interaction takes for no point
+                pick.pickedPoint = landingMesh.position.add(new Vector3(0, 0.25, 0));
+                pick.distance = 0.05;
+                pick.originMesh = nearData.touchCollisionMesh;
+                return pick;
+            });
+
+            xr.frame();
+            xr.frame();
+
+            expect((xr.feature as any)._controllers["controller"].disabledByNearInteraction).toBe(true);
+            const landedOnA = landing === "A";
+            expect({ a: a.heard, aEnterCount: (a.button as any)._enterCount, b: b.heard }).toEqual({
+                a: landedOnA ? ["enter", "out", "enter"] : ["enter", "out"],
+                aEnterCount: landedOnA ? 1 : 0,
+                b: landedOnA ? [] : ["enter"],
+            });
+
+            reach = false;
+            xr.frame();
+
+            // No pointer is over either button (-1: never entered)
+            expect((a.button as any)._enterCount).toBe(0);
+            expect((b.button as any)._enterCount).toBe(landing === "A" ? -1 : 0);
+            expect(a.heard.filter((entry) => entry === "out").length).toBe(landing === "A" ? 2 : 1);
+            expect(b.heard).toEqual(landing === "A" ? [] : ["enter", "out"]);
+            expect(Object.keys(manager._lastControlOver)).toEqual([]);
+            near.dispose();
         });
     });
 

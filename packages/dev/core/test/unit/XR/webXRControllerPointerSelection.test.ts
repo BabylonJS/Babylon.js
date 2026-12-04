@@ -578,7 +578,7 @@ describe("WebXRControllerPointerSelection", () => {
             xrInput.onControllerAddedObservable.notifyObservers(inputSource);
             const controllerData = (feature as any)._controllers["ctrl-right"];
             controllerData.pick = new PickingInfo();
-            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+            const pointerDown = vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation(() => {});
             const pointerUp = vi.spyOn(scene, "simulatePointerUp").mockImplementation(() => scene);
             const frame = () => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
 
@@ -614,7 +614,7 @@ describe("WebXRControllerPointerSelection", () => {
             xrInput.onControllerAddedObservable.notifyObservers(inputSource);
             const controllerData = (feature as any)._controllers["screen-0"];
             controllerData.pick = new PickingInfo();
-            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+            const pointerDown = vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation(() => {});
             const pointerUp = vi.spyOn(scene, "simulatePointerUp").mockImplementation(() => scene);
             const frame = () => sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
 
@@ -724,7 +724,7 @@ describe("WebXRControllerPointerSelection", () => {
             });
             const frameObservers = () => sessionManager.onXRFrameObservable.observers.length;
             const observersBefore = frameObservers();
-            const pointerDown = vi.spyOn(scene, "simulatePointerDown").mockImplementation(() => scene);
+            const pointerDown = vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation(() => {});
 
             // A select from the left input source reaches both controllers' listeners; only the left one waits for a frame.
             for (const controllerListeners of listeners) {
@@ -2748,6 +2748,34 @@ describe("WebXRControllerPointerSelection", () => {
                     expect(setup.delivered.filter((event) => event.nested)).toEqual([]);
                 }
             );
+
+            it("select events with near interaction running first in the frame: a selection predicate that detaches this feature during the takeover's repick leaves the press its one pointer up", async () => {
+                const { hit, setup, log, run } = await setUpFarAndNear("select events");
+                setup.feature.detach();
+                setup.feature.attach();
+                setup.frame();
+                run("far press");
+                setup.select("selectend");
+                let detachDuringPick = false;
+                setup.feature.raySelectionPredicate = () => {
+                    if (detachDuringPick) {
+                        detachDuringPick = false;
+                        setup.feature.detach();
+                    }
+                    return true;
+                };
+                detachDuringPick = true;
+
+                run("near hover");
+                setup.frame();
+                setup.frame();
+
+                expect(setup.feature.attached).toBe(false);
+                expect(log.filter((entry) => entry.startsWith("xr up"))).toHaveLength(1);
+                expect(log[0]).toBe("xr down on target");
+                expect(hit.onPick.mock.calls.length).toBeLessThanOrEqual(1);
+                expect(scenePressHeld(setup.pointerId)).toBe(false);
+            });
 
             it("gamepad button with near interaction: a near touch held when the session ends gets one canceled pointer up and leaves no press behind, session after session on the same scene", async () => {
                 const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
