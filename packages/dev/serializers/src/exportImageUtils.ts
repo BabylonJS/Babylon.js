@@ -159,7 +159,12 @@ export function EncodeLinearRGBAsSRGB(pixels: Uint8Array | Float32Array): Uint8A
  */
 export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8Array> {
     await WhenTextureReadyAsync(texture);
-    const engine = texture.getInternalTexture()!.getEngine();
+    const internalTexture = texture.getInternalTexture()!;
+    const engine = internalTexture.getEngine();
+    // readPixels reads a whole 2D texture, but not a slice of a 3D texture, a face of a cube or a layer of an array
+    if (texture.isCube || texture.is3D || texture.is2DArray || internalTexture.is3D || internalTexture.is2DArray) {
+        throw new Error("only the texels of a 2D texture are read back");
+    }
     // Compressed texels could only be read back by drawing them, which would change the engine's state
     if (IsCompressedSRGBFormat(texture.textureFormat) !== undefined) {
         throw new Error("its compressed texels cannot be read back without drawing");

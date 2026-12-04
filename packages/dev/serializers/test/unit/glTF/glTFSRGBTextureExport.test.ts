@@ -252,6 +252,18 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         }
     });
 
+    it("reads back only 2D textures", async () => {
+        const texture = createTexture("volume", linearTexels, true);
+        const internal = texture.getInternalTexture()!;
+        const readPixels = vi.spyOn(texture, "readPixels");
+        for (const kind of ["is3D", "is2DArray", "isCube"] as const) {
+            internal[kind] = true;
+            await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow("2D");
+            internal[kind] = false;
+        }
+        expect(readPixels).not.toHaveBeenCalled();
+    });
+
     it("exports a delayed linear texture that has no internal texture yet", async () => {
         scene.useDelayedTextureLoading = true;
         const texture = new Texture("delayed.png", scene, { invertY: false });
