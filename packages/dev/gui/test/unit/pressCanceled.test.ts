@@ -15,6 +15,8 @@ import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Observable } from "core/Misc/observable";
 import { TransformNode } from "core/Meshes/transformNode";
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
 import { Scene } from "core/scene";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
@@ -553,6 +555,69 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect((manager.utilityLayer as any)._overlayPresses.size).toBe(0);
             expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
             manager.dispose();
+        });
+    });
+
+    /**
+     * A pointer that leaves everything without a pick (InputManager._simulatePointerOut, e.g. an XR controller whose input
+     * another feature took over): each hover owner retires that pointer's hover directly, whatever picking would find.
+     */
+    describe("a pointer out without a pick", () => {
+        it("a GUI3D control hovered through a utility layer with its own render camera hears the pointer leave, and the layer and manager keep nothing of it", () => {
+            const manager = new GUI3DManager(scene);
+            const layer = manager.utilityLayer!;
+            const renderCamera = new FreeCamera("renderCamera", new Vector3(0, 0, -10), scene);
+            layer.setRenderCamera(renderCamera);
+            const utilityLayerScene = layer.utilityLayerScene;
+            const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const heard: string[] = [];
+            control.onPointerEnterObservable.add(() => heard.push("enter"));
+            control.onPointerOutObservable.add(() => heard.push("out"));
+            // The layer picks through its render camera at the scene's pointer coordinates: the center of the screen, on the control
+            scene.pointerX = 128;
+            scene.pointerY = 128;
+            scene.simulatePointerMove(utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
+            expect(heard).toEqual(["enter"]);
+            expect(manager._lastControlOver[pointer.pointerId]).toBe(control);
+
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+
+            expect(heard).toEqual(["enter", "out"]);
+            expect(manager._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect((layer as any)._lastPointerEvents[pointer.pointerId]).toBeUndefined();
+            // Another pointer's hover is not touched
+            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
+            expect(heard).toEqual(["enter", "out"]);
+            manager.dispose();
+        });
+
+        it("a main-scene mesh and a control of a texture on a mesh, hovered by the pointer, each hear it leave once", () => {
+            const plane = MeshBuilder.CreatePlane("plane", { size: 2 }, scene);
+            plane.material = new StandardMaterial("plane", scene);
+            plane.computeWorldMatrix(true);
+            const texture = AdvancedDynamicTexture.CreateForMesh(plane, 1024, 1024);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
+            const button = Button.CreateSimpleButton("button", "button");
+            texture.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
+            const heard = observe2D(button);
+            const meshHeard: string[] = [];
+            plane.actionManager = new ActionManager(scene);
+            plane.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => meshHeard.push("out")));
+            scene.simulatePointerMove(scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
+            expect(heard).toEqual(["enter"]);
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBe(plane);
+
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+
+            expect(heard).toEqual(["enter", "out"]);
+            expect(meshHeard).toEqual(["out"]);
+            expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBeNull();
+            texture.dispose();
         });
     });
 

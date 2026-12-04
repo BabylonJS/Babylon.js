@@ -1,4 +1,4 @@
-import { type EventState, type Observable, type Observer } from "../Misc/observable";
+import { type EventState, Observable, type Observer } from "../Misc/observable";
 import { PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
 import { type Nullable } from "../types";
 import { AbstractActionManager } from "../Actions/abstractActionManager";
@@ -121,6 +121,12 @@ export class InputManager {
     // it) until the simulated pointer up or cancel that ends it: its pointer type and its owner, the object that dispatched
     // it, if any (see _simulatePointerDown). The record's identity tells the press apart from a later press of the same pointer.
     private _simulatedPresses = new Map<number, { pointerType: string; owner: Nullable<object> }>();
+    /**
+     * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
+     * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
+     * @internal
+     */
+    public readonly _onSimulatedPointerOutObservable = new Observable<number>();
     // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
     // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
     private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
@@ -633,6 +639,38 @@ export class InputManager {
 
         if (scene.onPointerUp) {
             scene.onPointerUp(evt, pickResult, PointerEventTypes.POINTERUP);
+        }
+    }
+
+    /**
+     * Ends a simulated pointer's hover everywhere, without a pick (Pointer Events: pointerout): the mesh it is over hears that
+     * it left (OnPointerOutTrigger), and so does every other hover owner (see _onSimulatedPointerOutObservable). Used when an
+     * input stops driving a pointer that hovers something, e.g. an XR controller whose input another feature takes over. Each
+     * owner is told even if an earlier one throws; the first error surfaces afterwards.
+     * @param pointerId the pointer
+     * @internal
+     */
+    public _simulatePointerOut(pointerId: number): void {
+        let failure: Nullable<{ error: unknown }> = null;
+        if (this._meshUnderPointerId[pointerId]) {
+            try {
+                this.setPointerOverMesh(null, pointerId);
+            } catch (error) {
+                failure = { error };
+            }
+        }
+        const observable = this._onSimulatedPointerOutObservable;
+        if (observable.hasObservers()) {
+            for (const observer of observable.observers.slice()) {
+                try {
+                    observable.notifyObserver(observer, pointerId);
+                } catch (error) {
+                    failure ||= { error };
+                }
+            }
+        }
+        if (failure) {
+            throw failure.error;
         }
     }
 
