@@ -1174,5 +1174,36 @@ describe("glTF exporter", () => {
             expect(resolved).toEqual([0, 0, 0]);
             expect(baseColorTextureIndex(gltf)).toBe(0);
         });
+
+        it("lets an extension look up the texture info it is told a texture was exported with, for a material and for a graph", async () => {
+            const base = createMap("base");
+            const weight = createMap("weight");
+            material.baseColorTexture = base;
+            material.specularWeightTexture = weight;
+            // The texture info each export reports, and the one the exporter gives for the texture from inside the hook:
+            // the material's for the base color map, and the graph's for the weight map, which only the graph exports.
+            const reported: { texture: string; info: object; lookedUp: object | null }[] = [];
+            GLTFExporter.RegisterExtension("test_texture_lookup", (exporter) => ({
+                name: "test_texture_lookup",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, info, texture) => {
+                    const lookedUp = texture === base ? exporter._materialExporter.getTextureInfo(texture) : exporter._materialExporter._getTextureInfoForGraph(texture);
+                    reported.push({ texture: texture.name, info, lookedUp });
+                },
+            }));
+            try {
+                await exportWithGraphAsync(graphResolving(weight, [weight], []));
+            } finally {
+                GLTFExporter.UnregisterExtension("test_texture_lookup");
+            }
+
+            expect(reported.map(({ texture }) => texture).sort()).toEqual(["base", "weight"]);
+            for (const { texture, info, lookedUp } of reported) {
+                expect(lookedUp, texture).toBe(info);
+            }
+        });
     });
 });

@@ -266,7 +266,10 @@ export class GLTFMaterialExporter {
      */
     public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number): Promise<void> {
         if (!this._graphTextureMap.has(babylonTexture)) {
-            this._graphTextureMap.set(babylonTexture, await this._exportTextureInfoAsync(babylonTexture, { samplingMode, preserveChannels: true }));
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
+                samplingMode,
+                preserveChannels: true,
+            });
         }
     }
 
@@ -1092,30 +1095,35 @@ export class GLTFMaterialExporter {
     }
 
     public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
-        let textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
+        const textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
         if (textureInfo) {
             return textureInfo;
         }
 
-        textureInfo = await this._exportTextureInfoAsync(babylonTexture);
-        this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
-        return textureInfo;
+        return await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo));
     }
 
     /**
      * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
-     * other export of the same image and sampler.
+     * other export of the same image and sampler. The texture info is kept before the extensions are told the texture
+     * was exported, so that they can look it up.
      * @param babylonTexture The texture
+     * @param keep Keeps the texture info where the export looks it up
      * @param options How to export the texture: the sampling mode to export instead of that of the texture, and whether
      * to keep its channels as stored, so that a texture read back is read without display gamma (which a texture in
      * linear space that must be rendered to be read, such as a compressed one, otherwise gets) and written as PNG
      * @returns The texture info
      */
-    private async _exportTextureInfoAsync(babylonTexture: BaseTexture, options?: { samplingMode?: number; preserveChannels?: boolean }): Promise<ITextureInfo> {
+    private async _exportTextureInfoAsync(
+        babylonTexture: BaseTexture,
+        keep: (textureInfo: ITextureInfo) => void,
+        options?: { samplingMode?: number; preserveChannels?: boolean }
+    ): Promise<ITextureInfo> {
         const samplerIndex = this._exportTextureSampler(babylonTexture, options?.samplingMode);
         const imageIndex = await this._exportTextureImageAsync(babylonTexture, options?.preserveChannels);
 
         const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
+        keep(textureInfo);
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
     }
