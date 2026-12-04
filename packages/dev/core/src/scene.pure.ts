@@ -6261,17 +6261,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // back and forth must not loop: if they still switch cameras after the fourth check, the camera that check prepared is the scene's
             // selection for this frame, and is bound, cleared and drawn first. The observers' last selection is applied at the end of the frame.
             // A camera that the observers disposed or removed from the scene meanwhile is not drawn: the check runs for the camera selected instead,
-            // four more times at most. If the observers still select another camera then, no camera that a check prepared remains to draw: the
-            // frame draws no camera, and the camera selected is checked and drawn in the next frame.
+            // four more times at most. The observers can also change what the prepass needs without switching cameras, by detaching a camera's
+            // post-process for example: the check then runs again for the same camera, as the framebuffer bound depends on the prepass being
+            // prepared for it. If the observers still select another camera or change the prepass after the eighth check, no camera that a check
+            // prepared remains to draw: the frame draws no camera, and the camera selected is checked and drawn in the next frame.
             let drawCamera = firstCamera;
             let check = 1;
             for (; check <= 8; check++) {
                 this.prePassRenderer?._updateForFrame(drawCamera, defaultCamera);
                 const selectedCamera = this.activeCameras?.length ? this.activeCameras[0] : this.activeCamera;
+                const isPrepared = !this.prePassRenderer?._needsUpdate;
                 if (selectedCamera === drawCamera) {
-                    break;
+                    if (isPrepared) {
+                        break;
+                    }
+                    continue;
                 }
-                if (check >= 4 && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
+                if (check >= 4 && isPrepared && this.prePassRenderer && this._isCameraInScene(drawCamera)) {
                     const cameras = this.activeCameras?.length ? this.activeCameras : null;
                     this._selectPreparedCamera(drawCamera);
                     deferredCameraSelection = {

@@ -1094,6 +1094,16 @@ export class PrePassRenderer {
     }
 
     /**
+     * Whether the next check updates the prepass even for the cameras of the last one: it was marked as dirty, or a render target that needed
+     * something from it was removed, or one was created, since the requirements were recorded. Its layout may then not be what those cameras need,
+     * and the scene does not choose the framebuffer of a camera from it.
+     * @internal
+     */
+    public get _needsUpdate(): boolean {
+        return this._isDirty || this._hasStaleRequirements;
+    }
+
+    /**
      * Enables a texture on the MultiRenderTarget for prepass
      * @param types
      */
