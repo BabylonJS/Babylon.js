@@ -240,4 +240,27 @@ describe("Texture.clone of a shared image", () => {
         source.dispose();
         expect(release).toHaveBeenCalledExactlyOnceWith(image);
     });
+
+    it("releases the clone's reference to the image when copying settings fails and disposing the clone throws", () => {
+        const { image, source } = wrapImage();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        const textures = scene.textures.length;
+        engine.onBeforeTextureInitObservable.addOnce((texture) => {
+            texture.onDisposeObservable.add(() => {
+                throw new Error("dispose failed");
+            });
+        });
+        Object.defineProperty(source, "level", {
+            get: () => {
+                throw new Error("copy failed");
+            },
+        });
+
+        expect(() => source.clone()).toThrow();
+
+        expect(release).not.toHaveBeenCalled();
+        expect(scene.textures.length).toBe(textures);
+        source.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
 });

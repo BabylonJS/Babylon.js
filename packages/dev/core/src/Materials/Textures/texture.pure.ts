@@ -1100,11 +1100,16 @@ export class Texture extends BaseTexture {
             }
             return clone;
         } catch (e) {
-            // Disposing a constructed clone releases its reference to a shared image.
-            if (texture) {
-                (texture as Texture).dispose();
-            } else {
-                internalTexture?.dispose();
+            // Release the clone's reference to its image exactly once, even if disposing the clone throws.
+            const clone = texture as Nullable<Texture>;
+            const image = clone ? clone._texture : internalTexture;
+            if (clone) {
+                clone._texture = null;
+            }
+            try {
+                clone?.dispose();
+            } finally {
+                image?.dispose();
             }
             throw e;
         }
