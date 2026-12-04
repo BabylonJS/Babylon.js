@@ -331,8 +331,13 @@ export class PrePassRenderer {
     private readonly _createdRenderTargetCameras = new Map<PrePassRenderTarget, Nullable<Camera>>();
     /** Whether an update is configuring the prepass, which it does not start again for the render targets created or drawn meanwhile */
     private _isUpdating = false;
-    /** Whether the observers of the image processing configuration are notified of an update, after it configured the prepass */
-    private _isNotifyingUpdate = false;
+    /**
+     * Whether the observers of the image processing configuration are notified of whether image processing is applied by post-process: null if
+     * not, otherwise whether the notification is that of an update
+     */
+    private _notifiedApplyByPostProcessFromUpdate: Nullable<boolean> = null;
+    /** Whether image processing is applied by post-process according to the latest update, or to the pass that started the notification */
+    private _applyByPostProcessToNotify = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
     /**
@@ -984,7 +989,7 @@ export class PrePassRenderer {
         let firstPP = null;
 
         // Setting the scene-wide post process configuration
-        this._scene.imageProcessingConfiguration.applyByPostProcess = this._needsCompositionForThisPass || cameraHasImageProcessing;
+        this._setApplyByPostProcess(this._needsCompositionForThisPass || cameraHasImageProcessing, false);
 
         // Create composition effect if needed
         if (this._needsCompositionForThisPass && !prePassRenderTarget.imageProcessingPostProcess) {
@@ -1382,23 +1387,50 @@ export class PrePassRenderer {
         }
 
         // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
-        // draw is configured before it draws. As before, an update notifies them when it applies image processing by post-process, also if it already
-        // did. An update started by those observers, such as for a render target they create, only notifies them if that setting changes, so that
-        // they do not start it again. The render target the prepass draws to is restored for the draw that started the update.
-        const imageProcessingConfiguration = this._scene.imageProcessingConfiguration;
-        const currentTarget = this._currentTarget;
-        if (this._isNotifyingUpdate) {
-            imageProcessingConfiguration.applyByPostProcess = applyByPostProcess;
-        } else {
-            this._isNotifyingUpdate = true;
-            try {
-                imageProcessingConfiguration.applyByPostProcess = false;
-                imageProcessingConfiguration.applyByPostProcess = applyByPostProcess;
-            } finally {
-                this._isNotifyingUpdate = false;
+        // draw is configured before it draws.
+        this._setApplyByPostProcess(applyByPostProcess, true);
+    }
+
+    /**
+     * Sets whether image processing is applied by post-process, for an update or for the pass being set up, and notifies the observers of the
+     * image processing configuration. They are not notified again while they are notified: a value that an update or a draw they start sets
+     * meanwhile applies at once, and once they return they are notified of the value that started the notification, or of the latest update if
+     * an update started it, if it is not the one they last heard of. The render target the prepass draws to, which a draw they start changes, is restored after the notification.
+     * @param value Whether image processing is applied by post-process
+     * @param fromUpdate Whether the value is that of an update, which notifies the observers also when image processing stays applied by
+     * post-process, as it always did
+     */
+    private _setApplyByPostProcess(value: boolean, fromUpdate: boolean): void {
+        const configuration = this._scene.imageProcessingConfiguration;
+        if (this._notifiedApplyByPostProcessFromUpdate !== null) {
+            configuration._applyByPostProcess = value;
+            if (fromUpdate && this._notifiedApplyByPostProcessFromUpdate) {
+                this._applyByPostProcessToNotify = value;
             }
+            return;
         }
-        this._currentTarget = currentTarget;
+
+        const currentTarget = this._currentTarget;
+        this._applyByPostProcessToNotify = value;
+        this._notifiedApplyByPostProcessFromUpdate = fromUpdate;
+        try {
+            let notified = configuration.applyByPostProcess;
+            if (fromUpdate && value && notified) {
+                configuration.applyByPostProcess = false;
+                notified = false;
+            }
+            // Observers that keep changing the value through the updates they start stop after a few notifications.
+            for (let i = 0; i < 4 && notified !== this._applyByPostProcessToNotify; i++) {
+                notified = this._applyByPostProcessToNotify;
+                // The setter notifies of a change only, from a value that a draw during the last notification may have set already.
+                configuration._applyByPostProcess = !notified;
+                configuration.applyByPostProcess = notified;
+            }
+            configuration._applyByPostProcess = notified;
+        } finally {
+            this._notifiedApplyByPostProcessFromUpdate = null;
+            this._currentTarget = currentTarget;
+        }
     }
 
     /**
