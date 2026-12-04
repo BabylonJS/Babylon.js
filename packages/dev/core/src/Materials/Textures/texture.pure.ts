@@ -1077,7 +1077,13 @@ export class Texture extends BaseTexture {
 
         // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
         // so an observer that disposes this texture while the clone is created cannot release the image.
-        internalTexture?.incrementReferences();
+        if (internalTexture) {
+            internalTexture.incrementReferences();
+            // Give the image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first cannot set its own.
+            if (internalTexture._gammaSpace === null) {
+                internalTexture._gammaSpace = this._gammaSpace;
+            }
+        }
         let texture: Nullable<Texture> = null;
         try {
             const clone = SerializationHelper.Clone(
@@ -1108,6 +1114,8 @@ export class Texture extends BaseTexture {
             }
             try {
                 clone?.dispose();
+            } catch {
+                // Report why the clone failed rather than an error from disposing it.
             } finally {
                 image?.dispose();
             }
