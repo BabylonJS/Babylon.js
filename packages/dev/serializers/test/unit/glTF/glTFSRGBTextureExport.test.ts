@@ -3,6 +3,7 @@ import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { CubeTexture } from "core/Materials/Textures/cubeTexture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { type Material } from "core/Materials/material";
@@ -235,18 +236,32 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(gltf.meshes![0].primitives[0].attributes.TEXCOORD_0).toBeDefined();
     });
 
-    it("does not wait for a texture that has nothing to load", async () => {
-        // A texture created without a URL has no internal texture and no load to wait for.
-        const texture = new Texture(null, scene);
+    // A texture with no internal texture once its delayed load has started is not waited for. Its export as stored then
+    // fails, as it does in any slot, rather than the export waiting forever.
+    it.each([
+        ["a Texture created without a URL", () => new Texture(null, scene)],
+        ["an empty CubeTexture", () => new CubeTexture("", scene)],
+        [
+            "a texture that creates its internal texture only when it loads, such as a VideoTexture before canplay",
+            () => {
+                const texture = createTexture("video", linearTexels, true);
+                // Its source has not reached canplay, and may never reach it.
+                vi.spyOn(texture, "getInternalTexture").mockReturnValue(null);
+                vi.spyOn(texture, "isReady").mockReturnValue(false);
+                return texture;
+            },
+        ],
+    ])("does not wait for %s", async (_, create) => {
+        const texture = create();
         texture.gammaSpace = false;
-        createMaterial("specular", texture);
+        expect(texture.getInternalTexture()).toBeNull();
+        createMaterial("specular", texture as Texture);
         // On an engine that can read texels back
         vi.spyOn(texture, "getScene").mockReturnValue({ getEngine: () => ({}) } as unknown as Scene);
         const warn = vi.spyOn(Logger, "Warn");
         try {
-            // The export fails as it does for such a texture in any other slot, rather than waiting forever.
             await expect(exportAsync()).rejects.toThrow();
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining("it has nothing to load"));
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("it has no internal texture"));
         } finally {
             warn.mockRestore();
         }

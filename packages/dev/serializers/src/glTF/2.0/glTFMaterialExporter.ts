@@ -1124,9 +1124,10 @@ export class GLTFMaterialExporter {
         let readError: unknown;
         if (readable) {
             try {
-                // A texture that has no internal texture once its delayed load has started, such as one created without a URL, never loads
+                // A texture that has no internal texture once its delayed load has started is not waited for, since it may never load,
+                // such as an empty CubeTexture. The export as stored then fails for it, as it does in any slot.
                 if (!internalTexture) {
-                    throw new Error("it has nothing to load");
+                    throw new Error("it has no internal texture");
                 }
                 // A loader can set the color space of a texture once it has loaded
                 await WhenTextureReadyAsync(babylonTexture);
