@@ -377,8 +377,10 @@ describe("PrePassRenderer camera requirements", () => {
             scene.activeCamera = camera === viewport ? other : viewport;
         });
         const changes: (string | undefined)[] = [];
+        let lastChange: { camera?: string; renderPassId: number } | undefined;
         scene.onActiveCameraChanged.add(() => {
             changes.push(scene.activeCamera?.name);
+            lastChange = { camera: scene.activeCamera?.name, renderPassId: engine.currentRenderPassId };
         });
         const atTargetsEnd: { camera?: string; renderPassId: number }[] = [];
         // Its first notification is after the check, before the clear.
@@ -389,13 +391,15 @@ describe("PrePassRenderer camera requirements", () => {
         expect(() => scene.render()).not.toThrow();
 
         // The camera the fourth check prepared is active for the frame, without a notification, and draws with the render pass it was bound
-        // with. The viewport, which the observer selected last, becomes active at the end of the frame, with a notification.
+        // with. The viewport, which the observer selected last, becomes active at the end of the frame, with a notification and its render pass.
         expect(names(frame.checked)).toEqual(["viewport", "other", "viewport", "other"]);
         expect(atTargetsEnd).toEqual([{ camera: "other", renderPassId: other.renderPassId }]);
         expect(names(frame.drawn)).toEqual(["other"]);
         expect(names(frame.bound)).toEqual(["other"]);
         expect(names(frame.cleared)).toEqual(["other"]);
         expect(changes).toEqual(["other", "viewport", "other", "viewport", "viewport"]);
+        expect(other.renderPassId).not.toBe(viewport.renderPassId);
+        expect(lastChange).toEqual({ camera: "viewport", renderPassId: viewport.renderPassId });
         expect(scene.activeCamera).toBe(viewport);
     });
 
@@ -773,13 +777,13 @@ describe("PrePassRenderer camera requirements", () => {
         scene.onAfterRenderObservable.addOnce(() => {
             viewport.dispose();
         });
-        const notified: Nullable<Camera>[] = [];
+        const notified: { camera: Nullable<Camera>; renderPassId: number }[] = [];
         scene.onActiveCameraChanged.add(() => {
-            notified.push(scene.activeCamera);
+            notified.push({ camera: scene.activeCamera, renderPassId: engine.currentRenderPassId });
         });
         scene.render();
         expect(scene.activeCamera).toBe(other);
-        expect(notified[notified.length - 1]).toBe(other);
+        expect(notified[notified.length - 1]).toEqual({ camera: other, renderPassId: other.renderPassId });
     });
 
     it("keeps active cameras changed in place during the frame rather than the cameras that an observer of the fourth check after the render targets selected", () => {
