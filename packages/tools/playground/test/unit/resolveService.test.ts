@@ -90,14 +90,21 @@ describe("Playground resolver", () => {
         expect(fetchManifest).not.toHaveBeenCalled();
     });
 
-    it("does not fetch manifest, bundles, or Inspector for a root-only import", async () => {
+    it("pins adapter-owned core and Inspector roots without fetching either bundle", async () => {
         const fetchManifest = vi.fn();
         vi.stubGlobal("fetch", fetchManifest);
         const files = { "index.ts": 'import "@babylonjs/core";' };
-        const imports = { "@babylonjs/inspector": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js" };
-        const result = await ResolveDependenciesAsync(document({ files, imports, framework: { channel: "stable", version: "9.39.0" } }), files, async () => "1.0.0");
+        const result = await ResolveDependenciesAsync(document({ files, framework: { channel: "stable", version: "9.39.0" } }), files, async () => "1.0.0");
 
-        expect(Object.keys(result.importMap)).toEqual(["@babylonjs/core"]);
+        expect(result.importMap).toEqual({
+            "@babylonjs/core": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.esm.js",
+            "@babylonjs/inspector": "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js",
+        });
+        expect(result.resolution.dependencies["@babylonjs/inspector"]).toMatchObject({
+            version: "9.39.0",
+            immutable: true,
+            url: "https://cdn.babylonjs.com/v9.39.0/esm/babylon.inspector-v2.esm.js",
+        });
         expect(fetchManifest).not.toHaveBeenCalled();
     });
 
