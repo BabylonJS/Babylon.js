@@ -317,8 +317,14 @@ export class PrePassRenderer {
     private readonly _cameraRequirementPool: PrePassTargetRequirement[] = [];
     private readonly _cameraRequirementForCheck = new PrePassTargetRequirement();
     private _hasUnknownCameraRequirements = false;
-    /** Whether a render target removed since the last update needed something from the prepass, so its requirements must be checked again. */
-    private _hasRemovedRequirement = false;
+    /**
+     * Whether the requirements recorded at the last update may not be those of its cameras, so that the next check updates the prepass: a render
+     * target removed since then needed something from the prepass, or a new one was configured for another camera, the camera drawing it.
+     */
+    private _hasStaleRequirements = false;
+    /** A render target being created, configured for the camera drawing it rather than the camera it inherits at the last update */
+    private _createdRenderTarget: Nullable<PrePassRenderTarget> = null;
+    private _createdRenderTargetCamera: Nullable<Camera> = null;
     private readonly _materialIdsForUpdate: number[] = [];
 
     /**
@@ -477,21 +483,35 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
-        // Render targets that inherit the scene's camera are configured for the scene's active camera at this point when the new one inherits it,
-        // as that camera draws it: a direct render() outside the frame can draw it with a camera other than the one of the last check. Otherwise
-        // the cameras of the current configuration are kept: the scene's active camera at this point can be the new render target's own camera.
-        const inheritedCamera =
-            renderTargetTexture?.useCameraPostProcesses && !renderTargetTexture.activeCamera && !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate)
-                ? this._scene.activeCamera
-                : this._inheritedCameraForUpdate;
-        if (this._enabled) {
-            this._update(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate);
-        } else if (!this._isDirty) {
-            // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the other
-            // render targets and the materials need what they needed at the last update.
-            this._cameraRequirements.push(null);
-            if (!this._meetsRequirements(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate)) {
-                this._update(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate);
+        // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
+        // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
+        // requirement then does not match the cameras of the last check, so the next check updates the prepass.
+        const activeCamera = this._scene.activeCamera;
+        if (
+            renderTargetTexture?.useCameraPostProcesses &&
+            !renderTargetTexture.activeCamera &&
+            !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate) &&
+            activeCamera !== this._inheritedCameraForUpdate
+        ) {
+            this._createdRenderTarget = rt;
+            this._createdRenderTargetCamera = activeCamera;
+        }
+        try {
+            if (this._enabled) {
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+            } else if (!this._isDirty) {
+                // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the
+                // other render targets and the materials need what they needed at the last update.
+                this._cameraRequirements.push(null);
+                if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
+                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+                }
+            }
+        } finally {
+            if (this._createdRenderTarget) {
+                this._createdRenderTarget = null;
+                this._createdRenderTargetCamera = null;
+                this._hasStaleRequirements = true;
             }
         }
 
@@ -516,7 +536,7 @@ export class PrePassRenderer {
         if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
             this._cameraRequirements.splice(index, 1);
         } else {
-            this._hasRemovedRequirement = true;
+            this._hasStaleRequirements = true;
         }
         this.renderTargets.splice(index, 1);
     }
@@ -1098,7 +1118,7 @@ export class PrePassRenderer {
     }
 
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
-        if (!this._isDirty && !this._hasRemovedRequirement) {
+        if (!this._isDirty && !this._hasStaleRequirements) {
             const sameCameras = this._areCamerasForUpdate(cameras);
             if (sameCameras && this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
                 return;
@@ -1186,7 +1206,10 @@ export class PrePassRenderer {
         }
 
         if (renderTargetTexture.useCameraPostProcesses) {
-            const renderTargetCamera = renderTargetTexture.activeCamera ?? this._getOwnerCamera(renderTargetTexture, cameras) ?? inheritedCamera;
+            const renderTargetCamera =
+                renderTargetTexture.activeCamera ??
+                this._getOwnerCamera(renderTargetTexture, cameras) ??
+                (prePassRenderTarget === this._createdRenderTarget ? this._createdRenderTargetCamera : inheritedCamera);
             return renderTargetCamera ? renderTargetCamera._postProcesses : null;
         }
 
@@ -1327,7 +1350,7 @@ export class PrePassRenderer {
         this._inheritedCameraForUpdate = inheritedCamera;
         this._setCamerasForUpdate(cameras);
         this._hasUnknownCameraRequirements = false;
-        this._hasRemovedRequirement = false;
+        this._hasStaleRequirements = false;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;
