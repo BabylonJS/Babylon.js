@@ -838,7 +838,9 @@ describe("glTF exporter", () => {
                 await exporter.generateGLTFAsync("test");
 
                 expect(load.mock.calls.filter(([loaded]) => loaded === url)).toHaveLength(1);
-                expect(exporter._images).toHaveLength(2);
+                // Both maps are written from their bytes, which are the same, so they share one image.
+                expect(exporter._images).toHaveLength(1);
+                expect(exporter._textures).toHaveLength(1);
                 const lookups = (exporter._materialExporter as unknown as { _cachedImageLookups: Map<string, unknown> })._cachedImageLookups;
                 expect(lookups.size).toBe(0);
             } finally {
@@ -1053,6 +1055,58 @@ describe("glTF exporter", () => {
             expect(gltfTextures(gltf)[baseColorTextureIndex(gltf)].source).toBe(0);
         });
 
+        // The glTF loader makes an internal texture of an image for each sampler it is sampled with, so a base color map
+        // and a weight map a graph references can hold the same bytes in separate internal textures. Bytes of the same
+        // type and length that differ are still written apart.
+        for (const format of ["gltf", "glb"] as const) {
+            for (const bytes of ["same", "different"] as const) {
+                it(`writes one image for maps with the same bytes in separate internal textures, each with its own sampler (${format}, ${bytes} bytes)`, async () => {
+                    const base = createMap("base");
+                    const weight = createTrilinearMap("weight");
+                    const weightBytes = twoPixelRgbaPng.slice();
+                    if (bytes === "different") {
+                        // A byte of the CRC of the last chunk, which nothing here decodes.
+                        weightBytes[weightBytes.length - 1] ^= 0xff;
+                    }
+                    weight.getInternalTexture()!._buffer = weightBytes;
+                    expect(weight.getInternalTexture()).not.toBe(base.getInternalTexture());
+                    material.baseColorTexture = base;
+                    material.specularWeightTexture = weight;
+                    const resolved: (number | undefined)[] = [];
+
+                    const options = graphResolving(weight, [weight], resolved);
+                    let gltf: GltfJson;
+                    let imageBytes: Uint8Array[];
+                    if (format === "glb") {
+                        const data = await GLTF2Export.GLBAsync(testScene.scene, "test", options);
+                        const glb = new DataView(await GetBlobFile(data.files["test.glb"]).arrayBuffer());
+                        const jsonLength = glb.getUint32(12, true);
+                        gltf = ParseGltfJson(new TextDecoder().decode(new Uint8Array(glb.buffer, 20, jsonLength)));
+                        // The binary chunk follows the JSON chunk and its 8 byte header.
+                        const binary = 20 + jsonLength + 8;
+                        const bufferViews = gltf.bufferViews as { byteOffset?: number; byteLength: number }[];
+                        imageBytes = (gltf.images as { bufferView: number }[]).map(({ bufferView }) => {
+                            const { byteOffset = 0, byteLength } = bufferViews[bufferView];
+                            return new Uint8Array(glb.buffer, binary + byteOffset, byteLength);
+                        });
+                    } else {
+                        ({ gltf, imageBytes } = await exportWithGraphAsync(options));
+                    }
+
+                    // The graph resolves the weight map to a texture of its own, with the sampler it is sampled with,
+                    // and to the image of the base color map when their bytes are the same.
+                    const [texture, image, sampler] = resolved;
+                    const baseColor = gltfTextures(gltf)[baseColorTextureIndex(gltf)];
+                    expect(imageBytes).toEqual(bytes === "same" ? [twoPixelRgbaPng] : [twoPixelRgbaPng, weightBytes]);
+                    expect(gltfTextures(gltf)).toHaveLength(2);
+                    expect(texture).not.toBe(baseColorTextureIndex(gltf));
+                    expect(gltfTextures(gltf)[texture!]).toEqual({ source: image, sampler });
+                    expect(sampler).not.toBe(baseColor.sampler);
+                    expect(image === baseColor.source).toBe(bytes === "same");
+                });
+            }
+        }
+
         it("leaves a map out of the graph with a warning, and still exports the material, when exporting the map for the graph fails", async () => {
             const weight = createTrilinearMap("weight");
             material.specularWeightTexture = weight;
@@ -1165,6 +1219,8 @@ describe("glTF exporter", () => {
             };
             const base = createEngineMap("base");
             const weight = createEngineMap("weight");
+            // A sampler of its own, as the maps have the same bytes, so they share one image.
+            weight.wrapU = Texture.CLAMP_ADDRESSMODE;
             expect(base.uniqueId).toBeUndefined();
             material.baseColorTexture = base;
             material.specularWeightTexture = weight;

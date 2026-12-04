@@ -2263,6 +2263,101 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         expect(result.mapReady).toBe(true);
     });
 
+    // An imported image that a base color texture and a texture with another sampler share, so that the loader makes an
+    // internal texture of it for each. The second is assigned as a weight map read from red, which the export repacks
+    // into a copy and, as the graph references the image, also exports as it is. The graph references the image
+    // through every texture of the import that samples it, so they must all resolve to one exported image.
+    test("resolves an imported image a base color map and a specular map share for KHR_interactivity", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGM4oRH1X+6OzX+GKK4t/39NE/kPAE6MCTm/Un00AAAAAElFTkSuQmCC";
+            const vertices = new Uint8Array(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1]).buffer);
+            const gltf = {
+                asset: { version: "2.0" },
+                extensionsUsed: ["KHR_interactivity", "KHR_materials_specular"],
+                buffers: [{ byteLength: vertices.length, uri: `data:application/octet-stream;base64,${btoa(String.fromCharCode(...vertices))}` }],
+                bufferViews: [
+                    { buffer: 0, byteLength: 36 },
+                    { buffer: 0, byteOffset: 36, byteLength: 24 },
+                ],
+                accessors: [
+                    { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
+                    { bufferView: 1, componentType: 5126, count: 3, type: "VEC2" },
+                ],
+                images: [{ uri: `data:image/png;base64,${png}` }],
+                // Filtered differently, so that each texture gets an internal texture of its own.
+                samplers: [{}, { magFilter: 9728, minFilter: 9728 }],
+                textures: [
+                    { source: 0, sampler: 0 },
+                    { source: 0, sampler: 1 },
+                ],
+                materials: [
+                    {
+                        name: "referenced",
+                        pbrMetallicRoughness: { baseColorTexture: { index: 0 } },
+                        extensions: { KHR_materials_specular: { specularTexture: { index: 1 } } },
+                    },
+                ],
+                meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+                nodes: [{ name: "triangle", mesh: 0 }],
+                scenes: [{ nodes: [0] }],
+                scene: 0,
+                extensions: {
+                    KHR_interactivity: {
+                        graphs: [{ types: [{ signature: "ref" }], variables: [{ type: 0, value: ["/images/0"] }] }],
+                        graph: 0,
+                    },
+                },
+            };
+            await BABYLON.AppendSceneAsync(`data:${JSON.stringify(gltf)}`, scene, {
+                pluginExtension: ".gltf",
+                pluginOptions: { gltf: { useOpenPBR: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
+            });
+            const material = scene.materials.find((material) => material.name === "referenced") as InstanceType<typeof BABYLON.OpenPBRMaterial>;
+            const baseColor = material.baseColorTexture!;
+            // The loader reads the weight from alpha; read it from red instead, which the export bakes.
+            const weight = material.specularWeightTexture!;
+            material.specularWeightTexture = null;
+            material.specularWeightTexture = weight;
+            const separate = weight !== baseColor && weight.getInternalTexture() !== baseColor.getInternalTexture();
+
+            const extensions = (BABYLON as unknown as { GLTF2: { Loader: { Extensions: Record<string, (...args: unknown[]) => any> } } }).GLTF2.Loader.Extensions;
+            const imported = extensions.GetKHRInteractivityImportResult(scene);
+            const plan = extensions.CreateKHRInteractivityExportPlan(
+                imported.graphs.map((graph: { flowGraph: unknown }) => graph.flowGraph),
+                { document: imported.document, sourceGLTF: imported.glTF, defaultGraphIndex: imported.document.defaultGraphIndex, required: false }
+            );
+            let json;
+            try {
+                const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", { khrInteractivity: plan });
+                json = JSON.parse(exported.files["rt.gltf"] as string);
+            } catch (e) {
+                return { separate, error: String(e) };
+            }
+            const exportedMaterial = json.materials[0];
+            const textures = json.textures as { source: number; sampler: number }[];
+            const baseColorTexture = textures[exportedMaterial.pbrMetallicRoughness.baseColorTexture.index];
+            const specularTexture = exportedMaterial.extensions.KHR_materials_specular.specularTexture.index as number;
+            return {
+                separate,
+                imageReference: json.extensions.KHR_interactivity.graphs[0].variables[0].value[0] as string,
+                baseColorImage: baseColorTexture.source,
+                // The textures that sample the image of the base color map, besides the repacked copy.
+                texturesOfImage: textures.filter((texture, index) => index !== specularTexture && texture.source === baseColorTexture.source).length,
+                imageCount: json.images.length as number,
+            };
+        });
+
+        expect(result.separate).toBe(true);
+        expect(result.error).toBeUndefined();
+        // The base color map and the weight map exported for the graph share the image, each with its own sampler,
+        // next to the image of the repacked copy.
+        expect(result.imageReference).toBe(`/images/${result.baseColorImage}`);
+        expect(result.texturesOfImage).toBe(2);
+        expect(result.imageCount).toBe(2);
+    });
+
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or
     // while the export waits. The first source fails right away; the last one only once its response arrives.
     for (const when of ["before", "during"] as const) {
