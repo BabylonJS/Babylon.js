@@ -319,7 +319,7 @@ export class PrePassRenderer {
     private _hasUnknownCameraRequirements = false;
     /**
      * Whether the requirements recorded at the last update may not be those of its cameras, so that the next check updates the prepass: a render
-     * target removed since then needed something from the prepass.
+     * target removed since then needed something from the prepass, or one was created during the update after its requirements were recorded.
      */
     private _hasStaleRequirements = false;
     /**
@@ -1477,6 +1477,11 @@ export class PrePassRenderer {
 
         if (enablePrePass) {
             this._enable();
+        }
+
+        // A render target created after the requirements were recorded, as an effect created its post-process, is configured by the next check.
+        if (this._cameraRequirements.length !== this.renderTargets.length) {
+            this._hasStaleRequirements = true;
         }
 
         return applyByPostProcess;
