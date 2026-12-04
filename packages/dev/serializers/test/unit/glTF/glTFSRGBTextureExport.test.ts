@@ -15,14 +15,15 @@ import { type IGLTF } from "babylonjs-gltf2interface";
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
-import { EncodeLinearRGBAsSRGB, StoresSRGB } from "serializers/exportImageUtils";
+import { EncodeImageAsync } from "core/Misc/dumpTools";
+import { EncodeLinearRGBAsSRGB, ReadTexelsAsSRGBAsync, StoresSRGB } from "serializers/exportImageUtils";
 
 // Without a GPU, images cannot be encoded, so they are written as their raw RGBA texels.
 vi.mock("core/Misc/dumpTools", async (importOriginal) => {
     const original = await importOriginal<typeof import("core/Misc/dumpTools")>();
     return {
         ...original,
-        EncodeImageAsync: async (pixels: Uint8Array) => new Blob([pixels.slice()], { type: "image/png" }),
+        EncodeImageAsync: vi.fn(async (pixels: Uint8Array) => new Blob([pixels.slice()], { type: "image/png" })),
     };
 });
 
@@ -253,6 +254,41 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         } finally {
             warn.mockRestore();
         }
+    });
+
+    it("exports a linear texture as stored, with a warning, when its image cannot be encoded", async () => {
+        const texture = createCachedTexture("unencodable");
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => {
+            const { width, height } = texture.getSize();
+            return new Uint8Array(width * height * 4);
+        });
+        vi.mocked(EncodeImageAsync).mockRejectedValueOnce(new Error("no encoder"));
+        const warn = vi.spyOn(Logger, "Warn");
+        const material = createMaterial("specular", texture);
+        try {
+            const { specular, imageTexelsAsync } = await exportAsync();
+
+            expect(readPixels).toHaveBeenCalled();
+            expect(await imageTexelsAsync(specular(material).color)).toEqual(Array.from(OnePixelRedPng));
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("no encoder"));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("swaps the red and blue of a BGRA texture that WebGPU reads back in storage order", async () => {
+        const texture = createTexture("bgra", linearTexels, true);
+        texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_BGRA;
+        const engine = vi.spyOn(texture.getInternalTexture()!, "getEngine");
+        // Each texel read back as blue, green, red, alpha
+        const swapped = linearTexels.map((_, i) => linearTexels[i % 4 === 3 || i % 4 === 1 ? i : i ^ 2]);
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(swapped));
+
+        engine.mockReturnValue({ isWebGPU: true } as ReturnType<InternalTexture["getEngine"]>);
+        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual(encodedTexels);
+        // Other engines read BGRA textures back as RGBA.
+        engine.mockReturnValue({ isWebGPU: false } as ReturnType<InternalTexture["getEngine"]>);
+        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual(Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(swapped))));
     });
 
     it("decides the encoding once the texture has loaded, and finds the export it recorded", async () => {

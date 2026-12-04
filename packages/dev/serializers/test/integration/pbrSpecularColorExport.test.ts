@@ -227,6 +227,8 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
                     colorPng: colorPng ? Array.from(colorPng) : null,
                     sourceInSrgbBuffer: !!color.getInternalTexture()?._useSRGBBuffer,
                     sourceUnchanged: mat.reflectanceTexture === color,
+                    // The filtering the texture has: a float texture is nearest filtered without float linear filtering.
+                    samplingMode: color.samplingMode,
                     exported,
                     reexported,
                     importedColor: await readLinearColorAsync(imported.material),
@@ -262,8 +264,11 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
             expect(result.sourceUnchanged, "the export leaves the material's reflectance texture alone").toBe(true);
             expect(result.exported.specularFactor).toBeCloseTo(0.5, 5);
             expect(result.exported.specularColorTexture, "the color map is exported").not.toBeNull();
-            expect(result.exported.specularColorMagFilter, "the color map keeps its filtering").toBe(9729);
-            expect(result.exported.specularColorMinFilter, "the color map keeps its filtering").toBe(9987);
+            // Trilinear (LINEAR, LINEAR_MIPMAP_LINEAR), unless the texture fell back to nearest (NEAREST, NEAREST).
+            const [magFilter, minFilter] = result.samplingMode === 1 ? [9728, 9728] : [9729, 9987];
+            expect([1, 3], "the texture is trilinear or nearest filtered").toContain(result.samplingMode);
+            expect(result.exported.specularColorMagFilter, "the color map keeps its filtering").toBe(magFilter);
+            expect(result.exported.specularColorMinFilter, "the color map keeps its filtering").toBe(minFilter);
             // glTF stores the specular color as sRGB, so a color map that stores linear values is exported encoded.
             expectTexelsClose(result.importedColor, color, 0.01, "the imported linear specular color matches the source");
             expectTexelsClose(result.reimportedColor, color, 0.01, "the linear specular color survives a second round trip");
