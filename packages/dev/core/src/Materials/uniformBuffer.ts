@@ -28,6 +28,8 @@ export class UniformBuffer {
     private _createBufferOnWrite: boolean;
     private _data: number[];
     private _bufferData: Float32Array;
+    // Word view of _bufferData: integer uniforms are staged and compared through it, so their bit patterns are kept exactly
+    private _bufferDataUInt32: Uint32Array;
     private _dynamic: boolean;
     private _uniformLocations: { [key: string]: number };
     private _uniformSizes: { [key: string]: number };
@@ -586,6 +588,7 @@ export class UniformBuffer {
         // See spec, alignment must be filled as a vec4
         this._fillAlignment(4);
         this._bufferData = new Float32Array(this._data);
+        this._bufferDataUInt32 = new Uint32Array(this._bufferData.buffer, this._bufferData.byteOffset, this._bufferData.length);
         this._dataGeneration++;
 
         this._rebuild();
@@ -984,6 +987,11 @@ export class UniformBuffer {
             this.create();
         }
 
+        // The int/uint setters (and the float ones) stage their values in _TempBuffer: compare and copy those as 32-bit words.
+        // As floats, an integer can be -0 (0x80000000, equal to 0) or a NaN (never equal to itself, and a signaling NaN can be
+        // rewritten as a quiet one when read as a number, e.g. -4194305 becomes -1).
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
+
         if (!this._dynamic) {
             // Cache for static uniform buffers
             let changed = false;
@@ -991,12 +999,19 @@ export class UniformBuffer {
             for (let i = 0; i < size; i++) {
                 // We are checking the matrix cache before calling updateUniform so we do not need to check it here
                 // Hence the test for size === 16 to simply commit the matrix values
-                if ((size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) || this._bufferData[location + i] !== Math.fround(data[i])) {
+                if (
+                    (size === 16 && !this._engine._features.uniformBufferHardCheckMatrix) ||
+                    (words ? this._bufferDataUInt32[location + i] !== words[i] : this._bufferData[location + i] !== Math.fround(data[i]))
+                ) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
                     }
-                    this._bufferData[location + i] = data[i];
+                    if (words) {
+                        this._bufferDataUInt32[location + i] = words[i];
+                    } else {
+                        this._bufferData[location + i] = data[i];
+                    }
                 }
             }
 
@@ -1004,6 +1019,12 @@ export class UniformBuffer {
             if (changed) {
                 this._dataGeneration++;
             }
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
             for (let i = 0; i < size; i++) {
@@ -1033,6 +1054,8 @@ export class UniformBuffer {
         }
 
         const arraySizes = this._uniformArraySizes[uniformName];
+        // Integer arrays are staged in _TempBuffer: compare and copy them as words (see updateUniform)
+        const words = data === UniformBuffer._TempBuffer ? UniformBuffer._TempBufferUInt32View : null;
 
         if (!this._dynamic) {
             // Cache for static uniform buffers
@@ -1040,12 +1063,17 @@ export class UniformBuffer {
             let countToFour = 0;
             let baseStride = 0;
             for (let i = 0; i < size; i++) {
-                if (this._bufferData[location + baseStride * 4 + countToFour] !== Tools.FloatRound(data[i])) {
+                const index = location + baseStride * 4 + countToFour;
+                if (words ? this._bufferDataUInt32[index] !== words[i] : this._bufferData[index] !== Tools.FloatRound(data[i])) {
                     changed = true;
                     if (this._createBufferOnWrite) {
                         this._createNewBuffer();
                     }
-                    this._bufferData[location + baseStride * 4 + countToFour] = data[i];
+                    if (words) {
+                        this._bufferDataUInt32[index] = words[i];
+                    } else {
+                        this._bufferData[index] = data[i];
+                    }
                 }
                 countToFour++;
                 if (countToFour === arraySizes.strideSize) {
@@ -1061,6 +1089,12 @@ export class UniformBuffer {
             if (changed) {
                 this._dataGeneration++;
             }
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
+            }
+            this._dataGeneration++;
         } else {
             // No cache for dynamic
             for (let i = 0; i < size; i++) {
