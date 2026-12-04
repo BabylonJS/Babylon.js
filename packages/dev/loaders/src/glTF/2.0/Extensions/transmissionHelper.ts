@@ -190,11 +190,15 @@ export class TransmissionHelper {
     // Precomputed opaque-only submesh arrays for mixed meshes, swapped in
     // during the opaque RT render to avoid per-frame allocations.
     private _opaqueOnlySubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
-    // The submesh arrays of the meshes the opaque RT draws only part of, or nothing of, swapped out until it is unbound.
+    // The submesh arrays of the mixed meshes, swapped out from the opaque RT's bind until it is unbound.
     private _savedSubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
-    // The submeshes swapped in for a mesh drawn through LOD levels that has translucent ones, reused from a capture to the next (see
+    // The submeshes swapped in for a mesh drawn through LOD levels that has translucent ones, reused from a pass to the next (see
     // _leaveOutTranslucentSubMeshes). Weak, as the mesh may be one the helper doesn't track.
     private readonly _lodOpaqueSubMeshes = new WeakMap<AbstractMesh, SubMesh[]>();
+    // The meshes drawn through LOD levels the pass the opaque RT dispatches has resolved, mapped to whether it draws none of their
+    // submeshes, and the submesh arrays it swapped out of them: they get them back once it is dispatched.
+    private readonly _lodMeshesResolvedInPass = new Map<AbstractMesh, boolean>();
+    private readonly _lodSubMeshesSwappedInPass = new Map<AbstractMesh, SubMesh[]>();
 
     /**
      * constructor
@@ -444,14 +448,20 @@ export class TransmissionHelper {
 
     /**
      * Leave the submeshes of the mesh drawn for a mesh with LOD levels that are drawn with a translucent material out of a pass of the
-     * capture: the others are swapped in until the target is unbound. They are found by the materials the target draws them with
-     * now, rather than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still
-     * drawn for its source, and a material's transmission can be turned on or off without a notification.
+     * capture: the others are swapped in until the target has dispatched the pass, so that the mesh has its own submeshes again for
+     * whatever runs after (see _restoreLODSubMeshes). They are found by the materials the target draws them with in the pass, rather
+     * than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still drawn for
+     * its source, and a material's transmission can be turned on or off without a notification. They are found once per pass for all
+     * the meshes drawn as the mesh, as the instances of a source that select the same level.
      * @param drawnMesh - The mesh drawn
      * @returns Whether the target draws none of its submeshes
      */
     private _leaveOutTranslucentSubMeshes(drawnMesh: AbstractMesh): boolean {
-        // The mesh's own submeshes, if an earlier pass of the capture or the swap of a mixed mesh swapped them out.
+        const resolved = this._lodMeshesResolvedInPass.get(drawnMesh);
+        if (resolved !== undefined) {
+            return resolved;
+        }
+        // The mesh's own submeshes, if the swap of a mixed mesh swapped them out.
         const subMeshes = this._savedSubMeshes.get(drawnMesh) ?? drawnMesh.subMeshes;
         if (!subMeshes) {
             return false;
@@ -475,12 +485,26 @@ export class TransmissionHelper {
         }
         const drawnSubMeshes = opaqueSubMeshes ?? subMeshes;
         if (drawnMesh.subMeshes !== drawnSubMeshes) {
-            if (!this._savedSubMeshes.has(drawnMesh)) {
-                this._savedSubMeshes.set(drawnMesh, drawnMesh.subMeshes);
-            }
+            this._lodSubMeshesSwappedInPass.set(drawnMesh, drawnMesh.subMeshes);
             drawnMesh.subMeshes = drawnSubMeshes;
         }
-        return !!opaqueSubMeshes && !opaqueSubMeshes.length;
+        const drawsNothing = !!opaqueSubMeshes && !opaqueSubMeshes.length;
+        this._lodMeshesResolvedInPass.set(drawnMesh, drawsNothing);
+        return drawsNothing;
+    }
+
+    /**
+     * Give the meshes drawn through LOD levels the submeshes the pass the opaque target dispatched swapped out of them (see
+     * _leaveOutTranslucentSubMeshes): the rendering manager draws the submeshes dispatched to it, so none is drawn differently, and a
+     * submesh the application adds to such a mesh as the target renders is added to the mesh's own submeshes.
+     */
+    private _restoreLODSubMeshes(): void {
+        const swappedEntries = this._lodSubMeshesSwappedInPass.entries();
+        for (let swappedEntry = swappedEntries.next(); !swappedEntry.done; swappedEntry = swappedEntries.next()) {
+            swappedEntry.value[0].subMeshes = swappedEntry.value[1];
+        }
+        this._lodSubMeshesSwappedInPass.clear();
+        this._lodMeshesResolvedInPass.clear();
     }
 
     /**
@@ -749,6 +773,8 @@ export class TransmissionHelper {
         this._createdTargets.add(this._opaqueRenderTarget);
         this._opaqueRenderTarget.onDisposeObservable.addOnce(() => objectRenderer.dispose());
         objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
+        // The submeshes of the meshes drawn through LOD levels are swapped only for the target's dispatch (see _isMeshReadyForCapture).
+        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshes());
         this._opaqueRenderTarget.ignoreCameraViewport = true;
         this._opaqueRenderTarget.renderList = this._opaqueMeshesCache;
         // The opaque cache holds every opaque mesh of the scene, regardless of the camera currently rendering.
@@ -800,6 +826,8 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
             this._scene.environmentIntensity = saveSceneEnvIntensity;
 
+            // A pass the target prepared without dispatching it, if any, swapped submeshes out of meshes drawn through LOD levels.
+            this._restoreLODSubMeshes();
             // Restore the full submesh list after the opaque RT render
             const savedEntries = this._savedSubMeshes.entries();
             for (let savedEntry = savedEntries.next(); !savedEntry.done; savedEntry = savedEntries.next()) {

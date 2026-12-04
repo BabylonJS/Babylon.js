@@ -717,7 +717,54 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         const mixed = new MultiMaterial("mixed", scene);
         mixed.subMaterials = [plain, glass];
         lowDetail.material = mixed;
+        // The level has its own submeshes again once the target dispatched the capture: one the application adds as the target renders
+        // stays on it, and is drawn in the next capture.
+        let added: SubMesh | undefined;
+        target.onAfterRenderObservable.addOnce(() => {
+            added = SubMesh.AddToMesh(0, 0, lowDetail.getTotalVertices(), 0, 18, lowDetail);
+        });
         expect(drawCaptureLowDetailSubMeshes()).toEqual([0]);
+        expect(added).toBeDefined();
+        expect(lowDetail.subMeshes.length).toBe(3);
+        expect(lowDetail.subMeshes[2]).toBe(added);
+        expect(drawCaptureLowDetailSubMeshes()).toEqual([0, 0]);
+    });
+
+    it("should find the translucent submeshes of an LOD level once per capture for all the instances drawn as it", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const glass = helper._transparentMeshesCache[0].material;
+        const plain = new PBRMaterial("plain", scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = plain;
+        source.position.z = 100;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        lowDetail.subMeshes = [];
+        SubMesh.AddToMesh(0, 0, lowDetail.getTotalVertices(), 0, 18, lowDetail);
+        SubMesh.AddToMesh(1, 0, lowDetail.getTotalVertices(), 18, 18, lowDetail);
+        const mixed = new MultiMaterial("mixed", scene);
+        mixed.subMaterials = [plain, glass];
+        lowDetail.material = mixed;
+        source.addLODLevel(50, lowDetail);
+        const instances: AbstractMesh[] = [];
+        for (let i = 0; i < 8; i++) {
+            const instance = source.createInstance(`instance${i}`);
+            instance.position.set(i, 0, 100);
+            instances.push(instance);
+        }
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const isTranslucent = vi.spyOn(helper._getOrCreateAdapter(glass), "isTranslucent");
+
+        for (let capture = 0; capture < 2; capture++) {
+            isTranslucent.mockClear();
+            const drawnSubMeshes = drawCapture(target, [source, lowDetail, ...instances]).filter((subMesh) => subMesh.getMesh() === lowDetail);
+            expect(drawnSubMeshes.map((subMesh) => subMesh.materialIndex)).toEqual([0]);
+            expect(isTranslucent).toHaveBeenCalledTimes(1);
+        }
+        isTranslucent.mockRestore();
     });
 
     it("should draw all the submeshes of a mirrored instance into the capture again once the mixed material of its source is replaced", async () => {
