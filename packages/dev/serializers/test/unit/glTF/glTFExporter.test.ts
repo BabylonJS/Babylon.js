@@ -1159,5 +1159,20 @@ describe("glTF exporter", () => {
             expect(gltf.textures).toHaveLength(2);
             expect(resolved[0]).toBe(baseColorTextureIndex(gltf));
         });
+
+        it("resolves a graph reference to the texture a material uses when its image is written as WEBP with the same sampler", async () => {
+            const map = createMap("map", "image/webp");
+            map.updateSamplingMode(Texture.BILINEAR_SAMPLINGMODE);
+            material.baseColorTexture = map;
+            material.specularWeightTexture = map;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(map, [map], resolved));
+
+            // One glTF texture, whose image EXT_texture_webp references, which the graph resolves too.
+            expect(gltf.textures).toEqual([{ sampler: 0, extensions: { EXT_texture_webp: { source: 0 } } }]);
+            expect(resolved).toEqual([0, 0, 0]);
+            expect(baseColorTextureIndex(gltf)).toBe(0);
+        });
     });
 });

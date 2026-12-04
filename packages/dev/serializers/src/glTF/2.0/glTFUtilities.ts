@@ -1,5 +1,5 @@
 /* eslint-disable jsdoc/require-jsdoc */
-import { type INode, AccessorType, MeshPrimitiveMode } from "babylonjs-gltf2interface";
+import { type INode, type ITexture, AccessorType, MeshPrimitiveMode } from "babylonjs-gltf2interface";
 import { type FloatArray, type DataArray, type IndicesArray, type DeepImmutable, type Nullable } from "core/types";
 import { type Vector4, Quaternion, TmpVectors, Matrix, Vector3 } from "core/Maths/math.vector";
 import { VertexBuffer } from "core/Buffers/buffer";
@@ -417,6 +417,25 @@ export function CopyTextureSampling(from: BaseTexture, to: Texture): void {
     to.vRotationCenter = source.vRotationCenter ?? 0.5;
     to.wRotationCenter = source.wRotationCenter ?? 0.5;
     to.homogeneousRotationInUVTransform = source.homogeneousRotationInUVTransform ?? false;
+}
+
+/**
+ * Gets the image a glTF texture samples: its source, or the source of the extension that holds it instead, as
+ * KHR_texture_basisu, EXT_texture_webp and EXT_texture_avif do for an image of their type.
+ * @param texture The glTF texture
+ * @returns The index of the image, or undefined when the texture has none
+ */
+export function GetTextureImageSource(texture: ITexture | undefined): number | undefined {
+    if (!texture) {
+        return undefined;
+    }
+    for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
+        const source = (texture.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
+        if (typeof source === "number") {
+            return source;
+        }
+    }
+    return texture.source;
 }
 
 /**

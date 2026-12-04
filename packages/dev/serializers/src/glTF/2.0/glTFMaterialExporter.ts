@@ -39,7 +39,7 @@ import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper"
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
 import { GetCachedImageAsync, GetFileExtensionFromMimeType } from "../../exportImageUtils";
-import { CopyTextureSampling, GetSampledTextureKey } from "./glTFUtilities";
+import { CopyTextureSampling, GetSampledTextureKey, GetTextureImageSource } from "./glTFUtilities";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 
 const Epsilon = 1e-6;
@@ -1307,7 +1307,8 @@ export class GLTFMaterialExporter {
 
     private _exportTextureInfo(imageIndex: number, samplerIndex: number, coordinatesIndex?: number): ITextureInfo {
         const textures = this._exporter._textures;
-        let textureIndex = textures.findIndex((t) => t.sampler == samplerIndex && t.source === imageIndex);
+        // An extension can hold the image of a texture instead of its source (see GetTextureImageSource).
+        let textureIndex = textures.findIndex((t) => t.sampler == samplerIndex && GetTextureImageSource(t) === imageIndex);
         if (textureIndex === -1) {
             textureIndex = textures.length;
             textures.push({
