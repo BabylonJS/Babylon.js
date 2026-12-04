@@ -201,6 +201,31 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
     });
 
+    it("exports a delayed linear texture that has no internal texture yet", async () => {
+        scene.useDelayedTextureLoading = true;
+        const texture = new Texture("delayed.png", scene, { invertY: false });
+        texture.gammaSpace = false;
+        const material = createMaterial("specular", texture);
+        expect(texture.getInternalTexture()).toBeNull();
+        // The engine allocates the internal texture once the texture starts loading.
+        const createTexture = engine.createTexture.bind(engine);
+        vi.spyOn(engine, "createTexture").mockImplementation((...args: Parameters<NullEngine["createTexture"]>) => {
+            const internal = createTexture(...args);
+            vi.spyOn(internal, "getEngine").mockReturnValue({} as ReturnType<InternalTexture["getEngine"]>);
+            return internal;
+        });
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => {
+            const { width, height } = texture.getSize();
+            return new Uint8Array(width * height * 4).fill(128);
+        });
+        const { specular, imageTexelsAsync } = await exportAsync();
+
+        const { width, height } = texture.getSize();
+        const texels = await imageTexelsAsync(specular(material).color);
+        expect(texels).toHaveLength(width * height * 4);
+        expect(texels.slice(0, 4)).toEqual([188, 188, 188, 128]);
+    });
+
     // A 2x2 linear float texture whose engine can or cannot render to (and so read back) float textures.
     function createFloatTexture(name: string, format: number, renderable: boolean): RawTexture {
         const texture = new RawTexture(new Float32Array(16), 2, 2, format, scene, false, false, Texture.NEAREST_SAMPLINGMODE, Constants.TEXTURETYPE_FLOAT);

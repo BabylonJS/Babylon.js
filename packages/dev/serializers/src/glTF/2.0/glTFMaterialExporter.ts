@@ -223,7 +223,7 @@ export class GLTFMaterialExporter {
     // Mapping of internal textures to images to avoid exporting duplicate images
     private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
 
-    // Images encoded as sRGB, keyed by internal texture uniqueId and requested mime type, or null for a texture exported as stored
+    // Images encoded as sRGB, keyed by internal texture uniqueId and requested mime type, or null for a texture that could not be encoded
     private _srgbImages = new Map<string, Promise<Nullable<number>>>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
@@ -1115,6 +1115,28 @@ export class GLTFMaterialExporter {
     }
 
     private async _exportSRGBImageAsync(babylonTexture: BaseTexture): Promise<Nullable<number>> {
+        // A delayed texture has no internal texture, whose engine is checked below, until it starts loading
+        babylonTexture.delayLoad();
+        // A NullEngine cannot read texels back, and may never finish loading a texture
+        const engine = babylonTexture.getInternalTexture()?.getEngine() ?? babylonTexture.getScene()?.getEngine();
+        const readable = !(engine instanceof NullEngine);
+        let readError: unknown;
+        if (readable) {
+            try {
+                // A loader can set the color space of a texture once it has loaded
+                await WhenTextureReadyAsync(babylonTexture);
+            } catch (error) {
+                readError = error ?? "unknown error";
+            }
+        }
+        if (StoresSRGB(babylonTexture)) {
+            return null;
+        }
+        if (!readable || readError !== undefined) {
+            return this._warnExportedAsStored(babylonTexture, readError);
+        }
+
+        // Once loaded, the texture has an internal texture to key its image by
         const key = `${babylonTexture.getInternalTexture()!.uniqueId}|${(babylonTexture as Texture).mimeType ?? "none"}`;
         let imageIndexPromise = this._srgbImages.get(key);
         if (imageIndexPromise === undefined) {
@@ -1128,36 +1150,28 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Encodes the image of a texture that stores linear RGB, with the RGB encoded as sRGB.
+     * Encodes the image of a loaded texture that stores linear RGB, with the RGB encoded as sRGB.
      * @param babylonTexture the texture
-     * @returns the image, or null if the texture already stores sRGB, or if its texels cannot be read back or encoded, as on a NullEngine
+     * @returns the image, or null if its texels cannot be read back or encoded
      */
     private async _encodeImageAsSRGBAsync(babylonTexture: BaseTexture): Promise<Nullable<Blob>> {
-        // A NullEngine cannot read texels back, and may never finish loading a texture
-        const engine = babylonTexture.getInternalTexture()?.getEngine() ?? babylonTexture.getScene()?.getEngine();
-        const readable = !(engine instanceof NullEngine);
-        let readError: unknown = null;
-        if (readable) {
-            try {
-                // A loader can set the color space of a texture once it has loaded
-                await WhenTextureReadyAsync(babylonTexture);
-            } catch (error) {
-                readError = error;
-            }
+        try {
+            const pixels = await ReadTexelsAsSRGBAsync(babylonTexture);
+            const size = babylonTexture.getSize();
+            return await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
+        } catch (error) {
+            return this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
         }
-        if (StoresSRGB(babylonTexture)) {
-            return null;
-        }
-        if (readable && !readError) {
-            try {
-                const pixels = await ReadTexelsAsSRGBAsync(babylonTexture);
-                const size = babylonTexture.getSize();
-                return await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
-            } catch (error) {
-                readError = error;
-            }
-        }
-        const reason = readable ? `it could not be read back and encoded (${readError instanceof Error ? readError.message : readError})` : "a NullEngine cannot read it back";
+    }
+
+    /**
+     * Warns that a texture that stores linear RGB is exported as stored.
+     * @param babylonTexture the texture
+     * @param error why its texels could not be read back or encoded, or undefined on a NullEngine
+     * @returns null
+     */
+    private _warnExportedAsStored(babylonTexture: BaseTexture, error: unknown): null {
+        const reason = error === undefined ? "a NullEngine cannot read it back" : `it could not be read back and encoded (${error instanceof Error ? error.message : error})`;
         Tools.Warn(`Texture "${babylonTexture.name}" stores linear RGB, which glTF reads as sRGB here, but ${reason}. It is exported as stored.`);
         return null;
     }
