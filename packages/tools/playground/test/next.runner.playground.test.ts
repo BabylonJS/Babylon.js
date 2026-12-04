@@ -52,68 +52,71 @@ test("Playground runner authenticates its host across an opaque sandbox", async 
         runner.name = "runner";
         runner.sandbox.add("allow-scripts");
         runner.src = src;
-        window.addEventListener("message", ({ data, origin, source }) => {
+        window.addEventListener("message", ({ data, origin, source, ports }) => {
             if (data?.type === "ready" || data?.type === "disposed" || data?.type === "probe-observed") {
                 messages.push({ data, origin, fromRunner: source === runner.contentWindow });
             }
+            if (data?.type === "ready" && ports.length === 1) {
+                (window as Window & { runnerCommandPort?: MessagePort }).runnerCommandPort = ports[0];
+            }
         });
         document.body.appendChild(runner);
-        const peer = document.createElement("iframe");
-        peer.name = "peer";
-        document.body.appendChild(peer);
         return messages;
     }, `${runnerUrl}#${bootstrap}`);
     const runnerReply = (data: object) => ({ data, origin: "null", fromRunner: true });
     const messages = [runnerReply({ ...envelope, type: "ready" })];
     await expect.poll(() => received.jsonValue()).toEqual(messages);
 
-    const runner = page.frame({ name: "runner" })!;
-    // A reply from the same frame after each probe drains any earlier bridge replies.
-    await runner.evaluate((origin) => {
-        window.addEventListener("message", (event) => {
-            if (typeof event.data?.probe === "string") {
-                parent.postMessage({ type: "probe-observed", probe: event.data.probe, origin: event.origin, fromHost: event.source === parent }, origin);
-            }
-        });
-    }, hostOrigin);
     const stop = { ...envelope, type: "stop" };
-    const observed = (probe: string, origin: string, fromHost: boolean) => runnerReply({ type: "probe-observed", probe, origin, fromHost });
-
-    await page.frame({ name: "peer" })!.evaluate(
-        (data) => {
-            parent.document.querySelector<HTMLIFrameElement>('iframe[name="runner"]')!.contentWindow!.postMessage(data, "*");
-        },
-        { ...stop, probe: "wrong-source" }
-    );
-    messages.push(observed("wrong-source", hostOrigin, false));
+    const send = (data: object) => page.evaluate((message) => (window as Window & { runnerCommandPort: MessagePort }).runnerCommandPort.postMessage(message), data);
+    await send({ ...stop, nonce: "wrong" });
     await expect.poll(() => received.jsonValue()).toEqual(messages);
 
-    const otherOrigin = "https://other.invalid";
-    // Override only origin: navigating the real parent would destroy the runner.
-    await runner.evaluate(
-        ({ data, origin }) => {
-            window.dispatchEvent(new MessageEvent("message", { data, origin, source: parent }));
-        },
-        { data: { ...stop, probe: "wrong-origin" }, origin: otherOrigin }
-    );
-    messages.push(observed("wrong-origin", otherOrigin, true));
-    await expect.poll(() => received.jsonValue()).toEqual(messages);
-
-    const send = (data: object) =>
-        page.evaluate((message) => {
-            document.querySelector<HTMLIFrameElement>('iframe[name="runner"]')!.contentWindow!.postMessage(message, "*");
-        }, data);
-    await send({ ...stop, nonce: "wrong", probe: "wrong-nonce" });
-    messages.push(observed("wrong-nonce", hostOrigin, true));
-    await expect.poll(() => received.jsonValue()).toEqual(messages);
-
+    const runner = page.frame({ name: "runner" })!;
     await runner.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
-    await send({ ...stop, probe: "valid" });
-    messages.push(runnerReply({ ...envelope, type: "disposed" }), observed("valid", hostOrigin, true));
+    await send(stop);
+    messages.push(runnerReply({ ...envelope, type: "disposed" }));
     await expect.poll(() => received.jsonValue()).toEqual(messages);
 
     await runner.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
-    await send({ ...stop, probe: "after-teardown" });
-    messages.push(observed("after-teardown", hostOrigin, true));
+    await send(stop);
     await expect.poll(() => received.jsonValue()).toEqual(messages);
+});
+
+test("Playground runner commands stay bound to the handshaking document", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.goto(nextUrl!, { waitUntil: "load" });
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30_000 });
+
+    const runnerUrl = new URL("runner.html", page.url()).href;
+    const { origin: hostOrigin } = new URL(page.url());
+    const envelope = { channel: RunnerChannel, protocol: RunnerProtocolVersion, runId: "navigation-run", nonce: "navigation-nonce" };
+    const bootstrap = new URLSearchParams({ hostOrigin, runId: envelope.runId, nonce: envelope.nonce });
+    const received = await page.evaluateHandle((src) => {
+        const messages: unknown[] = [];
+        const runner = document.createElement("iframe");
+        runner.name = "navigation-runner";
+        runner.sandbox.add("allow-scripts");
+        runner.src = src;
+        window.addEventListener("message", ({ data, ports }) => {
+            if (data?.type === "ready" && ports.length === 1) {
+                (window as Window & { navigationCommandPort?: MessagePort }).navigationCommandPort = ports[0];
+            }
+            if (data?.type === "ready" || data?.type === "disposed" || data?.type === "replacement-received") {
+                messages.push(data);
+            }
+        });
+        document.body.appendChild(runner);
+        return messages;
+    }, `${runnerUrl}#${bootstrap}`);
+    await expect.poll(() => received.jsonValue()).toEqual([{ ...envelope, type: "ready" }]);
+
+    await page.evaluate(() => {
+        const runner = document.querySelector<HTMLIFrameElement>('iframe[name="navigation-runner"]')!;
+        runner.srcdoc = `<script>addEventListener("message", () => parent.postMessage({ type: "replacement-received" }, "*"))</script>`;
+    });
+    await expect.poll(() => page.frame({ name: "navigation-runner" })?.url()).toBe("about:srcdoc");
+    await page.evaluate((message) => (window as Window & { navigationCommandPort: MessagePort }).navigationCommandPort.postMessage(message), { ...envelope, type: "stop" });
+    await page.waitForTimeout(100);
+    await expect.poll(() => received.jsonValue()).toEqual([{ ...envelope, type: "ready" }]);
 });

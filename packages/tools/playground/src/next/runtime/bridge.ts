@@ -35,16 +35,6 @@ export interface IRunnerBridge<OutgoingT> {
     dispose(): void;
 }
 
-interface IBridgeOptions<IncomingT> extends RunnerBridgeContext {
-    eventWindow: Window;
-    targetWindow: Window;
-    incomingOrigin: string;
-    outgoingOrigin: string;
-    isIncomingMessage: (value: unknown, context: RunnerBridgeContext) => value is IncomingT;
-    onMessage: (message: IncomingT) => void;
-    onProtocolMismatch?: (version: number) => void;
-}
-
 const RuntimeProfiles = new Set(["babylon-esm", "classic", "esm-module"]);
 const EffectiveBackends = new Set<EffectiveBackend>(["webgl1", "webgl2", "webgpu"]);
 const BackendPreferences = new Set<BackendPreference>(["auto", ...EffectiveBackends]);
@@ -268,38 +258,13 @@ export function ParseRunnerBootstrap(hash: string): IRunnerBootstrap | undefined
     return { hostOrigin, runId, nonce };
 }
 
-function CreateBridge<IncomingT, OutgoingT>(options: IBridgeOptions<IncomingT>): IRunnerBridge<OutgoingT> {
-    const context = { runId: options.runId, nonce: options.nonce };
-    const listener = (event: MessageEvent<unknown>) => {
-        if (event.origin !== options.incomingOrigin || event.source !== options.targetWindow) {
-            return;
-        }
-        const message = event.data;
-        if (options.isIncomingMessage(message, context)) {
-            options.onMessage(message);
-        } else if (options.onProtocolMismatch && MatchesRun(message, context) && message.type === "ready") {
-            const version = message.protocol;
-            if (typeof version === "number" && Number.isSafeInteger(version) && version > 0 && version !== RunnerProtocolVersion) {
-                options.onProtocolMismatch(version);
-            }
-        }
-    };
-
-    options.eventWindow.addEventListener("message", listener);
+function AddEnvelope(message: object, context: RunnerBridgeContext) {
     return {
-        post: (message) => {
-            options.targetWindow.postMessage(
-                {
-                    ...message,
-                    channel: RunnerChannel,
-                    protocol: RunnerProtocolVersion,
-                    runId: options.runId,
-                    nonce: options.nonce,
-                },
-                options.outgoingOrigin
-            );
-        },
-        dispose: () => options.eventWindow.removeEventListener("message", listener),
+        ...message,
+        channel: RunnerChannel,
+        protocol: RunnerProtocolVersion,
+        runId: context.runId,
+        nonce: context.nonce,
     };
 }
 
@@ -317,14 +282,48 @@ export function CreateHostRunnerBridge(
         onProtocolMismatch?: (version: number) => void;
     }
 ): IRunnerBridge<HostToRunnerMessage> {
-    return CreateBridge<RunnerToHostMessage, HostToRunnerMessage>({
-        ...options,
-        targetWindow: options.runnerWindow,
-        incomingOrigin: options.runnerOrigin,
-        outgoingOrigin: options.runnerOrigin === "null" ? "*" : options.runnerOrigin,
-        isIncomingMessage: IsRunnerToHostMessage,
-        onMessage: (message) => options.onMessage(ProjectRunnerMessage(message)),
-    });
+    const context = { runId: options.runId, nonce: options.nonce };
+    let commandPort: MessagePort | undefined;
+    const listener = (event: MessageEvent<unknown>) => {
+        if (event.origin !== options.runnerOrigin || event.source !== options.runnerWindow) {
+            return;
+        }
+        const message = event.data;
+        if (IsRunnerToHostMessage(message, context)) {
+            if (message.type === "ready") {
+                const [port] = event.ports ?? [];
+                if (!port) {
+                    return;
+                }
+                if (commandPort) {
+                    port.close();
+                    return;
+                }
+                commandPort = port;
+                commandPort.start();
+            }
+            options.onMessage(ProjectRunnerMessage(message));
+        } else if (options.onProtocolMismatch && MatchesRun(message, context) && message.type === "ready") {
+            const version = message.protocol;
+            if (typeof version === "number" && Number.isSafeInteger(version) && version > 0 && version !== RunnerProtocolVersion) {
+                options.onProtocolMismatch(version);
+            }
+        }
+    };
+
+    options.eventWindow.addEventListener("message", listener);
+    return {
+        post: (message) => {
+            if (!commandPort) {
+                throw new Error("The Playground runner command channel is not ready.");
+            }
+            commandPort.postMessage(AddEnvelope(message, context));
+        },
+        dispose: () => {
+            options.eventWindow.removeEventListener("message", listener);
+            commandPort?.close();
+        },
+    };
 }
 
 /**
@@ -340,23 +339,42 @@ export function CreateRunnerHostBridge(
         onMessage: (message: HostToRunnerMessage) => void;
     }
 ): IRunnerBridge<RunnerToHostMessage> {
-    const bridge = CreateBridge<HostToRunnerMessage, RunnerToHostMessage>({
-        ...options,
-        targetWindow: options.hostWindow,
-        incomingOrigin: options.hostOrigin,
-        outgoingOrigin: options.hostOrigin,
-        isIncomingMessage: IsHostToRunnerMessage,
+    const context = { runId: options.runId, nonce: options.nonce };
+    const channel = new MessageChannel();
+    channel.port1.addEventListener("message", (event: MessageEvent<unknown>) => {
+        if (IsHostToRunnerMessage(event.data, context)) {
+            options.onMessage(event.data);
+        }
     });
+    channel.port1.start();
+    let connected = false;
+
+    const post = (message: RunnerMessagePayload<RunnerToHostMessage>) => {
+        const envelope = AddEnvelope(message, context);
+        if (message.type === "ready") {
+            if (connected) {
+                return;
+            }
+            connected = true;
+            options.hostWindow.postMessage(envelope, options.hostOrigin, [channel.port2]);
+        } else {
+            options.hostWindow.postMessage(envelope, options.hostOrigin);
+        }
+    };
+
     return {
-        ...bridge,
         post: (message) => {
             if (message.type === "console" && message.text.length > RunnerConsoleTextLimit) {
-                bridge.post({ ...message, text: BoundRunnerConsoleText(message.text) });
+                post({ ...message, text: BoundRunnerConsoleText(message.text) });
             } else if (message.type === "error") {
-                bridge.post({ type: "error", error: BoundRunnerError(message.error) });
+                post({ type: "error", error: BoundRunnerError(message.error) });
             } else {
-                bridge.post(message);
+                post(message);
             }
+        },
+        dispose: () => {
+            channel.port1.close();
+            channel.port2.close();
         },
     };
 }

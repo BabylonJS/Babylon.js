@@ -10,6 +10,7 @@ import { CreateHostRunnerBridge, type IRunnerBridge } from "./bridge";
 const StartupTimeoutMs = 30_000;
 const DisposeTimeoutMs = 1_000;
 const ConsoleHistoryLimit = 200;
+const ErrorHistoryLimit = 200;
 
 interface IRunFrame {
     element: HTMLIFrameElement;
@@ -22,6 +23,7 @@ interface IRun {
     frame?: IRunFrame;
     startupTimer?: ReturnType<typeof setTimeout>;
     disposal?: Deferred<IRunError | undefined>;
+    started?: boolean;
 }
 
 /** Host-side owner of the preview frame and its run lifecycle. */
@@ -41,8 +43,7 @@ export class RunService implements IRunService, IDisposable {
 
     /**
      * Creates a run service without mounting a frame.
-     * @param _runnerUrl Runner entry URL, absolute or relative to the preview page.
-     * Cross-origin URLs must point to a dedicated runner origin.
+     * @param _runnerUrl Runner entry URL, resolved relative to the preview page.
      */
     constructor(private readonly _runnerUrl: string = import.meta.env.VITE_PLAYGROUND_RUNNER_URL ?? "runner.html") {}
 
@@ -158,12 +159,10 @@ export class RunService implements IRunService, IDisposable {
                 throw new Error("The Playground runner requires an HTTP(S) URL without credentials.");
             }
 
-            const separateOrigin = url.origin !== host.location.origin;
-            const runnerOrigin = separateOrigin ? url.origin : "null";
             const runId = String(++this._nextRunId);
             const nonce = Array.from(host.crypto.getRandomValues(new Uint32Array(4)), (word) => word.toString(16).padStart(8, "0")).join("");
             url.hash = new URLSearchParams({ hostOrigin: host.location.origin, runId, nonce }).toString();
-            element.setAttribute("sandbox", separateOrigin ? "allow-scripts allow-same-origin allow-pointer-lock" : "allow-scripts allow-pointer-lock");
+            element.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
             element.setAttribute("allow", "autoplay; fullscreen; gamepad; xr-spatial-tracking");
             element.referrerPolicy = "no-referrer";
             element.title = "Playground preview";
@@ -179,7 +178,7 @@ export class RunService implements IRunService, IDisposable {
                 nonce,
                 eventWindow: host,
                 runnerWindow,
-                runnerOrigin,
+                runnerOrigin: "null",
                 onMessage: (message) => this._onMessage(run, message),
                 onProtocolMismatch: (version) => this._onProtocolMismatch(run, version),
             });
@@ -222,9 +221,10 @@ export class RunService implements IRunService, IDisposable {
             const frame = run.frame;
             if (message.type === "ready" && frame) {
                 const snapshot = run.snapshot;
-                run.snapshot = undefined;
                 try {
                     frame.bridge.post({ type: "run", snapshot });
+                    run.snapshot = undefined;
+                    run.started = true;
                 } catch (error) {
                     this._fail(run, { phase: "load", message: String(error) });
                 }
@@ -247,7 +247,7 @@ export class RunService implements IRunService, IDisposable {
                 }
                 break;
             case "error":
-                this._errors = [...this._errors, message.error];
+                this._appendError(message.error);
                 this._onChanged.notifyObservers();
                 break;
             case "console":
@@ -281,7 +281,14 @@ export class RunService implements IRunService, IDisposable {
         const frame = run.frame;
         run.frame = undefined;
         if (frame) {
-            this._retirement = this._disposeFrameAsync(run, frame, run.disposal);
+            if (run.started) {
+                this._retirement = this._disposeFrameAsync(run, frame, run.disposal);
+            } else {
+                frame.bridge.dispose();
+                frame.element.remove();
+                run.disposal.resolve(undefined);
+                this._retirement = Promise.resolve();
+            }
         }
     }
 
@@ -301,15 +308,19 @@ export class RunService implements IRunService, IDisposable {
             element.remove();
         }
         if (error && this._run === run) {
-            this._errors = [...this._errors, error];
+            this._appendError(error);
             this._onChanged.notifyObservers();
         }
     }
 
     private _fail(run: IRun, error: IRunError): void {
-        this._errors = [...this._errors, error];
+        this._appendError(error);
         this._retire(run);
         this._setState("failed");
+    }
+
+    private _appendError(error: IRunError): void {
+        this._errors = [...this._errors.slice(1 - ErrorHistoryLimit), error];
     }
 
     private _setState(state: RunState): void {

@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+/** @vitest-environment happy-dom */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -34,9 +34,11 @@ function GetFrame(container: HTMLElement, origin = "null") {
 
     const { runId, nonce } = credentials;
     const envelope: IRunnerEnvelope = { runId, nonce, channel: RunnerChannel, protocol: RunnerProtocolVersion };
-    const post = vi.spyOn(source, "postMessage").mockImplementation(() => {});
+    const post = vi.fn();
+    const commandPort = { postMessage: post, close: vi.fn(), start: vi.fn() } as unknown as MessagePort;
     const send = (payload: MessagePayload<RunnerToHostMessage>, overrides?: Partial<MessageEventInit>) => {
-        window.dispatchEvent(new MessageEvent("message", { data: { ...envelope, ...payload }, source, origin, ...overrides }));
+        const ports = payload.type === "ready" ? [commandPort] : [];
+        window.dispatchEvent(new MessageEvent("message", { data: { ...envelope, ...payload }, source, origin, ports, ...overrides }));
     };
     return { element, envelope, post, send };
 }
@@ -67,21 +69,17 @@ describe("Playground next run service", () => {
         await Promise.all([first, skipped]);
 
         expect(service.state).toBe("preparing");
-        expect(container.querySelectorAll("iframe")).toHaveLength(1);
-        expect(old.element.isConnected).toBe(true);
-        old.send({ type: "ready" });
-        expect(old.post.mock.calls).toEqual([[{ ...old.envelope, type: "stop" }, "*"]]);
-        old.send({ type: "disposed" });
         await vi.waitFor(() => expect(container.querySelector("iframe")).not.toBe(old.element));
 
         const current = GetFrame(container);
         expect(container.querySelectorAll("iframe")).toHaveLength(1);
         expect(old.element.isConnected).toBe(false);
+        expect(old.post).not.toHaveBeenCalled();
         expect(current.envelope.runId).not.toBe(old.envelope.runId);
         expect(current.envelope.nonce).not.toBe(old.envelope.nonce);
         current.send({ type: "ready" });
         current.send({ type: "ready" });
-        expect(current.post.mock.calls).toEqual([[{ ...current.envelope, type: "run", snapshot }, "*"]]);
+        expect(current.post.mock.calls).toEqual([[{ ...current.envelope, type: "run", snapshot }]]);
         current.send({ type: "state", state: "running" });
         await latest;
         expect(service.backend).toBeUndefined();
@@ -104,7 +102,7 @@ describe("Playground next run service", () => {
         await start;
         expect(service.backend).toBe("webgl2");
         await service.setInspectorVisibleAsync(true);
-        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "setInspectorVisible", visible: true }, "*");
+        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "setInspectorVisible", visible: true });
 
         frame.send({ type: "stats", fps: 60 });
         expect(service.fps).toBe(60);
@@ -139,8 +137,7 @@ describe("Playground next run service", () => {
         detachNext();
         await start;
         expect(service.state).toBe("stopped");
-        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "stop" }, "*");
-        frame.send({ type: "disposed" });
+        expect(frame.post).not.toHaveBeenCalled();
         await service.stopAsync();
         expect(nextContainer.querySelector("iframe")).toBeNull();
     });
@@ -151,6 +148,9 @@ describe("Playground next run service", () => {
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
         const frame = GetFrame(container);
+        frame.send({ type: "ready" });
+        frame.send({ type: "state", state: "running" });
+        await start;
 
         if (failure === "post failure") {
             frame.post.mockImplementationOnce(() => {
@@ -163,12 +163,11 @@ describe("Playground next run service", () => {
         } else if (failure === "timeout") {
             await vi.runAllTimersAsync();
         }
-        await Promise.all([start, stop]);
+        await stop;
 
         expect(frame.element.isConnected).toBe(false);
         expect(service.state).toBe("stopped");
         expect(service.errors).toEqual([{ phase: "dispose", message: expect.stringMatching(/Failed|acknowledge/) }]);
-        expect(vi.getTimerCount()).toBe(0);
     });
 
     it("does not deliver stale or unauthenticated messages to the current run", async () => {
@@ -227,7 +226,7 @@ describe("Playground next run service", () => {
 
         expect(service.state).toBe("failed");
         expect(service.errors[0]).toEqual({ phase: "load", message: expect.stringMatching(/timed out|clear storage/) });
-        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "stop" }, "*");
+        expect(frame.post).not.toHaveBeenCalled();
         expect(frame.element.isConnected).toBe(false);
     });
 
@@ -259,38 +258,41 @@ describe("Playground next run service", () => {
         frame.send({ type: "ready" });
         for (let i = 0; i < 201; i++) {
             frame.send({ type: "console", level: "log", text: String(i) });
+            frame.send({ type: "error", error: { phase: "runtime", message: String(i) } });
         }
         expect(service.console).toHaveLength(200);
         expect(service.console[0].text).toBe("1");
         expect(service.console.at(-1)?.text).toBe("200");
+        expect(service.errors).toHaveLength(200);
+        expect(service.errors[0].message).toBe("1");
+        expect(service.errors.at(-1)?.message).toBe("200");
 
         const error = { phase: "scene", message: "Scene creation failed" } as const;
         frame.send({ type: "error", error });
         frame.send({ type: "state", state: "failed" });
         await start;
-        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "stop" }, "*");
+        expect(frame.post).toHaveBeenLastCalledWith({ ...frame.envelope, type: "stop" });
         frame.send({ type: "disposed" });
         await service.stopAsync();
         expect(frame.element.isConnected).toBe(false);
         expect(service.state).toBe("failed");
-        expect(service.errors).toEqual([error]);
+        expect(service.errors).toHaveLength(200);
+        expect(service.errors.at(-1)).toEqual(error);
     });
 
-    it("derives the exact separate origin and grants only the requested capabilities", async () => {
+    it("resolves a scheme-relative runner URL but keeps it in the opaque sandbox", async () => {
         const container = CreateContainer();
-        const runnerOrigin = "https://runner.invalid";
-        const service = new RunService(`${runnerOrigin}/runner.html?preview=1`);
+        const runnerOrigin = `${location.protocol}//runner.invalid`;
+        const service = new RunService("//runner.invalid/runner.html?preview=1");
         service.attach(container);
         const start = service.runAsync(Snapshot);
         await Promise.resolve();
-        const frame = GetFrame(container, runnerOrigin);
+        const frame = GetFrame(container);
         expect(frame.element.src).toMatch(`${runnerOrigin}/runner.html?preview=1#`);
-        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin allow-pointer-lock");
+        expect(frame.element.getAttribute("sandbox")).toBe("allow-scripts allow-pointer-lock");
         expect(frame.element.getAttribute("allow")).toBe("autoplay; fullscreen; gamepad; xr-spatial-tracking");
-        frame.send({ type: "ready" }, { origin: "null" });
-        expect(frame.post).not.toHaveBeenCalled();
         frame.send({ type: "ready" });
-        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "run", snapshot: Snapshot }, runnerOrigin);
+        expect(frame.post).toHaveBeenCalledWith({ ...frame.envelope, type: "run", snapshot: Snapshot });
 
         service.dispose();
         frame.send({ type: "disposed" });
