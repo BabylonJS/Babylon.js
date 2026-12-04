@@ -15,6 +15,8 @@ import { Material } from "../Materials/material.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
 import { type PrePassEffectConfiguration } from "./prePassEffectConfiguration";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
+import { type ImageProcessingConfiguration } from "../Materials/imageProcessingConfiguration.pure";
+import { type ImageProcessingPostProcess } from "../PostProcesses/imageProcessingPostProcess";
 import { GeometryBufferRenderer } from "../Rendering/geometryBufferRenderer.pure";
 import { RegisterPrePassRendererSceneComponent } from "./prePassRendererSceneComponent.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
@@ -1488,8 +1490,9 @@ export class PrePassRenderer {
      * Sets whether image processing is applied by post-process, for an update or for the pass being set up, and notifies the observers of the
      * image processing configuration. They are not notified again while they are notified: a value that an update or a draw they start sets
      * meanwhile applies at once, and once they return they are notified of the value that started the notification, or of the latest update if
-     * an update started it, if it is not the one they last heard of, a few times at most, after which that value is set without notifying them.
-     * The render target the prepass draws to, which a draw they start changes, is restored after the notification.
+     * an update started it, if it is not the one they last heard of, a few times at most, after which that value is set without notifying them:
+     * the defines that image processing builds from it, for its post-processes and the materials, are then updated directly. The render target
+     * the prepass draws to, which a draw they start changes, is restored after the notification.
      * @param value Whether image processing is applied by post-process
      * @param fromUpdate Whether the value is that of an update, which notifies the observers also when image processing stays applied by
      * post-process, as it always did
@@ -1522,9 +1525,39 @@ export class PrePassRenderer {
                 configuration.applyByPostProcess = notified;
             }
             configuration._applyByPostProcess = this._applyByPostProcessToNotify;
+            // The observers were last notified of another value if they reached the limit. What image processing computes from the value as it
+            // is notified is updated directly instead, without the observers that would start updates again.
+            if (notified !== this._applyByPostProcessToNotify) {
+                this._updateImageProcessingDefines(configuration);
+            }
         } finally {
             this._notifiedApplyByPostProcessFromUpdate = null;
             this._currentTarget = currentTarget;
+        }
+    }
+
+    /**
+     * Updates the defines that depend on whether image processing is applied by post-process, for a value set without notifying the observers
+     * of the image processing configuration: those of its image processing post-processes, which they build when notified, and those of the
+     * materials, which they build again once marked as dirty.
+     * @param configuration The image processing configuration
+     */
+    private _updateImageProcessingDefines(configuration: ImageProcessingConfiguration): void {
+        this._updateImageProcessingPostProcesses(this._scene.postProcesses, configuration);
+        // Image processing post-processes without a camera, such as the composition of the prepass render targets, are listed by the engine.
+        this._updateImageProcessingPostProcesses(this._engine.postProcesses, configuration);
+        const materials = this._scene.materials;
+        for (let i = 0; i < materials.length; i++) {
+            materials[i].markAsDirty(Material.ImageProcessingDirtyFlag);
+        }
+    }
+
+    private _updateImageProcessingPostProcesses(postProcesses: PostProcess[], configuration: ImageProcessingConfiguration): void {
+        for (let i = 0; i < postProcesses.length; i++) {
+            const postProcess = postProcesses[i];
+            if (postProcess.getClassName() === "ImageProcessingPostProcess" && (postProcess as ImageProcessingPostProcess).imageProcessingConfiguration === configuration) {
+                (postProcess as ImageProcessingPostProcess)._updateParameters();
+            }
         }
     }
 
