@@ -163,8 +163,8 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(color.source).not.toBe(emissive.source);
         expect(color.sampler).toBe(emissive.sampler);
         expect(both.gltf.samplers![color.sampler!]).toEqual({ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 });
-        // The texture has two glTF textures and images, so it resolves to neither, but they share one sampler.
-        expect(both.roots).toEqual({ textures: undefined, images: undefined, samplers: color.sampler });
+        // A graph reference to the texture still resolves to its export as stored.
+        expect(both.roots).toEqual({ textures: emissiveIndex, images: emissive.source, samplers: emissive.sampler });
     });
 
     it("shares the sRGB encoding of a reflectance texture between materials", async () => {

@@ -341,8 +341,8 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
         expect(result.reflectanceOnly.roots, "the texture resolves to its sRGB export").toEqual(result.reflectanceOnly.specularColor);
         expect(result.alsoEmissive.emissive).not.toBeNull();
         expect(result.alsoEmissive.specularColor![0]).not.toBe(result.alsoEmissive.emissive![0]);
-        // Exported both ways, the texture has two glTF textures and images, so it resolves to neither, but to their shared sampler.
+        // Exported both ways, the two exports share a sampler, and the texture still resolves to its export as stored.
         expect(result.alsoEmissive.specularColor![2]).toBe(result.alsoEmissive.emissive![2]);
-        expect(result.alsoEmissive.roots, "the texture resolves only to its shared sampler").toEqual([null, null, result.alsoEmissive.emissive![2]]);
+        expect(result.alsoEmissive.roots, "the texture resolves to its export as stored").toEqual(result.alsoEmissive.emissive);
     });
 });
