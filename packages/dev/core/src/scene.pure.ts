@@ -5237,6 +5237,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const scissorY = engine._currentScissorY;
         const scissorWidth = engine._currentScissorWidth;
         const scissorHeight = engine._currentScissorHeight;
+        // set only when it differs: each call is a command on Native
+        const colorWriteChanged = colorWrite !== this._recordedClearColorWrite;
         const scissorChanged =
             scissorEnabled !== this._recordedClearScissorEnabled ||
             (scissorEnabled &&
@@ -5244,7 +5246,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     scissorY !== this._recordedClearScissorY ||
                     scissorWidth !== this._recordedClearScissorWidth ||
                     scissorHeight !== this._recordedClearScissorHeight));
-        engine.setColorWrite(this._recordedClearColorWrite);
+        if (colorWriteChanged) {
+            engine.setColorWrite(this._recordedClearColorWrite);
+        }
         depthCullingState.depthMask = this._recordedClearDepthMask;
         stencilState.mask = this._recordedClearStencilMask;
         try {
@@ -5259,7 +5263,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             engine.clear(this._recordedClearBackBuffer ? this._recordedClearColor : null, this._recordedClearBackBuffer, this._recordedClearDepth, this._recordedClearStencil);
         } finally {
-            engine.setColorWrite(colorWrite);
+            if (colorWriteChanged) {
+                engine.setColorWrite(colorWrite);
+            }
             depthCullingState.depthMask = depthMask;
             stencilState.mask = stencilMask;
             if (scissorChanged) {
@@ -5540,16 +5546,29 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _pendingClearTargetsRendered = false;
     /** Whether the clear of the target of the camera the scene renders is recorded and not issued yet */
     private _clearDeferred = false;
-    /** That camera's target */
+    /** That camera's target, and the layer and level of it that the camera binds (as its engine reports them) */
     private _deferredClearTarget: Nullable<RenderTargetWrapper> = null;
+    private _deferredClearLayer = 0;
+    private _deferredClearLodLevel = 0;
 
     /**
-     * Issues the deferred clear of the camera's target when something binds that target while the camera's render targets render (a
-     * hook in a render target's pass, which binds the camera's output to draw into it, or to read it): no list of such hooks is kept
+     * Issues the deferred clear of the camera's target when something binds that target, at the layer and level that the camera binds,
+     * while the camera's render targets render (a hook in a render target's pass, which binds the camera's output to draw into it, or
+     * to read it): no list of such hooks is kept. While the clear is recorded, records the camera's own bind instead.
      * @param renderTarget the render target just bound
+     * @param layer the layer of its texture that is bound
+     * @param lodLevel the level that is bound
      */
-    private _issueDeferredClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>): void => {
-        if (this._clearDeferred && renderTarget === this._deferredClearTarget) {
+    private _issueDeferredClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void => {
+        if (this._recordingCameraClear) {
+            if (!this._deferredClearTarget) {
+                this._deferredClearTarget = renderTarget;
+                this._deferredClearLayer = layer;
+                this._deferredClearLodLevel = lodLevel;
+            }
+            return;
+        }
+        if (this._clearDeferred && renderTarget === this._deferredClearTarget && layer === this._deferredClearLayer && lodLevel === this._deferredClearLodLevel) {
             this._clearDeferred = false;
             const observable = this._onCameraClearInRenderTargetsObservable;
             const timed = observable.hasObservers();
@@ -5583,7 +5602,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public _clearCameraFrameBufferBeforeCallback(): void {
         const camera = this._pendingClearCamera;
-        if (camera && !this._intermediateRendering) {
+        if (camera && this._clearDeferred && !this._intermediateRendering) {
             this._pendingClearCamera = null;
             const observable = this._onCameraClearInActiveMeshesEvaluationObservable;
             const timed = observable.hasObservers();
@@ -5606,7 +5625,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public _clearCameraFrameBufferBeforeRenderTarget(renderTarget: RenderTargetTexture, targetsRendered: boolean): void {
         const camera = this._pendingClearCamera;
-        if (camera) {
+        // not again once a bind issued it
+        if (camera && this._clearDeferred) {
             if (this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
                 this._pendingClearCamera = null;
                 this._clearPendingCameraFrameBuffer(camera, this._pendingClearTargetsRendered || targetsRendered, true);
@@ -5708,6 +5728,60 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    /**
+     * Renders a camera while the clear of another camera's target is deferred (from a step of that camera's camera draw render
+     * target stage): the record of that clear is kept for that camera, and its bind listener is off meanwhile
+     * @param camera the camera to render
+     * @param rigParent the camera's rig parent, if any
+     * @param bindFrameBuffer whether the camera's target is bound
+     */
+    private _renderForCameraInDeferredClear(camera: Camera, rigParent: Camera | undefined, bindFrameBuffer: boolean): void {
+        const engine = this._engine;
+        const onFramebufferBound = engine._onFramebufferBound;
+        const target = this._deferredClearTarget;
+        const layer = this._deferredClearLayer;
+        const lodLevel = this._deferredClearLodLevel;
+        const color = this._recordedClearColor;
+        const r = color?.r ?? 0;
+        const g = color?.g ?? 0;
+        const b = color?.b ?? 0;
+        const a = color?.a ?? 0;
+        const backBuffer = this._recordedClearBackBuffer;
+        const depth = this._recordedClearDepth;
+        const stencil = this._recordedClearStencil;
+        const colorWrite = this._recordedClearColorWrite;
+        const depthMask = this._recordedClearDepthMask;
+        const stencilMask = this._recordedClearStencilMask;
+        const scissorEnabled = this._recordedClearScissorEnabled;
+        const scissorX = this._recordedClearScissorX;
+        const scissorY = this._recordedClearScissorY;
+        const scissorWidth = this._recordedClearScissorWidth;
+        const scissorHeight = this._recordedClearScissorHeight;
+        this._clearDeferred = false;
+        engine._onFramebufferBound = null;
+        try {
+            this._renderForCamera(camera, rigParent, bindFrameBuffer);
+        } finally {
+            engine._onFramebufferBound = onFramebufferBound;
+            this._clearDeferred = true;
+            this._deferredClearTarget = target;
+            this._deferredClearLayer = layer;
+            this._deferredClearLodLevel = lodLevel;
+            this._recordedClearColor?.copyFromFloats(r, g, b, a);
+            this._recordedClearBackBuffer = backBuffer;
+            this._recordedClearDepth = depth;
+            this._recordedClearStencil = stencil;
+            this._recordedClearColorWrite = colorWrite;
+            this._recordedClearDepthMask = depthMask;
+            this._recordedClearStencilMask = stencilMask;
+            this._recordedClearScissorEnabled = scissorEnabled;
+            this._recordedClearScissorX = scissorX;
+            this._recordedClearScissorY = scissorY;
+            this._recordedClearScissorWidth = scissorWidth;
+            this._recordedClearScissorHeight = scissorHeight;
+        }
+    }
+
     /** @internal */
     public _allowPostProcessClearColor = true;
     /**
@@ -5715,6 +5789,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public _renderForCamera(camera: Camera, rigParent?: Camera, bindFrameBuffer = true): void {
         if (camera && camera._skipRendering) {
+            return;
+        }
+        if (this._clearDeferred) {
+            this._renderForCameraInDeferredClear(camera, rigParent, bindFrameBuffer);
             return;
         }
 
@@ -5769,10 +5847,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             this._cameraClearRecorded = false;
             this._recordingCameraClear = deferClear;
+            this._deferredClearTarget = null;
+            const onFramebufferBound = engine._onFramebufferBound;
+            if (deferClear) {
+                // records the target, layer and level the camera binds
+                engine._onFramebufferBound = this._issueDeferredClearOnBind;
+            }
             try {
                 this._bindFrameBuffer(this._activeCamera);
             } finally {
                 this._recordingCameraClear = false;
+                engine._onFramebufferBound = onFramebufferBound;
             }
             if (camera._renderingMultiview && camera.outputRenderTarget) {
                 camera.outputRenderTarget.skipInitialClear = skipInitialClear;
@@ -5780,7 +5865,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // nothing to issue later if nothing was to be cleared
             clearPending = this._cameraClearRecorded;
             this._clearDeferred = clearPending;
-            this._deferredClearTarget = camera.outputRenderTarget?.renderTarget ?? null;
         }
 
         this.updateTransformMatrix();
@@ -5966,6 +6050,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // The target is bound: the recorded clear goes into it
         if (clearPending) {
+            this._clearDeferred = false;
             this._issueRecordedCameraClear();
         }
 

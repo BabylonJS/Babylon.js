@@ -1096,8 +1096,18 @@ export class NullEngine extends Engine {
      * @param requiredWidth The width of the target to render to
      * @param requiredHeight The height of the target to render to
      * @param forceFullscreenViewport Forces the viewport to be the entire texture/screen if true
+     * @param lodLevel defines the lod level to bind to the frame buffer
+     * @param layer defines the 2d array index to bind to frame buffer to
      */
-    public override bindFramebuffer(rtWrapper: RenderTargetWrapper, faceIndex?: number, requiredWidth?: number, requiredHeight?: number, forceFullscreenViewport?: boolean): void {
+    public override bindFramebuffer(
+        rtWrapper: RenderTargetWrapper,
+        faceIndex = 0,
+        requiredWidth?: number,
+        requiredHeight?: number,
+        forceFullscreenViewport?: boolean,
+        lodLevel = 0,
+        layer = 0
+    ): void {
         if (this._currentRenderTarget) {
             this.unBindFramebuffer(this._currentRenderTarget);
         }
@@ -1106,7 +1116,8 @@ export class NullEngine extends Engine {
         if (this._cachedViewport && !forceFullscreenViewport) {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         }
-        this._onFramebufferBound?.(rtWrapper);
+        // the layer as WebGPU binds it
+        this._onFramebufferBound?.(rtWrapper, rtWrapper?.isCube ? layer * 6 + faceIndex : layer, lodLevel);
     }
 
     /**

@@ -45,7 +45,10 @@ export function RegisterEngineMultiview(): void {
     // bind leaves the texture arrays to the caller, which reports the bind once it has attached them (a camera's deferred clear is
     // issued then, and must clear every view of the arrays). Returns the listener to report the bind to, if any.
     // eslint-disable-next-line @typescript-eslint/naming-convention
-    function BindFramebufferUnreported(engine: Engine, renderTarget: RenderTargetWrapper): Nullable<(renderTarget: Nullable<RenderTargetWrapper>) => void> {
+    function BindFramebufferUnreported(
+        engine: Engine,
+        renderTarget: RenderTargetWrapper
+    ): Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void> {
         const onFramebufferBound = engine._onFramebufferBound;
         if (!onFramebufferBound) {
             engine.bindFramebuffer(renderTarget, undefined, undefined, undefined, true);
@@ -124,7 +127,7 @@ export function RegisterEngineMultiview(): void {
                 attached.depthStencil === multiviewTexture._depthStencilTextureArray &&
                 attached.samples === multiviewTexture.samples
             ) {
-                onFramebufferBound?.(multiviewTexture);
+                onFramebufferBound?.(multiviewTexture, 0, 0);
                 return;
             }
             multiviewTexture._attachedMultiviewTextures = {
@@ -148,7 +151,7 @@ export function RegisterEngineMultiview(): void {
                 ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, multiviewTexture._colorTextureArray, 0, 0, 2);
                 ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, multiviewTexture._depthStencilTextureArray, 0, 0, 2);
             }
-            onFramebufferBound?.(multiviewTexture);
+            onFramebufferBound?.(multiviewTexture, 0, 0);
         } else {
             // eslint-disable-next-line no-throw-literal
             throw "Invalid multiview frame buffer";
@@ -166,7 +169,7 @@ export function RegisterEngineMultiview(): void {
         if (spaceWarpTexture._colorTextureArray && spaceWarpTexture._depthStencilTextureArray) {
             ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, spaceWarpTexture._colorTextureArray, 0, 0, 2);
             ext.framebufferTextureMultiviewOVR(gl.DRAW_FRAMEBUFFER, gl.DEPTH_ATTACHMENT, spaceWarpTexture._depthStencilTextureArray, 0, 0, 2);
-            onFramebufferBound?.(spaceWarpTexture);
+            onFramebufferBound?.(spaceWarpTexture, 0, 0);
         } else {
             throw new Error("Invalid Space Warp framebuffer");
         }

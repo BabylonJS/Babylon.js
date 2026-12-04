@@ -1427,9 +1427,10 @@ export abstract class AbstractEngine {
      * @internal
      * Called right after bindFramebuffer binds a render target while a scene renders the render targets of a camera whose clear it
      * defers: the scene issues that clear when the camera's target is bound. A multiview target is reported by bindMultiviewFramebuffer
-     * once its texture arrays are attached.
+     * once its texture arrays are attached. The layer is the array layer, cube face or 3D slice of the texture that the bind targets,
+     * as this engine binds it (0 when it binds none in particular), and the level is the mip level.
      */
-    public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>) => void> = null;
+    public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void> = null;
 
     /**
      * @internal

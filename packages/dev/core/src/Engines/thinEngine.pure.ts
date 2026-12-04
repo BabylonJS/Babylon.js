@@ -1237,7 +1237,7 @@ export class ThinEngine extends AbstractEngine {
 
         this.wipeCaches();
 
-        this._onFramebufferBound?.(rtWrapper);
+        this._onFramebufferBound?.(rtWrapper, rtWrapper.is2DArray || rtWrapper.is3D ? layer : rtWrapper.isCube ? faceIndex : 0, lodLevel);
     }
 
     public override setStateCullFaceType(cullBackFaces?: boolean, force?: boolean): void {

@@ -4203,7 +4203,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this.wipeCaches();
 
-        this._onFramebufferBound?.(texture);
+        this._onFramebufferBound?.(texture, texture.isCube ? layer * 6 + faceIndex : layer, lodLevel);
     }
 
     /**

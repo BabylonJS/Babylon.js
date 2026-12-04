@@ -171,6 +171,9 @@ export class TransformNode extends Node {
      */
     public onAfterWorldMatrixUpdateObservable: Observable<TransformNode> = new _RegisteredObservable<TransformNode>(this);
 
+    /** The observable the node registers with its scene, which dispose unregisters even if the field above was replaced */
+    private readonly _registeredWorldMatrixObservable = this.onAfterWorldMatrixUpdateObservable as _RegisteredObservable<TransformNode>;
+
     /** @internal */
     constructor(name: string, scene: Nullable<Scene> = null, isPure = true) {
         super(name, scene, false);
@@ -1526,6 +1529,7 @@ export class TransformNode extends Node {
         }
 
         // its scene forgets its observers for good: one added from now on (from a dispose callback) does not register it again
+        this._registeredWorldMatrixObservable._detach();
         const worldMatrixObservable = this.onAfterWorldMatrixUpdateObservable;
         if (worldMatrixObservable instanceof _RegisteredObservable) {
             worldMatrixObservable._detach();

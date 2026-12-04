@@ -31,6 +31,7 @@ import { MirrorTexture } from "core/Materials/Textures/mirrorTexture";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { RefractionTexture } from "core/Materials/Textures/refractionTexture";
 import { Observable, type Observer } from "core/Misc/observable";
+import { ParticleSystem } from "core/Particles/particleSystem";
 import { Bone } from "core/Bones/bone";
 import { Skeleton } from "core/Bones/skeleton";
 import { BoundingInfo } from "core/Culling/boundingInfo";
@@ -275,6 +276,56 @@ describe("Clear of a camera's target", () => {
                 engine.endFrame();
                 expect(writes).toEqual(binds ? ["callback in shadows: false", "clear left: true", "paint into left: false"] : ["callback in shadows: false", "clear left: true"]);
             }
+        });
+
+        // The eyes' targets are two layers of one texture: the right eye's target binds its own layer for the right eye, and layer 0 (the
+        // left eye's) when the engine binds it directly. A callback in a pass that binds the right eye's layer has the right eye cleared
+        // then; one that binds layer 0 has nothing cleared, and the right eye is cleared after the render targets.
+        it.each([
+            {
+                binding: "the right eye's layer",
+                bind: (right: RenderTargetTexture) => right._bindFrameBuffer(),
+                expected: ["clear right layer 1", "paint into right layer 1", "draw right into right layer 1"],
+            },
+            {
+                binding: "layer 0 of the right eye's target",
+                bind: (right: RenderTargetTexture) => engine.bindFramebuffer(right.renderTarget!),
+                expected: ["paint into right layer 0", "clear right layer 1", "draw right into right layer 1"],
+            },
+        ])("clears the right eye's layer when a callback in a render target's pass binds $binding", ({ bind, expected }) => {
+            const right = scene.activeCamera!._rigCameras[1].outputRenderTarget!;
+            const Eye = () => `${Bound()} layer ${boundLayer}`;
+            vi.mocked(engine.clear).mockImplementation(() => {
+                if (Bound() === "left" || Bound() === "right") {
+                    events.push(`clear ${Eye()}`);
+                }
+            });
+            scene.onBeforeDrawPhaseObservable.add(() => events.push(`draw ${scene.activeCamera!.name} into ${Eye()}`));
+            background.customRenderFunction = () => {
+                if (scene.activeCamera!.name === "right") {
+                    bind(right);
+                    events.push(`paint into ${Eye()}`);
+                    engine.bindFramebuffer(background.renderTarget!);
+                }
+            };
+
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame().filter((event) => event.includes("right layer"))).toEqual(expected);
+                engine.endFrame();
+            }
+        });
+
+        // The eyes' color writes are on when their clears are issued: the scene does not set them (each call is a command on Native)
+        it("sets no color writes for the eyes' clears when they are on", () => {
+            const setColorWrite = vi.spyOn(engine, "setColorWrite");
+            RenderFrame();
+            setColorWrite.mockClear();
+
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame()).toContain("clear right");
+                engine.endFrame();
+            }
+            expect(setColorWrite).not.toHaveBeenCalled();
         });
 
         it("clears each eye before a render target whose bind observers may draw into it", () => {
@@ -1679,6 +1730,31 @@ describe("Clear of a camera's target", () => {
                     },
                     expected: painted,
                 },
+                {
+                    lifecycle: "a node disposed after its world matrix observable, which has a drawing observer, was replaced",
+                    act: () => {
+                        const node = new TransformNode("node", scene);
+                        const observable = node.onAfterWorldMatrixUpdateObservable;
+                        observable.add(Paint);
+                        node.onAfterWorldMatrixUpdateObservable = new Observable<TransformNode>();
+                        node.dispose();
+                        expect(HeldByScene(observable)).toBe(false);
+                    },
+                    expected: deferred,
+                },
+                {
+                    lifecycle: "a skeleton disposed after its before-compute observable, which has a drawing observer, was replaced",
+                    act: () => {
+                        const skeleton = DirtySkeleton();
+                        const observable = skeleton.onBeforeComputeObservable;
+                        observable.add(Paint);
+                        skeleton.onBeforeComputeObservable = new Observable<Skeleton>();
+                        scene.getMeshByName("box")!.skeleton = null;
+                        skeleton.dispose();
+                        expect(HeldByScene(observable)).toBe(false);
+                    },
+                    expected: deferred,
+                },
             ])("$lifecycle", ({ act, expected }) => {
                 act();
 
@@ -1857,6 +1933,91 @@ describe("Clear of a camera's target", () => {
             scene.render();
 
             expect(RenderFrame()).toEqual(["clear canvas", "draw canvas camera into canvas", "clear output", "draw texture camera into output"]);
+        });
+
+        // A step that renders another camera, and gives the scene this camera back, leaves this camera's recorded clear alone, whether
+        // the other camera's clear is issued at once or deferred too
+        it.each([
+            { other: "clears its target at once", deferred: false },
+            { other: "defers its clear too", deferred: true },
+        ])("clears the camera's target with its own clear after a step renders another camera that $other", ({ deferred }) => {
+            const textureCamera = scene.activeCameras![1];
+            const innerCamera = new FreeCamera("inner camera", new Vector3(0, 0, -5), scene);
+            innerCamera.outputRenderTarget = Name(new RenderTargetTexture("inner", 32, scene), "inner");
+            innerCamera.outputRenderTarget._usedOnlyAsCameraOutput = deferred;
+            innerCamera.outputRenderTarget.clearColor = new Color4(0.5, 0, 0, 1);
+            output.clearColor = new Color4(0.25, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                const bound = Bound();
+                if (bound === "output" || bound === "inner") {
+                    events.push(`clear ${bound} with ${color?.r}`);
+                }
+            });
+            scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                if (camera === textureCamera) {
+                    innerCamera.outputRenderTarget!._cleared = false;
+                    scene._renderForCamera(innerCamera);
+                    scene._activeCamera = textureCamera;
+                }
+                return camera === textureCamera;
+            });
+
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"))).toEqual([
+                    "draw canvas camera into canvas",
+                    "clear inner with 0.5",
+                    "draw inner camera into inner",
+                    "clear output with 0.25",
+                    "draw texture camera into output",
+                ]);
+                engine.endFrame();
+            }
+        });
+
+        // A particle system's stop observers and animation end callback run in the evaluation of the active meshes, when the system
+        // stops or has no particle left: the camera's target is cleared before them, in that frame only
+        it.each([
+            {
+                callback: "stop observers",
+                arrange: (particles: ParticleSystem, paint: () => void) => {
+                    particles.targetStopDuration = Number.EPSILON;
+                    particles.onStoppedObservable.add(paint);
+                },
+            },
+            {
+                callback: "animation end callback",
+                arrange: (particles: ParticleSystem, paint: () => void) => {
+                    particles.onAnimationEnd = paint;
+                    particles.stop();
+                },
+            },
+        ])("clears the camera's target before a particle system's $callback", ({ arrange }) => {
+            // the particles animate in the texture camera's render
+            const textureCamera = scene.activeCameras![1];
+            NotDrawing(scene.onBeforeCameraRenderObservable.add((camera) => (scene.particlesEnabled = camera === textureCamera)));
+            const particles = new ParticleSystem("particles", 8, scene);
+            particles.emitter = Vector3.Zero();
+            // NullEngine compiles no effect for it
+            vi.spyOn(particles, "isReady").mockReturnValue(true);
+            const Frame = () => {
+                events.length = 0;
+                scene.render();
+                engine.endFrame();
+                return events.slice();
+            };
+            Frame();
+            particles.start();
+            arrange(particles, () => events.push(`paint into ${Bound()}`));
+
+            expect(Frame()).toEqual([
+                "clear canvas",
+                "draw canvas camera into canvas",
+                "clear output",
+                "paint into output",
+                "render background for texture camera",
+                "draw texture camera into output",
+            ]);
+            expect(Frame()).toEqual(["clear canvas", "draw canvas camera into canvas", "render background for texture camera", "clear output", "draw texture camera into output"]);
         });
 
         // A camera that renders one layer of its target: a bind of another layer (by a step here) is not told from a bind of the
@@ -2644,6 +2805,34 @@ describe("Clear of a camera's target", () => {
 
                 RenderFrame();
                 expect(TargetEvents(target)).toEqual([`clear ${target}`, `paint into ${target}`, `draw ${name} into ${target}`]);
+            });
+
+            // A first layer whose pass binds the camera's target and draws into it has the target cleared then: a later layer with a hook
+            // that may draw into it finds the clear issued, and does not clear again over that drawing
+            it("clears the target once when an effect layer's pass draws into it before a later layer that may draw into it", () => {
+                const { camera, name, target } = cameras[kind];
+                scene.activeCameras = [first, camera];
+                const earlier = HighlightedBox();
+                const later = HighlightedBox();
+                const renderer = earlier.mainTexture._renderer;
+                const render = renderer.customRenderFunction!;
+                const paint = PaintIntoCameraTarget(camera, () => rendering === camera && events.push(`paint into ${Bound()}`));
+                renderer.customRenderFunction = (opaque, alphaTest, transparent, depthOnly, beforeTransparents) => {
+                    render(opaque, alphaTest, transparent, depthOnly, beforeTransparents);
+                    paint();
+                };
+                later.onAfterBlurObservable.add(PaintIntoCameraTarget(camera, () => rendering === camera && events.push(`paint into ${Bound()} again`)));
+
+                for (let frame = 0; frame < 3; frame++) {
+                    RenderFrame();
+                    expect(TargetEvents(target).filter((event, index, all) => event !== all[index - 1])).toEqual([
+                        `clear ${target}`,
+                        `paint into ${target}`,
+                        `draw ${name} into ${target}`,
+                    ]);
+                    expect(events).toContain(`paint into ${target} again`);
+                    engine.endFrame();
+                }
             });
 
             // A callback in a render target's pass (no list of them is kept) that binds the camera's target to draw into it has that
