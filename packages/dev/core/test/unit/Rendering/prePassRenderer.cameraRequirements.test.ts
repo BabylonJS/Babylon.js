@@ -776,6 +776,31 @@ describe("PrePassRenderer camera requirements", () => {
         expect(scene.activeCamera).toBe(other);
     });
 
+    it("keeps active cameras changed in place during the frame rather than the cameras that an observer of the fourth check after the render targets selected", () => {
+        const viewport = scene.activeCamera!;
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        const second = new FreeCamera("second", Vector3.Zero(), scene);
+        const third = new FreeCamera("third", Vector3.Zero(), scene);
+        const withViewport = [viewport, second];
+        const withOther = [other, second];
+        scene.activeCameras = withViewport;
+        // An observer that switches the first active camera on every check, so that the check never settles.
+        const updateForFrame = prePassRenderer._updateForFrame;
+        vi.spyOn(prePassRenderer, "_updateForFrame").mockImplementation((camera, inheritedCamera) => {
+            updateForFrame.call(prePassRenderer, camera, inheritedCamera);
+            scene.activeCameras = camera === viewport ? withOther : withViewport;
+        });
+        // The application adds a camera to the active cameras after the draw, in the array the frame drew.
+        scene.onAfterRenderObservable.addOnce(() => {
+            scene.activeCameras!.push(third);
+        });
+
+        scene.render();
+
+        expect(scene.activeCameras).not.toBe(withViewport);
+        expect(names(scene.activeCameras!)).toEqual(["other", "second", "third"]);
+    });
+
     it("configures a new render target that inherits the scene's camera for the camera drawing it when it is rendered directly after a camera switch", () => {
         // The viewport's effect needs velocity, as object motion blur does, and the other camera's effect needs the normal and depth attachments,
         // as SSAO2 does.
