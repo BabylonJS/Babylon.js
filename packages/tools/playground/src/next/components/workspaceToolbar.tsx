@@ -201,7 +201,10 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                 label="Run"
                 title={actions.availability.run ? "Run (Alt+Enter)" : "Preview execution unavailable"}
                 disabled={!canRun}
-                onClick={actions.runAsync}
+                onClick={() => {
+                    // A cancelled resolver may still be pending after Run becomes available.
+                    void actions.runAsync();
+                }}
             />
             <div className={mergeClasses(classes.controls, classes.secondaryActions)}>
                 <Button className={classes.command} appearance="subtle" icon={StopRegular} label="Stop" disabled={!canStop} onClick={actions.stopAsync} />

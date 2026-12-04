@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type IToastService } from "shared-ui-components/modularTool/services/toastService";
 
+import { WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
 import { type IExecutionSnapshot } from "../../src/next/contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
 import { MockDocumentServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
@@ -100,6 +103,40 @@ describe("Playground next workspace actions", () => {
         await actions.runAsync();
         expect(run).toHaveBeenCalledOnce();
         expect(actions.runState).toBe("running");
+    });
+
+    it("re-enables the rendered Run button after Stop before the cancelled resolver settles", async () => {
+        const { actions, documentService, resolverService, runService } = CreateWorkspace();
+        const snapshot = await resolverService.createSnapshotAsync(documentService.document);
+        const pending = Promise.withResolvers<IExecutionSnapshot>();
+        vi.spyOn(resolverService, "createSnapshotAsync").mockReturnValueOnce(pending.promise);
+        const run = vi.spyOn(runService, "runAsync");
+
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        const container = document.body.appendChild(document.createElement("div"));
+        const root = createRoot(container);
+        try {
+            act(() => root.render(createElement(WorkspaceCommandBar, { actions, documentService, runService })));
+            const buttons = Array.from(container.querySelectorAll("button"));
+            const runButton = buttons.find((button) => button.textContent === "Run")!;
+            const stopButton = buttons.find((button) => button.textContent === "Stop")!;
+            act(() => runButton.click());
+            expect(runButton.disabled).toBe(true);
+            expect(stopButton.disabled).toBe(false);
+
+            await act(async () => stopButton.click());
+            expect(runButton.disabled).toBe(false);
+            expect(run).not.toHaveBeenCalled();
+
+            await act(async () => runButton.click());
+            expect(run).toHaveBeenCalledOnce();
+        } finally {
+            await act(async () => pending.resolve(snapshot));
+            act(() => root.unmount());
+            container.remove();
+            vi.unstubAllGlobals();
+        }
+        expect(run).toHaveBeenCalledOnce();
     });
 
     it("preserves edits made while New waits for the preview to stop", async () => {
