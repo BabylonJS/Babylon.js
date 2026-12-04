@@ -2216,6 +2216,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             texture.gammaSpace = false;
             material.specularWeightTexture = texture;
             const sceneTextures = scene.textures.slice();
+            const references = texture.getInternalTexture()!._references;
             let json;
             let exported;
             try {
@@ -2247,7 +2248,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 originalTexel: other === -1 ? null : await readImageAsync(json.textures[other].source),
                 // The texture the map was read back through is gone, and the map keeps its internal texture.
                 sceneTexturesKept: scene.textures.length === sceneTextures.length && scene.textures.every((sceneTexture, index) => sceneTexture === sceneTextures[index]),
-                mapReady: texture.isReady() && texture.getInternalTexture() !== null,
+                mapReady: texture.isReady() && texture.getInternalTexture() !== null && texture.getInternalTexture()!._references === references,
             };
         });
 

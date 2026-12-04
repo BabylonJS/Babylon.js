@@ -250,8 +250,9 @@ export class GLTFMaterialExporter {
     private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string }>();
 
     // The texture info of each texture exported for a KHR_interactivity graph (see _exportTextureForGraphAsync), by the
-    // texture itself, as a texture created without a scene has no uniqueId.
-    private _graphTextureMap = new Map<BaseTexture, ITextureInfo>();
+    // texture itself, as a texture created without a scene has no uniqueId, or null for a texture left out of the graph,
+    // which the graph then resolves to nothing rather than to an export for a material.
+    private _graphTextureMap = new Map<BaseTexture, Nullable<ITextureInfo>>();
 
     // The images written from the bytes an internal texture was loaded from (see _internalTextureToImage), by the image
     // source those bytes came from: the buffer object the internal texture keeps, and its URL. The glTF loader loads an
@@ -267,35 +268,56 @@ export class GLTFMaterialExporter {
 
     /**
      * Gets the texture info a KHR_interactivity graph resolves a texture to: the texture exported for the graph (see
-     * _exportTextureForGraphAsync), or else the texture exported for a material.
+     * _exportTextureForGraphAsync), or else the texture exported for a material, unless the texture was left out of
+     * the graph.
      * @param babylonTexture The texture
-     * @returns The texture info, or null when the texture was not exported
+     * @returns The texture info, or null when the texture was not exported, or left out of the graph
      * @internal
      */
     public _getTextureInfoForGraph(babylonTexture: BaseTexture): Nullable<ITextureInfo> {
-        return this._graphTextureMap.get(babylonTexture) ?? this.getTextureInfo(babylonTexture);
+        // A texture without a uniqueId, as created with an engine, could otherwise find another one in _textureMap.
+        return this._graphTextureMap.has(babylonTexture) ? this._graphTextureMap.get(babylonTexture)! : this.getTextureInfo(babylonTexture);
+    }
+
+    /**
+     * Leaves a texture out of the KHR_interactivity graph, which then resolves it to nothing.
+     * @param babylonTexture The texture
+     * @internal
+     */
+    public _leaveTextureOutOfGraph(babylonTexture: BaseTexture): void {
+        if (!this._graphTextureMap.get(babylonTexture)) {
+            this._graphTextureMap.set(babylonTexture, null);
+        }
     }
 
     /**
      * Exports a texture for a KHR_interactivity graph to reference, apart from its exports for materials, which can use
      * another sampler or read its texels with display gamma: with the given sampling mode, and its channels as stored
-     * (see _exportTextureInfoAsync). It shares the glTF texture, image and sampler of another export when they are the
-     * same. Its sampler is added only once its image is written, so that a texture whose image fails to be written
-     * leaves no sampler behind.
+     * (see _exportTextureImageAsync). It shares the glTF texture, image and sampler of another export when they are
+     * the same. When its image cannot be read or written, the texture is left out of the graph, with nothing else of
+     * it exported, and the error is returned rather than thrown; any other failure, such as one of an extension told
+     * the texture was exported, fails the export.
      * @param babylonTexture The texture
      * @param samplingMode The sampling mode to export
      * @param scene The scene to read the texture back in when it has none, as a texture created with an engine
+     * @returns The error the image failed with, or undefined when the texture was exported
      * @internal
      */
-    public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number, scene: Scene): Promise<void> {
-        if (!this._graphTextureMap.has(babylonTexture)) {
-            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
-                samplingMode,
-                preserveChannels: true,
-                readbackScene: scene,
-                samplerAfterImage: true,
-            });
+    public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number, scene: Scene): Promise<unknown> {
+        if (this._graphTextureMap.has(babylonTexture)) {
+            return undefined;
         }
+        let imageIndex: number;
+        try {
+            imageIndex = await this._exportTextureImageAsync(babylonTexture, true, scene);
+        } catch (e) {
+            this._leaveTextureOutOfGraph(babylonTexture);
+            return e ?? new Error(`Failed to export the image of texture ${babylonTexture.name}.`);
+        }
+        if (!this._graphTextureMap.get(babylonTexture)) {
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), { samplingMode, imageIndex });
+        }
+        return undefined;
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -1134,22 +1156,17 @@ export class GLTFMaterialExporter {
      * was exported, so that they can look it up.
      * @param babylonTexture The texture
      * @param keep Keeps the texture info where the export looks it up
-     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and whether
-     * to keep its channels as stored, so that a texture read back is read without display gamma (which a texture in
-     * linear space that must be rendered to be read, such as a compressed one, otherwise gets) and written as PNG, the
-     * scene to read a texture without one back in, and whether to add the sampler only once the image is written
+     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and the
+     * image already exported for it, if any
      * @returns The texture info
      */
     private async _exportTextureInfoAsync(
         babylonTexture: BaseTexture,
         keep: (textureInfo: ITextureInfo) => void,
-        options?: { samplingMode?: number; preserveChannels?: boolean; readbackScene?: Scene; samplerAfterImage?: boolean }
+        options?: { samplingMode?: number; imageIndex?: number }
     ): Promise<ITextureInfo> {
-        // The sampler is taken from the texture as it is now either way.
-        const sampler = this._getTextureSampler(babylonTexture, options?.samplingMode);
-        let samplerIndex = options?.samplerAfterImage ? undefined : this._exportSampler(sampler);
-        const imageIndex = await this._exportTextureImageAsync(babylonTexture, options?.preserveChannels, options?.readbackScene);
-        samplerIndex ??= this._exportSampler(sampler);
+        const samplerIndex = this._exportTextureSampler(babylonTexture, options?.samplingMode);
+        const imageIndex = options?.imageIndex ?? (await this._exportTextureImageAsync(babylonTexture));
 
         const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
         keep(textureInfo);
@@ -1334,13 +1351,14 @@ export class GLTFMaterialExporter {
         if (babylonTexture.getScene() || !scene || !internalTexture) {
             return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         }
+        // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
+        // reads, leaves the internal texture to the texture.
+        internalTexture.incrementReferences();
         const readable = new BaseTexture(scene, internalTexture);
         readable.name = babylonTexture.name;
         try {
             return await GetTextureDataAsync(readable, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         } finally {
-            // The internal texture is the texture's own, which disposing the texture reading it must not release.
-            readable._texture = null;
             readable.dispose();
         }
     }
@@ -1414,11 +1432,9 @@ export class GLTFMaterialExporter {
         return textureInfo;
     }
 
-    private _exportTextureSampler(texture: Nullable<BaseTexture>): number {
-        return this._exportSampler(this._getTextureSampler(texture));
-    }
+    private _exportTextureSampler(texture: Nullable<BaseTexture>, samplingMode?: number): number {
+        const sampler = this._getTextureSampler(texture, samplingMode);
 
-    private _exportSampler(sampler: ISampler): number {
         // if a pre-existing sampler with identical parameters exists, then reuse the previous sampler
         const samplers = this._exporter._samplers;
         const samplerIndex = samplers.findIndex(

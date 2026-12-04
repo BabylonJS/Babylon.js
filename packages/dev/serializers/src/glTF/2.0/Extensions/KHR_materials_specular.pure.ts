@@ -683,8 +683,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * NullEngine, a map without image bytes the export can write as they are is left out with a warning; a map whose
      * loading is delayed starts loading first, as it gets an internal texture with the URL of its bytes only then. A
      * map without a scene, as a map created with an engine, is read back in the scene of the material, as it is baked.
-     * The material binds the baked copy whether or not the map is exported, so a map that fails to be read back or
-     * written is left out of the graph with a warning rather than failing the export.
+     * The material binds the baked copy whether or not the map is exported, so a map whose image fails to be read back
+     * or written is left out of the graph with a warning rather than failing the export. A map left out of the graph
+     * resolves to nothing there.
      * @param material The OpenPBR material
      * @param texture The specular map
      * @param slot The specular texture of the material the map is
@@ -694,16 +695,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         const description = `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}, which KHR_interactivity may reference,`;
         if (this._isNullEngine(material) && !(await this._exporter._materialExporter._canWriteImageWithoutReadbackAsync(texture, this._disposal.signal))) {
             Logger.Warn(`${description} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.`);
+            this._exporter._materialExporter._leaveTextureOutOfGraph(texture);
             return;
         }
-        try {
-            await this._exporter._materialExporter._exportTextureForGraphAsync(texture, GetEffectiveSamplingMode(texture), material.getScene());
-        } catch (e) {
-            // An export that failed otherwise meanwhile has its own error.
-            if (this._isDisposed) {
-                throw e;
-            }
-            Logger.Warn(`${description} is not exported for the graph, as exporting it failed: ${e instanceof Error ? e.message : String(e)}`);
+        const error = await this._exporter._materialExporter._exportTextureForGraphAsync(texture, GetEffectiveSamplingMode(texture), material.getScene());
+        // An export that failed otherwise meanwhile has its own error.
+        if (error !== undefined && !this._isDisposed) {
+            Logger.Warn(`${description} is not exported for the graph, as its image could not be exported: ${error instanceof Error ? error.message : String(error)}`);
         }
     }
 

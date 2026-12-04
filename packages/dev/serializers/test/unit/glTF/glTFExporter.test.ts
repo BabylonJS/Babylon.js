@@ -18,6 +18,8 @@ import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMateria
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { GLTFMaterialExporter } from "serializers/glTF/2.0/glTFMaterialExporter";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { Scene } from "core/scene";
 import { KHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
 import {
@@ -1130,20 +1132,91 @@ describe("glTF exporter", () => {
             return map;
         };
 
-        it("leaves a map out of the graph with a warning, and still exports the material, when exporting the map for the graph fails", async () => {
+        // A weight map created with an engine whose image fails to be written for the graph, or which has no image bytes
+        // a NullEngine can write, next to a base color map created with an engine, which the graph must not resolve it to.
+        for (const failure of ["image fails", "no image bytes"] as const) {
+            it(`leaves a map out of the graph, which resolves it to nothing, and still exports the material, when its image cannot be exported (${failure})`, async () => {
+                const base = createEngineMap("base");
+                material.baseColorTexture = base;
+                let weight: Texture;
+                if (failure === "image fails") {
+                    weight = createEngineMap("weight");
+                    const exportImageAsync = (GLTFMaterialExporter.prototype as unknown as Record<string, (...args: unknown[]) => Promise<number>>)._exportTextureImageAsync;
+                    vi.spyOn(GLTFMaterialExporter.prototype as unknown as Record<string, (...args: unknown[]) => Promise<number>>, "_exportTextureImageAsync").mockImplementation(
+                        async function (this: unknown, texture: unknown, preserveChannels: unknown, ...rest: unknown[]) {
+                            if (preserveChannels) {
+                                throw new Error("Forced readback failure");
+                            }
+                            return await exportImageAsync.call(this, texture, preserveChannels, ...rest);
+                        }
+                    );
+                } else {
+                    weight = RawTexture.CreateRGBATexture(new Uint8Array([255, 0, 0, 64, 0, 255, 0, 192]), 2, 1, testScene.scene.getEngine()) as unknown as Texture;
+                    weight.name = "weight";
+                }
+                expect(weight.uniqueId).toBeUndefined();
+                material.specularWeightTexture = weight;
+                const resolved: (number | undefined)[] = [];
+
+                const { gltf } = await exportWithGraphAsync(graphResolving(weight, [base, weight], resolved));
+
+                expect(resolved).toEqual([undefined, undefined, undefined]);
+                // Only the base color map is exported, with no sampler left behind by the weight map.
+                expect(gltf.textures).toHaveLength(1);
+                expect(gltf.samplers).toHaveLength(1);
+                expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+                // The exporter also warns that the base color map has no scene.
+                expect(warnings.filter((warning) => String(warning).startsWith("KHR_materials_specular"))).toEqual([
+                    leftOut("weight", "weight", red),
+                    failure === "image fails"
+                        ? "KHR_materials_specular: the specular weight texture weight of material, which KHR_interactivity may reference, is not exported for the graph, as its image could not be exported: Forced readback failure"
+                        : "KHR_materials_specular: the specular weight texture weight of material, which KHR_interactivity may reference, has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.",
+                ]);
+            });
+        }
+
+        it("fails the export when an extension fails on a map exported for the graph", async () => {
             const weight = createTrilinearMap("weight");
             material.specularWeightTexture = weight;
-            vi.spyOn(GLTFMaterialExporter.prototype, "_exportTextureForGraphAsync").mockRejectedValue(new Error("Forced readback failure"));
-            const resolved: (number | undefined)[] = [];
+            GLTFExporter.RegisterExtension("test_failing_texture_hook", () => ({
+                name: "test_failing_texture_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, _info, texture) => {
+                    if (texture === weight) {
+                        throw new Error("Forced texture hook failure");
+                    }
+                },
+            }));
+            try {
+                await expect(exportWithGraphAsync(graphResolving(weight, [weight], []))).rejects.toThrow("Forced texture hook failure");
+            } finally {
+                GLTFExporter.UnregisterExtension("test_failing_texture_hook");
+            }
+        });
 
-            const { gltf } = await exportWithGraphAsync(graphResolving(weight, [weight], resolved));
+        it("keeps the internal texture of a map created with an engine when the scene it is read back in is disposed meanwhile", async () => {
+            const map = createEngineMap("map");
+            const internalTexture = map.getInternalTexture()!;
+            const references = internalTexture._references;
+            const readbackScene = new Scene(testScene.scene.getEngine());
+            vi.spyOn(BaseTexture.prototype, "readPixels").mockImplementation(function (this: BaseTexture, ...args: unknown[]) {
+                expect(this).not.toBe(map);
+                readbackScene.dispose();
+                return Promise.resolve(new Uint8Array((args[7] as number) * (args[8] as number) * 4));
+            });
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                const readTextureAsync = (exporter._materialExporter as unknown as Record<string, (...args: unknown[]) => Promise<Uint8Array>>)._readTextureAsync;
+                await readTextureAsync.call(exporter._materialExporter, map, false, readbackScene);
+            } finally {
+                exporter.dispose();
+            }
 
-            expect(resolved).toEqual([undefined, undefined, undefined]);
-            expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
-            expect(warnings).toEqual([
-                leftOut("weight", "weight", red),
-                "KHR_materials_specular: the specular weight texture weight of material, which KHR_interactivity may reference, is not exported for the graph, as exporting it failed: Forced readback failure",
-            ]);
+            expect(internalTexture._references).toBe(references);
+            expect(map.getInternalTexture()).toBe(internalTexture);
         });
 
         it("writes the image it checked when the map is given an image of another type while the check loads it", async () => {
