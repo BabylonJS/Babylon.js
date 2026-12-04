@@ -1075,4 +1075,35 @@ describe("PrePassRenderer camera requirements", () => {
             expect(viewport._postProcesses.length).toBe(0);
         }
     );
+
+    it("configures at the next check a render target that an effect draws when the prepass creates its post-process", () => {
+        // The viewport's effect needs depth. When the prepass creates its post-process, it draws a new render target with its own camera, whose
+        // effect needs the normal attachment.
+        const viewport = scene.activeCamera!;
+        const configuration = addEffect(viewport, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE])._prePassEffectConfiguration;
+        const helperCamera = new FreeCamera("helperCamera", Vector3.Zero(), scene);
+        addEffect(helperCamera, "helperEffect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        let helper: Nullable<RenderTargetTexture> = null;
+        configuration.createPostProcess = () => {
+            if (!helper) {
+                helper = new RenderTargetTexture("helper", 16, scene);
+                helper.renderList = [];
+                helper.useCameraPostProcesses = true;
+                helper.activeCamera = helperCamera;
+                helper.render();
+            }
+            return null as unknown as PostProcess;
+        };
+
+        scene.render();
+        expect(helper!._prePassRenderTarget).toBeTruthy();
+
+        // The next check for the same camera configures the helper for its camera.
+        prePassRenderer.update();
+
+        expect(helper!._prePassRenderTarget!.enabled).toBe(true);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
+    });
 });
