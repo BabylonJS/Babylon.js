@@ -219,6 +219,22 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(await imageTexelsAsync(specular(material).weight)).toEqual(weightTexels);
     });
 
+    it("keeps the specular extension and UVs if the material's only specular texture is cleared while it is read back", async () => {
+        const texture = createTexture("color", linearTexels, true);
+        const material = createMaterial("specular", texture);
+        // With default factors, the texture alone enables the extension.
+        material.metallicF0Factor = 1;
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => {
+            material.reflectanceTexture = null;
+            await new Promise((resolve) => setTimeout(resolve));
+            return new Uint8Array(linearTexels);
+        });
+        const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
+        expect(gltf.meshes![0].primitives[0].attributes.TEXCOORD_0).toBeDefined();
+    });
+
     it("exports a delayed linear texture that has no internal texture yet", async () => {
         scene.useDelayedTextureLoading = true;
         const texture = new Texture("delayed.png", scene, { invertY: false });

@@ -84,7 +84,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     }
 
     private _hasTexturesExtension(mat: PBRMaterial): boolean {
-        return mat.metallicReflectanceTexture != null || mat.reflectanceTexture != null;
+        const { metallicReflectanceTexture, reflectanceTexture } = this._exportedTextures.get(mat) ?? mat;
+        return metallicReflectanceTexture != null || reflectanceTexture != null;
     }
 
     /**
