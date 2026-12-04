@@ -160,9 +160,9 @@ function syntaxExportName(name) {
     return /^[$A-Z_a-z][$\w]*$/.test(name) ? name : JSON.stringify(name);
 }
 
-function namespaceExportName(packageName, subpath) {
-    const suffix = subpath.replace(/[^A-Za-z0-9_$]+/g, "_") || "root";
-    const hash = createHash("sha256").update(`${packageName}:${subpath}`).digest("hex").slice(0, 8);
+function namespaceExportName(packageName, modulePath) {
+    const suffix = modulePath.replace(/[^A-Za-z0-9_$]+/g, "_") || "root";
+    const hash = createHash("sha256").update(`${packageName}:${modulePath}`).digest("hex").slice(0, 8);
     return `__namespace_${suffix}_${hash}`;
 }
 
@@ -1088,7 +1088,8 @@ try {
             }
             let exportName = exportsByModule.get(moduleKey);
             if (!exportName) {
-                exportName = namespaceExportName(bundle.packageName, subpath);
+                const modulePath = bundle.supportedExports ? subpath : relative(entry.resolveDir, moduleKey).split(sep).join("/");
+                exportName = namespaceExportName(bundle.packageName, modulePath);
                 addNamespaceExport(bundle, entry, subpath, exportName);
                 exportsByModule.set(moduleKey, exportName);
             }
