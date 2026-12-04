@@ -244,9 +244,10 @@ function SplitInTwo(mesh: Mesh) {
 }
 
 // a mesh with two submeshes whose materials have render targets, a producer then a consumer, that the scene evaluates in the reverse order
-function BuildReversedPair(world: IWorld) {
+// (an object renderer dispatches them in their order): the consumer is opaque, or transparent as the producer (one queue)
+function BuildReversedPair(world: IWorld, consumerMode = Material.MATERIAL_OPAQUE) {
     const pair = new MultiMaterial("pair", world.scene);
-    pair.subMaterials.push(TargetMaterial(world, "producer", Material.MATERIAL_ALPHABLEND), TargetMaterial(world, "consumer", Material.MATERIAL_OPAQUE));
+    pair.subMaterials.push(TargetMaterial(world, "producer", Material.MATERIAL_ALPHABLEND), TargetMaterial(world, "consumer", consumerMode));
     SplitInTwo(world.box("pair", 0, 0, 2, pair));
     world.box("unrelated", 0, 0, -2, world.material("plain", Material.MATERIAL_OPAQUE));
     world.scene.getActiveSubMeshCandidates = (mesh: AbstractMesh) => {
@@ -534,8 +535,8 @@ const Scenarios: IScenario[] = [
     {
         // within a source, the order of the evaluation is the order of its submesh candidates, not the one of the submeshes of its mesh
         name: "an unrelated mesh is replaced while the submesh candidates reverse a producer and a consumer of render targets on one mesh",
-        paths: ["the scene"],
-        build: BuildReversedPair,
+        paths: Paths,
+        build: (world) => BuildReversedPair(world),
         change: (world, frame) => {
             Reverse(world.meshes[1] as Mesh);
             frame();
@@ -543,8 +544,8 @@ const Scenarios: IScenario[] = [
     },
     {
         name: "a mesh whose submesh candidates reverse a producer and a consumer of render targets gets two new submeshes",
-        paths: ["the scene"],
-        build: BuildReversedPair,
+        paths: Paths,
+        build: (world) => BuildReversedPair(world),
         change: (world, frame) => {
             SplitInTwo(world.meshes[0] as Mesh);
             frame();
@@ -669,10 +670,20 @@ const Scenarios: IScenario[] = [
         // the entries kept since before the freeze (maintainStateBetweenFrames) keep the order of the evaluation that froze them
         name: "maintainStateBetweenFrames is on before the freeze, and an unrelated mesh is replaced while the submesh candidates reverse a producer and a consumer of render targets on one mesh",
         paths: ["the scene"],
-        build: BuildReversedPair,
+        build: (world) => BuildReversedPair(world),
         freeze: (world) => {
             world.scene.renderingManager.maintainStateBetweenFrames = true;
         },
+        change: (world, frame) => {
+            Reverse(world.meshes[1] as Mesh);
+            frame();
+        },
+    },
+    {
+        // the scene ranks the two submeshes in the reverse order, the object renderer in their order: each manager keeps its own ranks
+        name: "the scene and an object renderer dispatch two transparent submeshes of a mesh in opposite orders, and an unrelated mesh is replaced",
+        paths: Paths,
+        build: (world) => BuildReversedPair(world, Material.MATERIAL_ALPHABLEND),
         change: (world, frame) => {
             Reverse(world.meshes[1] as Mesh);
             frame();
@@ -703,7 +714,7 @@ it.each(Scenarios.flatMap((scenario) => scenario.paths.map((path) => ({ ...scena
     async ({ path, build, change, freeze, waits, groups }) => {
         const maxGroups = RenderingManager.MAX_RENDERINGGROUPS;
         RenderingManager.MAX_RENDERINGGROUPS = groups ?? maxGroups;
-        const { world, addFrameGraphAsync, owner, frame, freezeAsync, snapshot, dispose } = CreateWorld(path);
+        const { world, addFrameGraphAsync, manager, owner, frame, freezeAsync, snapshot, dispose } = CreateWorld(path);
         try {
             build(world);
             if (path !== "the scene") {
@@ -722,11 +733,21 @@ it.each(Scenarios.flatMap((scenario) => scenario.paths.map((path) => ({ ...scena
             const refreshed = snapshot();
             expect(refreshes).toHaveBeenCalled();
 
-            // Steady frames after the refresh: no refresh (a rejected source only has its readiness checked again), nothing changes.
+            // Steady frames after the refresh: no refresh (a rejected source only has its readiness checked again), nothing changes. While
+            // a source waits, its mesh is not evaluated again: nothing is dispatched, the queues are not merged (same backing arrays).
             refreshes.mockClear();
+            const queues = manager().renderingGroups.flatMap((group) => (group ? group._queues.map((queue) => queue.data) : []));
+            const evaluations = vi.spyOn(manager(), "_beginMeshReplacement");
+            const merges = vi.spyOn(manager(), "_endReplacement");
+            const dispatches = vi.spyOn(manager(), "dispatch");
             frame();
             frame();
             expect(refreshes.mock.results.map((result) => result.value)).toEqual(waits ? [true, true] : []);
+            expect(evaluations.mock.results.every((result) => result.value === false)).toBe(true);
+            expect(merges.mock.results.map((result) => result.value)).toEqual(waits ? [false, false] : []);
+            expect(dispatches).not.toHaveBeenCalled();
+            const after = manager().renderingGroups.flatMap((group) => (group ? group._queues.map((queue) => queue.data) : []));
+            expect(after.length === queues.length && after.every((data, index) => data === queues[index])).toBe(true);
             expect(snapshot()).toEqual(refreshed);
 
             world.scene.unfreezeActiveMeshes();
