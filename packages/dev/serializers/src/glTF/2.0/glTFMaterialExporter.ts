@@ -1282,9 +1282,9 @@ export class GLTFMaterialExporter {
             let promise: Promise<number> | undefined = undefined;
             promise = (async () => {
                 try {
-                    const pixels = await ReadTexelsAsStoredAsync(babylonTexture, internalTexture);
-                    const size = babylonTexture.getSize();
-                    return await this._exportImageAsync(babylonTexture.name, await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture)));
+                    const mimeType = this._getImageMimeType(babylonTexture);
+                    const { texels, width, height } = await ReadTexelsAsStoredAsync(babylonTexture, internalTexture);
+                    return await this._exportImageAsync(babylonTexture.name, await EncodeImageAsync(texels, width, height, mimeType));
                 } catch (error) {
                     // The image of the replaced source cannot be read back, so it is not recorded, and the export as stored of
                     // another slot that waits for it reads the texture again
@@ -1342,9 +1342,9 @@ export class GLTFMaterialExporter {
      */
     private async _encodeImageAsSRGBAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture): Promise<Nullable<Blob>> {
         try {
-            const pixels = await ReadTexelsAsSRGBAsync(babylonTexture, internalTexture);
-            const size = babylonTexture.getSize();
-            return await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
+            const mimeType = this._getImageMimeType(babylonTexture);
+            const { texels, width, height } = await ReadTexelsAsSRGBAsync(babylonTexture, internalTexture);
+            return await EncodeImageAsync(texels, width, height, mimeType);
         } catch (error) {
             if (error instanceof TextureSourceChangedError) {
                 throw error;

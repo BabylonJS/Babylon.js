@@ -666,28 +666,59 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
 
     it("omits a texture whose image is replaced each time it is checked, after a few checks", async () => {
         const texture = createUrlTexture("replaced0", specularSlots[1][1]);
-        let replacements = 0;
-        mockLoadFile(async () => {
-            // Each fetch takes a while, during which the texture's image is replaced
-            await new Promise((resolve) => setTimeout(resolve));
-            texture.updateURL(`replaced${++replacements}.png`);
+        // The texture's image is replaced while each of its first four files is fetched, but not while a fifth one is.
+        const fetch = mockLoadFile(async () => {
+            if (fetch.mock.calls.length <= 4) {
+                texture.updateURL(`replaced${fetch.mock.calls.length}.png`);
+            }
             return OnePixelRedPng.slice().buffer;
         });
         const warn = vi.spyOn(Logger, "Warn");
         try {
-            const { gltf, specular } = await Promise.race([
-                exportAsync(),
-                new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the export did not finish")), 1000)),
-            ]);
+            const { gltf, specular } = await exportAsync();
 
-            // The first check, and three more
-            expect(replacements).toBe(4);
+            // The first check, and three more, after which a fifth check would have found the image unchanged
+            expect(fetch).toHaveBeenCalledTimes(4);
             expect(gltf.images ?? []).toHaveLength(0);
             expect(specular(scene.materials.find((material) => material.name === "specular0")!).weight).toBeUndefined();
             expect(warn).toHaveBeenCalledWith(`Texture "replaced0.png" is not exported, since its image was replaced while it was exported.`);
         } finally {
             warn.mockRestore();
         }
+    });
+
+    it("encodes a texture's readback with the size of the image it read, if the image is replaced while it is read back", async () => {
+        const texture = createTexture("resized", linearTexels, true);
+        const material = createMaterial("specular", createTexture("color", linearTexels, true));
+        material.metallicReflectanceTexture = texture;
+        // A 4x4 image, which replaces the 2x2 one while its texels are read back
+        const replacement = new RawTexture(new Uint8Array(64), 4, 4, Constants.TEXTUREFORMAT_RGBA, scene, false).getInternalTexture()!;
+        replacement.isReady = true;
+        vi.spyOn(replacement, "getEngine").mockReturnValue({} as ReturnType<InternalTexture["getEngine"]>);
+        let releaseRead!: () => void;
+        const readHeld = new Promise<void>((resolve) => (releaseRead = resolve));
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => {
+            // The texels of the image the texture has when they are read
+            const { width, height } = texture.getSize();
+            const texels = new Uint8Array(width * height * 4).fill(width);
+            if (readPixels.mock.calls.length === 1) {
+                await readHeld;
+            }
+            return texels;
+        });
+        const encode = vi.mocked(EncodeImageAsync);
+        encode.mockClear();
+        const exported = exportAsync();
+        await vi.waitFor(() => expect(readPixels).toHaveBeenCalled());
+        texture._texture = replacement;
+        releaseRead();
+        const { specular, imageTexelsAsync } = await exported;
+
+        for (const [pixels, width, height] of encode.mock.calls) {
+            expect(pixels.byteLength).toBe(width * height * 4);
+        }
+        // The replacement's texels, read once its image replaced the original one
+        expect(await imageTexelsAsync(specular(material).weight)).toEqual(Array.from(new Uint8Array(64).fill(4)));
     });
 
     it("exports a KTX2 image file that materials share once, as one texture", async () => {
@@ -715,7 +746,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(16).fill(0.5));
 
         expect(GetUnreadableTexelsReason(texture)).toBeNull();
-        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
         expect(readPixels).toHaveBeenCalledTimes(1);
     });
 
@@ -743,7 +774,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(4).fill(0.002));
 
         // Encoded as a float, a linear 0.002 is sRGB byte 7; quantized first to byte 1, it would be 13.
-        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual([7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255]);
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual([7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255]);
         expect(readPixels).toHaveBeenCalledTimes(1);
     });
 
@@ -831,10 +862,10 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(swapped));
 
         engine.mockReturnValue({ isWebGPU: true } as ReturnType<InternalTexture["getEngine"]>);
-        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual(encodedTexels);
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual(encodedTexels);
         // Other engines read BGRA textures back as RGBA.
         engine.mockReturnValue({ isWebGPU: false } as ReturnType<InternalTexture["getEngine"]>);
-        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual(Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(swapped))));
+        expect(Array.from((await ReadTexelsAsSRGBAsync(texture)).texels)).toEqual(Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(swapped))));
     });
 
     it("decides the encoding once the texture has loaded, and finds the export it recorded", async () => {

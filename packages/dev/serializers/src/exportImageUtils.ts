@@ -212,12 +212,28 @@ export class TextureSourceChangedError extends Error {
 }
 
 /**
+ * The RGBA bytes of a texture's first level, with the size of the source they were read from
+ */
+export interface ITexelsReadBack {
+    /** The RGBA bytes */
+    texels: Uint8Array;
+    /** The width of the source */
+    width: number;
+    /** The height of the source */
+    height: number;
+}
+
+/**
  * Reads back the texels of a texture's first level directly, never by drawing, once the texture is ready.
  * @param texture the texture to read
- * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
- * @returns the texels, as bytes or floats, and their number of channels
+ * @param internalTexture the source to read: if the texture has another one once it is ready or once its texels are read, the
+ * readback rejects with a TextureSourceChangedError
+ * @returns the texels, as bytes or floats, their number of channels, and the size of the source they were read from
  */
-async function ReadTexelsAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<{ pixels: Uint8Array | Float32Array; channels: number }> {
+async function ReadTexelsAsync(
+    texture: BaseTexture,
+    internalTexture?: InternalTexture
+): Promise<{ pixels: Uint8Array | Float32Array; channels: number; width: number; height: number }> {
     await WhenTextureReadyAsync(texture);
     if (internalTexture && texture.getInternalTexture() !== internalTexture) {
         throw new TextureSourceChangedError();
@@ -227,9 +243,13 @@ async function ReadTexelsAsync(texture: BaseTexture, internalTexture?: InternalT
         throw new Error(unreadable);
     }
 
-    // readPixels reads the texture's current source before it waits
+    // readPixels reads the texture's current source before it waits, so the size and texels are those of one source
     const { width, height } = texture.getSize();
     const data = await texture.readPixels(0, 0, null, true, false, 0, 0, width, height);
+    // Texture.replaceImage can give the texture another source while its texels are read back, which the caller checks in turn
+    if (internalTexture && texture.getInternalTexture() !== internalTexture) {
+        throw new TextureSourceChangedError();
+    }
     if (!(data instanceof Uint8Array || data instanceof Float32Array)) {
         throw new Error("its texels could not be read back");
     }
@@ -237,7 +257,7 @@ async function ReadTexelsAsync(texture: BaseTexture, internalTexture?: InternalT
     if (channels !== 1 && channels !== 2 && channels !== 3 && channels !== 4) {
         throw new Error(`its texels were read back with ${channels} channels`);
     }
-    return { pixels: data, channels };
+    return { pixels: data, channels, width, height };
 }
 
 /**
@@ -245,9 +265,9 @@ async function ReadTexelsAsync(texture: BaseTexture, internalTexture?: InternalT
  * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
  * @param texture the texture to read
  * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
- * @returns RGBA bytes of the texture's first level
+ * @returns RGBA bytes of the texture's first level, with the size of the source they were read from
  */
-export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<Uint8Array> {
+export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<ITexelsReadBack> {
     const read = await ReadTexelsAsync(texture, internalTexture);
     let pixels = read.pixels;
     const channels = read.channels;
@@ -273,7 +293,7 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTextur
             texels[i + 2] = blue;
         }
     }
-    return texels;
+    return { texels, width: read.width, height: read.height };
 }
 
 /**
@@ -281,13 +301,13 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTextur
  * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
  * @param texture the texture to read
  * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
- * @returns RGBA bytes of the texture's first level
+ * @returns RGBA bytes of the texture's first level, with the size of the source they were read from
  */
-export async function ReadTexelsAsStoredAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<Uint8Array> {
-    const { pixels, channels } = await ReadTexelsAsync(texture, internalTexture);
+export async function ReadTexelsAsStoredAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<ITexelsReadBack> {
+    const { pixels, channels, width, height } = await ReadTexelsAsync(texture, internalTexture);
     const bytes = pixels instanceof Float32Array ? Uint8Array.from(pixels, (value) => Math.round(Clamp(value) * 255)) : pixels;
     if (channels === 4) {
-        return bytes;
+        return { texels: bytes, width, height };
     }
     // As GetTextureDataAsync previews them: one channel as gray, and missing channels as 0 with an opaque alpha
     const pixelCount = bytes.length / channels;
@@ -299,5 +319,5 @@ export async function ReadTexelsAsStoredAsync(texture: BaseTexture, internalText
         rgba[pixel * 4 + 2] = channels === 1 ? bytes[source] : channels === 3 ? bytes[source + 2] : 0;
         rgba[pixel * 4 + 3] = 255;
     }
-    return rgba;
+    return { texels: rgba, width, height };
 }
