@@ -1115,4 +1115,67 @@ describe("PrePassRenderer camera requirements", () => {
         expect(helper!._prePassRenderTarget!.enabled).toBe(true);
         expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).not.toBe(-1);
     });
+
+    it("does not notify an image processing observer again while a render target it draws as image processing stops being applied by post-process draws", () => {
+        // The viewport has image processing, and the helper camera has an effect that needs depth and no image processing.
+        const viewport = scene.activeCamera!;
+        new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        const helperCamera = new FreeCamera("helperCamera", Vector3.Zero(), scene);
+        addEffect(helperCamera, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+
+        // An observer draws a new helper render target with the helper camera whenever image processing stops being applied by post-process. It
+        // stops after four, which a notification during each helper draw would reach.
+        const helpers: RenderTargetTexture[] = [];
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (!scene.imageProcessingConfiguration.applyByPostProcess && helpers.length < 4) {
+                const helper = new RenderTargetTexture(`helper${helpers.length}`, 16, scene);
+                helper.renderList = [];
+                helper.useCameraPostProcesses = true;
+                helper.activeCamera = helperCamera;
+                helpers.push(helper);
+                helper.render();
+            }
+        });
+
+        prePassRenderer.markAsDirty();
+        prePassRenderer.update();
+
+        // One helper draws, and image processing is applied by post-process for the viewport after the update.
+        expect(helpers.length).toBe(1);
+        expect(helpers[0]._prePassRenderTarget?.enabled).toBe(true);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+    });
+
+    it("applies image processing by post-process after an update when an observer of its notification creates a render target with image processing", () => {
+        // The viewport has image processing, which is then detached.
+        const viewport = scene.activeCamera!;
+        const viewportImageProcessing = new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        scene.render();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        viewport.detachPostProcess(viewportImageProcessing);
+
+        // An observer of the update that stops applying image processing by post-process creates a render target with an image processing
+        // post-process of its own.
+        let target: Nullable<RenderTargetTexture> = null;
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (!scene.imageProcessingConfiguration.applyByPostProcess && !target) {
+                target = new RenderTargetTexture("target", 16, scene);
+                target.addPostProcess(new ImageProcessingPostProcess("targetImageProcessing", 1, null, undefined, engine));
+                target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+            }
+        });
+
+        prePassRenderer.markAsDirty();
+        prePassRenderer.update();
+
+        // The update for that render target applies image processing by post-process, which stays so, also after the next check.
+        expect(target).not.toBeNull();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        prePassRenderer.update();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+    });
 });
