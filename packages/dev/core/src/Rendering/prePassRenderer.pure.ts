@@ -319,9 +319,14 @@ export class PrePassRenderer {
     private _hasUnknownCameraRequirements = false;
     /**
      * Whether the requirements recorded at the last update may not be those of its cameras, so that the next check updates the prepass: a render
-     * target removed since then needed something from the prepass, or a new one was configured for another camera, the camera drawing it.
+     * target removed since then needed something from the prepass.
      */
     private _hasStaleRequirements = false;
+    /**
+     * Whether a new render target was configured for another camera than the one it inherits at the last update, the camera drawing it, so that
+     * the next check compares the requirements with those of its cameras even if they are the cameras of the last update.
+     */
+    private _hasCameraOverride = false;
     /** A render target being created, configured for the camera drawing it rather than the camera it inherits at the last update */
     private _createdRenderTarget: Nullable<PrePassRenderTarget> = null;
     private _createdRenderTargetCamera: Nullable<Camera> = null;
@@ -485,7 +490,7 @@ export class PrePassRenderer {
 
         // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
         // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
-        // requirement then does not match the cameras of the last check, so the next check updates the prepass.
+        // requirement may then not match the cameras of the last check, so the next check compares the requirements again.
         // An observer notified during the update can create another render target: the configuration of this one is restored after it.
         const enclosingRenderTarget = this._createdRenderTarget;
         const enclosingRenderTargetCamera = this._createdRenderTargetCamera;
@@ -514,7 +519,7 @@ export class PrePassRenderer {
             if (configuredForActiveCamera) {
                 this._createdRenderTarget = enclosingRenderTarget;
                 this._createdRenderTargetCamera = enclosingRenderTargetCamera;
-                this._hasStaleRequirements = true;
+                this._hasCameraOverride = true;
             }
         }
 
@@ -1123,12 +1128,14 @@ export class PrePassRenderer {
     private _updateForCameras(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>): void {
         if (!this._isDirty && !this._hasStaleRequirements) {
             const sameCameras = this._areCamerasForUpdate(cameras);
-            if (sameCameras && this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
+            // A render target configured for the camera drawing it may need something else with these cameras, even if they did not change.
+            if (!this._hasCameraOverride && sameCameras && this._cameraForUpdate === camera && this._inheritedCameraForUpdate === inheritedCamera) {
                 return;
             }
 
             // Cameras whose post-processes need the same prepass effects keep the current attachments and material state.
             if (this._meetsRequirements(camera, inheritedCamera, cameras)) {
+                this._hasCameraOverride = false;
                 this._cameraForUpdate = camera;
                 this._inheritedCameraForUpdate = inheritedCamera;
                 if (!sameCameras) {
@@ -1354,6 +1361,7 @@ export class PrePassRenderer {
         this._setCamerasForUpdate(cameras);
         this._hasUnknownCameraRequirements = false;
         this._hasStaleRequirements = false;
+        this._hasCameraOverride = false;
         this._disable();
         let enablePrePass = false;
         this._scene.imageProcessingConfiguration.applyByPostProcess = false;

@@ -891,6 +891,37 @@ describe("PrePassRenderer camera requirements", () => {
         expect(target._prePassRenderTarget.enabled).toBe(true);
     });
 
+    it("keeps the prepass at the next check for a new render target configured for another camera that needs the same effects as the camera it inherits at that check", () => {
+        // Both cameras have an effect that needs the normal and depth attachments, as SSAO2 does.
+        const viewport = scene.activeCamera!;
+        addEffect(viewport, "effect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE, Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        addEffect(other, "effect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE, Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        const material = new StandardMaterial("material", scene);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.enabled).toBe(true);
+
+        // A new render target using the scene camera's post-processes is rendered directly with the other camera, then the scene renders with
+        // the viewport.
+        scene.activeCamera = other;
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        target.useCameraPostProcesses = true;
+        target.render();
+        expect(target._prePassRenderTarget?.enabled).toBe(true);
+        scene.activeCamera = viewport;
+        const markAsDirty = vi.spyOn(material, "markAsDirty");
+
+        scene.render();
+
+        // The render target needs the same effects with the viewport, so the prepass and the materials stay as they are.
+        expect(markAsDirty).not.toHaveBeenCalledWith(StandardMaterial.PrePassDirtyFlag);
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(target._prePassRenderTarget?.enabled).toBe(true);
+    });
+
     it("configures a new render target for the camera drawing it when an observer of its update creates another render target", () => {
         // The viewport has image processing, so the update for a new render target notifies the observers of the image processing configuration,
         // and the camera drawing the new render target has an effect that needs depth.
