@@ -676,7 +676,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             );
             return;
         }
-        await this._exporter._materialExporter.exportTextureAsync(texture, null, { samplingMode: GetEffectiveSamplingMode(texture), preserveChannels: true });
+        await this._exporter._materialExporter._exportTextureForGraphAsync(texture, GetEffectiveSamplingMode(texture));
     }
 
     /**

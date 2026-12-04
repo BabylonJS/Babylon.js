@@ -219,23 +219,48 @@ export class GLTFMaterialExporter {
     // Keyed by texture uniqueId, or by a string key describing the inputs (and their sampling) of a merged texture
     private _textureMap = new Map<number | string, ITextureInfo>();
 
-    // Mapping of internal textures to images to avoid exporting duplicate images
-    private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
+    // Mapping of internal textures to images to avoid exporting duplicate images. Under the requested MIME type is the
+    // image written from the bytes the texture was loaded from, or null when it has none to write as they are, which
+    // every export of the texture shares; under "readback:" keys are the images written from texels read back instead.
+    private _internalTextureToImage: { [uniqueId: number]: { [key: string]: Promise<Nullable<number>> } } = {};
 
     // The image bytes looked up for an image not written yet, by internal texture and requested MIME type, which the
     // image writer takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once.
     // The writer drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
 
-    // The internal texture whose image a check approved for each texture (see _canWriteImageWithoutReadbackAsync), which
-    // the image writer writes, so that it writes the image the check approved even when the texture is given another
-    // image meanwhile, as with updateURL.
-    private _checkedImageSources = new Map<BaseTexture, InternalTexture>();
+    // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
+    // requested MIME type, which later checks and the image writer use, so that the writer writes the image the check
+    // approved even when the texture is given another image meanwhile, as with updateURL or replaceImage.
+    private _checkedImageSources = new Map<BaseTexture, { internalTexture: InternalTexture; requestedMimeType: string }>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
         return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId) ?? null) : null;
+    }
+
+    /**
+     * Gets the texture info a KHR_interactivity graph resolves a texture to: the texture exported for the graph (see
+     * _exportTextureForGraphAsync), or else the texture exported for a material.
+     * @param babylonTexture The texture
+     * @returns The texture info, or null when the texture was not exported
+     * @internal
+     */
+    public _getTextureInfoForGraph(babylonTexture: BaseTexture): Nullable<ITextureInfo> {
+        return this._textureMap.get(`graph:${babylonTexture.uniqueId}`) ?? this.getTextureInfo(babylonTexture);
+    }
+
+    /**
+     * Exports a texture for a KHR_interactivity graph to reference, apart from its exports for materials, which can use
+     * another sampler or read its texels with display gamma: with the given sampling mode, and its channels as stored
+     * (see exportTextureAsync). It shares the glTF texture, image and sampler of another export when they are the same.
+     * @param babylonTexture The texture
+     * @param samplingMode The sampling mode to export
+     * @internal
+     */
+    public async _exportTextureForGraphAsync(babylonTexture: BaseTexture, samplingMode: number): Promise<void> {
+        await this.exportTextureAsync(babylonTexture, `graph:${babylonTexture.uniqueId}`, { samplingMode, preserveChannels: true });
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -1101,20 +1126,20 @@ export class GLTFMaterialExporter {
      */
     public async _canWriteImageWithoutReadbackAsync(babylonTexture: BaseTexture, signal: AbortSignal): Promise<boolean> {
         signal.throwIfAborted();
-        const internalTexture = babylonTexture.getInternalTexture();
-        if (!internalTexture) {
+        const source = this._getImageSource(babylonTexture);
+        if (!source) {
             return false;
         }
-        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+        const { internalTexture, requestedMimeType } = source;
         const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
         const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
         const canWrite =
             image !== undefined
                 ? image.then(
-                      () => true,
+                      (index) => index !== null,
                       () => false
                   )
-                : this._lookUpCachedImageAsync(babylonTexture, internalTexture).then((cache) => !!cache);
+                : this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType).then((cache) => !!cache);
         const lookup = this._cachedImageLookups.get(key);
         let onAbort!: () => void;
         const aborted = new Promise<never>((_, reject) => {
@@ -1134,9 +1159,23 @@ export class GLTFMaterialExporter {
             signal.removeEventListener("abort", onAbort);
         }
         if (result && !this._checkedImageSources.has(babylonTexture)) {
-            this._checkedImageSources.set(babylonTexture, internalTexture);
+            this._checkedImageSources.set(babylonTexture, source);
         }
         return result;
+    }
+
+    /**
+     * Gets the image the exporter writes for a texture: the one a check approved, or else the current one.
+     * @param babylonTexture The texture
+     * @returns The internal texture and requested MIME type of the image, or null when the texture has no image
+     */
+    private _getImageSource(babylonTexture: BaseTexture): Nullable<{ internalTexture: InternalTexture; requestedMimeType: string }> {
+        const approved = this._checkedImageSources.get(babylonTexture);
+        if (approved) {
+            return approved;
+        }
+        const internalTexture = babylonTexture.getInternalTexture();
+        return internalTexture ? { internalTexture, requestedMimeType: (babylonTexture as Texture).mimeType ?? "none" } : null;
     }
 
     /**
@@ -1145,15 +1184,16 @@ export class GLTFMaterialExporter {
      * The lookup is kept until the image writer takes it (see _cachedImageLookups).
      * @param babylonTexture The texture
      * @param internalTexture The internal texture of the texture whose image bytes to look up
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
      * @param take Whether the image writer takes the lookup, which drops it
      * @returns The bytes and their MIME type, or null when the exporter reads the texture back
      */
     private async _lookUpCachedImageAsync(
         babylonTexture: BaseTexture,
         internalTexture: InternalTexture,
+        requestedMimeType: string,
         take = false
     ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
-        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
         const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
         let lookup = this._cachedImageLookups.get(key);
         if (!lookup) {
@@ -1176,26 +1216,32 @@ export class GLTFMaterialExporter {
     }
 
     private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false): Promise<number> {
-        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
+        const { internalTexture, requestedMimeType } = this._getImageSource(babylonTexture)!;
+        const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
 
-        const internalTextureToImage = this._internalTextureToImage;
-        const internalTexture = this._checkedImageSources.get(babylonTexture) ?? babylonTexture.getInternalTexture()!;
-        const internalTextureUniqueId = internalTexture.uniqueId;
-        internalTextureToImage[internalTextureUniqueId] = internalTextureToImage[internalTextureUniqueId] || {};
-        // Texels read back with their channels kept can differ from texels read as previewed, so keep their images apart.
-        const imageKey = preserveChannels ? `${requestedMimeType}:channels` : requestedMimeType;
-        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][imageKey];
+        // Try to get the image from memory first, if applicable. The bytes are written as they are, so every export of
+        // the texture shares that image.
+        let encoded = images[requestedMimeType];
+        if (encoded === undefined) {
+            encoded = (async () => {
+                const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
+                return cache ? await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType })) : null;
+            })();
+            images[requestedMimeType] = encoded;
+        }
+        const encodedIndex = await encoded;
+        if (encodedIndex !== null) {
+            return encodedIndex;
+        }
 
-        if (imageIndexPromise === undefined) {
-            imageIndexPromise = (async () => {
-                // Try to get the image from memory first, if applicable
-                const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, true);
-                if (cache) {
-                    return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
-                }
-
+        // Otherwise read the texture back. Texels read with their channels kept can differ from texels read as
+        // previewed, and are written as PNG, so keep their images apart.
+        const readbackKey = preserveChannels ? "readback:channels" : `readback:${requestedMimeType}`;
+        let readback = images[readbackKey];
+        if (readback === undefined) {
+            readback = (async () => {
                 // Preserve texture mime type if defined, unless the channels are kept, which needs a lossless image
                 let mimeType = ImageMimeType.PNG;
                 if (requestedMimeType !== "none" && !preserveChannels) {
@@ -1213,11 +1259,9 @@ export class GLTFMaterialExporter {
 
                 return await this._exportImageAsync(babylonTexture.name, imageData);
             })();
-
-            internalTextureToImage[internalTextureUniqueId][imageKey] = imageIndexPromise;
+            images[readbackKey] = readback;
         }
-
-        return await imageIndexPromise;
+        return (await readback)!;
     }
 
     private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {

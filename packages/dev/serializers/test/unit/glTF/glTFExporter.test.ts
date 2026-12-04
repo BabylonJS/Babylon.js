@@ -1013,5 +1013,89 @@ describe("glTF exporter", () => {
                 "KHR_materials_specular: the specular weight texture raw of material, which KHR_interactivity may reference, has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.",
             ]);
         });
+
+        // The textures of the exported glTF, the sampler a texture info refers to, and the base color texture info.
+        const gltfTextures = (gltf: GltfJson) => gltf.textures as { source: number; sampler: number }[];
+        const baseColorTextureIndex = (gltf: GltfJson) => (gltf.materials as IMaterial[])[0].pbrMetallicRoughness!.baseColorTexture!.index;
+
+        it("resolves a graph reference to a map with the sampler it is sampled with when another slot exports the map", async () => {
+            const map = createTrilinearMap("map");
+            material.specularWeightTexture = map;
+            material.baseColorTexture = map;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf, imageBytes } = await exportWithGraphAsync(graphResolving(map, [map], resolved));
+
+            // The graph resolves the map to the filtering it is sampled with, as it has no mipmaps, and the base color
+            // texture keeps the sampler of the map, with its mipmap filter. Both share the one image of the map.
+            const [texture, image, sampler] = resolved;
+            expect(gltfTextures(gltf)[texture!]).toEqual({ source: image, sampler });
+            expect((gltf.samplers as object[])[sampler!]).toEqual({ magFilter: 9729, minFilter: 9729, wrapS: 33071 });
+            const baseColor = gltfTextures(gltf)[baseColorTextureIndex(gltf)];
+            expect((gltf.samplers as object[])[baseColor.sampler]).toEqual({ magFilter: 9729, minFilter: 9987, wrapS: 33071 });
+            expect(baseColor.source).toBe(image);
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+        });
+
+        it("writes one image for a map a graph references and another texture with the same image", async () => {
+            const map = createMap("map");
+            material.specularWeightTexture = map;
+            const clone = map.clone();
+            expect(clone.getInternalTexture()).toBe(map.getInternalTexture());
+            material.baseColorTexture = clone;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf, imageBytes } = await exportWithGraphAsync(graphResolving(map, [map], resolved));
+
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            expect(resolved[1]).toBe(0);
+            expect(gltfTextures(gltf)[baseColorTextureIndex(gltf)].source).toBe(0);
+        });
+
+        it("writes the image it checked when the map is given an image of another type while the check loads it", async () => {
+            const url = "https://example.invalid/color.png";
+            const { isRequested, release } = holdRequest(url);
+            const color = new Texture(url, testScene.scene, { mimeType: "image/png" });
+            color.name = "color";
+            material.specularColorTexture = color;
+
+            const exported = exportGltfAsync();
+            await isRequested;
+            const jpeg = new Texture("https://example.invalid/other.jpg", testScene.scene, { mimeType: "image/jpeg" });
+            expect(color.replaceImage(jpeg)).toBe(true);
+            expect(color.mimeType).toBe("image/jpeg");
+            release();
+            const { gltf, imageBytes } = await exported;
+
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularColorTexture: { index: 0 }, extensions: edgeColor });
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            expect(warnings).toEqual([]);
+        });
+
+        it("loads the image of a map two materials share and a graph references only once", async () => {
+            const url = "https://example.invalid/weight.png";
+            const loadBytesAsync = async () => twoPixelRgbaPng.slice().buffer;
+            const load = vi.spyOn(Tools, "LoadFileAsync").mockImplementation(loadBytesAsync as unknown as typeof Tools.LoadFileAsync);
+            const weight = new Texture(url, testScene.scene);
+            weight.name = "weight";
+            material.specularWeightTexture = weight;
+            const other = new OpenPBRMaterial("other", testScene.scene);
+            other.specularWeightTexture = weight;
+            CreateBox("other", {}, testScene.scene).material = other;
+            const resolved: (number | undefined)[] = [];
+
+            const exporter = new GLTFExporter(testScene.scene, graphResolving(weight, [weight], resolved));
+            try {
+                await exporter.generateGLTFAsync("test");
+
+                expect(resolved[0]).toBeDefined();
+                expect(load.mock.calls.filter(([loaded]) => loaded === url)).toHaveLength(1);
+                expect(exporter._images).toHaveLength(1);
+                const lookups = (exporter._materialExporter as unknown as { _cachedImageLookups: Map<string, unknown> })._cachedImageLookups;
+                expect(lookups.size).toBe(0);
+            } finally {
+                exporter.dispose();
+            }
+        });
     });
 });

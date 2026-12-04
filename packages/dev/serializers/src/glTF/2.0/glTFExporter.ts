@@ -1051,9 +1051,9 @@ export class GLTFExporter {
                 return nodeIndex === undefined ? undefined : this._nodes[nodeIndex]?.mesh;
             }
             case "textures":
-                return this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                return this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
             case "images": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
                 if (textureIndex === undefined) {
                     return undefined;
                 }
@@ -1067,7 +1067,7 @@ export class GLTFExporter {
                 return texture?.source;
             }
             case "samplers": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
                 return textureIndex === undefined ? undefined : this._textures[textureIndex]?.sampler;
             }
             case "skins": {
