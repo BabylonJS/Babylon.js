@@ -1350,12 +1350,15 @@ describe("PrePassRenderer camera requirements", () => {
     });
 
     it("applies the image processing setting of the latest update when observers that switch cameras and update the prepass reach the notification limit", () => {
-        // The viewport has no post-process, and the other camera has image processing.
+        // The viewport has no post-process, and the other camera has image processing, with an exposure that it applies only when image processing
+        // is applied by post-process.
         const viewport = scene.activeCamera!;
         const other = new FreeCamera("other", Vector3.Zero(), scene);
-        new ImageProcessingPostProcess("otherImageProcessing", 1, other);
+        const otherImageProcessing = new ImageProcessingPostProcess("otherImageProcessing", 1, other);
+        scene.imageProcessingConfiguration.exposure = 2;
         scene.render();
         expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+        expect(otherImageProcessing.getEffect().defines).not.toContain("#define EXPOSURE");
 
         // An observer that switches between the two cameras and updates the prepass on each of its first four notifications.
         let notifications = 0;
@@ -1374,7 +1377,12 @@ describe("PrePassRenderer camera requirements", () => {
         expect(notifications).toBe(4);
         expect(scene.activeCamera).toBe(other);
         expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        // The fourth notification was of the opposite setting. The image processing post-process is built for the setting that is applied
+        // nonetheless: it applies the exposure.
+        expect(otherImageProcessing.getEffect().defines).toContain("#define IMAGEPROCESSINGPOSTPROCESS");
+        expect(otherImageProcessing.getEffect().defines).toContain("#define EXPOSURE");
         prePassRenderer.update();
         expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        expect(otherImageProcessing.getEffect().defines).toContain("#define EXPOSURE");
     });
 });
