@@ -844,5 +844,82 @@ describe("glTF exporter", () => {
                 exporter.dispose();
             }
         });
+
+        // Holds the request for a URL until it is released, and loads every URL as the 2x1 PNG.
+        const holdRequest = (heldUrl: string) => {
+            let release!: () => void;
+            const released = new Promise<void>((resolve) => (release = resolve));
+            let requested!: () => void;
+            const isRequested = new Promise<void>((resolve) => (requested = resolve));
+            const loadBytesAsync = async (url: string) => {
+                if (url === heldUrl) {
+                    requested();
+                    await released;
+                }
+                return twoPixelRgbaPng.slice().buffer;
+            };
+            vi.spyOn(Tools, "LoadFileAsync").mockImplementation(loadBytesAsync as unknown as typeof Tools.LoadFileAsync);
+            return { isRequested, release };
+        };
+        const flushAsync = async () => await new Promise((resolve) => setTimeout(resolve, 0));
+
+        it("writes the image it checked when the map is given another image while the check loads it", async () => {
+            const url = "https://example.invalid/color.png";
+            const { isRequested, release } = holdRequest(url);
+            const color = new Texture(url, testScene.scene);
+            color.name = "color";
+            material.specularColorTexture = color;
+
+            const exported = exportGltfAsync();
+            await isRequested;
+            // An image type glTF cannot store, which the exporter would read back, which a NullEngine cannot do.
+            color.updateURL("https://example.invalid/color.gif");
+            release();
+            const { gltf, imageBytes } = await exported;
+
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularColorTexture: { index: 0 }, extensions: edgeColor });
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            expect(warnings).toEqual([]);
+        });
+
+        it("stops checking a map, and keeps none of its image bytes, when another extension fails the export meanwhile", async () => {
+            const url = "https://example.invalid/color.png";
+            const { isRequested, release } = holdRequest(url);
+            const color = new Texture(url, testScene.scene);
+            color.name = "color";
+            material.specularColorTexture = color;
+            expect(color.onDisposeObservable.hasObservers()).toBe(false);
+            GLTFExporter.RegisterExtension("test_failing_hook", () => ({
+                name: "test_failing_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportMaterialAdditionalTexturesAsync: async () => {
+                    await isRequested;
+                    throw new Error("Forced sibling failure");
+                },
+            }));
+
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                await expect(exporter.generateGLTFAsync("test")).rejects.toThrow("Forced sibling failure");
+                // As GLTFAsync does when the export fails.
+                exporter.dispose();
+                await flushAsync();
+
+                // The check ended with the export, before the request settles, and removed its texture observers.
+                expect(color.onDisposeObservable.hasObservers()).toBe(false);
+                release();
+                await flushAsync();
+                const lookups = (exporter._materialExporter as unknown as { _cachedImageLookups: Map<string, unknown> })._cachedImageLookups;
+                expect(lookups.size).toBe(0);
+                expect(warnings).toEqual([]);
+            } finally {
+                release();
+                GLTFExporter.UnregisterExtension("test_failing_hook");
+                exporter.dispose();
+            }
+        });
     });
 });

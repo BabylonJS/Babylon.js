@@ -1,7 +1,7 @@
 import { ImageMimeType } from "babylonjs-gltf2interface";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Texture } from "core/Materials/Textures/texture";
 import { GetMimeType } from "core/Misc/fileTools";
 import { Tools } from "core/Misc/tools";
@@ -25,10 +25,13 @@ export function GetFileExtensionFromMimeType(mimeType: ImageMimeType): string {
 /**
  * Gets cached image data from a texture's internal buffer, if available.
  * @param babylonTexture texture to check for cached image data
+ * @param internalTexture the internal texture of the texture to read the image data of, its current one by default
  * @returns image data and mime type if found; null otherwise
  */
-export async function GetCachedImageAsync(babylonTexture: BaseTexture): Promise<Nullable<{ data: ArrayBuffer; mimeType: string }>> {
-    const internalTexture = babylonTexture.getInternalTexture();
+export async function GetCachedImageAsync(
+    babylonTexture: BaseTexture,
+    internalTexture: Nullable<InternalTexture> = babylonTexture.getInternalTexture()
+): Promise<Nullable<{ data: ArrayBuffer; mimeType: string }>> {
     if (!internalTexture || internalTexture.source !== InternalTextureSource.Url) {
         return null;
     }
