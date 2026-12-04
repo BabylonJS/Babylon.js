@@ -524,15 +524,14 @@ export const renderableTextureFormatToIndex: { [name: string]: number } = {
 /** @internal */
 export class WebGPUTextureManager {
     /**
-     * Size in bytes of the largest raw data texture upload (such as a level of a compressed mip chain) that is written with
-     * queue.writeTexture when its rows could also be copied from a staging buffer. Larger uploads with rows aligned to 256 bytes
-     * use a mapped staging buffer and a submission. The default (65536) suits browsers, where the main-thread cost of writeTexture
-     * grows with the size of the data. Hosts whose writeTexture copies the data in-process (native WebGPU implementations) can
-     * raise it; Infinity always uses writeTexture, 0 uses the staging buffer for every upload with aligned rows.
+     * Default of WebGPUEngineOptions.maxWriteTextureUploadSize: size in bytes of the largest raw data texture upload written with
+     * queue.writeTexture when its rows could also be copied from a staging buffer. Read when a texture manager is created.
      */
     public static MaxWriteTextureUploadSize = 65536;
 
     private _engine: WebGPUEngine;
+    // See WebGPUEngineOptions.maxWriteTextureUploadSize
+    private _maxWriteTextureUploadSize: number;
     private _device: GPUDevice;
     private _bufferManager: WebGPUBufferManager;
     private _enabledExtensions: GPUFeatureName[];
@@ -556,6 +555,7 @@ export class WebGPUTextureManager {
         this._device = device;
         this._bufferManager = bufferManager;
         this._enabledExtensions = enabledExtensions;
+        this._maxWriteTextureUploadSize = engine._options?.maxWriteTextureUploadSize ?? WebGPUTextureManager.MaxWriteTextureUploadSize;
 
         if (enabledExtensions.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1) {
             const keys = Object.keys(renderableTextureFormatToIndex);
@@ -1724,8 +1724,8 @@ export class WebGPUTextureManager {
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
             // Up to this size, a staging buffer and a submission per upload (one per level of a compressed mip chain) cost more than
-            // the queue's copy of the data (see MaxWriteTextureUploadSize).
-            if (aligned && imageBitmap.byteLength > WebGPUTextureManager.MaxWriteTextureUploadSize) {
+            // the queue's copy of the data (see WebGPUEngineOptions.maxWriteTextureUploadSize).
+            if (aligned && imageBitmap.byteLength > this._maxWriteTextureUploadSize) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(
