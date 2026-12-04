@@ -201,6 +201,70 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
     });
 
+    // A 2x2 linear float texture whose engine can or cannot render to (and so read back) float textures.
+    function createFloatTexture(name: string, format: number, renderable: boolean): RawTexture {
+        const texture = new RawTexture(new Float32Array(16), 2, 2, format, scene, false, false, Texture.NEAREST_SAMPLINGMODE, Constants.TEXTURETYPE_FLOAT);
+        texture.name = name;
+        texture.gammaSpace = false;
+        texture.getInternalTexture()!.isReady = true;
+        vi.spyOn(texture.getInternalTexture()!, "getEngine").mockReturnValue({
+            getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable }),
+        } as unknown as ReturnType<InternalTexture["getEngine"]>);
+        return texture;
+    }
+
+    it("exports a float texture that the engine cannot read back as stored, with a warning", async () => {
+        const texture = createFloatTexture("float", Constants.TEXTUREFORMAT_RGBA, false);
+        // WebGL reports the failed readback of a float texture it cannot render to without throwing, and leaves the
+        // buffer zero-filled, whatever the texture's nonzero RGB and alpha.
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(16));
+        await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow("float");
+        expect(readPixels).not.toHaveBeenCalled();
+
+        const material = createMaterial("specular", texture);
+        material.emissiveTexture = texture;
+        const warn = vi.spyOn(Logger, "Warn");
+        try {
+            const { gltf, specular } = await exportAsync();
+
+            expect(specular(material).color).toBe(gltf.materials![0].emissiveTexture!.index);
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "float" stores linear RGB`));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("expands a single-channel float readback to RGBA before encoding it", async () => {
+        const texture = createFloatTexture("red", Constants.TEXTUREFORMAT_R, true);
+        // WebGPU reads an R32Float texture back as one float per texel.
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(4).fill(0.002));
+
+        // Encoded as a float, a linear 0.002 is sRGB byte 7; quantized first to byte 1, it would be 13.
+        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual([7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255, 7, 0, 0, 255]);
+        expect(readPixels).toHaveBeenCalledTimes(1);
+    });
+
+    it("exports a linear compressed texture as stored, without drawing to read it back", async () => {
+        const texture = createCachedTexture("compressed");
+        texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+        const readPixels = vi.spyOn(texture, "readPixels");
+        const alphaMode = engine.getAlphaMode();
+        const setAlphaMode = vi.spyOn(engine, "setAlphaMode");
+        const warn = vi.spyOn(Logger, "Warn");
+        const material = createMaterial("specular", texture);
+        try {
+            const { specular, imageTexelsAsync } = await exportAsync();
+
+            expect(readPixels).not.toHaveBeenCalled();
+            expect(setAlphaMode).not.toHaveBeenCalled();
+            expect(engine.getAlphaMode()).toBe(alphaMode);
+            expect(await imageTexelsAsync(specular(material).color)).toEqual(Array.from(OnePixelRedPng));
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "compressed.png" stores linear RGB`));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
     it("resolves no root index for an object that is not an exported texture, without throwing", () => {
         const exporter = new GLTFExporter(scene);
         for (const entity of [{}, new TransformNode("node", scene)]) {
