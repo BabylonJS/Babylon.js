@@ -22,7 +22,7 @@ import { Scalar } from "core/Maths/math.scalar";
 import { Tools } from "core/Misc/tools";
 import { GetTextureDataAsync, TextureTools } from "core/Misc/textureTools";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
-import { type InternalTexture } from "core/Materials/Textures/internalTexture";
+import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 
@@ -86,16 +86,19 @@ function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
     }
 }
 
-function AreBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-    if (a.byteLength !== b.byteLength) {
-        return false;
+/**
+ * Gets the key of the image source an internal texture was loaded from, under the buffer object it keeps, so that
+ * internal textures loaded from one image source share the image written from its bytes: its URL, whether it was
+ * flipped, and the MIME type its texture asks for.
+ * @param internalTexture The internal texture
+ * @param requestedMimeType The MIME type the texture asks for, or "none"
+ * @returns The key, or null when the internal texture was not loaded from a URL with a buffer it keeps
+ */
+function GetImageSourceKey(internalTexture: InternalTexture, requestedMimeType: string): Nullable<string> {
+    if (internalTexture.source !== InternalTextureSource.Url || !internalTexture._buffer || !internalTexture.url) {
+        return null;
     }
-    for (let i = 0; i < a.byteLength; i++) {
-        if (a[i] !== b[i]) {
-            return false;
-        }
-    }
-    return true;
+    return `${internalTexture.url}|${internalTexture.invertY}|${requestedMimeType}`;
 }
 
 /**
@@ -250,10 +253,11 @@ export class GLTFMaterialExporter {
     // texture itself, as a texture created without a scene has no uniqueId.
     private _graphTextureMap = new Map<BaseTexture, ITextureInfo>();
 
-    // The images written from image bytes as they are, by MIME type and byte length, so that the same bytes in several
-    // internal textures, as the glTF loader makes of an image it samples with several samplers, are written once (see
-    // _exportEncodedImageAsync). Each holds the bytes as the export keeps them, to compare them with, rather than a copy.
-    private _encodedImages = new Map<string, Promise<{ index: number; stored: Blob | Uint8Array }>[]>();
+    // The images written from the bytes an internal texture was loaded from (see _internalTextureToImage), by the image
+    // source those bytes came from: the buffer object the internal texture keeps, and its URL. The glTF loader loads an
+    // image once and gives the same buffer and URL to the internal texture it makes for each sampler the image is
+    // sampled with, so they share one image, while another image with the same bytes keeps its own.
+    private _internalTextureSourceToImage = new Map<unknown, { [key: string]: Promise<Nullable<number>> }>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
@@ -1171,7 +1175,7 @@ export class GLTFMaterialExporter {
             return false;
         }
         const { internalTexture, requestedMimeType } = source;
-        const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
+        const image = this._getEncodedImage(internalTexture, requestedMimeType);
         const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
         const canWrite =
             image !== undefined
@@ -1262,15 +1266,27 @@ export class GLTFMaterialExporter {
         const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
 
         // Try to get the image from memory first, if applicable. The bytes are written as they are, so every export of
-        // the texture, and of any texture with the same bytes, shares that image.
-        let encoded = images[requestedMimeType];
+        // the texture, and of any internal texture loaded from the same image source, shares that image.
+        let encoded = this._getEncodedImage(internalTexture, requestedMimeType);
         if (encoded === undefined) {
             encoded = (async () => {
                 const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
-                return cache ? await this._exportEncodedImageAsync(babylonTexture.name, cache.data, cache.mimeType) : null;
+                return cache ? await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType })) : null;
             })();
-            images[requestedMimeType] = encoded;
+            const sourceKey = GetImageSourceKey(internalTexture, requestedMimeType);
+            if (sourceKey) {
+                let sourceImages = this._internalTextureSourceToImage.get(internalTexture._buffer);
+                if (!sourceImages) {
+                    sourceImages = {};
+                    this._internalTextureSourceToImage.set(internalTexture._buffer, sourceImages);
+                }
+                sourceImages[sourceKey] = encoded;
+            }
+        } else if (images[requestedMimeType] === undefined) {
+            // The image of another internal texture loaded from the same source: drop any lookup a check made for this one.
+            this._cachedImageLookups.delete(`${internalTexture.uniqueId}|${requestedMimeType}`);
         }
+        images[requestedMimeType] = encoded;
         const encodedIndex = await encoded;
         if (encodedIndex !== null) {
             return encodedIndex;
@@ -1330,43 +1346,22 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Writes image bytes as they are, or gets the image written from the same bytes of the same MIME type, as when the
-     * glTF loader makes an internal texture of an image for each sampler it is sampled with. Each texture keeps its
-     * own sampler, and so its own glTF texture, when they differ.
-     * @param name The name of the image
-     * @param data The image bytes
-     * @param mimeType The MIME type of the bytes
-     * @returns The index of the image
+     * Gets the image written, or being written, from the bytes an internal texture was loaded from, or from the same
+     * image source (see _internalTextureSourceToImage).
+     * @param internalTexture The internal texture
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is
      */
-    private async _exportEncodedImageAsync(name: string, data: ArrayBuffer, mimeType: ImageMimeType): Promise<number> {
-        const bytes = new Uint8Array(data);
-        const key = `${mimeType}|${bytes.byteLength}`;
-        let written = this._encodedImages.get(key);
-        if (!written) {
-            written = [];
-            this._encodedImages.set(key, written);
+    private _getEncodedImage(internalTexture: InternalTexture, requestedMimeType: string): Promise<Nullable<number>> | undefined {
+        const image = this._internalTextureToImage[internalTexture.uniqueId]?.[requestedMimeType];
+        if (image !== undefined) {
+            return image;
         }
-        // Images of the same type and length are rare, so compare the bytes only then, with those of each image written
-        // before, as the export keeps them. Bytes found the same as those of an earlier image give that same image.
-        const earlier = written.slice();
-        const image = (async () => {
-            const others = Array.from(new Set(await Promise.all(earlier.map(async (other) => await other.catch(() => null)))));
-            const isSame = await Promise.all(
-                others.map(async (other) => !!other && AreBytesEqual(other.stored instanceof Blob ? new Uint8Array(await other.stored.arrayBuffer()) : other.stored, bytes))
-            );
-            const same = others.find((_, index) => isSame[index]);
-            if (same) {
-                return same;
-            }
-            const imageData = new Blob([data], { type: mimeType });
-            const index = await this._exportImageAsync(name, imageData, bytes);
-            return { index, stored: this._exporter._shouldUseGlb ? bytes : imageData };
-        })();
-        written.push(image);
-        return (await image).index;
+        const sourceKey = GetImageSourceKey(internalTexture, requestedMimeType);
+        return sourceKey ? this._internalTextureSourceToImage.get(internalTexture._buffer)?.[sourceKey] : undefined;
     }
 
-    private async _exportImageAsync(name: string, imageData: Blob, bytes?: Uint8Array): Promise<number> {
+    private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {
         const images = this._exporter._images;
 
         let image: IImage;
@@ -1376,8 +1371,8 @@ export class GLTFMaterialExporter {
                 mimeType: imageData.type as ImageMimeType,
                 bufferView: undefined, // Will be updated later by BufferManager
             };
-            const data = bytes ?? new Uint8Array(await imageData.arrayBuffer());
-            const bufferView = this._exporter._bufferManager.createBufferView(data);
+            const data = await imageData.arrayBuffer();
+            const bufferView = this._exporter._bufferManager.createBufferView(new Uint8Array(data));
             this._exporter._bufferManager.setBufferView(image, bufferView);
         } else {
             // Build a unique URI
