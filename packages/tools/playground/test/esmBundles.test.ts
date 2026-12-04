@@ -190,8 +190,15 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
             const dynamicPostProcesses = await gui.loadFixturePostProcesses();
             const postProcesses = await import(postProcessUrl);
             const dynamicGLTF2 = await gui.loadFixtureGLTF2();
+            const dynamicLoaders = await gui.loadFixtureLoaders();
+            const compatibilityOptions = await gui.loadFixtureCompatibilityOptions();
+            const maths = await gui.loadFixtureMaths();
+            const mathsIndex = await gui.loadFixtureMathsIndex();
             const dynamicInspector = await gui.loadFixtureInspector();
             const dynamicTools = await gui.loadFixtureTools();
+            compatibilityOptions.setOpenGLOrientationForUV(true);
+            const compatibilityNamespaceUsesLiveBindings = compatibilityOptions.useOpenGLOrientationForUV;
+            compatibilityOptions.setOpenGLOrientationForUV(false);
             await import(`${url}babylonjs.proceduralTextures.esm.js`);
             await import(`${url}babylonjs.addons.esm.js`);
 
@@ -214,6 +221,10 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
                 dynamicProviderStayedLazy: postProcessesWereLazy,
                 dynamicProviderUsesMappedNamespace: dynamicPostProcesses.BlackAndWhitePostProcess === postProcesses.BlackAndWhitePostProcess,
                 templateDynamicImportUsesMappedNamespace: dynamicGLTF2.GLTFLoader === gltf2Loader,
+                loadersRootNamespaceIncludesNestedNamespace: dynamicLoaders.GLTF2.GLTFLoader === gltf2Loader,
+                equivalentLoaderNamespacesAreIdentical: dynamicGLTF2 === dynamicLoaders.GLTF2,
+                compatibilityNamespaceUsesLiveBindings,
+                equivalentCoreAliasesAreIdentical: maths === mathsIndex,
                 transitiveDynamicImportUsesMappedNamespace: dynamicTools.Tools === core.Tools,
                 inspectorNamespaceKeys: Object.keys(dynamicInspector).sort(),
                 materialUsesCorePushMaterial: Object.getPrototypeOf(materials.GridMaterial.prototype) === core.PushMaterial.prototype,
@@ -242,6 +253,10 @@ test("module-shaped Babylon bundles share one core and preserve registrations", 
     expect(result.dynamicProviderStayedLazy).toBe(true);
     expect(result.dynamicProviderUsesMappedNamespace).toBe(true);
     expect(result.templateDynamicImportUsesMappedNamespace).toBe(true);
+    expect(result.loadersRootNamespaceIncludesNestedNamespace).toBe(true);
+    expect(result.equivalentLoaderNamespacesAreIdentical).toBe(true);
+    expect(result.compatibilityNamespaceUsesLiveBindings).toBe(true);
+    expect(result.equivalentCoreAliasesAreIdentical).toBe(true);
     expect(result.transitiveDynamicImportUsesMappedNamespace).toBe(true);
     expect(result.inspectorNamespaceKeys).toEqual(["AttachDebugLayer", "ConvertOptions", "DetachDebugLayer", "Inspector", "ShowInspector", "StartInspectable"]);
     expect(result.materialUsesCorePushMaterial).toBe(true);

@@ -709,6 +709,7 @@ async function createEntry(bundle) {
     const exportBindings = new Map();
     const subpathExports = Object.create(null);
     const namespaceBindings = new Map();
+    const namespaceModules = new Map();
     const addExportBinding = (bundleExportName, binding) => {
         const existing = exportBindings.get(bundleExportName);
         if (existing && !bindingsAreEqual(existing, binding)) {
@@ -740,6 +741,8 @@ async function createEntry(bundle) {
         subpathExports["."] = rootTable;
         namespaceBindings.set(".", rootBindings);
         namespaceBindings.set("index", rootBindings);
+        namespaceModules.set(".", rootFile);
+        namespaceModules.set("index", rootFile);
     } else {
         for (const file of publicFiles) {
             const subpath = publicSubpath(distDirectory, file);
@@ -755,12 +758,14 @@ async function createEntry(bundle) {
             }
             subpathExports[subpath] = table;
             namespaceBindings.set(subpath, exportsByFile.get(file));
+            namespaceModules.set(subpath, file);
         }
         for (const [subpath, table] of Object.entries(subpathExports)) {
             const alias = indexSubpathAlias(subpath);
             if (alias && !subpathExports[alias]) {
                 subpathExports[alias] = table;
                 namespaceBindings.set(alias, namespaceBindings.get(subpath));
+                namespaceModules.set(alias, namespaceModules.get(subpath));
             }
         }
 
@@ -773,6 +778,8 @@ async function createEntry(bundle) {
         subpathExports.index = rootTable;
         namespaceBindings.set(".", rootExports);
         namespaceBindings.set("index", rootExports);
+        namespaceModules.set(".", rootFile);
+        namespaceModules.set("index", rootFile);
     }
 
     const bindingIdentityGaps = [];
@@ -836,12 +843,23 @@ async function createEntry(bundle) {
         conflicts,
         subpathExports,
         namespaceBindings,
+        namespaceModules,
         bindingIdentityGaps,
         exportScope: bundle.supportedExports ? "standalone-runtime" : "root-and-deep-imports",
     };
 }
 
 function addNamespaceExport(bundle, entry, subpath, exportName) {
+    if (!bundle.supportedExports) {
+        const moduleFile = entry.namespaceModules.get(subpath);
+        if (!moduleFile) {
+            throw new Error(`${bundle.packageName} cannot build a namespace for unknown subpath ${subpath}.`);
+        }
+        entry.contents += `\nimport * as ${exportName} from ${JSON.stringify(moduleSpecifier(entry.resolveDir, moduleFile))};\nexport { ${exportName} };`;
+        entry.expectedExports.push(exportName);
+        return;
+    }
+
     const bindings = entry.namespaceBindings.get(subpath);
     if (!bindings) {
         throw new Error(`${bundle.packageName} cannot build a namespace for unknown subpath ${subpath}.`);
@@ -851,10 +869,13 @@ function addNamespaceExport(bundle, entry, subpath, exportName) {
     let index = 0;
     for (const [name, binding] of [...bindings].sort(([left], [right]) => left.localeCompare(right))) {
         const localName = `${exportName}_${index++}`;
-        imports.push(`import { ${syntaxExportName(binding.sourceName)} as ${localName} } from ${JSON.stringify(moduleSpecifier(entry.resolveDir, binding.origin))};`);
-        properties.push(`${JSON.stringify(name)}: ${localName}`);
+        const emissionOrigin = binding.emissionOrigin ?? binding.origin;
+        imports.push(`import { ${syntaxExportName(binding.sourceName)} as ${localName} } from ${JSON.stringify(moduleSpecifier(entry.resolveDir, emissionOrigin))};`);
+        properties.push(`${JSON.stringify(name)}: { enumerable: true, get: () => ${localName} }`);
     }
-    entry.contents += `\n${imports.join("\n")}\nconst ${exportName} = Object.freeze(Object.assign(Object.create(null), { ${properties.join(", ")} }));\nexport { ${exportName} };`;
+    entry.contents += `\n${imports.join("\n")}\nconst ${exportName} = Object.freeze(Object.defineProperties(Object.create(null), { ${properties.join(
+        ", "
+    )} }));\nexport { ${exportName} };`;
     entry.expectedExports.push(exportName);
 }
 
@@ -1059,9 +1080,18 @@ try {
         const packageExports = new Map();
         namespaceExports.set(bundle.packageName, packageExports);
         const entry = entries.get(bundle.packageName);
+        const exportsByModule = new Map();
         for (const subpath of namespaceRequests.get(bundle.packageName) ?? []) {
-            const exportName = namespaceExportName(bundle.packageName, subpath);
-            addNamespaceExport(bundle, entry, subpath, exportName);
+            const moduleKey = bundle.supportedExports ? subpath : entry.namespaceModules.get(subpath);
+            if (!moduleKey) {
+                throw new Error(`${bundle.packageName} cannot build a namespace for unknown subpath ${subpath}.`);
+            }
+            let exportName = exportsByModule.get(moduleKey);
+            if (!exportName) {
+                exportName = namespaceExportName(bundle.packageName, subpath);
+                addNamespaceExport(bundle, entry, subpath, exportName);
+                exportsByModule.set(moduleKey, exportName);
+            }
             packageExports.set(subpath, exportName);
         }
     }
