@@ -726,14 +726,16 @@ export class UniformBuffer {
             return;
         }
 
-        if (this._buffers && this._buffers.length > 1 && this._buffers[this._bufferIndex][1]) {
-            if (this._buffersEqual(this._bufferData, this._buffers[this._bufferIndex][1]!)) {
+        // Keep the CPU copy of the current buffer in step with every upload, also while it is the only buffer (no comparison then):
+        // once another buffer is added, the comparisons above and below rely on it
+        const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
+        if (currentShadow) {
+            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
                 return;
-            } else {
-                this._copyBuffer(this._bufferData, this._buffers[this._bufferIndex][1]!);
             }
+            this._copyBuffer(this._bufferData, currentShadow);
         }
 
         this._bufferUpdatedLastFrame = true;
@@ -1466,7 +1468,7 @@ export class UniformBuffer {
                 this._buffer = dataBuffer;
                 this._createBufferOnWrite = false;
                 this._currentEffect = undefined as any;
-                // Note that if _buffers.length == 1, we don't copy _bufferData into _buffers[_bufferIndex][1] (see the update() method), and _bufferData already contains the right data
+                // Note that if _buffers.length == 1, _bufferData already contains the right data (it was last flushed to this only buffer)
                 if (this._buffers.length > 1 && this._buffers[b][1]) {
                     this._bufferData.set(this._buffers[b][1]!);
                     this._dataGeneration++;
