@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { NullEngine } from "core/Engines";
@@ -620,6 +620,84 @@ describe("WebXRSessionManager", () => {
             expect(restoreDefaultFramebuffer).toHaveBeenCalledTimes(1);
             expect(sessionManager.inXRSession).toBe(false);
             expect((sessionManager as any)._graphicsBinding).toBeNull();
+        });
+    });
+
+    describe("browser session end cleanup", () => {
+        it("does not leave the XRWebGLLayer render target in the scene after each session", async () => {
+            let endHandler: (() => void) | undefined;
+            const requestSession = vi.fn().mockImplementation(async () => ({
+                updateRenderState: vi.fn(),
+                addEventListener: (type: string, cb: () => void) => {
+                    if (type === "end") {
+                        endHandler = cb;
+                    }
+                },
+                end: vi.fn().mockResolvedValue(undefined),
+            }));
+            (sessionManager as any)._xrNavigator = { xr: { requestSession } };
+            const layer = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: {} } as XRWebGLLayer;
+            const texturesBefore = scene.textures.length;
+
+            for (let session = 0; session < 3; session++) {
+                await sessionManager.initializeSessionAsync("immersive-vr", {});
+                expect(sessionManager.isNative).toBe(false);
+                sessionManager.updateRenderState({ baseLayer: layer });
+                const renderTargetTexture = sessionManager.getRenderTargetTextureForEye("left");
+                expect(scene.textures).toContain(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: layer });
+                expect(sessionManager.getRenderTargetTextureForEye("right")).toBe(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: { ...layer } as XRWebGLLayer });
+                const replacement = sessionManager.getRenderTargetTextureForEye("left");
+                expect(replacement).not.toBe(renderTargetTexture);
+                sessionManager.updateRenderState({ baseLayer: layer });
+                expect(sessionManager.getRenderTargetTextureForEye("left")).toBe(renderTargetTexture);
+
+                endHandler!();
+                expect(scene.textures).not.toContain(renderTargetTexture);
+                expect(scene.textures).not.toContain(replacement);
+            }
+
+            expect(scene.textures.length).toBe(texturesBefore);
+        });
+
+        it("disposes every render target of the session when disposing one of them throws, then reports the error", async () => {
+            let endHandler: (() => void) | undefined;
+            const requestSession = vi.fn().mockImplementation(async () => ({
+                updateRenderState: vi.fn(),
+                addEventListener: (type: string, cb: () => void) => {
+                    if (type === "end") {
+                        endHandler = cb;
+                    }
+                },
+                end: vi.fn().mockResolvedValue(undefined),
+            }));
+            (sessionManager as any)._xrNavigator = { xr: { requestSession } };
+            const first = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: {} } as XRWebGLLayer;
+            const second = { framebufferWidth: 4, framebufferHeight: 4, framebuffer: {} } as XRWebGLLayer;
+            const error = new Error("observer of the first layer's render target");
+
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            sessionManager.updateRenderState({ baseLayer: first });
+            const firstTarget = sessionManager.getRenderTargetTextureForEye("left")!;
+            firstTarget.onDisposeObservable.add(() => {
+                throw error;
+            });
+            sessionManager.updateRenderState({ baseLayer: second });
+            const secondTarget = sessionManager.getRenderTargetTextureForEye("left")!;
+
+            expect(() => endHandler!()).toThrow(error);
+            expect(scene.textures).not.toContain(secondTarget);
+            expect(sessionManager.inXRSession).toBe(false);
+            expect((sessionManager as any)._baseLayerRTTProvider).toBeNull();
+
+            // The next session starts from a clean state.
+            await sessionManager.initializeSessionAsync("immersive-vr", {});
+            sessionManager.updateRenderState({ baseLayer: first });
+            const nextTarget = sessionManager.getRenderTargetTextureForEye("left")!;
+            expect(nextTarget).not.toBe(firstTarget);
+            endHandler!();
+            expect(scene.textures).not.toContain(nextTarget);
         });
     });
 });

@@ -1,5 +1,5 @@
 {
-    "fromTag": "9.37.2",
+    "fromTag": "9.38.0",
     "changelog": {
         "9.38.0": [
             {
@@ -128,6 +128,715 @@
                     "bug",
                     "native"
                 ]
+            }
+        ],
+        "9.38.1": [
+            {
+                "pr": "19256",
+                "title": "Trim build/test dependencies: replace heavy tooling with Node built-ins and small local helpers",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `ed04f32c8b4de1e3beae63bba9e6221be16b9e62`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 8/10 | ↑ Local `format:check`, `lint:check`, `build:source` and the full unit suite (602 files) pass after merging current master.<br>↑ All 8 tool UMD bundles build; the Node Material Editor UMD renders pixel-identical to the published CDN build.<br>↑ A/B checks: the new styles plugin matches the old class maps and CSS for all 138 SCSS files; the inline-SVG plugin matches svgr's rendered markup for all 20 playground SVGs; the PNG helper decodes 100 repo PNGs identically to `sharp`.<br>↑ The affected Lite Inspector Playwright integration tests (26) pass locally.<br>↑ The CodeQL alert on the playground SVG plugin (incomplete multi-character sanitization) is fixed by removing the regex; the playground production build and SVG rendering were rechecked.<br>↑ All 9 review comments from Popov72 are addressed: `create-babylonjs` builds byte-identical CommonJS on TypeScript 6 with `node16` resolution; `serve.mjs` contract (symlink escape, ranges, 416, encoding negotiation) was exercised with curl; the PNG helper is strict with negative unit tests and still passes the 26 Lite integration tests.<br>↑ Merged current master (only an `@babylonjs/lite` bump in manifests; the lockfile matches master's versions except `happy-dom`), and Popov72's four follow-up notes are fixed with new unit tests for the Viewer server and the SVG plugin. The full unit suite (617 files), format, lint and typecheck pass locally.<br>↑ Approved by deltakosh and Popov72 before the follow-up fixes; the previous CI run's visualization, interaction, memory-leak and performance results were green.<br>↑ Popov72's two latest nonblocking notes (whitespace before `;` in Accept-Encoding, deterministic test host) are fixed; the new negotiation case fails without the fix.<br>↓ Windows CI failed on the previous revision because the new `publishedServe.test.ts` deleted its temp folder before the server process exited (EPERM). The teardown now waits for the server to exit; this is not yet verified on Windows CI.<br>↓ CI for the latest revision is still running. |\n<!-- /copilot-assessment -->\n\n> 🤖 *This PR was created by the create-pr skill.*\n\n## Summary\n\nAn audit of every dependency in the root and per-package manifests (95 `package.json` files). Unused or duplicated dependencies are removed, and several heavy tools are replaced with Node built-ins or small local helpers. **The lockfile shrinks from 1,742 to 1,022 packages (−41%).** No dependency versions change; `happy-dom` (5 packages) is the only new install; `lightningcss` was already installed through Vite and is now declared directly.\n\n| Measure | Before | After |\n|---|---|---|\n| Distinct external packages declared | 122 | 97 (27 removed; `happy-dom` and `lightningcss` added) |\n| Declarations across all `package.json` files | 418 | 325 |\n| Installed packages in `package-lock.json` | 1,742 | 1,022 |\n\n## Removed (unused or duplicated)\n\n- **Root:** `@babel/core` and `@babel/preset-env` (192 packages, nothing used Babel), `ts-node`, `ajv`, `@vitest/coverage-v8`, and the separate `@typescript-eslint/*` packages (already provided by `typescript-eslint`). `puppeteer`/`puppeteer-core` are still pinned through `overrides`.\n- **Duplicate toolchains:** TypeScript 5.9 and a Rollup toolchain were installed separately in the 7 MCP servers and `create-babylonjs`; they now use the root TypeScript 6 and Rollup.\n- **Declared where used:** `sass`, the Rollup plugins and `@types/node` are declared once at the root, next to the shared build helpers that use them. `dagre`, `@types/dagre` and `fflate` move to shared-ui-components, the only package importing them; `fflate` is declared as a runtime dependency of `@babylonjs/shared-ui-components`, whose project-file archive feature imports it.\n- **Published package change:** `@babylonjs/inspector-v2` no longer declares a `usehooks-ts` peer dependency. Nothing imports it, but consumers were forced to install it.\n- **Smaller cleanups:** `@types/eslint`, `utf-8-validate`, a dead legacy inspector Rollup config, a `static-serve` script that called the undeclared `http-server`, and a dead `@jest/globals` fallback.\n\n## Replaced\n\n| Removed | Replacement |\n|---|---|\n| `rollup-plugin-postcss` (+ cssnano, postcss-modules) | `packages/public/rollupStyles.mjs`: `sass` + `lightningcss` (already shipped with Vite), with CSS Modules and `composes` support |\n| `vite-plugin-svgr` + `@svgr/*` | A small inline-SVG component plugin in the playground Vite config (same per-file id/class prefixing as svgo `prefixIds`) |\n| `nyc` | `packages/tools/viewer/collectCoverage.mjs`: Chromium V8 coverage via Playwright, feeding the unused-bytes flame chart |\n| `serve` | `packages/public/@babylonjs/viewer/serve.mjs`: a loopback-only `node:http` static server with symlink-safe containment, single byte ranges for GET (ignored with `If-Range`), and q-value Brotli/gzip/identity negotiation |\n| `rollup-plugin-visualizer` | A small import-graph plugin feeding `scripts/queryRollupStats.js` |\n| `sharp` | A zlib-based PNG helper for the inspector-v2 integration tests; the avatar script uses Chromium's image decoding |\n| `jsdom` | `happy-dom` for unit tests |\n| `eslint-plugin-import` | Core `no-duplicate-imports` plus a local `babylonjs/consistent-type-specifier-style` rule (with autofix). Export conflicts are reported by TypeScript. |\n| `eslint-plugin-github` | A local `no-then` rule, registered under the `github` namespace so the existing `github/no-then` disable comments keep working |\n| `dotenv`, `chalk`, `cross-env` | `process.loadEnvFile`, `util.styleText`, and a default value in the viewer's Vite config |\n\n## Behavioral notes for reviewers\n\n- **Legacy shared-ui SCSS:** 8 files used postcss-modules-only syntax (`@value`, `:local`). They now use SCSS variables and plain CSS Modules; the old pipeline produces equivalent CSS from the new sources.\n- **happy-dom setup** (`vitest.setup.ts`, `vitest.config.mts`): unit tests make no network requests (HTTP(S) returns 404), the Web Animations API is disabled (Fluent motion otherwise leaves cancelled-animation rejections unhandled), and iframe loading is enabled. A few tests were adjusted for jsdom-specific assumptions: global `URL` stubs, `matchMedia`, iframe document setup, and a simulated cross-window canvas.\n- **Lost autofix:** duplicate imports are still reported but no longer autofixed. The type-only-import rule still autofixes.\n- **Viewer coverage:** now measures the analyze bundle directly. The separate line-level HTML report is gone; Chrome DevTools' Coverage panel covers that.\n- **Avatar script:** `packages/dev/inspector-v2/scripts/makeAvatar.mjs` now needs the Playwright Chromium browser instead of `sharp`.\n- **Build warning:** the legacy inspector has a selector (`.lbl:after.checked`) that browsers have never matched. The new styles compiler drops it and reports a warning; the source is unchanged.\n- **Not changed:** `glob` stays, because `rimraf` depends on it and removing our direct usage would save no packages.\n\n## Validation\n\n- `npm run format:check`, `npm run lint:check`, `npm run build:source` and `npm run test:unit` all pass locally.\n- `npm run build:umd:tools` builds all 8 tool UMD bundles; the Node Material Editor bundle renders pixel-identical to the published CDN build.\n- The Lite Inspector Playwright integration tests that switched from `sharp` pass (26 tests).\n- New unit tests cover the styles plugin and the two new ESLint rules.\n\n\n\n\n\n\n\n",
+                "author": {
+                    "name": "RaananW",
+                    "url": "https://github.com/RaananW"
+                },
+                "files": [
+                    "eslint.config.mjs",
+                    "package-lock.json",
+                    "package.json",
+                    "packages/dev/buildTools/package.json",
+                    "packages/dev/buildTools/src/utils.ts",
+                    "packages/dev/core/src/Engines/AbstractEngine/index.ts",
+                    "packages/dev/core/src/Engines/AbstractEngine/pure.ts",
+                    "packages/dev/core/src/Engines/Extensions/engine.query.types.ts",
+                    "packages/dev/core/src/Engines/Extensions/index.ts",
+                    "packages/dev/core/src/Engines/Extensions/pure.ts",
+                    "packages/dev/core/src/Engines/WebGPU/Extensions/engine.query.pure.ts",
+                    "packages/dev/core/src/Engines/WebGPU/webgpuConstants.ts",
+                    "packages/dev/core/src/FrameGraph/Tasks/PostProcesses/passTask.ts",
+                    "packages/dev/core/src/Misc/PerformanceViewer/index.ts",
+                    "packages/dev/core/src/Misc/PerformanceViewer/pure.ts",
+                    "packages/dev/core/src/Misc/index.ts",
+                    "packages/dev/core/src/Particles/index.ts",
+                    "packages/dev/core/src/Particles/pure.ts",
+                    "packages/dev/core/test/unit/Audio/audioEngine.test.ts",
+                    "packages/dev/core/test/unit/Audio/sound.test.ts",
+                    "packages/dev/core/test/unit/DeviceInput/babylon.inputManager.test.ts",
+                    "packages/dev/core/test/unit/DeviceInput/babylon.webDeviceInputSystem.test.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/rawCubeTextureInvertY.test.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuUpdateTextureDimensions.test.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuWrapTexture.test.ts",
+                    "packages/dev/core/test/unit/Engines/engine.common.test.ts",
+                    "packages/dev/core/test/unit/Engines/webgpuEngine.clearQuad.test.ts",
+                    "packages/dev/core/test/unit/Engines/webgpuEngine.dispose.test.ts",
+                    "packages/dev/core/test/unit/Materials/Textures/HTML/htmlInCanvasPolyfill.test.ts",
+                    "packages/dev/core/test/unit/Materials/Textures/HTML/htmlTexture.test.ts",
+                    "packages/dev/core/test/unit/Materials/Textures/HTML/interactionManagers.test.ts",
+                    "packages/dev/core/test/unit/Materials/babylon.texture.replaceImage.wrappers.test.ts",
+                    "packages/dev/core/test/unit/XR/babylon.webXRBodyTracking.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRAbstractFeature.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRAnchorSystem.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRCamera.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRControllerHaptics.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRControllerPointerSelection.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRControllerTeleportation.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRDefaultExperience.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRDepthSensing.lifecycle.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRDepthSensing.shaders.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRDepthSensing.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRExperienceHelper.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRFeaturesManager.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRFeaturesManagerExtended.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRGeometryDetectors.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRGraphicsBinding.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRInput.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRInputSource.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRLayerControls.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRLayers.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRLightEstimation.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRManagedOutputCanvasOptions.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRPlaneDetector.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRRawCameraAccess.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRRenderTargetTextureProvider.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRSessionManager.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRSpaceWarp.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRTrackedSources.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRViewportScaling.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRWebGPUCompositionLayer.test.ts",
+                    "packages/dev/core/test/unit/XR/webXRWebGPUProjectionLayer.test.ts",
+                    "packages/dev/gui/test/unit/image.test.ts",
+                    "packages/dev/inspector-v2/package.json",
+                    "packages/dev/inspector-v2/scripts/makeAvatar.mjs",
+                    "packages/dev/inspector-v2/test/integration/liteDebugCapture.test.ts",
+                    "packages/dev/inspector-v2/test/integration/liteFlowGraph.test.ts",
+                    "packages/dev/inspector-v2/test/integration/liteSkeletonMorph.test.ts",
+                    "packages/dev/inspector-v2/test/integration/liteTexturePreview.test.ts",
+                    "packages/dev/inspector-v2/test/integration/png.ts",
+                    "packages/dev/inspector-v2/test/unit/boundProperty.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/commonGeneralProperties.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/curveEditorSideBar.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/defaultSelectionServices.test.ts",
+                    "packages/dev/inspector-v2/test/unit/explorer.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/explorerPane.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/explorerPaneSelection.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/gaussianSplattingProperties.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/latestAsyncOperation.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteAnimation.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteAudioProperties.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCapture.test.ts",
+                    "packages/dev/inspector-v2/test/unit/liteCaptureService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCurveEditorButton.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCurveEditorContext.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteDebugService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteFrameGraph.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteGizmoService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteGpuTimingChart.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteMaterialProperties.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteParticleSystems.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/litePhysics.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/litePhysicsControls.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/litePickingService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/litePropertiesServices.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteSceneRenderableMembership.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteSceneRenderables.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteSkeletonMorph.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteStatistics.test.tsx"
+                ],
+                "tags": [
+                    "inspector",
+                    "Playground",
+                    "viewer",
+                    "build",
+                    "skip changelog"
+                ]
+            },
+            {
+                "pr": "19255",
+                "title": "Playground next: opt-in preview entry, contracts, and spec (W0)",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `4e41d9f5f73e57f3dcb30e851834c0b4447bc93d`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 9/10 | ↑ Legacy `dist` is byte-identical to master's (418 files, `diff -rq` clean apart from new `next/` and `next-assets/`), rechecked after all review rounds.<br>↑ All 5 legacy Playground Playwright tests and the preview smoke test pass against the production build; a legacy-only run skips the preview test.<br>↑ Old link forms (`#ID#rev`, `?pg=&revision=`, `full.html#ID#rev`) load and render with no page errors.<br>↑ Typecheck, ESLint, Prettier, and Playground/snippet-loader unit tests (73/73, including mock service tests) pass.<br>↑ All 17 review threads (Popov72, Copilot) are addressed and resolved; CI on edd346c9bf reported no failures (visualization, interaction, performance, memory leak).<br>↓ Approval is pending: deltakosh's approval was dismissed by the new push, and Popov72's earlier change request still shows until he re-reviews.<br>↓ CI on this head has not reported yet; the deployment-host routing for `next/` is not verified on the real host. |\n<!-- /copilot-assessment -->\n\n## Summary\n\nFirst foundation PR for the Playground modernization. It adds an **opt-in preview** of the next Playground beside the current one, plus the shared contracts that parallel work streams build against.\n\n**The current Playground is untouched.** No legacy source, route, URL handling, UI, or storage key changes. The legacy build output is byte-identical to master. The preview is reachable only at `next/index.html`; nothing redirects to it.\n\n## What comes next\n\nThis PR is the base for parallel work. Follow-up work lives on branches and is opened as PRs only after this one merges (each rebased onto master first):\n\n| Branch | Content |\n| --- | --- |\n| `raananw-playground-document-sharing` | V3 document codec in `@tools/snippet-loader` |\n| `raananw-playground-fluent-shell-ux` | Fluent peer-pane workspace |\n| `raananw-playground-runner-lifecycle` | Authenticated runner bridge |\n| `raananw-playground-editor-service` | Monaco editor service |\n\n## What's included\n\n- **Preview entry**: `packages/tools/playground/next/index.html` and `vite.next.config.ts`. It bundles the shared Fluent modular shell (`MakeModularTool`) and the few pure `core` utilities it uses, instead of reading the CDN-loaded `BABYLON` global. Output goes only to `dist/next` and `dist/next-assets`.\n- **Scripts**: `build` and `build:deployment` build legacy first (unchanged), then the preview (`build:next`). `serve:next` runs the preview dev server on port 1339.\n- **Contracts** (`src/next/contracts`): modern document format v3 draft, runner bridge protocol, runtime adapter lifecycle, and host service interfaces (document, editor, resolver, run).\n  - Execution snapshots carry their resolved dependency versions.\n  - Runs report the effective backend after any fallback.\n  - The `running` state means successful adapter startup: first frame ready for runtimes that own rendering, entry initialized for `esm-module`.\n  - Service document views are deeply read-only.\n  - The shell hosts the editor through `IEditorService.component` and the preview through `IRunService.attach`.\n- **Mocks** (`src/next/mocks`): in-memory services that follow the contracts, so streams can work independently.\n- **Ready marker** (`src/next/readyService.ts`): sets `data-playground-next-ready` on `#root` once the shell and all core services exist.\n- **Dev link**: in development, the link to the current Playground follows `PLAYGROUND_PORT`, parsed like the legacy config (default 1338); builds keep the relative link.\n- **Compatibility corpus** (`test/compatibilityCorpus.json`): 15 real legacy snippets plus a list of gaps to fill.\n- **Spec** (`specs/playground-next`): goals, the never-break-legacy rule, architecture, file ownership, opt-in preview test conventions, and the per-PR checklist (dependent PRs open only after their dependencies merge).\n- **Tests**: an opt-in preview smoke test (runs with `PLAYGROUND_BASE_URL` in CI or `PLAYGROUND_NEXT_URL` locally, then checks the ready marker and the rendered central content), and unit tests for the mock services.\n- **Dependencies**: declares `@dev/shared-ui-components`, `@fluentui/react-components`, and `@fluentui/react-icons` (already hoisted at the same versions; lockfile change is metadata only).\n\n## Legacy impact\n\nNone. Verified by:\n\n1. Building legacy from unmodified master and from this branch, then `diff -rq` on `dist`: identical apart from the new `next/` and `next-assets/` folders.\n2. Running the existing Playground Playwright suite against the production build, with and without a preview URL.\n3. Loading old link forms and checking that scenes render without errors.\n\nDeployment note: `next/` is a new static path on the Playground host. It needs no host configuration, but if the host rewrites unknown paths, that should be checked.\n\n## Testing\n\n- `npm run typecheck -w @tools/playground`\n- `npx vitest run --project=unit packages/tools/playground packages/tools/snippetLoader` (73 passed)\n- `npm run build:deployment -w @tools/playground`, plus the legacy `dist` comparison\n- `PLAYGROUND_BASE_URL=http://127.0.0.1:1338/ npx playwright test -c ./playwright.config.ts --project=playground` (6 passed); without a preview URL, the preview test is skipped\n- ESLint and Prettier on changed files",
+                "author": {
+                    "name": "RaananW",
+                    "url": "https://github.com/RaananW"
+                },
+                "files": [
+                    "package-lock.json",
+                    "packages/tools/playground/next/index.html",
+                    "packages/tools/playground/package.json",
+                    "packages/tools/playground/src/next/contracts/document.ts",
+                    "packages/tools/playground/src/next/contracts/index.ts",
+                    "packages/tools/playground/src/next/contracts/runner.ts",
+                    "packages/tools/playground/src/next/contracts/runtime.ts",
+                    "packages/tools/playground/src/next/contracts/services.ts",
+                    "packages/tools/playground/src/next/env.d.ts",
+                    "packages/tools/playground/src/next/main.tsx",
+                    "packages/tools/playground/src/next/mocks/mockServices.tsx",
+                    "packages/tools/playground/src/next/readyService.ts",
+                    "packages/tools/playground/src/next/shell/welcomeService.tsx",
+                    "packages/tools/playground/test/compatibilityCorpus.json",
+                    "packages/tools/playground/test/next.playground.test.ts",
+                    "packages/tools/playground/test/unit/nextMockServices.test.ts",
+                    "packages/tools/playground/vite.next.config.ts",
+                    "specs/playground-next/architecture.md",
+                    "specs/playground-next/goals.md"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19214",
+                "title": "Honor projectionLayerInit.scaleFactor on WebGPU XR sessions",
+                "description": "WebXRLayers already forwards the requested projection-layer scale on WebGL. On WebGPU, attach() builds a fresh graphics-binding dictionary and always passes 1, so both quality increases and deliberate resolution reductions are silently ignored.\n\nForward just scaleFactor to XRGPUBinding. Keep the binding's preferred color format, depth/stencil format and render-attachment usage; do not copy WebGL enums or clamp the scale in the engine. The runtime owns the limits. This leaves WebGL, the public options and the default unchanged. See the [WebXR WebGPU projection-layer dictionary](https://immersive-web.github.io/webxr-webgpu-binding/#dictdef-xrgpuprojectionlayerinit) and the projection-layer work in #18655.\n\nValidation: before the change the 0.75 and 1.5 cases each received 1; after it, all 450 tests in the core XR unit suite passed, including the default case and existing WebGL attachment coverage. Prettier passed on both files.",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/XR/features/WebXRLayers.pure.ts",
+                    "packages/dev/core/test/unit/XR/webXRLayers.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19227",
+                "title": "Preserve the camera output layer when finalizing post-processes",
+                "description": "Fixes multiple stereo problems when rendering Hill Valley GLTF in WebXR/NativeXr on Android XR devices.\n\nTwo cameras can share a render-target wrapper but draw to different slices. Rebinding just the wrapper in the last post-process put both eyes in slice zero. The same omission affects ordinary array RTTs with their own or their camera's post-process chain. Preserve the destination through finalization, pre-pass composition and multiview-to-rig output. Canvas output and independent intermediate textures retain their own binding.\n\n**Validation:** 75 post-process unit tests and three Chromium WebGL2 integration cases pass. The shared-prepass test uses real cameras, separate targets with an explicit background color, two cameras accumulating into one canvas, and a pending terminal effect. At d11b41ee93 it also checks that the next scene frame starts clear. The old revision failed all five assertions (clear callback target, cross-camera pixels, and clearing without a draw). The array fixtures also read back each slice. A separate Quest 1 control for the earlier eye-bind fix measured 7,332/0 doorway pixels before and 8,085/7,926 after.\n\n| WebGL2 readback | Before | After |\n| --- | --- | --- |\n| RTT array slices | ![Before: orange, empty](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/df2d2f4f990a1325c51b5f15e5380a330d143a10/own-before.png) | ![After: teal, orange](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/df2d2f4f990a1325c51b5f15e5380a330d143a10/own-after.png) |\n| Same boundary pixels, 8x nearest-neighbor | ![Before crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/df2d2f4f990a1325c51b5f15e5380a330d143a10/array-before-zoom.png) | ![After crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/df2d2f4f990a1325c51b5f15e5380a330d143a10/array-after-zoom.png) |\n| Main view + yellow overlay, both eyes | ![Before: overlay erases both scenes](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/c55fcf4335465ebbca3f71ce9624bca4f2d59764/overlay-before.png) | ![After: main color survives](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/c55fcf4335465ebbca3f71ce9624bca4f2d59764/overlay-after.png) |\n| Same overlay pixels, 8x nearest-neighbor | ![Before crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/c55fcf4335465ebbca3f71ce9624bca4f2d59764/overlay-before-zoom.png) | ![After crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/c55fcf4335465ebbca3f71ce9624bca4f2d59764/overlay-after-zoom.png) |\n\nThe overlay pair compares `862669dc53` with `ca12b8e62f` on Chromium WebGL2. Before, the overlay issued each eye’s first clear; after, the main scene does so before presenting. [Overlay reproduction](https://github.com/rebeckerspecialties/Babylon.js/blob/c55fcf4335465ebbca3f71ce9624bca4f2d59764/prepass-overlay.cjs).\n\n[Rendering fixture, second chain and original PNGs](https://github.com/rebeckerspecialties/Babylon.js/tree/df2d2f4f990a1325c51b5f15e5380a330d143a10)\n\n**Shared pre-pass, Chromium WebGPU:** before the review fix (`ca12b8e62f`), the right eye retained all 452 red left-eye pixels alongside its own 452 green pixels. At `f071d213f6` it contains 0 red and 452 green; the left eye is unchanged. This exercises camera composition independently of OpenXR swapchain release.\n\n| Stereo readback | Before | After |\n| --- | --- | --- |\n| Both eyes | ![Duplicate in right eye](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/859f6cf/rig-before-full.png) | ![Eyes isolated](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/859f6cf/rig-after-full.png) |\n| Right eye, 8x | ![Before crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/859f6cf/rig-before-zoom.png) | ![After crop](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/859f6cf/rig-after-zoom.png) |\n\n",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/Extensions/engine.multiview.pure.ts",
+                    "packages/dev/core/src/Materials/Textures/renderTargetTexture.pure.ts",
+                    "packages/dev/core/src/PostProcesses/postProcessManager.ts",
+                    "packages/dev/core/src/Rendering/prePassRenderer.pure.ts",
+                    "packages/dev/core/src/Rendering/prePassRendererSceneComponent.pure.ts",
+                    "packages/dev/core/src/XR/webXRLayerRenderTargetTexture.ts",
+                    "packages/dev/core/src/scene.pure.ts",
+                    "packages/dev/core/test/unit/PostProcesses/postProcessCameraOutput.test.ts",
+                    "packages/tools/tests/test/playwright/postProcessArray.webgl2.test.ts",
+                    "packages/tools/tests/test/playwright/postProcessStereoPrePass.webgpu.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19237",
+                "title": "Set the SSAO2 camera when the SSAO pass is applied",
+                "description": "## Summary\n\nThe SSAO2 pass gets its camera only from the original color pass's `onBeforeRenderObservable`. That observable fires only once the original color effect is ready. The two effects compile independently, so the SSAO effect can be ready on a frame where the original color pass is skipped. `ThinSSAO2PostProcess.bind` then returns early because it has no camera, before it binds its uniforms and `randomSampler`.\n\nOn WebGPU that frame fails with `Texture \"randomSampler\" not found in the material context`, and `createBindGroup` throws `Required member is undefined`. WebGL draws the frame with the sampler unbound and reports nothing.\n\nThe camera and shader-variant sync moves from the original color pass's `onBeforeRenderObservable` into the SSAO pass itself. A small local `PostProcess` subclass prepares the effect at the start of `apply()`, before its readiness check, so it runs on every frame the SSAO pass draws, whether or not the original color pass was skipped. It does not run when the pass is only activated: an intermediate camera activates the SSAO pass without applying it, and preparing there would switch the shader variant every frame when cameras of different modes share the pipeline. As before, it syncs world-space normals, sets the camera, and updates the effect when the camera's mode changes. It sets the camera first, because the SSAO defines read its mode, so an orthographic camera gets the orthographic shader even when the original color pass is skipped.\n\n## Verification\n\n- Added a unit test that activates and applies the SSAO pass without running the original color pass, for a perspective and an orthographic camera. It checks that the random texture is bound and that the orthographic shader variant is selected. Both cases fail on master.\n- Added a unit test that renders an orthographic intermediate camera through `_finalizeFrame(true)` alongside a perspective presenting camera, and checks that the intermediate camera causes no effect update. Another checks that a mode switch which leaves the effect not ready skips the draw instead of drawing the old variant.\n- Passed the post-process and frame-graph unit tests.\n- Reproduced in an application on WebGPU (Chrome, Apple M3 Max) at a rate of 1 in 30 to 4 in 15 loads, depending on shader compile timing. With the fix: 0 errors in 30 loads.\n- Delaying the original color effect to force the race failed 5 of 5 loads without the fix and 0 of 5 with it.\n- Passed Prettier and changed-file ESLint.\n\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline.pure.ts",
+                    "packages/dev/core/test/unit/PostProcesses/ssao2PostProcess.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19261",
+                "title": "Expose native command scopes for custom renderers",
+                "description": "*[Created by Copilot on behalf of @bghgary]*\r\n\r\n## Context\r\n\r\nBabylon Native batches the commands a `Scene` render encodes and submits them together, but that batching is only reachable through `Scene` rendering. Custom renderers that draw with `ThinNativeEngine` directly, without a `Scene`, can only batch by reaching into the private `_commandBufferEncoder`, which has no supported contract and can break on any release.\r\n\r\n## Changes\r\n\r\n`ThinNativeEngine` now exposes `beginCommandScope()` and `endCommandScope()`, which wrap the existing command-scope behavior used for `Scene` rendering. `Scene` rendering is unchanged.\r\n\r\n## Worth a look\r\n\r\n- Explicit begin/end methods were chosen over a callback API so per-frame callers do not allocate a closure each frame.\r\n- Scopes are synchronous and cannot nest; inside a `Scene` render, both `beginCommandScope()` and `endCommandScope()` throw without touching the scene's scope. `endCommandScope()` submits commands encoded before a rendering exception and closes the scope even if submission throws, so callers must handle both errors explicitly to preserve the rendering error.\r\n- `ThinNativeEngine` stays `@internal` to keep it out of the public documentation; the new methods are still in its type declarations for hosts that use it.\r\n",
+                "author": {
+                    "name": "bghgary",
+                    "url": "https://github.com/bghgary"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/thinNativeEngine.pure.ts",
+                    "packages/dev/core/test/unit/Engines/thinNativeEngine.test.ts"
+                ],
+                "tags": [
+                    "new feature"
+                ]
+            },
+            {
+                "pr": "19245",
+                "title": "Use the material's alpha cutoff and the texture's UV set in the depth renderer and geometry buffer alpha test",
+                "description": "## Summary\n\nAlpha-tested meshes could be cut out differently in the depth passes than in the color pass. This affects every material.\n\n- The depth renderer tested every material against a fixed 0.4, whatever its `alphaCutOff`. With a cutoff of 0.25, texels with alpha between 0.25 and 0.4 were drawn but missing from the depth map. A glTF MASK material with a cutoff of 0.5 had the opposite problem: texels the color pass discards were written to depth.\n- The depth renderer also compared the texture alpha alone, while a StandardMaterial with a transparency mode and a PBRMaterial alpha test the material alpha times the texture alpha.\n- On a mesh with two UV sets, such as a glTF asset with a lightmap UV, the depth renderer and the geometry buffer renderer read the second UV set even when the alpha texture used the first. Their cutout then followed the wrong UVs.\n\nChanges:\n- The depth renderer passes `material.alphaCutOff` (falling back to 0.4) to its GLSL and WGSL shaders, and multiplies the texture alpha by a factor the material reports: an internal `Material._getAlphaTestFactor()`, which is 1 by default. A material reports its `alpha` only when its color pass tests the material alpha times the alpha test texture's alpha: a StandardMaterial with a transparency mode that uses the diffuse alpha (its alpha test then runs after all alpha computations), or a PBRMaterial whose refraction is not linked to transparency. With an enabled opacity texture, opacity or alpha Fresnel, diffuse textures disabled, the PBR albedo alpha debug view, or a custom shader set through `customShaderNameResolve`, as CustomMaterial and PBRCustomMaterial do, the depth pass cannot reproduce the color pass's alpha test from one texture, so the factor stays 1 and it tests the texture alpha alone, as before. The factor also stays 1 with parallax (or parallax occlusion) or texture repetition, which make the color pass sample the alpha texture at other coordinates than the depth pass. OpenPBR has no alpha test texture, so the depth renderer does not alpha test it.\n- The depth renderer no longer reads the second UV set when the texture uses the first one and the mesh has it. Textures on later UV sets still fall back to the second set, as before. It gets the alpha test texture only for alpha-tested submeshes.\n- The geometry buffer renderer's vertex shader no longer replaces the alpha-test UV with the second UV set when the texture uses the first. `vUV` is only read by the alpha test, so no other texture is affected, and later UV sets, or a mesh with only the second set, keep the fallback to it.\n- The shadow generator already chose the UV set correctly and is unchanged. It and the geometry buffer renderer still compare the texture alpha alone, without the material alpha.\n\nThis came out of work on alpha-testing OpenPBR in the shadow and depth passes, which follows up a review comment on #19239, but it stands on its own.\n\n## Verification\n\n- Unit tests cover:\n  - the depth renderer's UV defines for each case, including a texture on the third UV set and a mesh with only a second UV set;\n  - that the depth renderer does not get the alpha test texture of an opaque submesh;\n  - the cutoff and alpha test factor uniforms' declaration and binding, counting only the depth renderer's effect;\n  - the alpha test factor of StandardMaterial and PBRMaterial, including the cases where it stays 1 (among them parallax, parallax occlusion and texture repetition), and of CustomMaterial and PBRCustomMaterial;\n  - the preprocessed GLSL and WGSL depth and geometry shaders, including the geometry buffer's fallback to the second UV set for a texture on the third set and for a mesh with only the second set.\n- A WebGL2 and WebGPU readback test renders a half-cut-out StandardMaterial plane over a floor. It reads the color pass, the shadow, and DepthRenderer and GeometryBufferRenderer depth for five cases:\n  - a single UV set;\n  - a texture on the first of two UV sets;\n  - a texture on the second UV set;\n  - a 0.25 cutoff with texel alphas of 0.3 and 0.2;\n  - a material alpha of 0.5 and a 0.1 cutoff with texel alphas of 0.3 and 0.15, which the color pass keeps and cuts out. This case renders and checks the color pass and the depth renderer only.\n- On `master`, the two-UV-set case fails in both depth passes, and the low-cutoff and material-alpha cases fail in the depth renderer. Without the alpha test factor, the material-alpha case fails in the depth renderer. With this change, every checked pass matches the color pass.\n- The browser tests skip published builds up to 9.38.0 on the production CDN, which do not have the fix, and skip when float render targets are unavailable.\n- Passed the material, light and rendering unit tests, the custom material unit tests, the core type check, changed-file ESLint and Prettier.\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Materials/PBR/pbrBaseMaterial.pure.ts",
+                    "packages/dev/core/src/Materials/material.pure.ts",
+                    "packages/dev/core/src/Materials/standardMaterial.pure.ts",
+                    "packages/dev/core/src/Rendering/depthRenderer.pure.ts",
+                    "packages/dev/core/src/Shaders/depth.fragment.fx",
+                    "packages/dev/core/src/Shaders/geometry.vertex.fx",
+                    "packages/dev/core/src/ShadersWGSL/depth.fragment.fx",
+                    "packages/dev/core/src/ShadersWGSL/geometry.vertex.fx",
+                    "packages/dev/core/test/unit/Rendering/depthAlphaTest.test.ts",
+                    "packages/dev/materials/test/unit/custom/customMaterialAlphaTest.test.ts",
+                    "packages/tools/tests/test/playwright/depthAlphaTest.shared.ts",
+                    "packages/tools/tests/test/playwright/depthAlphaTest.webgl2.test.ts",
+                    "packages/tools/tests/test/playwright/depthAlphaTest.webgpu.test.ts",
+                    "packages/tools/tests/test/playwright/publishedBuild.utils.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19246",
+                "title": "Render materials, refraction backgrounds and cascaded shadows correctly in stereo",
+                "description": "## Problem\n\nWith WebXR multiview layers, the camera renders both eyes in one pass:\n\n- `OpenPBRMaterial` and `BackgroundMaterial` never declare `MULTIVIEW`, so `PrepareDefinesForMultiview` sets a define their shaders never get. Every draw is a single-view program on a two-view framebuffer (`GL_INVALID_OPERATION`), and they render nothing.\n- A render target without a camera of its own renders the multiview camera into a 2D target: same error, empty texture. This is the refraction background of PBR transmission (glTF `KHR_materials_transmission`) and of OpenPBR. Even when it renders, one image cannot hold the view of both eyes.\n- Cascaded shadows fit the multiview camera (at the head, with the left eye's projection), so the outer edge of the right eye falls outside the cascades. When the eyes render one at a time, each eye fits its own cascades and the eyes get different shadow texels.\n\nAlso latent:\n- the right eye's view-projection is not written when only the right eye moves, or when the multiview UBO is created after the eyes were set (the `it.fails` NullEngine test);\n- an object renderer pass restores the multiview UBO into the single-view slot;\n- the multiview scene UBO lacks the WGSL temporal fields from #19038;\n- multiview is reported without uniform buffers, which carry the right eye's matrix.\n\n## Fix\n\n- Both materials declare `MULTIVIEW`.\n- In multiview, a render target of the scene's camera renders the left eye's view. The transmission background, whose only consumers are the glass materials, renders each eye's view in a layer of a texture array instead; PBR and OpenPBR sample their eye's layer with that eye's view-projection (mediump for a half float or 8-bit capture, highp for full float).\n- An object renderer pass uses the scene UBO layout of its camera, as the material defines do.\n- Cascades of a stereo rig fit, for each eye, the part of its frustum between the cascade's break depths as the receivers select them (the eye's view depth, or the left eye's with multiview): both eyes are covered and get the same cascades, for any clip ranges and eye directions.\n- The right eye's update flags are tracked, and a change in the number of views rewrites the UBO and frustum; an object renderer pass sets both views again after it; the multiview UBO gets the WGSL temporal fields on WebGPU; multiview is reported only while uniform buffers are used.\n\n## Screenshots\n\nMultiview, rendered as WebXR does (asymmetric per-eye projections, parent camera at the head), each eye read back from the two-view target. OpenPBR glass on the left, PBR glass on the right:\n\n![multiview refraction](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/135dbe5c1f34048a2ae23b928dab3017d74a9524/multiview-refraction.png)\n\nCascaded shadows on a PBR ground:\n\n![multiview shadows](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/135dbe5c1f34048a2ae23b928dab3017d74a9524/multiview-shadows.png)\n\nThe outer edge of the right eye:\n\n![multiview shadows, zoom](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/135dbe5c1f34048a2ae23b928dab3017d74a9524/multiview-shadows-zoom.png)\n\nQuest 1, Quest Browser 25.4, WebXR multiview layers, compositor capture of both eyes. On Quest, multiview draws no geometry with any render target in the scene until #19247; #19202 makes the layer follow the swapchain:\n\n![Quest multiview](https://raw.githubusercontent.com/rebeckerspecialties/Babylon.js/fce55b591913bb0a707339d109774e6aed98b412/quest-multiview-stereo.png)\n\nRerun at fa50bb8568 on master with #19247 and the other open XR PRs merged: multiview, multiview with the background opted into eye layers (as glTF transmission does), and per-eye rendering each draw both eyes with no GL errors; with the opt-in, PBR and OpenPBR both sample the eye layers. On Babylon Native's WebGPU backend the background renders once per eye and the shadow map once per frame, with a PBR glass in the scene too.\n\n## Tests\n\n`stereoRendering.test.ts` covers the materials' defines, the right eye's matrix, the multiview UBO layout against the WGSL `Scene` struct, cascade coverage and agreement across a rig, and render targets in multiview (per-eye layers for their owner only, left eye otherwise, texture arrays, the single-view UBO slot, post-process fallback, samples, mipmaps, invalidation of frozen materials, the sampler bound for the effect that draws, precision). All but the PBR and Standard material controls fail on master. The NullEngine `it.fails` test now passes. `multiviewRefraction.webgl2.test.ts` checks each eye's refraction in a browser with OVR_multiview2 (skipped without it).\n\nBabylon's WebGPU engine reports no multiview: WebGPU has no single-pass stereo yet (view instancing is an approved proposal, and the WebXR/WebGPU binding already gives each eye a layer of a texture array). So the eyes render in turn there; a test covers that path. A native WebGPU backend with its own view-index support can enable it; #19262 keeps the WGSL scene struct in step for that. On Quest 1 with Babylon Native's WebGPU backend, a scene with an OpenPBR glass and cascaded shadows renders the same as with 9.38.0, at the same GPU time.\n\nNot addressed: in multiview, `vEyePosition` is the head's for both eyes, so view-dependent shading (specular, refraction direction) has no per-eye difference; the OpenPBR subsurface convolution reads screen-space textures by `gl_FragCoord` with the scene's projection.\n\n\n\n",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/Extensions/engine.multiview.pure.ts",
+                    "packages/dev/core/src/Engines/thinEngine.pure.ts",
+                    "packages/dev/core/src/Lights/Shadows/cascadedShadowGenerator.pure.ts",
+                    "packages/dev/core/src/Materials/Background/backgroundMaterial.pure.ts",
+                    "packages/dev/core/src/Materials/PBR/openpbrMaterial.pure.ts",
+                    "packages/dev/core/src/Materials/PBR/pbrSubSurfaceConfiguration.ts",
+                    "packages/dev/core/src/Materials/Textures/renderTargetTexture.pure.ts",
+                    "packages/dev/core/src/Materials/materialHelper.functions.ts",
+                    "packages/dev/core/src/Rendering/objectRenderer.ts",
+                    "packages/dev/core/src/Shaders/ShadersInclude/openpbrBackgroundTransmission.fx",
+                    "packages/dev/core/src/Shaders/ShadersInclude/openpbrFragmentSamplersDeclaration.fx",
+                    "packages/dev/core/src/Shaders/ShadersInclude/pbrBlockSubSurface.fx",
+                    "packages/dev/core/src/Shaders/ShadersInclude/pbrFragmentExtraDeclaration.fx",
+                    "packages/dev/core/src/Shaders/ShadersInclude/pbrFragmentSamplersDeclaration.fx",
+                    "packages/dev/core/src/Shaders/openpbr.vertex.fx",
+                    "packages/dev/core/src/Shaders/pbr.vertex.fx",
+                    "packages/dev/core/src/scene.pure.ts",
+                    "packages/dev/core/test/unit/Engines/nullEngine.test.ts",
+                    "packages/dev/core/test/unit/Rendering/stereoRendering.test.ts",
+                    "packages/dev/loaders/src/glTF/2.0/Extensions/transmissionHelper.ts",
+                    "packages/dev/loaders/test/unit/glTF/KHR_materials_transmission.test.ts",
+                    "packages/tools/tests/test/playwright/multiviewRefraction.webgl2.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19243",
+                "title": "Upload decoded ImageData textures on WebGPU",
+                "description": "## Summary\n\nTextures loaded as decoded `ImageData` on WebGPU come out transparent black. This affects Babylon's WebGPU engine running outside a browser, such as in Deno. Deno's WebGPU has no `GPUQueue.copyExternalImageToTexture`, so an `ImageBitmap` can't be uploaded there. The host has to decode images to pixels itself, by replacing `EngineFunctionContext.loadImage` or `engine.createImageBitmap`, and it hands Babylon an `ImageData`. We hit this capturing renders with the WebGPU engine in Deno. Browsers and workers decode to `ImageBitmap` and are not affected.\n\n`WebGPUEngine.createTexture` uploaded the decoded image only when it was an `ImageBitmap`. Given an `ImageData`, it created the texture and reported it as loaded, but never filled it. Separately, `_uploadImageToTexture` tested `image instanceof HTMLImageElement`, which throws a `ReferenceError` on any host without that global.\n\n`createTexture` now uploads `ImageData`, and `_uploadImageToTexture` only tests against `HTMLImageElement` where it exists.\n\nHow the pixels are uploaded:\n\n- **Platform `ImageData` (from any realm), where the queue has `copyExternalImageToTexture` and the texture has a format it can write (including the ones `texture-formats-tier1` and `rg11b10ufloat-renderable` add) and the `RENDER_ATTACHMENT` and `COPY_DST` usages it requires:** copied with it, as before. If that call rejects the `ImageData` with a `TypeError`, as it does a polyfilled one, the pixels are written as raw data instead.\n- **Everything else is written as raw data.** That is, `ImageData` on hosts without that method, decoder records with `width`, `height` and `data`, which that method rejects, and textures it can't write, such as integer ones or a wrapped texture created without `RENDER_ATTACHMENT`. It reports those through the device's validation errors, not by throwing, so the texture used to be reported loaded with nothing in it.\n  - `updateTexture` does on the CPU what the external copy does: it converts to RGBA8, RGBA16F or RGBA32F, flips the region, and premultiplies the stored values.\n  - RGBA16F is the format that RGBD textures, such as the environment BRDF lookup, are expanded into.\n  - An RGBA8 integer texture gets the byte values, as in WebGL 2.\n- **Unsupported formats and color spaces, sources smaller than the region, and uploads of decoded pixels to more than one layer:** throw an error that names the problem, before anything is submitted.\n- **Decoded pixels loaded into an integer texture with mipmaps requested:** rejected before the texture is allocated, with an error that says to set `noMipmap`. The mipmaps are generated by rendering, which can't sample an integer texture.\n- **Malformed decoded pixels:** anything with typed `data` counts as decoded pixels, so a broken decoder record isn't mistaken for a size placeholder. Its width and height must be positive integers, with four values per pixel, or the upload throws before a GPU texture is created.\n\nIf the upload throws, `createTexture` now releases the GPU texture it created. The fallback texture load reuses the same internal texture, and only uploads into a GPU texture it creates itself, so it used to mark the empty texture as ready.\n\nDecoded pixels now also work as the `buffer` of `createTexture`. Two paths pass them that way:\n- the `.env` loader passes each decoded face as `createTexture(null, ..., image)` to expand RGBD into half float;\n- a texture keeps its buffer, or the image it decoded from a blob URL, to rebuild itself after a device loss.\n\n`_createTextureBase` only accepted an `HTMLImageElement` or `ImageBitmap` buffer as an image, and otherwise loaded the (empty) URL. Engines now report whether they upload decoded pixels (`_isUploadableDecodedPixels`, true only on WebGPU), so WebGL, which resizes through `drawImage`, is unchanged.\n\nDecoded pixels that the upload rejects are reported through `onError`, and the fallback texture loads from its own URL. That holds wherever the pixels come from: a buffer, `engine.createImageBitmap`, or a host's `EngineFunctionContext.loadImage`, which can call back without catching. A failed upload is reported once: an exception from `onError` that the loader passes back as another failure is rethrown, not reported again.\n\nAn exception thrown by `onLoad` after the upload is not a failed load either. The built-in bitmap loader calls back from a promise and passes such an exception to its error callback, so it used to set a load error, call `onError` and load the fallback over the loaded texture. That predates this PR and applied to `ImageBitmap` loads too. The load callback now tells the two apart by whether the texture's load observers have started to run: a callback exception releases the remaining observers, as a completed load does, and is rethrown, while an upload error, even after WebGL has marked the texture ready, is still reported as a failed load.\n\n## Verification\n\n- A WebGPU Playwright test runs every case twice: once with `copyExternalImageToTexture`, and once with both it and `HTMLImageElement` hidden. Both runs produce the same pixels. The cases are:\n  - `ImageData` and decoder records (plain, and tagged as `ImageData`) loaded through `createTexture`, upright and flipped;\n  - a dynamic texture updated with flipping and premultiplication;\n  - an upload to an RGBA16F texture;\n  - an `ImageData` loaded into an RGBA8 integer texture, without validation errors;\n  - `ImageData` and a decoder record written to a wrapped texture created without `RENDER_ATTACHMENT`.\n- The same test checks that:\n  - a display-p3 `ImageData` from an iframe still uses the external copy;\n  - after a display-p3 source is rejected, the fallback texture's pixels are uploaded.\n- The same test also covers decoded pixels passed as a `buffer`:\n  - `createTexture(null, ..., buffer)` with `ImageData` and with a decoder record, in both runs;\n  - a real `.env` load whose decoder returns `ImageData`: all 6 faces match the `ImageBitmap` load exactly, with and without `copyExternalImageToTexture`;\n  - a real device loss (`GPUDevice.destroy()`), which rebuilds `ImageData`, decoder-record and blob-URL textures with their pixels;\n  - rejected buffers (short, zero-size, fractional width, with a `null` or a named data URL), which reach `onError` once and load the fallback, while an `onLoad` that throws doesn't trigger a fallback.\n- On `master`, `createTexture` reads back zeros.\n- 58 unit tests cover:\n  - the conversions, region cropping and offsets;\n  - CPU flipping and premultiplication, and the zero-copy path;\n  - signed byte records and the platform `ImageData` check;\n  - the raw fallback when the external copy rejects a polyfilled `ImageData`;\n  - the rejection of multi-layer uploads;\n  - the choice of upload path by format, device feature and texture usage, and the integer texture upload;\n  - the rejection of decoded pixels for an integer texture with mipmaps, before allocation;\n  - the validation of decoder records;\n  - loads through `createTexture` with decoded pixels as a buffer, through an injected `loadImage` and through `createImageBitmap`, including rejected pixels, which reach `onError` once and load the fallback;\n  - an `onLoad` that throws after the upload through the built-in bitmap loader, for decoded pixels and an `ImageBitmap`: no load error, no `onError`, no fallback, and the exception reaches the end of the loader's promise chain;\n  - an upload that throws after the texture is marked ready, which is still a failed load;\n  - releasing a failed upload's GPU texture;\n  - `_uploadImageToTexture` without `HTMLImageElement`;\n  - the rejected inputs.\n- The WebGL2 `clipDepth` and `multiTexture` tests pass.\n- Passed the engine unit tests, the core type check, changed-file ESLint and Prettier.\n\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuTextureHelper.ts",
+                    "packages/dev/core/src/Engines/WebGPU/webgpuTextureManager.ts",
+                    "packages/dev/core/src/Engines/abstractEngine.pure.ts",
+                    "packages/dev/core/src/Engines/webgpuEngine.pure.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuTextureManager.imageData.test.ts",
+                    "packages/tools/tests/test/playwright/publishedBuild.utils.ts",
+                    "packages/tools/tests/test/playwright/webgpuImageDataUpload.webgpu.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19203",
+                "title": "Add Animation Curve Editor support to Inspector Lite",
+                "description": "Inspector Lite could inspect and control animation groups, but it couldn't edit keyframes. This PR reuses the existing Inspector v2 Animation Curve Editor for Babylon Lite, following the pattern of the Lite texture editor work (#19176).\n\n![Animation Curve Editor in Inspector Lite](https://github.com/user-attachments/assets/76e6b833-728e-410f-b430-a57e52b9b60c)\n\n## Approach\n\nThe shared curve editor previously depended directly on Babylon `Animation`, `Scene`, and runtime APIs. It now works against a normalized model, and each host provides an adapter.\n\n- **Shared editor** (`components/curveEditor`): The canvas, key points, tangents, playhead, and top/bottom bars use normalized animations, keys, and playback (`curveEditorModel.ts`). `normalizedCurveEditorContext.tsx` exclusively owns the available animations and the active selection.\n- **Babylon host**: `curveEditorSource.ts` adapts native `Animation` objects and scene playback. `curveEditorContext.tsx` keeps only the native animation inputs that the Babylon-only sidebar panels (add, load, save, edit) need. The sidebar updates the shared selection directly instead of keeping a second copy.\n- **Lite host** (`lite/components/curveEditor`): The adapter uses the public Lite APIs `getAnimationGroupTracks`, `setAnimationTrackKeys`, and `evaluateAnimationTrack`. An **Edit Animation Curves** button is lazily loaded into the animation group properties pane, and a sidebar lists the group's tracks.\n\n## Lite-specific behavior\n\n- Lite stores key times in seconds and cubic tangents per second. The adapter converts them to editor frames using `group.frameRate`.\n- Curve drawing and key insertion use Lite's playback evaluator, preserving property-track easing and quaternion interpolation. Graph fitting includes eased overshoot.\n- Lite interpolation is per-track, so interpolation editing is disabled. Tangent editing still works for cubic tracks.\n- The clip duration is fixed, so the duration and range controls are disabled. The final key can't be deleted, and keys can't be retimed onto a neighboring key.\n- When paused, poses are refreshed after edits with `goToFrame`.\n- Groups without sampler metadata (for example, USD) show a warning in the editor window instead of throwing.\n\n## Other changes\n\n- `@babylonjs/lite` is updated from 1.39.3 to 1.40.2 for the track editing, easing, and playback evaluation APIs. In 1.40, `createUtilityLayer` requires options, so the Lite gizmo and debug utility layers now pass the scene render target explicitly. This preserves existing behavior.\n- The texture editor's shared contract moved to `textureEditorModel.ts`, and the host-prefixed adapter filenames (`babylonTextureEditorSource.ts`, `liteTextureEditorSource.ts`) were renamed to `textureEditorSource.ts` in their host folders. The curve editor follows the same convention.\n\n## Testing\n\n- Focused unit tests cover Lite playback parity, easing, STEP and cubic interpolation, quaternion tracks, overshoot, graph refitting, key insertion, and shared selection.\n- Verified eased overshoot and key insertion in the Inspector Lite test app with Chrome WebGPU WARP.\n- `npm run format:check`, `npm run lint:check`, `npm run lint:advisory`, and `npm run build:source` passed.\n- After building `@tools/test-tools`, `npm run test:unit -- --maxWorkers=6 --testTimeout=60000` passed.",
+                "author": {
+                    "name": "ryantrem",
+                    "url": "https://github.com/ryantrem"
+                },
+                "files": [
+                    "package-lock.json",
+                    "package.json",
+                    "packages/dev/inspector-v2/package.json",
+                    "packages/dev/inspector-v2/src/components/curveEditor/bottomBar.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/bottomBar/rangeSelector.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/canvas.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/curve.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/curveData.ts",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/frameBar.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/graph.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/keyPoint.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/playHead.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/canvas/rangeFrameBar.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/curveEditor.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/curveEditorContent.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/curveEditorContext.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/curveEditorModel.ts",
+                    "packages/dev/inspector-v2/src/components/curveEditor/curveEditorSource.ts",
+                    "packages/dev/inspector-v2/src/components/curveEditor/normalizedCurveEditor.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/normalizedCurveEditorContext.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/rangeSelector.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar/addAnimationPanel.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar/animationList.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar/editAnimationPanel.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar/loadAnimationPanel.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/sideBar/saveAnimationPanel.tsx",
+                    "packages/dev/inspector-v2/src/components/curveEditor/topBar.tsx",
+                    "packages/dev/inspector-v2/src/components/properties/textures/baseTextureProperties.tsx",
+                    "packages/dev/inspector-v2/src/components/textureEditor/babylonTextureEditorSource.ts",
+                    "packages/dev/inspector-v2/src/components/textureEditor/canvasManager.ts",
+                    "packages/dev/inspector-v2/src/components/textureEditor/properties.tsx",
+                    "packages/dev/inspector-v2/src/components/textureEditor/status.tsx",
+                    "packages/dev/inspector-v2/src/components/textureEditor/textureEditor.tsx",
+                    "packages/dev/inspector-v2/src/components/textureEditor/textureEditorModel.ts",
+                    "packages/dev/inspector-v2/src/components/textureEditor/textureEditorSource.ts",
+                    "packages/dev/inspector-v2/src/lite/components/curveEditor/curveEditor.tsx",
+                    "packages/dev/inspector-v2/src/lite/components/curveEditor/curveEditorButton.tsx",
+                    "packages/dev/inspector-v2/src/lite/components/curveEditor/curveEditorSource.ts",
+                    "packages/dev/inspector-v2/src/lite/components/curveEditor/sideBar.tsx",
+                    "packages/dev/inspector-v2/src/lite/components/properties/animationProperties.tsx",
+                    "packages/dev/inspector-v2/src/lite/services/gizmoService.tsx",
+                    "packages/dev/inspector-v2/src/lite/services/panes/debugController.ts",
+                    "packages/dev/inspector-v2/src/lite/services/panes/properties/textureEditorSource.ts",
+                    "packages/dev/inspector-v2/src/lite/services/panes/properties/texturePreviewProperties.tsx",
+                    "packages/dev/inspector-v2/test/unit/curveEditorSideBar.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/curveEditorSource.test.ts",
+                    "packages/dev/inspector-v2/test/unit/liteAnimation.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCurveEditorButton.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCurveEditorContext.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteCurveEditorSource.test.ts",
+                    "packages/dev/inspector-v2/test/unit/liteDebugController.test.ts",
+                    "packages/dev/inspector-v2/test/unit/liteDebugService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteGizmoService.test.tsx",
+                    "packages/dev/inspector-v2/test/unit/liteTextureEditorSource.test.ts",
+                    "packages/dev/inspector-v2/test/unit/textureEditorMip.test.ts",
+                    "packages/dev/sharedUiComponents/package.json",
+                    "packages/public/@babylonjs/inspector-v2/package.json",
+                    "packages/public/@babylonjs/shared-ui-components/package.json"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19241",
+                "title": "Do not destroy the XR compositor's textures when a WebGPU XR render target is disposed",
+                "description": "## Problem\n\nThe WebGPU XR render target providers (`WebXRWebGPURenderTargetTextureProvider`, used by the WebGPU projection and composition layers) wrap the sub-image textures of an XR layer with `WebGPUEngine.wrapWebGPUTexture`. That creates a `WebGPUHardwareTexture` whose `release()` calls `destroy()` on the wrapped `GPUTexture`.\n\nSo whenever an XR render target is disposed, Babylon destroys textures that belong to the XR compositor, at the end of that frame (`WebGPUTextureManager` defers the release):\n\n- when an eye's target is replaced because the sub-image changed size (`WebXRWebGPUCompositionLayerRenderTargetTextureProvider._getRenderTargetForSubImage`). The textures destroyed are the last ones the target was repointed at, which can belong to a pool the compositor keeps handing out on later frames;\n- when `WebXRLayers` disposes its render target providers (detach, dispose);\n- when the scene is disposed during a session.\n\nThe WebGL path does not have this problem: it builds its own `WebGLHardwareTexture` around the layer's textures, and WebGL rejects deleting the opaque textures of an XR layer.\n\n## Fix\n\n- `WebGPUHardwareTexture` takes an optional `ownsTexture` constructor argument (default `true`). `release()` destroys the `GPUTexture` only when the wrapper owns it; MSAA and other textures Babylon created are still destroyed.\n- `WebGPUEngine.wrapWebGPUTexture(texture, ownsTexture = true)` passes it through. Existing callers keep today's behavior.\n- The XR providers wrap the compositor's color and depth/stencil textures with `ownsTexture` set to `false`.\n\n`updateWrappedWebGPUTexture`, which repoints a target at the textures of each frame, is unchanged: it never destroyed the previous texture.\n\n## End to end\n\nQuest 1, Babylon Native with its WebGPU backend (`XRGPUBinding` layers over OpenXR). Scene: `createDefaultXRExperienceAsync`, the layers feature, `immersive-vr`; `createQuadLayer()` at frame 90; `featuresManager.detachFeature(LAYERS)` at frame 180; exit at frame 300.\n\n| | `detachFeature` mid-session |\n|---|---|\n| 9.38.0 | the projection layer's textures are destroyed while it is still the active layer (`NativeXR texture N was not found`); XR frames stop at 180 and the session never ends |\n| this PR | no compositor texture destroyed; session completes |\n| this PR + #19244 | session completes, 2/2 |\n\nThe quad layer itself is still destroyed while in the render state with this PR alone; #19244 fixes that part.\n\nNot run in a browser with WebXR on WebGPU.\n\n## Tests\n\nIn `webXRWebGPUCompositionLayer.test.ts`, with textures wrapped and repointed by the real `WebGPUEngine` methods and released as the engine does at the end of a frame:\n\n- an eye's target replaced after a resize releases its wrappers without destroying the compositor's color and depth/stencil textures (fails on master);\n- disposing the provider after the compositor rotated the textures destroys none of them (fails on master);\n- a texture wrapped with the default arguments is still destroyed when it is disposed.\n",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuHardwareTexture.ts",
+                    "packages/dev/core/src/Engines/webgpuEngine.pure.ts",
+                    "packages/dev/core/src/XR/webXRWebGPURenderTargetTextureProvider.ts",
+                    "packages/dev/core/test/unit/XR/webXRWebGPUCompositionLayer.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19238",
+                "title": "Apply the OpenPBR specular weight texture without a specular color texture",
+                "description": "## Summary\n\nOpenPBR applied `specularWeightTexture` only inside `#ifdef SPECULAR_COLOR`. A weight texture sets `SPECULAR_WEIGHT` and is sampled, but unless a specular color texture was also assigned, the sample was never multiplied into `specular_weight`. A weight map on its own therefore had no effect, on WebGL and WebGPU. The weight is now applied after the specular color block in GLSL and WGSL. When the weight comes from the specular color texture's alpha, that still takes precedence.\n\nWith this change, a glTF `KHR_materials_specular` `specularTexture` without a `specularColorTexture` takes effect when loaded into OpenPBR. The loader adapter assigned a separate `specularTexture` without setting `_useSpecularWeightFromAlpha`, so the weight was read from red, although glTF stores it in alpha. The adapter now reads it from alpha.\n\nThe channel belongs to the texture it was chosen for. A texture assigned to `specularWeightTexture` directly is read from red, including one that replaces an imported texture. Only the glTF adapter selects alpha, for the texture it assigns.\n\n## Verification\n\n- WebGL2 and WebGPU Playwright tests render the specular highlight with a weight texture and no specular color texture. They use texels whose red and alpha weights differ.\n  - On `master`, a zero-weight texture still leaves the full highlight.\n  - With this change, it matches a zero uniform weight, and a full-weight texture matches a uniform weight of 1, for both the red and the alpha channel.\n  - The test also imports a map through the adapter and replaces it on the same material.\n  - The tests skip on published builds up to 9.38.0, so the nightly runs them once a release includes the fix.\n- 16 unit tests run the GLSL and WGSL includes through the shader preprocessor for each define combination. The weight-texture-only cases fail on `master`. One more test runs a material's real defines through the preprocessor.\n- 7 unit tests cover the glTF adapter's channel selection, including replacing the imported map, replacing a shared colour/weight texture with a separate one, and re-importing the same texture.\n- Passed the OpenPBR and glTF loader unit tests, the core type check, changed-file ESLint and Prettier.\n\n\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Materials/PBR/openpbrMaterial.pure.ts",
+                    "packages/dev/core/src/Shaders/ShadersInclude/openpbrBaseLayerData.fx",
+                    "packages/dev/core/src/ShadersWGSL/ShadersInclude/openpbrBaseLayerData.fx",
+                    "packages/dev/core/test/unit/Materials/PBR/openpbrSpecularWeightTexture.test.ts",
+                    "packages/dev/loaders/src/glTF/2.0/openpbrMaterialLoadingAdapter.ts",
+                    "packages/dev/loaders/test/unit/glTF/openpbrMaterialLoadingAdapter.specularWeight.test.ts",
+                    "packages/tools/tests/test/playwright/openpbrSpecularWeightTexture.utils.ts",
+                    "packages/tools/tests/test/playwright/openpbrSpecularWeightTexture.webgl2.test.ts",
+                    "packages/tools/tests/test/playwright/openpbrSpecularWeightTexture.webgpu.test.ts",
+                    "packages/tools/tests/test/playwright/publishedBuild.utils.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19236",
+                "title": "Release the storage RawTexture.clone() allocates and discards",
+                "description": "## Summary\n\n`RawTexture.clone()` builds a new `RawTexture`, which allocates GPU storage, and then replaces that storage with the source's internal texture without releasing it. Each clone, including clones made by material clones, leaves an allocation in the engine until the engine is disposed. The clone now shares the source's internal texture without allocating storage of its own.\n\nNot allocating also keeps `clone()` from touching texture bindings. On WebGL, allocating a raw texture binds it to the active texture unit and then unbinds that unit, so cloning between two `setTexture` calls left the first sampler unbound for the draw.\n\nThe clone also dropped the source's name, wrap modes, level, coordinates index and other serialized settings, so a cloned material sampling a raw texture through UV set 1 sampled UV set 0. An engine-only texture's clone moved to the last created scene. The clone now copies the serialized settings as the other texture clones do, and keeps the source's engine. The copy skips the irradiance texture, which the shared internal texture already holds for both, and the unique ID, so the clone keeps the one its scene assigned.\n\nThe clone takes its reference to the shared texture before construction, so an `onBeforeTextureInitObservable` observer that disposes the source cannot release the data. If copying the settings fails, that reference is released, even if disposing the partly built clone throws.\n\n## Verification\n\n- WebGL2 Playwright tests:\n  - Counting the engine's textures: on `master`, each clone leaves one allocated after both textures are disposed; with this change none remain. The test also checks that an update through the source is visible through the clone, and that the clone still samples after the source is disposed.\n  - Binding sampler A, cloning, then binding sampler B: A reads black on `master`; with this change it samples correctly.\n  - Both tests skip on published builds up to 9.38.0, which don't include the fix.\n- 18 unit tests cover:\n  - no allocation, the shared reference and its release order;\n  - raw textures created by observers or while arguments are read;\n  - settings, the engine-only case and unique IDs;\n  - irradiance read or replaced during construction and during the settings copy;\n  - cleanup after a failed copy, including when disposal throws.\n\n  Each fails without the corresponding part of the change.\n- Passed the texture unit tests, the core type check, changed-file ESLint and Prettier.\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Materials/Textures/rawTexture.ts",
+                    "packages/dev/core/src/Misc/decorators.serialization.ts",
+                    "packages/dev/core/test/unit/Materials/Textures/rawTexture.clone.test.ts",
+                    "packages/tools/tests/test/playwright/publishedBuild.utils.ts",
+                    "packages/tools/tests/test/playwright/rawTextureClone.webgl2.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19233",
+                "title": "Defer WebGPU external-video pipeline compilation",
+                "description": "## Summary\n\nDefer compilation of the external-video texture pipeline until the first video texture upload. Ordinary WebGPU startup currently compiles a shader that requires `texture_external`, which fails on Deno's native WebGPU even for scenes that never use video.\n\nThe video upload path already creates and caches its pipeline on demand.\n\n## Verification\n\n- On Deno 2.9.8 with the Mac GPU, reproduced the `TEXTURE_EXTERNAL` validation failure during texture-manager construction. The same harness passed with the constructor call removed.\n- Passed 10 focused WebGPU unit tests, including a regression that checks constructor pipeline creation.\n- Passed the core TypeScript build and changed-file lint.\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuTextureManager.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuTextureManager.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19215",
+                "title": "Update WebGPU XR depth attachment state when adopting a sub-image",
+                "description": "When XR supplies a depth texture, the render target shell replaces its internal depth pointer directly. That bypasses disposal of any previous shell-owned attachment and leaves the stencil-aspect flag describing the old target. The WebGPU render pass reads that flag when deciding whether to clear stencil.\n\nUse RenderTargetWrapper.setDepthStencilTexture, which already handles both operations. A sub-image without depth keeps the shell's depth as before. This does not change a WebGPU store operation, compositor ownership policy, or WebGL rendering. It is separate from the WebGL session cleanup in #19202.\n\nRegression tests on unmodified master reproduced both the stale flag for depth24plus-stencil8 and the undisposed shell depth. The depth-only and absent-sub-image-depth controls passed. With the one-line fix all 451 core XR unit tests passed, and Prettier passed on both files.\n\nOn a physical Quest 1 at the same stereo playback checkpoint, the renderer's allocation estimate went from 355,396,920 to 318,319,928 bytes. The difference is exactly two 2048 × 2263 four-byte depth attachments. The eye extents and downsample filter were unchanged. Median delivered frame rate remained about 19 FPS; the benefit here is correct attachment state and lifetime.",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/XR/webXRRenderTargetTextureProvider.ts",
+                    "packages/dev/core/src/XR/webXRWebGPURenderTargetTextureProvider.ts",
+                    "packages/dev/core/src/scene.pure.ts",
+                    "packages/dev/core/test/unit/XR/webXRWebGPUProjectionLayer.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19230",
+                "title": "Keep the level 0 size of uncompressed mipmapped KTX2 textures",
+                "description": "Fixes #19124\n\nFor an uncompressed KTX2 texture with mipmaps (RGBA8, R8 or RG8, e.g. UASTC transcoded with `forceRGBA`), `InternalTexture.width` and `height` ended up as the size of the last mip level, usually 1 x 1, so `texture.getSize()` and anything built on it was wrong while the pixels themselves were fine.\n\n`KhronosTextureContainer2._createTexture` sets the texture size from level 0, then in the uncompressed branch of the mip loop overwrites `width`/`height` with each level's size so `_uploadDataToTextureDirectly` uploads with the right dimensions. Nothing put level 0's size back after the loop. The compressed branch passes the size as arguments and was not affected.\n\nThe size of the first level is now restored after the loop, so the per-level uploads still see their own size.\n\nTests: a new case in `khronosTextureContainer2.test.ts` uploads a two-level RGBA8 texture through the existing fake decoder, checks each level is uploaded at its own size (`4x4`, then `2x2`) and that the texture is 4 x 4 afterwards. It fails before the change (`expected 2 to be 4`) and passes after. The other KTX2 tests pass, and prettier and eslint are clean on the changed files.\n",
+                "author": {
+                    "name": "SwastikTripathi",
+                    "url": "https://github.com/SwastikTripathi"
+                },
+                "files": [
+                    "packages/dev/core/src/Misc/khronosTextureContainer2.ts",
+                    "packages/dev/core/test/unit/Misc/khronosTextureContainer2.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19239",
+                "title": "Compose OpenPBR opacity sources",
+                "description": "## Summary\n\nThe OpenPBR base layer multiplied vertex or instance color alpha into `alpha`, then overwrote it with `geometryOpacity`. An alpha-blended mesh with per-vertex or per-instance alpha therefore rendered opaque.\n\nBase color texture alpha and `geometryOpacityTexture` were also mutually exclusive: `_shouldUseAlphaFromBaseColorTexture()` returned false whenever a geometry opacity texture was set, and the shader used `#elif`.\n\nAll opacity sources are now multiplied, in GLSL and WGSL:\n- Whether to use base color alpha is now decided from the base color texture alone. The previous check went through `_hasAlphaChannel()`, which also counts the geometry opacity texture.\n- Vertex and instance color alpha, and base color alpha next to a geometry opacity texture, only affect blending. They apply after the alpha test, and only when the transparency mode blends or is unset (`TRANSPARENCY_MODE_BLENDS`, prepared with `ALPHABLEND`), so geometry opacity forcing a blended draw doesn't make opaque or alpha-tested materials translucent.\n- The alpha test uses the same alpha as before this change, so alpha-tested coverage doesn't change.\n- `VERTEXALPHA` no longer depends on `transparencyMode`, because changing the mode does not refresh attribute defines.\n\n## Verification\n\n- WebGL2 and WebGPU Playwright tests read back the final alpha for 14 cases. They include opaque mode with a white opacity map and vertex alpha, vertex alpha below the cutoff under alpha test, base color alpha with an opacity map under `ALPHATEST` and `ALPHATESTANDBLEND`, and mode changes on a rendered material. On `master`, vertex alpha gives 255 instead of 128, and base color alpha with a geometry opacity texture gives 128 instead of 64. The tests skip on published builds up to 9.38.0, which don't have the fix.\n- 34 unit tests run the GLSL and WGSL includes through the shader preprocessor for each define combination, including where the alpha test discards, and 13 check the material's defines across transparency modes and mode changes.\n- Passed the material and glTF loader unit tests, the core type check, changed-file ESLint and Prettier.\n",
+                "author": {
+                    "name": "waywardmonkeys",
+                    "url": "https://github.com/waywardmonkeys"
+                },
+                "files": [
+                    "packages/dev/core/src/Materials/PBR/openpbrMaterial.pure.ts",
+                    "packages/dev/core/src/Shaders/ShadersInclude/openpbrBaseLayerData.fx",
+                    "packages/dev/core/src/ShadersWGSL/ShadersInclude/openpbrBaseLayerData.fx",
+                    "packages/dev/core/test/unit/Materials/PBR/openpbrOpacityComposition.test.ts",
+                    "packages/tools/tests/test/playwright/openpbrOpacityComposition.utils.ts",
+                    "packages/tools/tests/test/playwright/openpbrOpacityComposition.webgl2.test.ts",
+                    "packages/tools/tests/test/playwright/openpbrOpacityComposition.webgpu.test.ts",
+                    "packages/tools/tests/test/playwright/publishedBuild.utils.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19251",
+                "title": "Fix persistent Browser Testing CI failures",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `ee8c273e7c9c832b9b33767cd1af36c839a49a4b`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 8/10 | ↑ Fluid tests pass locally on Chromium WebGL2, WebKit and WebGPU; the standalone harness shows 0 px diff on Firefox and WebKit.<br>↑ The release checkout was simulated on a clone: tag checked out, pipeline validator preserved, versioned CDN URL exported; failure paths give clear errors.<br>↑ Every engine, decoder and transcoder file the harness loads returns 200 under `/v9.38.0/`.<br>↑ Reports are uploaded in place without a pre-delete; a simulated failed upload leaves the success flag unset, so the previous report and URL log are kept.<br>↑ Approved by Popov72 and deltakosh; all review threads resolved.<br>↓ Azure template expansion and the full pipeline cannot be validated until the scheduled Browser Testing CI runs on master.<br>↓ Whether the split perf legs fit the 240-minute limit is estimated, not measured. |\n| Diagnosis confidence | 9/10 | ↑ Forcing WebKit's maxTextureSize from 16384 to 8192 reproduces the Firefox image pixel-for-pixel.<br>↑ Closure and perf failures match the logged errors (ERESOLVE, 120-minute timeout); master-vs-CDN failures match tests merged after 9.38.0. |\n| Evidence fit | 8.5/10 | ↑ All four failing nightly jobs are covered by a specific logged cause.<br>↓ Remaining Firefox and Chrome flakes (CDN 429 rate limits, OpenPBR retries) are not addressed here. |\n<!-- /copilot-assessment -->\n\n> 🤖 *This PR was created by the create-pr skill.*\n\nThe [Browser Testing CI](https://dev.azure.com/babylonjs/243fb099-542d-4655-b246-4dfd67131bd4/_build?definitionId=45) pipeline has failed on every run since Oct 31. Four independent problems were responsible:\n\n### 1. Firefox: fluid GPU particle tests (fails on every run)\n\n`GPUParticleSystem` sizes its random texture from `engine.getCaps().maxTextureSize` when `randomTextureSize` is not set. The update shader indexes that texture relative to its size, so particle positions depend on the GPU's `MAX_TEXTURE_SIZE`. On BrowserStack Firefox it is 8192; on the Chrome and WebKit machines that produced the references it is 16384. With the harness's seeded `Math.random`, forcing WebKit to 8192 reproduces the Firefox image exactly, so this is not a Firefox rendering bug.\n\n**Fix:** snippet `#NAW8JS#2` sets `randomTextureSize: 4096`, matching the approach the other fluid GPU tests use (`#M9FSIH`). References are regenerated. The tests now produce the same image on Chromium, Firefox and WebKit.\n\n### 2. Nightly jobs run master's tests against the released CDN\n\nThe visualization jobs use master's test config and reference images but load the engine from `cdn.babylonjs.com`. Any test added for a fix that hasn't been released yet fails until the next release. Examples: the MSAA resolve test from #19222 and `instancedBufferSnapshot` from #19229, both merged after 9.38.0.\n\n**Fix:** a new `templates/checkout-cdn-release.yml` step reads the stable engine version from the CDN once, checks out the matching release tag, and restores `.azure-pipelines` from the pipeline revision. It exports `CdnReleaseBaseUrl` (for example `https://cdn.babylonjs.com/v9.38.0`), which the WebKit, Firefox and both Chrome jobs use as `CDN_BASE_URL`, so the browser loads the same build as the checked-out tests. A new `templates/replace-nightly-report.yml` uploads the single-file report in place and never deletes the previous one first, so a missing, invalid or failed upload keeps the last report.\n\n### 3. Closure compile (fails on every run)\n\n`npm install --no-save google-closure-compiler` inside the repository re-resolves the whole dependency tree and fails with `ERESOLVE`. The lockfile has React 19 while `@dev/shared-ui-components` declares `react ^18.2.0` as a peer. The Closure Compiler never actually ran.\n\n**Fix:** install it into `$(Agent.TempDirectory)` and call that binary directly.\n\n### 4. Weekly perf (canceled every Saturday)\n\nThe combined WebGL2 + WebGPU run (1642 tests) hits the 120-minute job timeout every week. The Saturday schedule also re-ran the WebKit, Firefox and Closure jobs, which competed for BrowserStack sessions.\n\n**Fix:** split the run into sequential WebGL2 and WebGPU matrix legs (`maxParallel: 1`, 240 minutes each), with per-engine report paths. The nightly-only jobs no longer run on the weekly schedule.\n\n### Notes\n\n- Because nightly runs now check out the CDN release tag, the Firefox reference fix takes effect in the nightly after the next release that includes it.\n- Not addressed: the React 18/19 peer mismatch in the lockfile, and CDN HTTP 429 rate limiting seen on Hill Valley in the WebGPU run.\n\n\n",
+                "author": {
+                    "name": "RaananW",
+                    "url": "https://github.com/RaananW"
+                },
+                "files": [
+                    ".azure-pipelines/ci-browser-testing.yml",
+                    ".azure-pipelines/templates/checkout-cdn-release.yml",
+                    ".azure-pipelines/templates/replace-nightly-report.yml",
+                    ".azure-pipelines/templates/upload-test-results.yml",
+                    "packages/tools/tests/test/visualization/ReferenceImages/fluidGpuParticleSystemWithDiffuseTexture.png",
+                    "packages/tools/tests/test/visualization/ReferenceImages/fluidGpuParticleSystemWithoutDiffuseTexture.png",
+                    "packages/tools/tests/test/visualization/config.json"
+                ],
+                "tags": [
+                    "build",
+                    "skip changelog"
+                ]
+            },
+            {
+                "pr": "19249",
+                "title": "WebGPU: wait for the clear quad during initialization",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `f9b6bb1bc8d78cd460fc66732fd0ba54194bd279`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 8.5/10 | ↑ Shader registration gates engine initialization, and the error observer is installed before `Effect.executeWhenCompiled()` rechecks readiness.<br>↑ The previous revision passed the build, lint, formatting, tree-shaking and unit-test jobs.<br>↓ CI has not yet verified the new observer-registration regression test on this revision. |\n| Diagnosis confidence | 9.5/10 | ↑ The 9.37.0 source confirms that the asynchronous shader imports could outlast engine initialization, leaving the effect without a pipeline context. |\n| Evidence fit | 9/10 | ↑ The reported scissored-clear stack ends at the exact dereference of that pipeline context.<br>↓ The original viewer failure was not reproduced in a browser. |\n<!-- /copilot-assessment -->\n\n> 🤖 *This PR was created by the create-pr skill.*\n\n### Problem\n\nAs reported on the [Babylon.js forum](https://forum.babylonjs.com/t/webgpu-should-initasync-wait-for-the-internal-clear-quad-effect-to-become-ready/65039), `initAsync()` could resolve before the internal WGSL clear effect was ready. A scissored clear on the first frame could then dereference a null pipeline context.\n\n### Fix\n\n- Load the WGSL shader modules during initialization, preserving lazy imports for pure entry points, and use `Effect.executeWhenCompiled()` after registering an error observer to wait for the clear effect.\n- Reject on shader loading or effect preparation errors. `WebGPUEngine.CreateAsync()` also propagates those errors and disposes the engine it created.\n- Cover delayed shader loading, readiness during observer setup, and shader preparation failure. No new work is added to the render loop.\n\n### Validation\n\n[Monorepo CI for the previous revision](https://dev.azure.com/babylonjs/243fb099-542d-4655-b246-4dfd67131bd4/_build/results?buildId=63110) passed the build, formatting, lint, tree-shaking and unit-test jobs. CI for the review follow-up is pending.",
+                "author": {
+                    "name": "Popov72",
+                    "url": "https://github.com/Popov72"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuClearQuad.pure.ts",
+                    "packages/dev/core/src/Engines/webgpuEngine.pure.ts",
+                    "packages/dev/core/test/unit/Engines/webgpuEngine.clearQuad.test.ts"
+                ],
+                "tags": [
+                    "bug"
+                ]
+            },
+            {
+                "pr": "19248",
+                "title": "Fix SceneLoader plugin factories with patched Promise constructors",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `34d41d954a328eff4a3300a3735015dcadc02d96`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 9.5/10 | ↑ All 62 SceneLoader unit tests pass; regression coverage includes synchronous activation and factory rejection.<br>↑ Dynamic glTF loading works in Edge devhost with and without zone.js.<br>↓ Full-repository validation was not run locally. |\n| Diagnosis confidence | 10/10 | ↑ The unfixed loader passes a native or cross-realm promise to plugin observers instead of awaiting it. |\n| Evidence fit | 9.5/10 | ↑ The unfixed factory path produces the reported `toAsyncPlugin(...).importMeshAsync is not a function` error; the corrected path loads a glTF asset with zone.js in Edge.<br>↓ Browser validation used a minimal glTF asset rather than the reporter's BoomBox asset. |\n<!-- /copilot-assessment -->\n\n> 🤖 *This PR was created by the create-pr skill.*\n\n## Summary\n\n- Detect asynchronous SceneLoader plugin factory results by their callable `then` method instead of `instanceof Promise`. Native promises returned by dynamic factories are not necessarily instances of a global constructor replaced by zone.js, and promises from another realm have the same mismatch.\n- Keep synchronous plugin activation synchronous and preserve the original error when an async factory rejects.\n\nReported on the [Babylon.js forum](https://forum.babylonjs.com/t/64517).\n\n## Validation\n\n- All 62 SceneLoader unit tests passed, including replaced and cross-realm Promise constructors, rejection handling, and synchronous activation timing.\n- Loaded a minimal glTF triangle through `registerBuiltInLoaders()` and `ImportMeshAsync` in Edge devhost, both with and without zone.js.\n- Changed-file lint and formatting passed through the repository commit hook.",
+                "author": {
+                    "name": "Popov72",
+                    "url": "https://github.com/Popov72"
+                },
+                "files": [
+                    "packages/dev/core/src/Loading/sceneLoader.ts",
+                    "packages/dev/core/test/unit/Loading/sceneLoader.test.ts"
+                ],
+                "tags": [
+                    "bug"
+                ]
+            },
+            {
+                "pr": "19231",
+                "title": "Fix baked vertex animations in the geometry buffer",
+                "description": "> 🤖 *This PR was created by the create-pr skill.*\n\nThe classic `GeometryBufferRenderer` did not bind baked vertex animation (VAT), so mesh blending could see an animated mesh's rest pose in its depth and `PackedTag` inputs. Use the existing VAT shader path and bind the current animation settings, including instanced settings. The velocity attachments still track rigid-body motion, not changes between baked poses.\n\nReported by [phaselock on the Babylon.js forum](https://forum.babylonjs.com/t/introducing-mesh-blending-in-babylon-js-and-babylon-lite/64192/7).\n\n**Validation:** Added unit coverage for shader selection and instanced settings. All 599 unit suites passed with npm 11 and an increased Vitest timeout. Build, formatting, and lint checks passed. In a WebGL2 DevHost scene, reading back the integer tag attachment confirmed that the tag moved with the animated mesh across two VAT poses.",
+                "author": {
+                    "name": "Popov72",
+                    "url": "https://github.com/Popov72"
+                },
+                "files": [
+                    "packages/dev/core/src/Rendering/geometryBufferRenderer.pure.ts",
+                    "packages/dev/core/src/ShadersWGSL/geometry.vertex.fx",
+                    "packages/dev/core/test/unit/Rendering/geometryBufferRenderer.test.ts",
+                    "specs/mesh-blending/architecture.md"
+                ],
+                "tags": [
+                    "bug",
+                    "animations",
+                    "bones"
+                ]
+            },
+            {
+                "pr": "19240",
+                "title": "WebGPU: allow vertex data before the first submesh exists",
+                "description": "Following #19051, attaching an empty Geometry to a new Mesh and calling setVerticesData(\"uv\", ...) throws in Geometry._invalidateVertexBuffers on WebGPU. We hit this during education playback on a Quest 1 release build; it also reproduces on current master without XR.\n\nSkip only the mesh that has no submeshes yet. The regression test adds UVs before positions and verifies that a later mesh sharing the geometry still invalidates its cached draws in both render passes. All 35 geometry draw-cache tests pass.",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/Meshes/geometry.ts",
+                    "packages/dev/core/test/unit/Meshes/babylon.geometry.drawCache.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19201",
+                "title": "WebXR: dispose pointer selection materials when an input source is removed",
+                "description": "## What leaks\n\n`WebXRControllerPointerSelection` creates a laser pointer and a selection mesh for every input source, and gives each its own `StandardMaterial` (`laserPointerMat`, `targetMat`). When the input source is removed, `_detachController` disposes the two meshes, but disposing a mesh leaves its material in the scene. Two materials stay behind for every input source that was ever added, each with its uniform buffer and its observer on `scene.imageProcessingConfiguration.onUpdateParameters`.\n\nInput sources are added and removed many times in one page lifetime:\n\n- once per input source on every XR session, so leaving and re-entering immersive mode leaks again each time;\n- with hand tracking, every time a hand loses and regains tracking.\n\n## Measured\n\nAn application using the default XR experience with two tracked hands, in an emulated headset, leaving and re-entering immersive mode 15 times with a forced GC before each sample: `scene.materials` +4, engine uniform buffers +4 and observers on `imageProcessingConfiguration.onUpdateParameters` +4 per session, exactly linear. An idle control of the same length was flat. Meshes and transform nodes did not grow.\n\n## Fix\n\n**Material lifetime.** Each of the two materials is disposed when the mesh it was created for is disposed, registered in `_generateNewMeshPair` right where the material is created. If the material is disposed first (the scene disposes its materials before its meshes, and a mesh can be disposed together with its material), the mesh no longer disposes it, so each material is disposed exactly once. `_generateNewMeshPair` still returns only the pair of meshes.\n\nIt deliberately does not use `mesh.dispose(false, true)`: an application may have assigned its own (possibly shared) material to the laser pointer or selection mesh, and that material is not this feature's to dispose.\n\n**Teardown.** Review turned up three problems in how `_detachController` defers the mesh disposal to the next frame, which matter more now that the disposal also releases materials:\n\n- a controller that is already detached is not torn down a second time (input source removed, then the feature detached, before one frame);\n- once the session is over the teardown runs immediately, including one queued earlier, so an application that stops rendering on exit does not keep the meshes and materials alive;\n- the teardown works on the record that was detached, not on whatever is stored under that id when it runs, so detaching and re-attaching the feature in gaze mode before the next frame disposes the old pair and leaves the new one alone.\n\n## Tests\n\nEight unit tests in `webXRControllerPointerSelection.test.ts`, all but the application-material one failing on master:\n\n- the materials on the laser pointer and the selection mesh are in the scene after attach and gone after detach;\n- adding and removing an input source five times leaves no meshes or materials behind;\n- a real material the application assigned to the laser pointer stays registered while the feature's own material is removed;\n- input source removed and feature detached before one frame: one removal notification per material;\n- the session ends without another frame: meshes and materials are released, and a later frame finds nothing to do;\n- gaze mode detached and attached again before the next frame: only the old pair is disposed;\n- the scene is disposed: one removal notification per material;\n- a mesh is disposed together with its material: one removal notification per material.\n\nRan `npx vitest run --project=unit packages/dev/core/test/unit/XR` (32 files, 455 tests pass), a typecheck of `packages/dev/core`, `check:treeshaking` and `check:side-effects-sync`.\n",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/XR/features/WebXRControllerPointerSelection.pure.ts",
+                    "packages/dev/core/test/unit/XR/webXRControllerPointerSelection.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19228",
+                "title": "Make Curve3.ArcThru3Points full circles end once on the first point",
+                "description": "`Curve3.ArcThru3Points(first, second, third, steps, false, true)` (the `fullCircle` option) gives a different number of points for nearly every `steps`, and most of the time the circle ends with two copies of its first point:\n\n```js\nconst pts = Curve3.ArcThru3Points(new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(-1, 0, 0), 4, false, true).getPoints();\npts.length; // 6: (1,0,0) (0,1,0) (-1,0,0) (0,-1,0) (1,0,0) (1,0,0)\n```\n\nWith steps 12, 16 or 21 the same call gives `steps + 1` points; with 3 to 11, 13 or 64 it gives `steps + 2`, the last segment having zero length (40 of the step counts from 3 to 64). The loop added `dStep` up to `theta <= 2 * PI` and then pushed `first`, so whether the sum landed on `2 * PI` or just above it decided if the point at `2 * PI` was emitted as well. The zero-length closing segment then gives `Path3D` (and so tubes and extrusions along the circle) a wrong tangent at the end: for `steps = 4` the last two tangents are `(0.71, 0.71, 0)` and `(-0.67, 0.74, 0)` instead of following the circle.\n\nThe loop now counts `steps` points at `i * dStep` and then closes on `first`, so a full circle always has `steps` equal segments and `steps + 1` points. The partial arc (`fullCircle` false) is unchanged.\n\nTests: new `babylon.math.curve3.test.ts` checks, for `steps` 3 to 64, that the full circle has `steps + 1` points, ends on `first` and has equal segments. It fails before the change (`expected 5 to be 4` for `steps = 3`) and passes after. Prettier is clean on both files.\n",
+                "author": {
+                    "name": "SwastikTripathi",
+                    "url": "https://github.com/SwastikTripathi"
+                },
+                "files": [
+                    "packages/dev/core/src/Maths/math.path.ts",
+                    "packages/dev/core/test/unit/Math/babylon.math.curve3.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19229",
+                "title": "WebGPU: invalidate stale render bundles",
+                "description": "<!-- copilot-assessment:v1 -->\n### Agent assessment\n\nSelf-reported assessment, not an independent review.\n\nAssessed revision: `c4904663cdbf43ea9bbb6affe764b5eafc7a91e3`\n\n| Dimension | Assessment | Rationale |\n|---|---|---|\n| Change confidence | 9/10 | ↑ Unit tests cover buffer replacement, vertex baking, pipeline and draw identity, and resuming cache reuse after forced bind-group creation ends.<br>↑ Chrome WebGPU confirmed that shared-material meshes render, stable depth and winding variants reuse bundles, snapshots play back, and changing video frames render without retaining fast bundles.<br>↓ Live validation covered Chrome on macOS, not Firefox; the net performance cost of validating draw identity was not benchmarked. |\n| Diagnosis confidence | 9.5/10 | ↑ Traced stale bindings through buffer replacement and temporarily detached bake submeshes; observed a color draw replaying a depth-only bundle.<br>↑ Reproduced destroyed snapshot buffers, stale depth state, incorrect shared-context geometry replay, and cache bookkeeping that was discarded on every forced bind-group draw. |\n| Evidence fit | 9.5/10 | ↑ The patched paths removed the reported buffer errors and invisible sphere in local WebGPU runs.<br>↑ Snapshot, depth and shared-material probes matched the review reports. The forced bind-group regression reproduced needless cache retention before the fix. |\n<!-- /copilot-assessment -->\n\n> 🤖 *This PR was created by the create-pr skill.*\n\n## Summary\n\nFixes three stale render-bundle cases in WebGPU non-compatibility mode reported in the [Babylon.js forum](https://forum.babylonjs.com/t/64958):\n\n- Invalidate cached vertex bindings when instance matrix buffers or custom instance attributes are replaced. When a shared custom attribute array grows, resize only the pass that needs more GPU capacity. Other passes keep the buffers that their snapshots may still reference, and in-place updates upload only the bytes used by that pass.\n- Invalidate the original submeshes once `bakeTransformIntoVertices()` restores them. Direct vertex replacement is already covered by #19051, but baking temporarily removes the submeshes it needs to invalidate.\n- Keep up to two recorded pipelines and bundles per color-write state, so separate culling passes can reuse both winding variants. Replay only when the pipeline and recorded draw match. Clear all entries when bindings, geometry, or encoded draw arguments change so meshes that share a draw context cannot replay each other's geometry. Draws that force fresh bind groups, such as external video textures, still submit a new bundle but do not cache it or its draw identity.\n\n## Validation\n\n- Full unit suite: 596 files passed (8,866 passed, one expected failure, 34 skipped) with six workers and a 15-second test timeout.\n- The Chrome WebGPU Playwright regression records a small render-target batch before the main pass grows its custom instance buffer. The original cross-pass buffer implementation failed on both playback frames; the fix passed, as did the three neighboring WebGPU tests. Rechecked snapshot playback in devhost after adding draw identity.\n- Chrome WebGPU devhost confirmed the original instancing and baking cases no longer reported validation errors. The Node Material probe verified two bundle reuses per stable separate-culling frame, and four with the depth prepass enabled. The draw-identity revision still reused all four prepass bundles, and changing to `NEVER` hid the mesh and recorded new pipelines.\n- The shared-material Chrome WebGPU probe uses three meshes with alternating winding. Only two meshes rendered before the draw-identity fix; after it, all three rendered on both frames. Unit cases cover changes to the index buffer, vertex buffer, and draw range.\n- Chrome WebGPU devhost rendered two different external video frames with a fresh bundle each time, no cached draw identity or bundle, and no validation errors. A unit regression checks that ordinary draws resume caching once forced bind-group creation ends.\n- Source build, format, lint, tree-shaking and side-effect checks passed; advisory lint reported warnings only.",
+                "author": {
+                    "name": "RaananW",
+                    "url": "https://github.com/RaananW"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuDrawContext.ts",
+                    "packages/dev/core/src/Engines/webgpuEngine.pure.ts",
+                    "packages/dev/core/src/Meshes/instancedMesh.pure.ts",
+                    "packages/dev/core/src/Meshes/mesh.pure.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuDrawSubmission.test.ts",
+                    "packages/dev/core/test/unit/Meshes/babylon.geometry.drawCache.test.ts",
+                    "packages/tools/tests/test/playwright/instancedBufferSnapshot.webgpu.test.ts"
+                ],
+                "tags": [
+                    "bug"
+                ]
+            },
+            {
+                "pr": "19222",
+                "title": "Fix manual resolveMSAATextures() on the bound render target (WebGL2)",
+                "description": "## Problem\nCalling `RenderTargetWrapper.resolveMSAATextures()` on the render target that is currently being\nrendered into breaks the rest of the pass in WebGL2. The blit leaves the DRAW framebuffer on the\nsingle-sample framebuffer while `engine._currentFramebuffer` still points to the MSAA framebuffer,\nso `_bindUnboundFramebuffer` skips the restore. Everything drawn afterwards goes to the wrong\nbuffer and is overwritten by the end-of-pass resolve.\n\nForum thread: https://forum.babylonjs.com/t/resolvemsaatextures-on-the-bound-render-target-breaks-the-rest-of-the-pass-webgl2/64945\n\n## Fix\nIn `WebGLRenderTargetWrapper.resolveMSAATextures`, reset `engine._currentFramebuffer` before the\nexisting `_bindUnboundFramebuffer(currentFramebuffer)` call, so the framebuffer that was current\nbefore the resolve is always bound again. The automatic end-of-pass resolve is untouched.\n\n## Testing\nNew WebGL2 visualization test \"MSAA manual resolve on the bound render target\"\n(https://playground.babylonjs.com/#009WF3): two cubes in two rendering groups, with a manual\nresolve between the groups. Both cubes must be visible.\n- With the fix: the test passes.\n- Without the fix: the test fails (the second cube is missing).\n- The existing MSAA visualization tests still pass.",
+                "author": {
+                    "name": "samuelimbert",
+                    "url": "https://github.com/samuelimbert"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGL/webGLRenderTargetWrapper.ts",
+                    "packages/tools/tests/test/visualization/ReferenceImages/msaa-manual-resolve-bound-target.png",
+                    "packages/tools/tests/test/visualization/ReferenceImages/msaa-manual-resolve-canvas-bound.png",
+                    "packages/tools/tests/test/visualization/config.json"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19196",
+                "title": "WebGPU: issue the rendering group clears again in fast snapshot rendering",
+                "description": "## Summary\n\nFast snapshot rendering replays the wrong draws when the recorded frame has meshes in more than one rendering group.\n\nOn a WebGPU engine the depth/stencil clear issued before a rendering group ends the current render pass and starts another ([`WebGPUEngine.clear`](https://github.com/BabylonJS/Babylon.js/blob/e37c93453b/packages/dev/core/src/Engines/webgpuEngine.pure.ts#L1815-L1855)). A snapshot records one list of draws per render pass and replays the lists in the order the passes end. In fast mode the rendering groups are empty, so `RenderingManager.render` skips those clears. The replayed frame then goes through one render pass fewer than the recorded one, and every later pass replays the list of the pass after it. With passes of different targets, such as a pre-pass with several attachments followed by post-processes, that fails pipeline validation on every frame:\n\n```\nRender pipeline targets are incompatible with render pass\n```\n\nThis is the invariant `ObjectRenderer` already states for its own passes ([objectRenderer.ts#L596](https://github.com/BabylonJS/Babylon.js/blob/e37c93453b/packages/dev/core/src/Rendering/objectRenderer.ts#L596-L599)): the number of render passes has to stay the same between the recording frame and every playback frame.\n\n## Change\n\nWhile a snapshot is recorded, the WebGPU engine keeps the depth/stencil clears the rendering manager issues between two rendering groups, next to the bundle lists of the same recording. `RenderingManager.render` brackets its groups with `_beginRenderingGroups()` / `_endRenderingGroups()`, issues those clears through `_clearBetweenRenderingGroups()`, and in fast mode calls `_issueRenderingGroupClearsAgain()`. `ObjectRenderer` calls it on its fast path, after `onFastPathRenderObservable`, so the initial clear of a render target comes first as it does in the recorded frame.\n\n- **One sequence per rendering of the groups, in frame order.** Two renderings with the same render pass id, such as two cameras sharing a render target, each get the clears they issued.\n- **The recorded outcome is replayed, not a new `clear` decision.** A clear that started a render pass starts it again with the recorded load operations, whatever the scissor is at playback. A clear that was drawn in the open render pass under a scissor starts none: outside compatibility mode its quad is already in the bundle list, and in compatibility mode it is drawn again with the recorded rectangle.\n- **A render pass the skipped draws had opened is opened again**, before a clear that ended it, or once the groups are done. Without this, the clear opens the first pass instead of ending it, and the last bundle list is never played.\n- **Only the rendering manager's own clears.** A clear the application issues while the groups are rendered, in a custom render function say, is not recorded: the application issues it in a fast snapshot frame from `onFastPathRenderObservable`, as it does on master, and it is not issued twice. `WebGPUEngine.clear` is unchanged.\n- **A rendering started inside another one adds to the enclosing sequence.** An observer of a rendering group can render an object renderer in the open render pass. A fast snapshot frame calls no such observer, so what that rendering did belongs to the rendering it was called in.\n- **Same lifetime as the bundles.** Nothing is recorded outside of a snapshot recording, and the clears are discarded wherever the bundle lists are. Other engines inherit empty methods.\n\nOrdinary rendering and standard snapshot mode issue their clears as before.\n\n## Why reissue the clear\n\nWebGPU clears an attachment only through a pass's load operation, so a clear between layers is a pass boundary in other renderers too:\n\n- three.js `WebGPUBackend.clear` begins and ends a render pass of its own with `depthLoadOp = GPULoadOp.Clear` ([WebGPUBackend.js#L1733-L1860](https://github.com/mrdoob/three.js/blob/de6e32e679f4f18bbac26953c44ea98c145be67f/src/renderers/webgpu/WebGPUBackend.js#L1733-L1860)).\n- Bevy maps a camera's depth clear straight to the wgpu load operation of its pass ([`Camera3dDepthLoadOp`](https://github.com/bevyengine/bevy/blob/1b78073a5e6c85aa0d5d3f43ad3c1bdd5c132b5e/crates/bevy_camera/src/components.rs#L57-L81)).\n- PlayCanvas stays inside the pass and clears per layer by drawing a quad ([webgpu-clear-renderer.js#L25-L28](https://github.com/playcanvas/engine/blob/7d6af77f43c947d17cf255d66715ce16fa9947d5/src/platform/graphics/webgpu/webgpu-clear-renderer.js#L25-L28)).\n\nBabylon.js already has both forms in `WebGPUEngine.clear`. The recording keeps which one each clear took, so playback goes through the render passes of the recorded frame.\n\n## Validation\n\n- 13 Vitest cases render frames through the scene, `RenderingManager`, `ObjectRenderer` and `RenderTargetTexture` with the engine's `clear`, recording and replay code and its snapshot, on render passes that log what they clear and encode. Each asserts that fast frames go through the render passes of the recorded frame: several groups, no clears, each depth/stencil selection, two cameras with different groups, a render target after its initial clear, a render target shared by two cameras with different groups, a scissored clear followed by another target (both modes), a scene that does not clear, a new recording, standard mode, an object renderer rendered from a rendering-group observer in the open render pass, and an application clear in a custom render function mirrored in `onFastPathRenderObservable`. Three more cover the snapshot's bookkeeping, including a rendering started inside another one.\n- Unit suites for Rendering, Engines, Materials, Meshes, Misc, PostProcesses, FrameGraph and XR pass: 229 files, 2562 tests.\n- A WebGPU visualization test (`config.json`, Playground `#PQTZNT#0`, one reference image): three rendering groups on the canvas and two in a render target, as fast snapshot rendering in and out of compatibility mode and as ordinary rendering. All three entries pass with this branch; with master's engine the two fast entries fail (the canvas stays empty, with render bundle validation errors). Run locally with Chrome Canary on macOS.\n- In a browser on WebGPU (run on the revision before 8db64dd08d, not repeated since), five scenes (three groups on the canvas; a render target with two groups; a render target shared by two cameras; a scissored group clear followed by a second target; no scene clear) were compared pixel by pixel between ordinary rendering and four fast snapshot frames, with compatibility mode off and on. All match. On master, the three-group scene differs in 2378 of 65536 pixels and the scene without a clear in 1564. The compatibility-mode scissor scene differs in 234 pixels from the recording frame onwards, on master as well: there the engine encodes the clear quad ahead of the pass's bundled draws while it records.\n\nRun: `npx vitest run --project=unit renderingManager.fastSnapshotClears webgpuSnapshotRendering --maxWorkers=1`.\n\n",
+                "author": {
+                    "name": "matthargett",
+                    "url": "https://github.com/matthargett"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuSnapshotRendering.ts",
+                    "packages/dev/core/src/Engines/abstractEngine.pure.ts",
+                    "packages/dev/core/src/Engines/webgpuEngine.pure.ts",
+                    "packages/dev/core/src/Rendering/objectRenderer.ts",
+                    "packages/dev/core/src/Rendering/renderingManager.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuSnapshotRendering.test.ts",
+                    "packages/dev/core/test/unit/Rendering/renderingManager.fastSnapshotClears.test.ts",
+                    "packages/tools/tests/test/visualization/ReferenceImages/webgpu-fast-snapshot-rendering-groups.png",
+                    "packages/tools/tests/test/visualization/config.json"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19218",
+                "title": "ClusteredLightContainer: skip disabled lights",
+                "description": "Fixes #19217\n\n`ClusteredLightContainer._updateLightData` writes every light in `_sortedLights` to the light data, and the light proxy draws one instance per light, whether or not the light is enabled. So a disabled light:\n\n- still lights the scene. Its diffuse/specular go into the light data, and its tiles and depth slices point at it.\n- still costs every pixel in its tiles. With `range` left at its default it is clipped to `maxRange`, so a pool of disabled lights covers every tile, as the issue measured.\n\n**Fix:** `_updateLightData` sorts the disabled lights to the end of `_sortedLights` and only writes the enabled ones. The slice ranges only cover those, and the proxy mesh draws `_activeLightCount` instances. When no light is enabled the proxy is hidden instead, because a mesh with 0 thin instances would be drawn once as a regular mesh. The tile mask is still cleared every frame, so that case renders like an empty container.\n\n**Tests** (added to `clusteredLightContainer.test.ts`):\n- with one of three lights disabled, only the two enabled ones are written in depth order, the proxy has 2 instances and the slice ranges stop at index 1. After re-enabling it, all three are back.\n- with every light disabled the proxy is hidden; enabling one shows it again with 1 instance.\n\nBoth fail on master. `Lights`, `Meshes`, `Materials` and `Rendering` unit tests: 125 files, 1271 passed. prettier and eslint are clean (no new warnings), and `tsc -p packages/dev/core/tsconfig.build.json` reports no type errors.\n\n**In a browser** (headless Chrome, SwiftShader, WebGL2 and WebGPU, 9.37.2 UMD build with the patched methods): a PBR ground with an enabled red light, a disabled green light and 126 disabled point lights with no range set.\n- master: the green light and the disabled pool still light the ground (green and blue everywhere), the proxy draws 128 instances, and disabling every light changes nothing.\n- this branch: only the red light shows and the proxy draws 1 instance. Swapping which light is enabled at runtime follows at once, and with every light disabled the frame is black.\n\nResults were the same on WebGL2 and WebGPU. I re-ran the tests from a clean clone of the branch.\n",
+                "author": {
+                    "name": "vladosskins178",
+                    "url": "https://github.com/vladosskins178"
+                },
+                "files": [
+                    "packages/dev/core/src/Lights/Clustered/clusteredLightContainer.pure.ts",
+                    "packages/dev/core/src/Shaders/lightProxy.vertex.fx",
+                    "packages/dev/core/src/ShadersWGSL/lightProxy.vertex.fx",
+                    "packages/dev/core/test/unit/Lights/Clustered/clusteredLightContainer.test.ts",
+                    "packages/tools/tests/test/visualization/ReferenceImages/webgpu-snapshot-clustered-light-disabled.png",
+                    "packages/tools/tests/test/visualization/ReferenceImages/webgpu-snapshot-clustered-lights-enabled.png",
+                    "packages/tools/tests/test/visualization/config.json"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19208",
+                "title": "WebGPU: ignore aborted query readbacks after a device loss",
+                "description": "Fixes #19206\n\nWith `engine.captureGPUFrameTime(true)`, losing the WebGPU device while rendering leaves an unhandled rejection: `Failed to execute 'mapAsync' on 'GPUBuffer': Buffer was unmapped before mapping was resolved.`\n\n**Cause:** the three readers of `WebGPUQuerySet` (`readValues`, `readValue`, `readTwoValuesAndSubtract`) swallow a failed readback only when the engine is disposed or its `uniqueId` changed. The pending `mapAsync` rejects with an `AbortError` as soon as the device goes, before `_restoreEngineAfterContextLost` gives the engine a new `uniqueId`, so the error is rethrown into the floating `.then()` calls in `WebGPUTimestampQuery` / `WebGPUOcclusionQuery`.\n\n**Fix:** the three readers share one check, which also treats an `AbortError` from the readback as an aborted readback (`null` / `0`, as on dispose). Other errors are still rethrown while the engine is alive.\n\n**Tests** (added to `webgpuTimestampQuery.test.ts`, same mocks as the existing cases):\n- a frame duration whose `mapAsync` rejects with an `AbortError` while the engine keeps its `uniqueId` resolves to 0 (rejects on master)\n- `readValues` resolves to `null` in that case (rejects on master)\n- an `OperationError` still rejects\n\n`Engines/WebGPU` unit tests: 23 files, 238 passed. eslint (no new warnings), prettier and `tsc -p packages/dev/core/tsconfig.build.json` are clean. `thinEngine.test.ts` has 3 failures that are the same on master. Re-ran the WebGPU tests from a clean worktree of the commit.\n",
+                "author": {
+                    "name": "vladosskins178",
+                    "url": "https://github.com/vladosskins178"
+                },
+                "files": [
+                    "packages/dev/core/src/Engines/WebGPU/webgpuQuerySet.ts",
+                    "packages/dev/core/src/Engines/WebGPU/webgpuTimestampQuery.ts",
+                    "packages/dev/core/test/unit/Engines/WebGPU/webgpuTimestampQuery.test.ts"
+                ],
+                "tags": []
+            },
+            {
+                "pr": "19216",
+                "title": "Turn PhotoDome/VideoDome faceForward to the camera's signed yaw",
+                "description": "`PhotoDome` and `VideoDome` (`faceForward` defaults to `true`) turn the dome toward the active camera when they are created, but only get it right for a camera turned to the right and level:\n\n```js\ncamera.rotation.set(0, -0.5, 0); // turned left\nnew PhotoDome(\"dome\", url, {}, scene).rotation.y; // 0.5, the dome faces the other way\ncamera.rotation.set(0.5, 0, 0); // looking down, not turned\nnew PhotoDome(\"dome\", url, {}, scene).rotation.y; // 0.5, the dome is turned sideways\n```\n\n`TextureDome` took `Math.acos(Vector3.Dot(forward, direction))`, where `direction` is `Forward` in view space. That is the full angle between the two vectors: it has no sign, so yaw -0.5 and 0.5 give the same rotation, and it includes the pitch, so a camera that only looks down still turns the dome. Same in right handed scenes.\n\nIt now takes the camera's forward direction in world space (`camera.getDirection(Vector3.Forward())`) and sets `rotation.y = Math.atan2(direction.x, direction.z)`, which is the camera's yaw. For a level camera turned to the right the result is the same as before.\n\nTested with a new `test/unit/Helpers/textureDome.test.ts` (NullEngine, `FreeCamera` with yaw and pitch, left and right handed): 10 of its 14 `faceForward` cases fail before the change (for example `expected 0.5 to be close to -0.5`) and all 15 tests pass after. Prettier is clean.\n",
+                "author": {
+                    "name": "SwastikTripathi",
+                    "url": "https://github.com/SwastikTripathi"
+                },
+                "files": [
+                    "packages/dev/core/src/Helpers/textureDome.ts",
+                    "packages/dev/core/test/unit/Helpers/textureDome.test.ts"
+                ],
+                "tags": []
             }
         ],
         "9.37.2": [

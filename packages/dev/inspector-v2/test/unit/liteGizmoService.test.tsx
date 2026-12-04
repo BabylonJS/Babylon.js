@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { createTransformNode, type EngineContext, type Mesh, type SceneContext, type SceneNode, type SurfaceContext, type UtilityLayer } from "@babylonjs/lite";

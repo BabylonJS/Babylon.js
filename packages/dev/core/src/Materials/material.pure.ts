@@ -1537,6 +1537,17 @@ export class Material implements IAnimatable, IClipPlanesHolder {
     }
 
     /**
+     * Gets the factor by which the material's alpha test multiplies the alpha of its alpha test texture before comparing
+     * it with the cutoff. Passes that alpha test with that texture alone, such as the depth renderer, use it to discard
+     * the same texels as the material does.
+     * @returns 1, unless the material's alpha test includes a constant alpha such as the material alpha
+     * @internal
+     */
+    public _getAlphaTestFactor(): number {
+        return 1;
+    }
+
+    /**
      * Marks the material to indicate that it needs to be re-calculated
      * @param forceMaterialDirty - Forces the material to be marked as dirty for all components (same as this.markAsDirty(Material.AllDirtyFlag)). You should use this flag if the material is frozen and you want to force a recompilation.
      */

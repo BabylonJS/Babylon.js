@@ -329,14 +329,7 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader(): void {
 
         computePass.setPipeline(contextPipeline.computePipeline);
 
-        const bindGroups = computeContext.getBindGroups(bindings, contextPipeline.computePipeline, bindingsMapping);
-        for (let i = 0; i < bindGroups.length; ++i) {
-            const bindGroup = bindGroups[i];
-            if (!bindGroup) {
-                continue;
-            }
-            computePass.setBindGroup(i, bindGroup);
-        }
+        computeContext.bindGroupsToPass(computePass, bindings, contextPipeline.computePipeline, bindingsMapping);
 
         if (buffer !== undefined) {
             computePass.dispatchWorkgroupsIndirect(buffer.underlyingResource, <number>offset);

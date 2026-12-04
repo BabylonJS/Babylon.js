@@ -1,6 +1,6 @@
 {
     "name": "create-babylonjs",
-    "version": "9.38.0",
+    "version": "9.38.1",
     "description": "Scaffold a new Babylon.js project with your choice of module format, language, and bundler.",
     "bin": {
         "create-babylonjs": "./dist/index.js"
@@ -16,8 +16,8 @@
         "prompts": "^2.4.2"
     },
     "devDependencies": {
-        "@types/prompts": "^2.4.9",
-        "typescript": "^5.9.3"
+        "@types/node": "^26.6.7",
+        "@types/prompts": "^2.4.9"
     },
     "keywords": [
         "babylonjs",

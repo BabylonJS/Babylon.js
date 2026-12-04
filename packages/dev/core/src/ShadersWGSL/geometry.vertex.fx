@@ -246,7 +246,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 		#ifdef UV2
 			#if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 			vertexOutputs.vUV = (uniforms.diffuseMatrix *  vec4f(uv2Updated, 1.0, 0.0)).xy;
-			#else
+			#elif !defined(UV1) || !defined(ALPHATEST_UV1)
 			vertexOutputs.vUV = uv2Updated;
 			#endif
 

@@ -1,5 +1,5 @@
 /**
- * @vitest-environment jsdom
+ * @vitest-environment happy-dom
  */
 
 import { type AudioEngine, type StaticSound, type StreamingSound, createDirectionalLight, createHemisphericLight, createPointLight, createSpotLight } from "@babylonjs/lite";

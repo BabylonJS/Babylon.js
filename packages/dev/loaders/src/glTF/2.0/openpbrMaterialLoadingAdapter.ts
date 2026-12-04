@@ -3,7 +3,6 @@ import { type Material } from "core/Materials/material";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type Nullable } from "core/types";
 import { Color3, Color4 } from "core/Maths/math.color";
-import { Constants } from "core/Engines/constants";
 import { type IMaterialLoadingAdapter } from "./materialLoadingAdapter";
 import { type GLTFLoader } from "./glTFLoader";
 import {
@@ -310,28 +309,30 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      * @param value The specular weight texture or null
      */
     public set specularWeightTexture(value: Nullable<BaseTexture>) {
-        if (this._material.specularColorTexture === value) {
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
-        } else {
-            // Assigning a new texture resets the material to red and marks it dirty, so select alpha afterwards.
-            const alreadyAssigned = this._material.specularWeightTexture === value;
-            this._material.specularWeightTexture = value;
-            if (value && !this._material._useSpecularWeightFromAlpha) {
-                this._material._useSpecularWeightFromAlpha = true;
-                if (alreadyAssigned) {
-                    this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
-                }
+        if (value && this._material.specularColorTexture === value) {
+            if (this._material._useSpecularWeightFromSpecularColorTexture && !this._material.specularWeightTexture) {
+                // Already read from the alpha channel of this texture.
+                return;
             }
+            this._material._packSpecularWeightInSpecularColorTexture();
+        } else if (value) {
+            // Selects alpha together with the texture, so observers of the property already see it read from alpha.
+            this._material._setSpecularWeightTextureFromAlpha(value);
+        } else {
+            // An explicit clear, which cancels a pending packing, even from a setter wrapper that runs before it.
+            this._material._clearSpecularWeightTexture();
         }
     }
 
     /**
      * Gets the specular weight texture of the OpenPBR material.
+     * When the weight is read from the alpha channel of the specular color texture, that is the texture returned.
      * @returns The specular weight texture or null
      */
     public get specularWeightTexture(): Nullable<BaseTexture> {
+        if (this._material._useSpecularWeightFromSpecularColorTexture && this._material.specularColorTexture) {
+            return this._material.specularColorTexture;
+        }
         return this._material.specularWeightTexture;
     }
 
@@ -358,10 +359,10 @@ export class OpenPBRMaterialLoadingAdapter implements IMaterialLoadingAdapter {
      */
     public set specularColorTexture(value: Nullable<BaseTexture>) {
         this._material.specularColorTexture = value;
-        if (this._material.specularWeightTexture === this._material.specularColorTexture) {
-            this._material.specularWeightTexture = null;
-            this._material._useSpecularWeightFromSpecularColorTexture = true;
-            this._material._useSpecularWeightFromAlpha = true;
+        const colorTexture = this._material.specularColorTexture;
+        // Only a weight texture read from alpha, as glTF stores it, can be read from the color sample.
+        if (colorTexture && this._material.specularWeightTexture === colorTexture && this._material._useSpecularWeightFromAlpha) {
+            this._material._packSpecularWeightInSpecularColorTexture();
         }
     }
 
