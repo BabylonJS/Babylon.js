@@ -1070,14 +1070,37 @@ export class Texture extends BaseTexture {
             internalTexture,
         };
 
-        return SerializationHelper.Clone(() => {
-            const texture = new Texture(url, this.getScene() ?? this._getEngine(), options);
-            // When no URL can recreate the image, keep the backing data alive for both wrappers.
-            internalTexture?.incrementReferences();
-            // the name it copies stays relative to the same root
-            texture._nameRoot = this._nameRoot;
-            return texture;
-        }, this);
+        // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
+        // so an observer that disposes this texture while the clone is created cannot release the image.
+        internalTexture?.incrementReferences();
+        let texture: Nullable<Texture> = null;
+        try {
+            const clone = SerializationHelper.Clone(
+                () => {
+                    texture = new Texture(url, this.getScene() ?? this._getEngine(), options);
+                    // the name it copies stays relative to the same root
+                    texture._nameRoot = this._nameRoot;
+                    return texture;
+                },
+                this,
+                // The irradiance texture is stored on the internal texture, which the clone may share with this texture.
+                { excludedProperties: ["irradianceTexture"] }
+            );
+            // A clone sharing this texture's internal texture already has its irradiance texture; copying it would overwrite this texture's.
+            const irradianceTexture = clone._texture !== this._texture ? this.irradianceTexture : null;
+            if (irradianceTexture) {
+                clone.irradianceTexture = irradianceTexture.isRenderTarget ? irradianceTexture : irradianceTexture.clone();
+            }
+            return clone;
+        } catch (e) {
+            // Disposing a constructed clone releases its reference to a shared image.
+            if (texture) {
+                (texture as Texture).dispose();
+            } else {
+                internalTexture?.dispose();
+            }
+            throw e;
+        }
     }
 
     /**

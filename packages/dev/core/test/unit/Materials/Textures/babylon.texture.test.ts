@@ -109,3 +109,116 @@ describe("Texture cache loading", () => {
         expect(second.isReady()).toBe(true);
     });
 });
+
+describe("Texture.clone of a shared image", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    const wrapImage = () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        return { image, source: new Texture(null, scene, { internalTexture: image }) };
+    };
+
+    // An HtmlElementTexture cannot be cloned: its clone() returns null.
+    it.each([
+        ["a texture", false],
+        ["a texture that cannot be cloned", true],
+    ])("leaves the source's irradiance texture in place when it is %s", (_, uncloneable) => {
+        const { source } = wrapImage();
+        const irradiance = new Texture(null, scene);
+        const cloneIrradiance = uncloneable ? vi.spyOn(irradiance, "clone").mockReturnValue(null as unknown as Texture) : vi.spyOn(irradiance, "clone");
+        source.irradianceTexture = irradiance;
+
+        const clone = source.clone();
+
+        expect(source.irradianceTexture).toBe(irradiance);
+        expect(clone.irradianceTexture).toBe(irradiance);
+        expect(cloneIrradiance).not.toHaveBeenCalled();
+    });
+
+    it("leaves the source's irradiance texture in place when the clone loads its image from the cache", () => {
+        const source = new Texture("color.png", scene);
+        const irradiance = new Texture(null, scene);
+        source.irradianceTexture = irradiance;
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).toBe(source.getInternalTexture());
+        expect(source.irradianceTexture).toBe(irradiance);
+        expect(clone.irradianceTexture).toBe(irradiance);
+    });
+
+    it("copies the irradiance texture to a clone that loads its own image", () => {
+        const source = new Texture("color.png", scene);
+        const irradiance = new Texture("irradiance.png", scene);
+        source.irradianceTexture = irradiance;
+        // Without a cached image, the clone loads its own.
+        engine.getLoadedTexturesCache().length = 0;
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).not.toBe(source.getInternalTexture());
+        expect(source.irradianceTexture).toBe(irradiance);
+        expect(clone.irradianceTexture).toBeInstanceOf(Texture);
+        expect(clone.irradianceTexture).not.toBe(irradiance);
+        expect(clone.irradianceTexture!.getInternalTexture()?.url).toBe("irradiance.png");
+    });
+
+    it("keeps the image when an observer disposes the source while the clone is constructed", () => {
+        const { image, source } = wrapImage();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        engine.onBeforeTextureInitObservable.addOnce(() => source.dispose());
+
+        const clone = source.clone();
+
+        expect(release).not.toHaveBeenCalled();
+        expect(clone.getInternalTexture()).toBe(image);
+        expect(clone.isReady()).toBe(true);
+        clone.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+
+    it("releases the clone's reference to the image when constructing the clone fails", () => {
+        const { image, source } = wrapImage();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            throw new Error("init failed");
+        });
+
+        expect(() => source.clone()).toThrow("init failed");
+
+        expect(release).not.toHaveBeenCalled();
+        source.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+
+    it("releases the clone's reference to the image when copying settings to the clone fails", () => {
+        const { image, source } = wrapImage();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        const textures = scene.textures.length;
+        Object.defineProperty(source, "level", {
+            get: () => {
+                throw new Error("copy failed");
+            },
+        });
+
+        expect(() => source.clone()).toThrow("copy failed");
+
+        expect(release).not.toHaveBeenCalled();
+        expect(scene.textures.length).toBe(textures);
+        source.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+});
