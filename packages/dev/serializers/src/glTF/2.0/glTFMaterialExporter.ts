@@ -1064,6 +1064,22 @@ export class GLTFMaterialExporter {
         return textureInfo;
     }
 
+    /**
+     * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
+     * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
+     * @param babylonTexture The texture
+     * @returns The bytes and their MIME type, or null when the exporter reads the texture back
+     * @internal
+     */
+    public async _getCachedImageToExportAsync(babylonTexture: BaseTexture): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
+        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+        const cache = await GetCachedImageAsync(babylonTexture);
+        if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
+            return { data: cache.data, mimeType: cache.mimeType };
+        }
+        return null;
+    }
+
     private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
         const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
         // TODO: Add an official way for users to export using a different mime type
@@ -1077,8 +1093,8 @@ export class GLTFMaterialExporter {
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
                 // Try to get the image from memory first, if applicable
-                const cache = await GetCachedImageAsync(babylonTexture);
-                if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
+                const cache = await this._getCachedImageToExportAsync(babylonTexture);
+                if (cache) {
                     return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
                 }
 

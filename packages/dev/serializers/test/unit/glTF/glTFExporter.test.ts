@@ -673,4 +673,93 @@ describe("glTF exporter", () => {
             }
         });
     });
+
+    describe("OpenPBR specular maps on a NullEngine, which cannot render a bake or read a texture back", () => {
+        // A 1x1 red PNG, which the exporter writes as it is.
+        const onePixelRedPng = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0x99, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x5b, 0x82, 0x5c,
+            0x17, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]);
+        const edgeColor = { EXT_materials_specular_edge_color: { specularEdgeColorEnabled: true } };
+        let material: OpenPBRMaterial;
+        let warnings: unknown[];
+
+        beforeEach(() => {
+            material = new OpenPBRMaterial("material", testScene.scene);
+            material.specularWeight = 0.5;
+            CreateBox("box", {}, testScene.scene).material = material;
+            warnings = [];
+            vi.spyOn(Logger, "Warn").mockImplementation((message) => warnings.push(message));
+        });
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        // A map with the image bytes it was loaded from, which the exporter can write as they are.
+        const createMap = (name: string, mimeType = "image/png") => {
+            const map = new Texture(`${name}.png`, testScene.scene, { buffer: onePixelRedPng, mimeType });
+            map.getInternalTexture()!._buffer = onePixelRedPng;
+            map.name = name;
+            return map;
+        };
+        const specular = (gltf: GltfJson) => (gltf.materials as IMaterial[])[0].extensions!.KHR_materials_specular as IKHRMaterialsSpecular;
+        const leftOut = (slot: string, name: string, reason: string) =>
+            `KHR_materials_specular: the specular ${slot} texture ${name} of material ${reason}; the export converts it by rendering, which a NullEngine cannot do, so it is not exported.`;
+
+        for (const format of ["glb", "gltf"] as const) {
+            it(`exports without them the maps that need a bake (${format})`, async () => {
+                const color = createMap("color");
+                color.gammaSpace = false;
+                material.specularColorTexture = color;
+                material.specularWeightTexture = createMap("weight");
+
+                const data = await (format === "glb" ? GLTF2Export.GLBAsync : GLTF2Export.GLTFAsync)(testScene.scene, "test", { exportWithoutWaitingForScene: true });
+                let gltf: GltfJson;
+                if (format === "glb") {
+                    const glb = new DataView(await GetBlobFile(data.files["test.glb"]).arrayBuffer());
+                    gltf = ParseGltfJson(new TextDecoder().decode(new Uint8Array(glb.buffer, 20, glb.getUint32(12, true))));
+                } else {
+                    gltf = ParseGltfJson(GetTextFile(data.files["test.gltf"]));
+                }
+
+                // The material keeps its specular factor and model, as it did before its maps were exported.
+                expect(gltf.textures).toBeUndefined();
+                expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+                expect(warnings).toEqual([
+                    leftOut("color", "color", "stores linear RGB, which glTF reads as sRGB"),
+                    leftOut("weight", "weight", "stores the weight in red, which glTF reads from alpha"),
+                ]);
+            });
+        }
+
+        it("exports a linear specular color map that holds the weight in alpha as the specular texture", async () => {
+            const color = createMap("color");
+            color.gammaSpace = false;
+            material.specularColorTexture = color;
+            material._packSpecularWeightInSpecularColorTexture();
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            // glTF reads the weight from alpha, which the map stores as it is.
+            expect(gltf.textures).toHaveLength(1);
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularTexture: { index: 0 }, extensions: edgeColor });
+            expect(warnings).toEqual([leftOut("color", "color", "stores linear RGB, which glTF reads as sRGB")]);
+        });
+
+        it("exports the maps it can write as they are, and leaves out a map without image bytes glTF can store", async () => {
+            material.specularColorTexture = createMap("color");
+            // The exporter reads back a texture loaded from an image type glTF cannot store, to encode it as PNG.
+            material._setSpecularWeightTextureFromAlpha(createMap("weight", "image/gif"));
+
+            const gltf = await ExportGltfAsync(testScene.scene);
+
+            expect(gltf.textures).toHaveLength(1);
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularColorTexture: { index: 0 }, extensions: edgeColor });
+            expect(warnings).toEqual([
+                "KHR_materials_specular: the specular weight texture weight of material has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.",
+            ]);
+        });
+    });
 });

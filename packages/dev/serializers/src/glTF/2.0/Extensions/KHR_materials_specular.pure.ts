@@ -12,6 +12,7 @@ import { CreateTextureOperand, ExtractChannelAsync, TextureChannel, TextureColor
 import { WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Logger } from "core/Misc/logger";
 import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine.pure";
 import { type Nullable } from "core/types";
 import { type Scene } from "core/scene";
 import { GetSampledTextureKey } from "../glTFUtilities";
@@ -310,7 +311,11 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
-        if (texture.gammaSpace || texture.getInternalTexture()?._useSRGBBuffer) {
+        const isSRGB = texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer;
+        if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isSRGB ? null : "stores linear RGB, which glTF reads as sRGB"))) {
+            return null;
+        }
+        if (isSRGB) {
             return texture;
         }
         // The copy takes the UV set, wrapping and transform of the source, and the filtering it is sampled with, as
@@ -351,12 +356,25 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (!weightSource) {
             return null;
         }
-        if (weightSource.inAlpha && weightSource.texture === colorSource) {
+        // On a NullEngine, a specular color texture that stores linear RGB is left out, but its alpha holds the weight
+        // as glTF reads it, so it is exported as is as the specular texture, if it has image data to write as it is.
+        const isColorLeftOut = !colorTexture && this._isNullEngine(material) && !this._isDisposed;
+        if (weightSource.inAlpha && weightSource.texture === colorSource && !isColorLeftOut) {
             return colorTexture;
         }
         // The repacked texture takes its size and texels from the source, and the exporter reads the image of a
         // texture exported as is, so wait for it to load.
         await this._whenTextureReadyAsync(weightSource.texture, material, "weight");
+        if (
+            !(await this._canExportWithoutRenderingAsync(
+                weightSource.texture,
+                material,
+                "weight",
+                weightSource.inAlpha ? null : "stores the weight in red, which glTF reads from alpha"
+            ))
+        ) {
+            return null;
+        }
         if (weightSource.inAlpha) {
             return weightSource.texture;
         }
@@ -560,6 +578,42 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             Logger.Warn(`${NAME}: ${description} has no image yet; the export waits for it to load, and fails if it has none ${waitTime} ms after the scene has finished loading.`);
             decide(false);
         });
+    }
+
+    /**
+     * Gets whether the export of an OpenPBR material runs on a NullEngine, which can neither render a bake nor read a
+     * texture back.
+     * @param material The OpenPBR material
+     * @returns Whether the engine of the material is a NullEngine
+     */
+    private _isNullEngine(material: OpenPBRMaterial): boolean {
+        return material.getScene().getEngine() instanceof NullEngine;
+    }
+
+    /**
+     * Gets whether a specular texture of an OpenPBR material can be exported. On a NullEngine, the exporter can only
+     * write a texture as the image bytes it was loaded from, so a texture that needs a bake, or that has no such bytes,
+     * is left out with a warning rather than failing the export. On any other engine, every texture can be exported.
+     * @param texture The texture, which has loaded
+     * @param material The OpenPBR material
+     * @param slot The specular texture of the material the texture is
+     * @param bakeReason Why the texture needs a bake, or null when it is exported as is
+     * @returns Whether the texture can be exported
+     */
+    private async _canExportWithoutRenderingAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight", bakeReason: Nullable<string>): Promise<boolean> {
+        if (!this._isNullEngine(material)) {
+            return true;
+        }
+        const description = `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}`;
+        if (bakeReason) {
+            Logger.Warn(`${description} ${bakeReason}; the export converts it by rendering, which a NullEngine cannot do, so it is not exported.`);
+            return false;
+        }
+        if (!(await this._exporter._materialExporter._getCachedImageToExportAsync(texture))) {
+            Logger.Warn(`${description} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`);
+            return false;
+        }
+        return true;
     }
 
     /**
