@@ -325,7 +325,7 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
             };
 
             const reflectanceOnly = await exportAsync();
-            // Also used as the emissive texture, the texture is exported as stored too, and resolves to that export.
+            // Also used as the emissive texture, the texture is exported as stored too.
             mat.emissiveTexture = color;
             mat.emissiveColor = BABYLON.Color3.White();
             const alsoEmissive = await exportAsync();
@@ -336,6 +336,8 @@ test.describe("PBR KHR_materials_specular color texture glTF round-trip", () => 
         expect(result.reflectanceOnly.roots, "the texture resolves to its sRGB export").toEqual(result.reflectanceOnly.specularColor);
         expect(result.alsoEmissive.emissive).not.toBeNull();
         expect(result.alsoEmissive.specularColor![0]).not.toBe(result.alsoEmissive.emissive![0]);
-        expect(result.alsoEmissive.roots, "the texture resolves to its export as stored").toEqual(result.alsoEmissive.emissive);
+        // Exported both ways, the texture has two glTF textures and images, so it resolves to neither, but to their shared sampler.
+        expect(result.alsoEmissive.specularColor![2]).toBe(result.alsoEmissive.emissive![2]);
+        expect(result.alsoEmissive.roots, "the texture resolves only to its shared sampler").toEqual([null, null, result.alsoEmissive.emissive![2]]);
     });
 });
