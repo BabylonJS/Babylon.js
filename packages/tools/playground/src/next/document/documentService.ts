@@ -90,7 +90,7 @@ function ReadSnippet(response: ISnippetServerResponse, id: string, revision: str
 
 /**
  * Creates a preview document service.
- * @param options - Storage and transport dependencies; sharing is disabled without an explicit writer.
+ * @param options - Storage and transport dependencies; remote saves require an explicit writer.
  * @returns A disposable document service.
  */
 export function CreateDocumentService(options: IDocumentServiceOptions = {}): IDocumentService & IDisposable {
@@ -104,6 +104,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     let editVersion = 0;
     let loadRequest = 0;
     let saving = false;
+    let disposed = false;
 
     const withStorage = <T>(action: (storage: DraftStorage) => T): T | undefined => {
         try {
@@ -137,7 +138,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
 
     const persistAsync = async (fork: boolean): Promise<ISaveResult> => {
         if (!writeV3) {
-            throw new Error("Sharing from the Playground preview is not enabled. Edits are kept as a local draft.");
+            throw new Error("Saving from the Playground preview is not enabled. Edits are kept as a local draft.");
         }
         if (saving) {
             throw new Error("A Playground save is already in progress.");
@@ -153,7 +154,8 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         saving = true;
         try {
             const result = await writeV3(document, metadata, fork ? undefined : snippet?.id);
-            if (generation === savedGeneration) {
+            if (!disposed && generation === savedGeneration) {
+                // eslint-disable-next-line require-atomic-updates -- The generation guard excludes document replacements.
                 origin = { kind: "snippet", id: result.id, revision: result.revision, legacyFormat: false };
                 dirty = editVersion !== savedEditVersion;
                 withStorage((storage) => {
@@ -168,6 +170,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             }
             return result;
         } finally {
+            // eslint-disable-next-line require-atomic-updates -- The save guard prevents another call from owning this flag.
             saving = false;
         }
     };
@@ -175,6 +178,9 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     return {
         get document() {
             return document;
+        },
+        get documentGeneration() {
+            return generation;
         },
         get metadata() {
             return metadata;
@@ -243,38 +249,25 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         saveAsync: async () => await persistAsync(false),
         forkAsync: async () => await persistAsync(true),
         dispose() {
-            generation++;
+            disposed = true;
             loadRequest++;
             onChanged.clear();
         },
     };
 }
 
-/** Wires document storage and snippet links to the opt-in preview only. */
+/** Wires local document storage to the opt-in preview only. */
 export const DocumentServiceDefinition: ServiceDefinition<[IDocumentService], [IToastService]> = {
     friendlyName: "Playground Document Service",
     produces: [DocumentServiceIdentity],
     consumes: [ToastServiceIdentity],
+    /**
+     * Restores local drafts without installing a remote writer.
+     * @param toastService Reports storage failures.
+     * @returns The preview document service.
+     */
     factory: (toastService) => {
         const reportError = (error: unknown) => toastService.showToast(error instanceof Error ? error.message : String(error), { intent: "error" });
-        const documentService = CreateDocumentService({ getStorage: () => window.localStorage, reportError });
-        const loadHashAsync = async () => {
-            if (window.location.hash) {
-                try {
-                    await documentService.loadSnippetAsync(window.location.hash);
-                } catch (error) {
-                    reportError(error);
-                }
-            }
-        };
-        const loadHash = () => void loadHashAsync();
-        window.addEventListener("hashchange", loadHash);
-        loadHash();
-        const { dispose } = documentService;
-        documentService.dispose = () => {
-            window.removeEventListener("hashchange", loadHash);
-            dispose();
-        };
-        return documentService;
+        return CreateDocumentService({ getStorage: () => window.localStorage, reportError });
     },
 };

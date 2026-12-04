@@ -9,39 +9,85 @@ const legacyUrl = new URL("frame.html", process.env.PLAYGROUND_BASE_URL || getGl
 const nextUrl =
     process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
-test("Preview hash links load snippets without writing and report unsupported links", async ({ page }) => {
+test("Preview edits survive a reload without touching legacy revision storage", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.goto(nextUrl!);
+    const ready = page.locator("#root[data-playground-next-ready='true']");
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    await page.evaluate(() => localStorage.setItem("snippetRevisions", "legacy revision data"));
+
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = "const draftAfterReload = true;";
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText(source);
+    await expect(editor.locator(".view-lines")).toContainText("draftAfterReload");
+
+    await page.reload();
+    await expect(ready).toBeAttached({ timeout: 30000 });
+    await expect(editor.locator(".view-lines")).toContainText("draftAfterReload");
+    expect(await page.evaluate(() => localStorage.getItem("snippetRevisions"))).toBe("legacy revision data");
+});
+
+test("Preview opens classic snippet links, protects edits and copies the loaded revision", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     const requests: string[] = [];
     await page.route("https://snippet.babylonjs.com/**", async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
         requests.push(`${request.method()} ${path}`);
-        const payload =
-            path === "/V3DOC1/2"
-                ? {
-                      version: 3,
-                      code: JSON.stringify({
-                          formatVersion: 3,
-                          executionContract: 1,
-                          runtime: "esm-module",
-                          language: "JS",
-                          entry: "index.js",
-                          files: { "index.js": "export default function () {}" },
-                          backend: "auto",
-                          framework: { channel: "preview" },
-                          imports: {},
-                      }),
-                  }
-                : { nodeMaterial: "{}" };
-        await route.fulfill({ json: { jsonPayload: JSON.stringify(payload), name: "", description: "", tags: "" } });
+        const envelope = path === "/FIRST/0" ? fixtureEnvelopes.bareEsm : path === "/SECOND/7" ? fixtureEnvelopes.hybrid : undefined;
+        if (!envelope) {
+            await route.fulfill({ status: 404 });
+            return;
+        }
+        const { payload, ...metadata } = envelope;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
     });
-
-    await page.goto(`${nextUrl}#V3DOC1#2`);
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, "clipboard", {
+            value: { writeText: async (value: string) => sessionStorage.setItem("copiedLink", value) },
+        });
+    });
+    const url = new URL(nextUrl!);
+    url.searchParams.set("local-preview", "1");
+    url.hash = "FIRST";
+    await page.goto(url.href);
     await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
-    await expect.poll(() => requests).toEqual(["GET /V3DOC1/2"]);
-    await page.evaluate(() => (window.location.hash = "NME123#1"));
-    await expect(page.locator('[aria-live="assertive"]')).toHaveText("This is not a Babylon.js Playground snippet.");
-    expect(requests).toEqual(["GET /V3DOC1/2", "GET /NME123/1"]);
+    const editor = page.getByTestId("playground-next-monaco");
+    const source = editor.locator(".view-lines");
+    const share = page.getByRole("button", { name: "Share", exact: true });
+
+    await expect(source).toContainText("bare-esm");
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await page.evaluate(() => (location.hash = "SECOND#7"));
+    await expect(source).toContainText("hybrid");
+    await share.click();
+    url.hash = "SECOND#7";
+    const sharedUrl = new URL(url);
+    sharedUrl.search = "";
+    expect(await page.evaluate(() => sessionStorage.getItem("copiedLink"))).toBe(sharedUrl.href);
+
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText("const keepMyDraft = true;");
+    await expect(share).toBeDisabled();
+    await page.evaluate(() => (location.hash = "FIRST"));
+    await expect(page).toHaveURL(url.href);
+    await expect(source).toContainText("keepMyDraft");
+
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Open a snippet" });
+    await expect(dialog.getByText("Your draft is kept in this browser.", { exact: false })).toBeVisible();
+    await dialog.getByRole("textbox", { name: "Snippet ID" }).fill("FIRST");
+    await dialog.getByRole("button", { name: "Open snippet" }).click();
+    await expect(source).toContainText("bare-esm");
+    url.hash = "FIRST";
+    await expect(page).toHaveURL(url.href);
+
+    await page.evaluate(() => (location.hash = "MISSING"));
+    await expect(page.getByText("Could not open the snippet", { exact: false })).toBeVisible();
+    await expect(page).toHaveURL(url.href);
+    await expect(source).toContainText("bare-esm");
+    expect(requests).toEqual(["GET /FIRST/0", "GET /SECOND/7", "GET /FIRST/0", "GET /MISSING/0"]);
 });
 
 for (const { key, engine, sceneMarker, features } of fixtures) {

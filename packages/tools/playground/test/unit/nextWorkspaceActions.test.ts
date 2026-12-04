@@ -9,6 +9,7 @@ import { type IToastService } from "shared-ui-components/modularTool/services/to
 import { WorkspaceCommandBar } from "../../src/next/components/workspaceToolbar";
 import { type IExecutionSnapshot } from "../../src/next/contracts/runner";
 import { type IDocumentService, type IResolverService, type IRunService } from "../../src/next/contracts/services";
+import { CreateDocumentService } from "../../src/next/document/documentService";
 import { MockDocumentServiceDefinition, MockResolverServiceDefinition, MockRunServiceDefinition } from "../../src/next/mocks/mockServices";
 import { type WorkspaceAvailability, MakeWorkspaceActions } from "../../src/next/shell/workspaceActions";
 
@@ -16,10 +17,10 @@ const Disposers: (() => void)[] = [];
 
 afterEach(() => {
     Disposers.splice(0).forEach((dispose) => dispose());
+    window.history.replaceState(null, "", "/");
 });
 
-function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save: true }) {
-    const documentService = MockDocumentServiceDefinition.factory() as IDocumentService;
+function CreateWorkspace(availability: WorkspaceAvailability = { run: true, save: true }, documentService = MockDocumentServiceDefinition.factory() as IDocumentService) {
     const resolverService = MockResolverServiceDefinition.factory() as IResolverService;
     const runService = MockRunServiceDefinition.factory() as IRunService;
     const toastService = { showToast: vi.fn() } satisfies IToastService;
@@ -74,6 +75,25 @@ describe("Playground next workspace actions", () => {
             await vi.waitFor(() => expect(documentService.isDirty).toBe(false));
         }
         expect(save).toHaveBeenCalledTimes(2);
+    });
+
+    it("publishes only with an injected writer and keeps an edit made during Save unshareable", async () => {
+        const pending = Promise.withResolvers<{ id: string; revision: string }>();
+        const writeV3 = vi.fn(() => pending.promise);
+        const service = CreateDocumentService({ writeV3 });
+        const { actions } = CreateWorkspace({ run: false, save: true }, service);
+        Disposers.push(() => service.dispose());
+        service.setFileContent("index.js", "first edit");
+        const save = actions.saveAsync();
+        expect(writeV3).toHaveBeenCalledWith(expect.objectContaining({ files: { "index.js": "first edit" } }), expect.objectContaining({ name: "" }), undefined);
+        service.setFileContent("index.js", "later edit");
+        pending.resolve({ id: "SAVED", revision: "2" });
+        await save;
+
+        expect(window.location.hash).toBe("#SAVED#2");
+        expect(service.document.files["index.js"]).toBe("later edit");
+        expect(service.isDirty).toBe(true);
+        expect(actions.canShare).toBe(false);
     });
 
     it.each(["fulfills", "rejects"] as const)("cancels snapshot creation when the resolver later %s", async (outcome) => {

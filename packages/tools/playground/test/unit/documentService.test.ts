@@ -25,6 +25,29 @@ function CreateStorage() {
 }
 
 describe("Playground preview document service", () => {
+    it("increments the generation only when a new document is installed, including a reload of the same snippet", async () => {
+        const response = BuildPlaygroundDocumentEnvelope(CreateDefaultDocument("esm-module"));
+        const fetchSnippet = vi.fn().mockResolvedValueOnce(response).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(response);
+        const writeV3 = vi.fn(async () => ({ id: "ABC123", revision: "0" }));
+        const service = CreateDocumentService({ fetchSnippet, writeV3 });
+        const observed: number[] = [];
+        service.onChanged.add(() => observed.push(service.documentGeneration));
+
+        const initial = service.documentGeneration;
+        service.newDocument("esm-module");
+        service.setFileContent("index.js", "edited");
+        service.setMetadata({ name: "Edited" });
+        await service.saveAsync();
+        await service.forkAsync();
+        await service.loadSnippetAsync("ABC123");
+        await expect(service.loadSnippetAsync("ABC123")).rejects.toThrow("offline");
+        await service.loadSnippetAsync("ABC123");
+        service.dispose();
+
+        expect(observed).toEqual([initial + 1, initial + 1, initial + 1, initial + 1, initial + 1, initial + 2, initial + 3]);
+        expect(service.documentGeneration).toBe(initial + 3);
+    });
+
     it("loads the Unicode V1 source unchanged rather than compiling or rewriting it", async () => {
         const code = "class Playground { static CreateScene() { return 'café'; } }";
         const unicode = btoa(String.fromCharCode(...new TextEncoder().encode(code)));
@@ -73,14 +96,10 @@ describe("Playground preview document service", () => {
             backend: engine === "WebGL1" ? "webgl1" : "webgl2",
             language: manifest.language,
             entry: manifest.entry,
-            files: manifest.files,
             imports: manifest.imports,
         });
+        expect(service.document.files).toEqual(manifest.files);
         expect(service.origin).toMatchObject({ legacyFormat: true });
-        if (key === "hybrid") {
-            expect(service.document.files[manifest.entry]).toMatch(/import.*@babylonjs\/core/);
-            expect(service.document.files[manifest.entry]).toContain("new BABYLON.Scene(engine)");
-        }
     });
 
     it("keeps the explicit V3 runtime and sends Lite links to their own Playground", async () => {
@@ -160,10 +179,12 @@ describe("Playground preview document service", () => {
         const service = CreateDocumentService({ fetchSnippet: () => loaded.promise });
         const loading = service.loadSnippetAsync("ABC123");
         service.newDocument("esm-module");
+        const generationAfterNew = service.documentGeneration;
         loaded.resolve(Snippet("function createScene() {}"));
         await loading;
 
         expect(service.origin).toEqual({ kind: "new" });
         expect(service.document.runtime).toBe("esm-module");
+        expect(service.documentGeneration).toBe(generationAfterNew);
     });
 });

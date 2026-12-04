@@ -48,6 +48,8 @@ flowchart TB
 
 Modern documents use format version 3 (see `src/next/contracts/document.ts`), carried inside the existing snippet envelope. Readers (snippet-loader, babylonServer, helper scripts, CLI and MCP consumers) must understand V3 before any writer emits it. Documents without explicit runtime metadata keep their historical meaning. Loading never rewrites or republishes a snippet.
 
+The opt-in preview accepts `#ID` (revision `0`) and `#ID#revision`, and the Open command accepts the same references. Share copies a preview link to the loaded revision, not the current local edits. Drafts are stored separately from the legacy Playground, per snippet revision or in the new-snippet workspace. Remote Save is disabled until the V3 readers ship.
+
 ## Streams and file ownership
 
 Each stream works in its own branch and lands one small PR at a time (about 600 non-generated lines or fewer). File ownership is exclusive. To change files outside your area, ask the coordinator.
