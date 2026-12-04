@@ -271,13 +271,6 @@ export class ThinEngine extends AbstractEngine {
     protected _currentBoundBuffer = new Array<Nullable<DataBuffer>>();
     /** @internal */
     public _currentFramebuffer: Nullable<WebGLFramebuffer> = null;
-    /** @internal Whether the rasterizer is disabled (setRasterizerState): draws and clears then write nothing */
-    public _rasterizerDiscard = false;
-    // The framebuffer of the target of the recorded clear (see lazyClear), and the write masks a clear issued when it was recorded would use
-    private _lazyClearFramebuffer: Nullable<WebGLFramebuffer> = null;
-    private _lazyClearDepthMask = true;
-    private _lazyClearColorWrite = true;
-    private _lazyClearStencilMask = 0xff;
     /** @internal */
     public _dummyFramebuffer: Nullable<WebGLFramebuffer> = null;
     private _currentBufferPointers = new Array<BufferPointer>();
@@ -889,7 +882,6 @@ export class ThinEngine extends AbstractEngine {
 
         // Texture maps
         this._maxSimultaneousTextures = this._caps.maxCombinedTexturesImageUnits;
-        this._boundTexturesByTarget = new Array(this._maxSimultaneousTextures * ThinEngine._TextureTargetCount).fill(null);
         for (let slot = 0; slot < this._maxSimultaneousTextures; slot++) {
             this._nextFreeTextureSlots.push(slot);
         }
@@ -1027,25 +1019,6 @@ export class ThinEngine extends AbstractEngine {
      * @param stencilClearValue defines the value to use to clear the stencil buffer (default is 0)
      */
     public clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil: boolean = false, stencilClearValue = 0): void {
-        if (this._deferClears && this._deferClear(color, backBuffer, depth, stencil, stencilClearValue)) {
-            return;
-        }
-        if (this._lazyClearArmed) {
-            this._flushLazyClear();
-        }
-        this._clearNow(color, backBuffer, depth, stencil, stencilClearValue);
-    }
-
-    /**
-     * @internal
-     * Clears the bound framebuffer
-     * @param color defines the color to use
-     * @param backBuffer defines if the back buffer must be cleared
-     * @param depth defines if the depth buffer must be cleared
-     * @param stencil defines if the stencil buffer must be cleared
-     * @param stencilClearValue defines the value to use to clear the stencil buffer
-     */
-    public _clearNow(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil: boolean, stencilClearValue: number): void {
         const useStencilGlobalOnly = this.stencilStateComposer.useStencilGlobalOnly;
         this.stencilStateComposer.useStencilGlobalOnly = true; // make sure the stencil mask is coming from the global stencil and not from a material (effect) which would currently be in effect
 
@@ -1098,222 +1071,6 @@ export class ThinEngine extends AbstractEngine {
             mode |= this._gl.STENCIL_BUFFER_BIT;
         }
         this._gl.clear(mode);
-    }
-
-    protected override _canDeferClear(): boolean {
-        if (this._rasterizerDiscard) {
-            return false;
-        }
-        const renderTarget = this._currentRenderTarget as Nullable<WebGLRenderTargetWrapper>;
-        if (!renderTarget) {
-            return this._currentFramebuffer === null;
-        }
-        // A target the engine resolves or generates the mipmaps of when it is unbound is read right then. A clear of an integer
-        // target depends on the bound render target, which may be another one when the clear is issued.
-        const texture = renderTarget.texture;
-        return (
-            !renderTarget.isMulti &&
-            !renderTarget._MSAAFramebuffer &&
-            this._currentFramebuffer === renderTarget._framebuffer &&
-            !(texture && (texture.generateMipMaps || IsIntegerTextureFormat(texture.format)))
-        );
-    }
-
-    /**
-     * @internal
-     * The browser clears the drawing buffer of a canvas itself, after it has presented it, before the first draw of the next frame,
-     * whatever framebuffer that draw goes to. If the frame starts with a clear of the canvas instead, that clear is the browser's.
-     * So the clear of the canvas that starts a frame is issued at once: issued after the draws of a render target, it would come
-     * on top of the browser's.
-     * @returns false for the canvas, unless the drawing buffer is preserved
-     */
-    public override _canDeferFrameClear(): boolean {
-        return this._currentFramebuffer !== null || !!(this._creationOptions as EngineOptions).preserveDrawingBuffer;
-    }
-
-    protected override _canMergeLazyClear(): boolean {
-        return (
-            this._lazyClearDepthMask === this._depthCullingState.depthMask &&
-            this._lazyClearColorWrite === this._colorWrite &&
-            this._lazyClearStencilMask === this._stencilState.mask &&
-            !this._rasterizerDiscard
-        );
-    }
-
-    protected override _lazyClearCaptureState(): void {
-        // The scissor test applies to a clear too: enableScissor and disableScissor issue the recorded clear
-        this._lazyClearFramebuffer = this._currentFramebuffer;
-        this._lazyClearDepthMask = this._depthCullingState.depthMask;
-        this._lazyClearColorWrite = this._colorWrite;
-        this._lazyClearStencilMask = this._stencilState.mask;
-        // A multiview render target keeps its attachments, two texture arrays, outside its textures: they are the resources
-        // other render targets and textures are checked against
-        const renderTarget = this._currentRenderTarget as Nullable<WebGLRenderTargetWrapper>;
-        if (renderTarget && (renderTarget._colorTextureArray || renderTarget._depthStencilTextureArray)) {
-            this._lazyClearColorResource = renderTarget._colorTextureArray;
-            this._lazyClearDepthResource = renderTarget._depthStencilTextureArray;
-        }
-    }
-
-    protected override _lazyClearBeforeBind(renderTarget: RenderTargetWrapper, subTarget: number): void {
-        if (this._lazyClearTarget === renderTarget) {
-            // A multiview render target attaches its texture arrays at every bind. If they were replaced since the clear was
-            // recorded, the clear is the one of the arrays still attached: it is issued before the new ones are.
-            const colorTextureArray = (renderTarget as WebGLRenderTargetWrapper)._colorTextureArray;
-            const depthStencilTextureArray = (renderTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray;
-            if (
-                (colorTextureArray || depthStencilTextureArray) &&
-                (colorTextureArray !== this._lazyClearColorResource || depthStencilTextureArray !== this._lazyClearDepthResource)
-            ) {
-                this._flushLazyClear();
-                return;
-            }
-        }
-        super._lazyClearBeforeBind(renderTarget, subTarget);
-    }
-
-    protected override _lazyClearRecorded(depth: boolean, _stencil: boolean): void {
-        if (depth && this.useReverseDepthBuffer) {
-            // as clearing does
-            this._depthCullingState.depthFunc = this._gl.GEQUAL;
-        }
-    }
-
-    protected override _lazyClearSharesBuffersWith(target: RenderTargetWrapper, renderTarget: RenderTargetWrapper): boolean {
-        const depthStencilBuffer = (target as WebGLRenderTargetWrapper)._depthStencilBuffer;
-        if (depthStencilBuffer && depthStencilBuffer === (renderTarget as WebGLRenderTargetWrapper)._depthStencilBuffer) {
-            return true;
-        }
-        // the texture arrays of a multiview render target: another one can be created over the same arrays
-        const colorTextureArray = (renderTarget as WebGLRenderTargetWrapper)._colorTextureArray;
-        const depthStencilTextureArray = (renderTarget as WebGLRenderTargetWrapper)._depthStencilTextureArray;
-        return (
-            (!!colorTextureArray && (colorTextureArray === this._lazyClearColorResource || colorTextureArray === this._lazyClearDepthResource)) ||
-            (!!depthStencilTextureArray && (depthStencilTextureArray === this._lazyClearColorResource || depthStencilTextureArray === this._lazyClearDepthResource))
-        );
-    }
-
-    /**
-     * Issues the recorded clear before a draw that writes its target, or that samples one of its attachments: a texture can stay
-     * bound to the unit of a sampler from an earlier draw, without the engine binding it again
-     */
-    private _lazyClearBeforeDraw(): void {
-        if (this._lazyClearArmed && !this._rasterizerDiscard) {
-            this._flushLazyClear();
-            return;
-        }
-        const effect = this._currentEffect;
-        if (!this._lazyClearTarget || !effect) {
-            return;
-        }
-        // A sampler reads the texture bound to the target its type names (OpenGL ES 3.0, 2.12.6), on the unit its uniform is set to,
-        // which may be another one than the last texture bound to that unit: both were captured before the draw (see
-        // WebGLPipelineContext._samplerUnits). An array of samplers, or a sampler whose unit is unknown, is checked on every unit.
-        const boundTextures = this._boundTexturesByTarget;
-        const targetCount = ThinEngine._TextureTargetCount;
-        const unitCount = boundTextures.length / targetCount;
-        const pipelineContext = effect._pipelineContext as Nullable<WebGLPipelineContext>;
-        const targets = pipelineContext ? pipelineContext._samplerTargets : null;
-        const units = pipelineContext ? pipelineContext._samplerUnits : null;
-        for (let sampler = 0; sampler < (targets ? targets.length : targetCount); sampler++) {
-            const target = targets ? targets[sampler] & 3 : sampler;
-            const unit = targets && targets[sampler] < 4 ? units![sampler] : -1;
-            for (let index = unit < 0 ? 0 : unit; index < (unit < 0 ? unitCount : Math.min(unit + 1, unitCount)); index++) {
-                const texture = boundTextures[index * targetCount + target];
-                if (texture) {
-                    this._flushLazyClearOfTexture(texture);
-                    if (!this._lazyClearPending) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Keeps the unit a sampler uniform is set to (see WebGLPipelineContext._samplerUnits)
-     * @param uniform the location written
-     * @param unit the unit it is set to (-1: unknown)
-     */
-    private _setSamplerUnit(uniform: WebGLUniformLocation, unit: number): void {
-        const units = uniform._samplerUnits;
-        if (units) {
-            units[uniform._samplerIndex!] = unit;
-        }
-    }
-
-    // The targets a texture is bound to: TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_2D_ARRAY and TEXTURE_3D
-    private static readonly _TextureTargetCount = 4;
-
-    /**
-     * The texture bound to each target of each unit (index: unit * 4 + target, see _getTextureTargetIndex). WebGL keeps a binding per
-     * unit and target (OpenGL ES 3.0, 3.8.1): binding a texture to one target of a unit leaves the textures of its other targets bound,
-     * while _boundTexturesCache keeps the last one bound to the unit. Allocated once, written only when a texture is bound.
-     */
-    private _boundTexturesByTarget: Nullable<InternalTexture>[] = [];
-
-    private _getTextureTargetIndex(target: number): number {
-        const gl = this._gl;
-        // TEXTURE_2D_ARRAY and TEXTURE_3D are undefined in a WebGL 1 context
-        return target === gl.TEXTURE_CUBE_MAP ? 1 : target === gl.TEXTURE_2D_ARRAY ? 2 : target === gl.TEXTURE_3D ? 3 : 0;
-    }
-
-    /**
-     * @internal
-     * Updates whether the framebuffer of the recorded clear is the bound one: for what binds a framebuffer without _bindUnboundFramebuffer
-     */
-    public _updateLazyClearArmed(): void {
-        if (this._lazyClearPending) {
-            this._lazyClearArmed = this._currentFramebuffer === this._lazyClearFramebuffer;
-        }
-    }
-
-    protected override _issueLazyClear(
-        target: Nullable<RenderTargetWrapper>,
-        bound: boolean,
-        color: Nullable<IColor4Like>,
-        depth: boolean,
-        stencil: boolean,
-        stencilClearValue: number
-    ): void {
-        const gl = this._gl;
-        const framebuffer = this._currentFramebuffer;
-        const renderTarget = this._currentRenderTarget;
-        if (!bound) {
-            // another framebuffer is bound: the clear is issued on its own, as it was before anything read or wrote its target
-            this._bindUnboundFramebuffer(this._lazyClearFramebuffer);
-        }
-        // the clear is the one of its target, whatever the current render target is (its unbind callback runs with none)
-        this._currentRenderTarget = target;
-
-        // The clear is issued with the write masks it would have been issued with, and leaves the current ones as they are
-        const depthCullingState = this._depthCullingState;
-        const stencilState = this._stencilState;
-        const depthMask = depthCullingState.depthMask;
-        const depthFunc = depthCullingState.depthFunc;
-        const colorWrite = this._colorWrite;
-        const stencilMask = stencilState.mask;
-        depthCullingState.depthMask = this._lazyClearDepthMask;
-        this.setColorWrite(this._lazyClearColorWrite);
-        stencilState.mask = this._lazyClearStencilMask;
-        if (this._rasterizerDiscard) {
-            gl.disable(gl.RASTERIZER_DISCARD);
-        }
-
-        this._clearNow(color, true, depth, stencil, stencilClearValue);
-
-        if (this._rasterizerDiscard) {
-            gl.enable(gl.RASTERIZER_DISCARD);
-        }
-        depthCullingState.depthMask = depthMask;
-        depthCullingState.depthFunc = depthFunc;
-        this.setColorWrite(colorWrite);
-        stencilState.mask = stencilMask;
-
-        this._currentRenderTarget = renderTarget;
-        if (!bound) {
-            this._bindUnboundFramebuffer(framebuffer);
-        }
     }
 
     /**
@@ -1640,32 +1397,6 @@ export class ThinEngine extends AbstractEngine {
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rtWrapper._MSAAFramebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rtWrapper._framebuffer);
         gl.blitFramebuffer(0, 0, texture.width, texture.height, 0, 0, texture.width, texture.height, bufferBits, gl.NEAREST);
-    }
-
-    /**
-     * @internal
-     * Issues the recorded clear before the blit that resolves a multisampled render target, if the clear writes a buffer the blit reads
-     * or writes: the blit copies only the buffers its mask names (OpenGL ES 3.0, 4.3.3), from the multisampled framebuffer of the
-     * render target into its textures. To be called while a clear is recorded for a render target (_lazyClearTarget).
-     * @param rtWrapper the render target resolved
-     * @param bufferBits the buffers the blit copies
-     */
-    public _flushLazyClearOfResolve(rtWrapper: WebGLRenderTargetWrapper, bufferBits: number): void {
-        const gl = this._gl;
-        if (bufferBits & gl.COLOR_BUFFER_BIT && this._lazyClearHasColor) {
-            const textures = rtWrapper.textures;
-            for (let index = 0; textures && index < textures.length && this._lazyClearPending; index++) {
-                this._flushLazyClearOfTexture(textures[index]);
-            }
-        }
-        if (this._lazyClearPending && ((bufferBits & gl.DEPTH_BUFFER_BIT && this._lazyClearDepth) || (bufferBits & gl.STENCIL_BUFFER_BIT && this._lazyClearStencil))) {
-            const depthStencilBuffer = rtWrapper._depthStencilBuffer;
-            if (depthStencilBuffer && depthStencilBuffer === (this._lazyClearTarget as Nullable<WebGLRenderTargetWrapper>)?._depthStencilBuffer) {
-                this._flushLazyClear();
-            } else {
-                this._flushLazyClearOfTexture(rtWrapper._depthStencilTexture);
-            }
-        }
     }
 
     /**
@@ -2753,7 +2484,6 @@ export class ThinEngine extends AbstractEngine {
         }
 
         this._gl.uniform1i(uniform, value);
-        this._setSamplerUnit(uniform, value);
 
         return true;
     }
@@ -2824,7 +2554,6 @@ export class ThinEngine extends AbstractEngine {
         }
 
         this._gl.uniform1iv(uniform, array);
-        this._setSamplerUnit(uniform, array.length === 1 ? array[0] : -1);
 
         return true;
     }
@@ -4237,21 +3966,10 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public _releaseTexture(texture: InternalTexture): void {
-        if (this._lazyClearTarget) {
-            this._flushLazyClearOfTexture(texture);
-        }
-
         this._deleteTexture(texture._hardwareTexture as Nullable<WebGLHardwareTexture>);
 
         // Unbind channels
         this.unbindAllTextures();
-        // a deleted texture is unbound from the targets it was bound to (OpenGL ES 3.0, 3.8.1)
-        const boundTexturesByTarget = this._boundTexturesByTarget;
-        for (let slot = 0; boundTexturesByTarget && slot < boundTexturesByTarget.length; slot++) {
-            if (boundTexturesByTarget[slot] === texture) {
-                boundTexturesByTarget[slot] = null;
-            }
-        }
 
         const index = this._internalTexturesCache.indexOf(texture);
         if (index !== -1) {
@@ -4320,11 +4038,6 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public _bindTextureDirectly(target: number, texture: Nullable<InternalTexture>, forTextureDataUpdate = false, force = false): boolean {
-        if (this._lazyClearTarget) {
-            // the texture is about to be sampled, read or written
-            this._flushLazyClearOfTexture(texture);
-        }
-
         let wasPreviouslyBound = false;
         const isTextureForRendering = texture && texture._associatedChannel > -1;
         if (forTextureDataUpdate && isTextureForRendering) {
@@ -4343,10 +4056,6 @@ export class ThinEngine extends AbstractEngine {
                 throw "_bindTextureDirectly called with a multiview texture!";
             } else {
                 this._gl.bindTexture(target, texture?._hardwareTexture?.underlyingResource ?? null);
-                const index = this._activeChannel * ThinEngine._TextureTargetCount + this._getTextureTargetIndex(target);
-                if (index < this._boundTexturesByTarget.length) {
-                    this._boundTexturesByTarget[index] = texture;
-                }
             }
 
             this._boundTexturesCache[this._activeChannel] = texture;
@@ -4424,7 +4133,11 @@ export class ThinEngine extends AbstractEngine {
         }
         this._gl.uniform1i(uniform, destination);
         uniform._currentState = destination;
-        this._setSamplerUnit(uniform, destination);
+        // the unit the lazy clear checks the sampler on (see WebGLPipelineContext._samplerUnits)
+        const units = uniform._samplerUnits;
+        if (units) {
+            units[uniform._samplerIndex!] = destination;
+        }
     }
 
     private _getTextureWrapMode(mode: number): number {
@@ -4567,7 +4280,6 @@ export class ThinEngine extends AbstractEngine {
             }
         }
         this._gl.uniform1iv(uniform, this._textureUnits);
-        this._setSamplerUnit(uniform, textures.length === 1 ? this._textureUnits[0] : -1);
 
         for (let index = 0; index < textures.length; index++) {
             this._setTexture(this._textureUnits[index], textures[index], true);

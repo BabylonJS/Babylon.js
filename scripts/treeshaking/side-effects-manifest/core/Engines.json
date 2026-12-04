@@ -7,6 +7,8 @@
         "Engines/AbstractEngine/abstractEngine.cubeTexture.types.ts": ["declare-module"],
         "Engines/AbstractEngine/abstractEngine.dom.ts": ["top-level-call"],
         "Engines/AbstractEngine/abstractEngine.dom.types.ts": ["declare-module"],
+        "Engines/AbstractEngine/abstractEngine.lazyClear.ts": ["top-level-call"],
+        "Engines/AbstractEngine/abstractEngine.lazyClear.types.ts": ["declare-module"],
         "Engines/AbstractEngine/abstractEngine.loadFile.ts": ["top-level-call"],
         "Engines/AbstractEngine/abstractEngine.loadFile.types.ts": ["declare-module"],
         "Engines/AbstractEngine/abstractEngine.loadingScreen.ts": ["top-level-call"],
@@ -108,6 +110,8 @@
         "Engines/engine.ts": ["bare-import"],
         "Engines/nativeEngine.ts": ["top-level-call"],
         "Engines/nullEngine.ts": ["bare-import"],
+        "Engines/thinEngine.lazyClear.ts": ["top-level-call"],
+        "Engines/thinEngine.lazyClear.types.ts": ["declare-module"],
         "Engines/thinEngine.scissor.ts": ["bare-import", "top-level-call"],
         "Engines/thinNativeEngine.types.ts": ["declare-module"],
         "Engines/webgpuEngine.ts": ["bare-import"]

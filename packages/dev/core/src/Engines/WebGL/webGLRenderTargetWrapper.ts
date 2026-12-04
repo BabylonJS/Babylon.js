@@ -308,7 +308,9 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         const gl = this._context;
         gl.bindFramebuffer(gl.FRAMEBUFFER, currentFramebuffer);
         engine._currentFramebuffer = currentFramebuffer;
-        engine._updateLazyClearArmed();
+        if (engine._lazyClearPending) {
+            engine._updateLazyClearArmed();
+        }
     }
 
     public override dispose(disposeOnlyFramebuffers = this._disposeOnlyFramebuffers): void {

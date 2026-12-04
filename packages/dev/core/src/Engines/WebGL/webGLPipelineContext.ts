@@ -29,18 +29,26 @@ export class WebGLPipelineContext implements IPipelineContext {
 
     /**
      * @internal
-     * The sampler uniforms of the program, captured once when it is set up: the texture target each reads, from its type (OpenGL ES 3.0,
-     * 2.12.6): 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D, plus 4 for an array of samplers
+     * The sampler uniforms of the program, captured once when it is set up (by the lazy clear, see _CaptureSamplers): the texture target
+     * each reads, from its type (OpenGL ES 3.0, 2.12.6): 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for
+     * TEXTURE_3D, plus 4 for an array of samplers
      */
-    public _samplerTargets: number[] = [];
+    public _samplerTargets: number[] | undefined;
 
     /**
      * @internal
      * The texture unit each sampler uniform of the program is set to (see _samplerTargets): 0 once the program is linked, then the
-     * value the engine last wrote (ThinEngine._setSamplerUnit), -1 when it is unknown. It is the state of the program, which effects
+     * value the engine last wrote (see thinEngine.lazyClear), -1 when it is unknown. It is the state of the program, which effects
      * that share it (cached pipelines) write through locations of their own: each location of a sampler points to its entry.
      */
-    public _samplerUnits: number[] = [];
+    public _samplerUnits: number[] | undefined;
+
+    /**
+     * @internal
+     * Captures the sampler uniforms of a program once it is set up (see _samplerTargets and _samplerUnits): the lazy clear sets it
+     * (see thinEngine.lazyClear)
+     */
+    public static _CaptureSamplers: Nullable<(context: WebGLPipelineContext, uniforms: { [key: string]: Nullable<WebGLUniformLocation> }) => void> = null;
 
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
@@ -105,43 +113,10 @@ export class WebGLPipelineContext implements IPipelineContext {
         samplerList.forEach((name, index) => {
             samplers[name] = index;
         });
-        this._captureSamplers(uniforms);
+        WebGLPipelineContext._CaptureSamplers?.(this, uniforms);
 
         for (const attr of engine.getAttributes(this, attributesNames)) {
             attributes.push(attr);
-        }
-    }
-
-    /**
-     * Captures the sampler uniforms of the program (see _samplerTargets) the first time, and points the locations of the effect to
-     * the unit of each (see _samplerUnits)
-     * @param uniforms the locations of the uniforms of the effect, by name
-     */
-    private _captureSamplers(uniforms: { [key: string]: Nullable<WebGLUniformLocation> }): void {
-        const gl = this.engine._gl;
-        const program = this.program;
-        // null once the context is lost: the samplers are then unknown, and every unit is checked
-        const count = gl && program ? gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) : 0;
-        const targets = this._samplerTargets;
-        const units = this._samplerUnits;
-        const capture = !targets.length;
-        for (let index = 0, sampler = 0; index < count; index++) {
-            const info = gl.getActiveUniform(program!, index);
-            const target = info ? GetSamplerTarget(gl, info.type) : -1;
-            if (target >= 0) {
-                if (capture) {
-                    targets.push(target + (info!.size > 1 ? 4 : 0));
-                    units.push(0);
-                }
-                // an array of samplers is named after its first element
-                const name = info!.name;
-                const location = uniforms[name.endsWith("[0]") ? name.substring(0, name.length - 3) : name];
-                if (location) {
-                    location._samplerUnits = units;
-                    location._samplerIndex = sampler;
-                }
-                sampler++;
-            }
         }
     }
 
@@ -701,27 +676,4 @@ export class WebGLPipelineContext implements IPipelineContext {
     public _getFragmentShaderCode(): string | null {
         return this.fragmentShader ? this.engine._getShaderSource(this.fragmentShader) : null;
     }
-}
-
-/**
- * Gets the texture target a sampler type reads (OpenGL ES 3.0, 2.12.6)
- * @param gl the context
- * @param type the type of a uniform
- * @returns 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D, -1 if the uniform is not a sampler
- */
-function GetSamplerTarget(gl: WebGL2RenderingContext, type: number): number {
-    // the constants of WebGL 2 are undefined in a WebGL 1 context
-    if (type === gl.SAMPLER_2D || type === gl.SAMPLER_2D_SHADOW || type === gl.INT_SAMPLER_2D || type === gl.UNSIGNED_INT_SAMPLER_2D) {
-        return 0;
-    }
-    if (type === gl.SAMPLER_CUBE || type === gl.SAMPLER_CUBE_SHADOW || type === gl.INT_SAMPLER_CUBE || type === gl.UNSIGNED_INT_SAMPLER_CUBE) {
-        return 1;
-    }
-    if (type === gl.SAMPLER_2D_ARRAY || type === gl.SAMPLER_2D_ARRAY_SHADOW || type === gl.INT_SAMPLER_2D_ARRAY || type === gl.UNSIGNED_INT_SAMPLER_2D_ARRAY) {
-        return 2;
-    }
-    if (type === gl.SAMPLER_3D || type === gl.INT_SAMPLER_3D || type === gl.UNSIGNED_INT_SAMPLER_3D) {
-        return 3;
-    }
-    return -1;
 }

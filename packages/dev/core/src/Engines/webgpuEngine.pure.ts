@@ -2076,7 +2076,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     // Whether the render pass a clear issued at once would have started has ended since the clear was recorded
     private _lazyClearRenderPassEnded = false;
 
-    protected override _canDeferClear(): boolean {
+    public override _canDeferClear(): boolean {
         // A clear with a scissor is drawn in the render pass. Snapshot rendering records the render passes as they are started.
         // A render pass with an open occlusion query cannot end, as issuing the clear for a draw that samples its target would do.
         const snapshotRendering = this._snapshotRendering;
@@ -2093,7 +2093,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         );
     }
 
-    protected override _lazyClearCaptureState(): void {
+    public override _lazyClearCaptureState(): void {
         this._lazyClearCheckedMaterialContext = null;
         const wrapper = this._rttRenderPassWrapper;
         this._lazyClearColorViewDescriptor = wrapper.colorAttachmentViewDescriptor;
@@ -2134,7 +2134,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         target.disableAutomaticMSAAResolve = disableAutomaticMSAAResolve;
     }
 
-    protected override _canMergeLazyClear(): boolean {
+    public override _canMergeLazyClear(): boolean {
         // a clear issued at once starts a render pass with the flags of its target: two clears merged into one start one
         return this._lazyClearFlagsUnchanged(this._currentRenderTarget);
     }
@@ -2154,7 +2154,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         );
     }
 
-    protected override _lazyClearRecorded(_depth: boolean, stencil: boolean): void {
+    public override _lazyClearRecorded(_depth: boolean, stencil: boolean): void {
         // What starting the render pass of the clear does to the state of the engine
         this._lazyClearRenderPassEnded = false;
         if (stencil) {
@@ -2195,7 +2195,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
-    protected override _issueLazyClear(
+    public override _issueLazyClear(
         target: Nullable<RenderTargetWrapper>,
         bound: boolean,
         color: Nullable<IColor4Like>,

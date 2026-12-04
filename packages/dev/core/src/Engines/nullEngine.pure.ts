@@ -307,12 +307,12 @@ export class NullEngine extends Engine {
      */
     public override _clearNow(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): void {}
 
-    protected override _canDeferClear(): boolean {
+    public override _canDeferClear(): boolean {
         const renderTarget = this._currentRenderTarget;
         return renderTarget ? !renderTarget.isMulti && this._currentFramebuffer === this._getFramebuffer(renderTarget) : this._currentFramebuffer === null;
     }
 
-    protected override _lazyClearRecorded(): void {}
+    public override _lazyClearRecorded(): void {}
 
     /**
      * @internal
@@ -338,7 +338,9 @@ export class NullEngine extends Engine {
     public override _bindUnboundFramebuffer(framebuffer: Nullable<WebGLFramebuffer>) {
         if (this._currentFramebuffer !== framebuffer) {
             this._currentFramebuffer = framebuffer;
-            this._updateLazyClearArmed();
+            if (this._lazyClearPending) {
+                this._updateLazyClearArmed();
+            }
         }
     }
 

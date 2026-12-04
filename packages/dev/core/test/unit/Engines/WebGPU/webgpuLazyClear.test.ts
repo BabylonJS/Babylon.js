@@ -9,6 +9,7 @@ import { WebGPUMaterialContext } from "core/Engines/WebGPU/webgpuMaterialContext
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Color4 } from "core/Maths/math.color";
 
+import "core/Engines/AbstractEngine/abstractEngine.lazyClear";
 import "core/Engines/AbstractEngine/abstractEngine.states";
 import "core/Engines/WebGPU/Extensions/engine.query";
 import "core/Engines/WebGPU/Extensions/engine.readTexture";
