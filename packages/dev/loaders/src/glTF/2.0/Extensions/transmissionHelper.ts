@@ -135,8 +135,8 @@ export class TransmissionHelper {
      * check after a readiness check, which renders nothing. Until then it stays in the render list, and each pass visits it again
      * (the target renders a pass per eye in multiview): it is left out of all of them when the material it is now drawn with is
      * translucent, since it would sample the capture it draws into. A mesh drawn through LOD levels is drawn as the mesh selected
-     * for its distance to the camera, so is left out of a pass when that one's materials are translucent: the target draws no
-     * submesh of that one, without failing the check, which would reset its refresh counter.
+     * for its distance to the camera, so the submeshes of that one drawn with a translucent material are left out of a pass (see
+     * _leaveOutTranslucentSubMeshes), without failing the check, which would reset the target's refresh counter.
      * @param mesh - The mesh
      * @param refreshRate - The target's refresh rate
      * @param preWarm - Whether the target checks its readiness rather than prepares a pass
@@ -161,14 +161,8 @@ export class TransmissionHelper {
         }
         if (drawnThroughLODLevels && !preWarm) {
             const drawnMesh = this._getMeshDrawnInCapture(mesh);
-            if (drawnMesh && this._translucentMeshes.has(drawnMesh)) {
-                // The target draws the submeshes of the mesh drawn, so it draws nothing of it until it is unbound, when they are
-                // restored. Failing the check instead would reset the target's refresh counter, so a target refreshed every few
-                // frames would render every frame for as long as the mesh is left out.
-                if (!this._savedSubMeshes.has(drawnMesh)) {
-                    this._savedSubMeshes.set(drawnMesh, drawnMesh.subMeshes);
-                }
-                drawnMesh.subMeshes = TransmissionHelper._NoSubMeshes;
+            // The target draws nothing for the mesh if it draws no submesh of the mesh drawn.
+            if (drawnMesh && this._leaveOutTranslucentSubMeshes(drawnMesh)) {
                 return true;
             }
         }
@@ -198,8 +192,9 @@ export class TransmissionHelper {
     private _opaqueOnlySubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
     // The submesh arrays of the meshes the opaque RT draws only part of, or nothing of, swapped out until it is unbound.
     private _savedSubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
-    // Swapped in for the meshes the opaque RT draws nothing of (see _isMeshReadyForCapture).
-    private static readonly _NoSubMeshes: SubMesh[] = [];
+    // The submeshes swapped in for a mesh drawn through LOD levels that has translucent ones, reused from a capture to the next (see
+    // _leaveOutTranslucentSubMeshes). Weak, as the mesh may be one the helper doesn't track.
+    private readonly _lodOpaqueSubMeshes = new WeakMap<AbstractMesh, SubMesh[]>();
 
     /**
      * constructor
@@ -445,6 +440,47 @@ export class TransmissionHelper {
             return mesh;
         }
         return drawnMesh;
+    }
+
+    /**
+     * Leave the submeshes of the mesh drawn for a mesh with LOD levels that are drawn with a translucent material out of a pass of the
+     * capture: the others are swapped in until the target is unbound. They are found by the materials the target draws them with
+     * now, rather than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still
+     * drawn for its source, and a material's transmission can be turned on or off without a notification.
+     * @param drawnMesh - The mesh drawn
+     * @returns Whether the target draws none of its submeshes
+     */
+    private _leaveOutTranslucentSubMeshes(drawnMesh: AbstractMesh): boolean {
+        // The mesh's own submeshes, if an earlier pass of the capture or the swap of a mixed mesh swapped them out.
+        const subMeshes = this._savedSubMeshes.get(drawnMesh) ?? drawnMesh.subMeshes;
+        if (!subMeshes) {
+            return false;
+        }
+        let opaqueSubMeshes: Nullable<SubMesh[]> = null;
+        for (let i = 0; i < subMeshes.length; i++) {
+            const material = subMeshes[i].getMaterial();
+            const adapter = material && this._getOrCreateAdapter(material);
+            if (adapter && adapter.isTranslucent()) {
+                if (!opaqueSubMeshes) {
+                    opaqueSubMeshes = this._lodOpaqueSubMeshes.get(drawnMesh) ?? [];
+                    this._lodOpaqueSubMeshes.set(drawnMesh, opaqueSubMeshes);
+                    opaqueSubMeshes.length = 0;
+                    for (let j = 0; j < i; j++) {
+                        opaqueSubMeshes.push(subMeshes[j]);
+                    }
+                }
+            } else if (opaqueSubMeshes) {
+                opaqueSubMeshes.push(subMeshes[i]);
+            }
+        }
+        const drawnSubMeshes = opaqueSubMeshes ?? subMeshes;
+        if (drawnMesh.subMeshes !== drawnSubMeshes) {
+            if (!this._savedSubMeshes.has(drawnMesh)) {
+                this._savedSubMeshes.set(drawnMesh, drawnMesh.subMeshes);
+            }
+            drawnMesh.subMeshes = drawnSubMeshes;
+        }
+        return !!opaqueSubMeshes && !opaqueSubMeshes.length;
     }
 
     /**
