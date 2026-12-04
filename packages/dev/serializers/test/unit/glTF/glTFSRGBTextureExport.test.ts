@@ -201,6 +201,24 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
     });
 
+    it("emits the specular textures it exported, even if the material changes while one is read back", async () => {
+        const color = createTexture("color", linearTexels, true);
+        const weightTexels = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+        const weight = createTexture("weight", weightTexels, true);
+        const material = createMaterial("specular", color);
+        material.metallicReflectanceTexture = weight;
+        // The color texture is replaced with the weight texture while it is read back.
+        vi.spyOn(color, "readPixels").mockImplementation(async () => {
+            material.reflectanceTexture = weight;
+            await new Promise((resolve) => setTimeout(resolve));
+            return new Uint8Array(linearTexels);
+        });
+        const { specular, imageTexelsAsync } = await exportAsync();
+
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
+        expect(await imageTexelsAsync(specular(material).weight)).toEqual(weightTexels);
+    });
+
     it("exports a delayed linear texture that has no internal texture yet", async () => {
         scene.useDelayedTextureLoading = true;
         const texture = new Texture("delayed.png", scene, { invertY: false });
