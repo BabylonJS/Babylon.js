@@ -7,11 +7,13 @@ import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { type Material } from "core/Materials/material";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { TransformNode } from "core/Meshes/transformNode";
 import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
 import { type IGLTF } from "babylonjs-gltf2interface";
 
 import { GLTF2Export } from "serializers/glTF/2.0";
+import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { EncodeLinearRGBAsSRGB, StoresSRGB } from "serializers/exportImageUtils";
 
@@ -160,7 +162,8 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(color.source).not.toBe(emissive.source);
         expect(color.sampler).toBe(emissive.sampler);
         expect(both.gltf.samplers![color.sampler!]).toEqual({ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 });
-        expect(both.roots.textures).toBe(emissiveIndex);
+        // The texture has two glTF textures and images, so it resolves to neither, but they share one sampler.
+        expect(both.roots).toEqual({ textures: undefined, images: undefined, samplers: color.sampler });
     });
 
     it("shares the sRGB encoding of a reflectance texture between materials", async () => {
@@ -195,6 +198,15 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(specular(material).color).toBe(gltf.materials![0].emissiveTexture!.index);
         expect(gltf.images).toHaveLength(1);
         expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
+    });
+
+    it("resolves no root index for an object that is not an exported texture, without throwing", () => {
+        const exporter = new GLTFExporter(scene);
+        for (const entity of [{}, new TransformNode("node", scene)]) {
+            for (const collection of ["textures", "images", "samplers"] as const) {
+                expect(exporter._getRootIndex(collection, entity)).toBeUndefined();
+            }
+        }
     });
 
     it("treats gamma-space, sRGB-buffer and sRGB-format textures as storing sRGB", () => {

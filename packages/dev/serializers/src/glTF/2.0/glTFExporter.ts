@@ -970,10 +970,31 @@ export class GLTFExporter {
         return this._materialMap.get(material);
     }
 
-    // A texture resolves to its export as stored, or else to its export as sRGB color data, such as a linear
-    // KHR_materials_specular color texture
-    private _getRootTextureIndex(texture: BaseTexture): number | undefined {
-        return (this._materialExporter.getTextureInfo(texture) ?? this._materialExporter.getTextureInfo(texture, true))?.index;
+    // The index of a texture's export in the textures, images or samplers collection. A texture can be exported both
+    // as stored and as sRGB color data, such as a linear KHR_materials_specular color texture, so it resolves only where
+    // its exports agree: the two exports have different textures and images, but share their sampler.
+    private _getRootTextureIndex(collection: "textures" | "images" | "samplers", texture: BaseTexture): number | undefined {
+        const indices = new Set<number | undefined>();
+        for (const textureInfo of [this._materialExporter.getTextureInfo(texture), this._materialExporter.getTextureInfo(texture, true)]) {
+            if (textureInfo) {
+                indices.add(collection === "textures" ? textureInfo.index : this._getTextureRootIndex(collection, textureInfo.index));
+            }
+        }
+        return indices.size === 1 ? indices.values().next().value : undefined;
+    }
+
+    private _getTextureRootIndex(collection: "images" | "samplers", textureIndex: number): number | undefined {
+        const texture = this._textures[textureIndex];
+        if (collection === "samplers") {
+            return texture?.sampler;
+        }
+        for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
+            const source = (texture?.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
+            if (typeof source === "number") {
+                return source;
+            }
+        }
+        return texture?.source;
     }
 
     /** @internal */
@@ -992,25 +1013,9 @@ export class GLTFExporter {
                 return nodeIndex === undefined ? undefined : this._nodes[nodeIndex]?.mesh;
             }
             case "textures":
-                return this._getRootTextureIndex(entity as BaseTexture);
-            case "images": {
-                const textureIndex = this._getRootTextureIndex(entity as BaseTexture);
-                if (textureIndex === undefined) {
-                    return undefined;
-                }
-                const texture = this._textures[textureIndex];
-                for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
-                    const source = (texture?.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
-                    if (typeof source === "number") {
-                        return source;
-                    }
-                }
-                return texture?.source;
-            }
-            case "samplers": {
-                const textureIndex = this._getRootTextureIndex(entity as BaseTexture);
-                return textureIndex === undefined ? undefined : this._textures[textureIndex]?.sampler;
-            }
+            case "images":
+            case "samplers":
+                return this._getRootTextureIndex(collection, entity as BaseTexture);
             case "skins": {
                 const skin = this._skinMap.get(entity as Skeleton);
                 const index = skin ? this._skins.indexOf(skin) : -1;
