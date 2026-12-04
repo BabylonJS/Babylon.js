@@ -1214,4 +1214,37 @@ describe("PrePassRenderer camera requirements", () => {
         expect(target._prePassRenderTarget.enabled).toBe(true);
         expect(helper!.enabled).toBe(true);
     });
+
+    it("configures for the screenshot camera a render target that inherits the scene's camera and that a registration hook creates as the prepass is prepared for that camera", () => {
+        // The viewport has no effect, and the screenshot camera has an effect that needs depth.
+        const shot = new FreeCamera("shot", Vector3.Zero(), scene);
+        addEffect(shot, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.enabled).toBe(false);
+
+        // A material's registration hook creates a render target that inherits the scene's camera, once armed.
+        const material = new StandardMaterial("material", scene);
+        let helper: Nullable<PrePassRenderTarget> = null;
+        let armed = false;
+        const setPrePassRenderer = material.setPrePassRenderer.bind(material);
+        material.setPrePassRenderer = (renderer: PrePassRenderer) => {
+            if (armed && !helper) {
+                const helperTexture = new RenderTargetTexture("helper", 16, scene);
+                helperTexture.useCameraPostProcesses = true;
+                helper = renderer._createRenderTarget("helper_prePassRTT", helperTexture);
+            }
+            return setPrePassRenderer(renderer);
+        };
+
+        // The screenshot readiness check prepares the prepass for the screenshot camera while the viewport is still active.
+        armed = true;
+        prePassRenderer._updateForCamera(shot);
+
+        // The hook's render target inherits the screenshot camera during the capture, and is configured for it.
+        expect(helper).not.toBeNull();
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(helper!.enabled).toBe(true);
+    });
 });
