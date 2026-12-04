@@ -1119,13 +1119,8 @@ export class GLTFMaterialExporter {
         let imageIndexPromise = this._srgbImages.get(key);
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
-                const pixels = await this._readTexelsAsSRGBAsync(babylonTexture);
-                if (!pixels) {
-                    return null;
-                }
-                const size = babylonTexture.getSize();
-                const imageData = await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
-                return await this._exportImageAsync(babylonTexture.name, imageData);
+                const imageData = await this._encodeImageAsSRGBAsync(babylonTexture);
+                return imageData ? await this._exportImageAsync(babylonTexture.name, imageData) : null;
             })();
             this._srgbImages.set(key, imageIndexPromise);
         }
@@ -1133,11 +1128,11 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Reads the texels of a texture that stores linear RGB, with the RGB encoded as sRGB.
+     * Encodes the image of a texture that stores linear RGB, with the RGB encoded as sRGB.
      * @param babylonTexture the texture
-     * @returns the texels, or null if the texture already stores sRGB, or if its texels cannot be read back, as on a NullEngine
+     * @returns the image, or null if the texture already stores sRGB, or if its texels cannot be read back or encoded, as on a NullEngine
      */
-    private async _readTexelsAsSRGBAsync(babylonTexture: BaseTexture): Promise<Nullable<Uint8Array>> {
+    private async _encodeImageAsSRGBAsync(babylonTexture: BaseTexture): Promise<Nullable<Blob>> {
         // A NullEngine cannot read texels back, and may never finish loading a texture
         const engine = babylonTexture.getInternalTexture()?.getEngine() ?? babylonTexture.getScene()?.getEngine();
         const readable = !(engine instanceof NullEngine);
@@ -1155,12 +1150,14 @@ export class GLTFMaterialExporter {
         }
         if (readable && !readError) {
             try {
-                return await ReadTexelsAsSRGBAsync(babylonTexture);
+                const pixels = await ReadTexelsAsSRGBAsync(babylonTexture);
+                const size = babylonTexture.getSize();
+                return await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
             } catch (error) {
                 readError = error;
             }
         }
-        const reason = readable ? `it could not be read back (${readError instanceof Error ? readError.message : readError})` : "a NullEngine cannot read it back";
+        const reason = readable ? `it could not be read back and encoded (${readError instanceof Error ? readError.message : readError})` : "a NullEngine cannot read it back";
         Tools.Warn(`Texture "${babylonTexture.name}" stores linear RGB, which glTF reads as sRGB here, but ${reason}. It is exported as stored.`);
         return null;
     }
