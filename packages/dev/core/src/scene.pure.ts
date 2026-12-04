@@ -5706,7 +5706,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /**
      * Applies, at the end of a frame, the camera selection that observers of its prepass checks made after the last check, when the frame drew
      * the camera that check prepared instead. The selection is dropped if the scene's selection changed since, by assignment or by a change of
-     * the active cameras in place, or if one of its cameras is no longer in the scene.
+     * the active cameras in place, or if one of its cameras is no longer in the scene. Without active cameras, the camera the frame drew stays
+     * active in that last case, and the observers of the camera change are notified of it.
      * @param selection The observers' selection, and the one the frame drew
      */
     private _applyDeferredCameraSelection(selection: IDeferredCameraSelection): void {
@@ -5726,14 +5727,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         if (selection.cameras) {
-            for (const camera of selection.cameras) {
-                if (!this._isCameraInScene(camera)) {
-                    return;
-                }
+            if (selection.cameras.every((camera) => this._isCameraInScene(camera))) {
+                this.activeCameras = selection.cameras;
             }
-            this.activeCameras = selection.cameras;
         } else if (this._isCameraInScene(selection.camera)) {
             this.activeCamera = selection.camera;
+        } else {
+            // The camera the frame drew, selected without onActiveCameraChanged, stays active: its observers are notified now.
+            this.onActiveCameraChanged.notifyObservers(this);
         }
     }
 
