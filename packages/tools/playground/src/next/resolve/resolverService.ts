@@ -2,6 +2,7 @@ import { type IDisposable } from "core/index";
 import { type ServiceDefinition } from "shared-ui-components/modularTool/modularity/serviceDefinition";
 
 import { ResolverServiceIdentity, type DeepReadonly, type IExecutionSnapshot, type IPlaygroundDocument, type IResolverService, type IRunError } from "../contracts";
+import { CreateClassicSnapshot } from "../runtime/adapters/classic/classicSnapshot";
 import { ResolveDependenciesAsync, type IResolutionOptions, type PackageVersionResolver } from "./resolutionPolicy";
 import { CreateWorkerCompiler, type IModuleCompiler } from "./workerCompiler";
 
@@ -47,6 +48,10 @@ export class ResolverService implements IResolverService, IDisposable {
             }
         } catch (error) {
             throw RunError("compile", error);
+        }
+
+        if (document.runtime === "classic") {
+            return CreateClassicSnapshot(document, compiled.modules[document.entry]);
         }
 
         try {
