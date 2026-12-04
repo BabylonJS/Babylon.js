@@ -60,6 +60,7 @@ import {
     DefaultScale,
     DefaultRotation,
     ConvertToRightHandedTransformMatrix,
+    GetTextureImageSource,
 } from "./glTFUtilities";
 import { IsNoopNode } from "../../exportUtils";
 import { BufferManager } from "./bufferManager";
@@ -1057,14 +1058,7 @@ export class GLTFExporter {
                 if (textureIndex === undefined) {
                     return undefined;
                 }
-                const texture = this._textures[textureIndex];
-                for (const extensionName of ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]) {
-                    const source = (texture?.extensions?.[extensionName] as { source?: unknown } | undefined)?.source;
-                    if (typeof source === "number") {
-                        return source;
-                    }
-                }
-                return texture?.source;
+                return GetTextureImageSource(this._textures[textureIndex]);
             }
             case "samplers": {
                 const textureIndex = this._materialExporter._getTextureInfoForGraph(entity as BaseTexture)?.index;
