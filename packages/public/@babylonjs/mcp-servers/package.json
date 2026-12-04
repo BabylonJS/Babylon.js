@@ -34,7 +34,7 @@
     },
     "scripts": {
         "build": "npm run clean && npm run build:servers && npm run copy:servers",
-        "build:servers": "npm run build -w @tools/mcp-server-core && npm run build -w @tools/nme-mcp-server && npm run build -w @tools/npe-mcp-server && npm run build -w @tools/nge-mcp-server && npm run build -w @tools/nrge-mcp-server && npm run build -w @tools/gui-mcp-server && npm run build -w @tools/flow-graph-mcp-server && npm run build -w @tools/smart-filters-mcp-server",
+        "build:servers": "npm run build -w @tools/mcp-server-core && npm run build -w @tools/snippet-loader && npm run build -w @tools/nge-mcp-common && npm run build -w @tools/nme-mcp-server && npm run build -w @tools/npe-mcp-server && npm run build -w @tools/nge-mcp-server && npm run build -w @tools/nrge-mcp-server && npm run build -w @tools/gui-mcp-server && npm run build -w @tools/flow-graph-mcp-server && npm run build -w @tools/smart-filters-mcp-server",
         "clean": "rimraf dist",
         "copy:servers": "node scripts/copyMcpServers.mjs"
     },

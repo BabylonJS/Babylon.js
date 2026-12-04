@@ -21,24 +21,24 @@
         "watch": "build-tools -c dev-watch --packages \"inspector-legacy\" -wa"
     },
     "devDependencies": {
+        "@dev/addons": "^1.0.0",
         "@dev/core": "^1.0.0",
         "@dev/gui": "^1.0.0",
         "@dev/loaders": "^1.0.0",
         "@dev/materials": "^1.0.0",
         "@dev/serializers": "^1.0.0",
-        "@dev/addons": "^1.0.0",
         "@dev/shared-ui-components": "^1.0.0",
         "@fortawesome/fontawesome-svg-core": "^7.3.1",
         "@fortawesome/free-regular-svg-icons": "^7.3.1",
         "@fortawesome/free-solid-svg-icons": "^7.3.1",
         "@fortawesome/react-fontawesome": "^3.5.0",
-        "@types/react": "^18.3.31",
+        "@types/react": "^18.3.32",
         "@types/react-dom": "^18.3.7",
         "gif.js.optimized": "^1.0.1",
         "re-resizable": "^6.11.2",
         "react": "^18.3.1",
-        "split.js": "^1.6.5",
-        "react-dom": "^18.3.1"
+        "react-dom": "^18.3.1",
+        "split.js": "^1.6.5"
     },
     "sideEffects": false
 }

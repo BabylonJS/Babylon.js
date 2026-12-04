@@ -1,0 +1,6 @@
+{
+    "jsonPayload": "{\"version\":3,\"code\":\"unused because unicode is authoritative\",\"unicode\":\"eyJmb3JtYXRWZXJzaW9uIjozLCJleGVjdXRpb25Db250cmFjdCI6MSwicnVudGltZSI6ImVzbS1tb2R1bGUiLCJsYW5ndWFnZSI6IkpTIiwiZW50cnkiOiJzcmMvaW5kZXguanMiLCJmaWxlcyI6eyJzcmMvaW5kZXguanMiOiIvLyBjYWbDqSJ9LCJiYWNrZW5kIjoiYXV0byIsImZyYW1ld29yayI6eyJjaGFubmVsIjoicHJldmlldyJ9LCJpbXBvcnRzIjp7fX0=\"}",
+    "name": "Unicode server fixture",
+    "description": "",
+    "tags": ""
+}
