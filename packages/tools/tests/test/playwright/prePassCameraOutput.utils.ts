@@ -414,8 +414,8 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                 // The scene render target makes the prepass check after the render targets update the prepass for the viewport. Each update applies
                 // image processing by post-process again, and an observer of the image processing configuration switches between the two cameras
                 // then, until the render targets end: the checks stop after the fourth, which prepares the capture camera, and the observer selects
-                // the viewport again. The capture camera must become active and draw in that frame with its prepass, and the viewport, made active
-                // again, with SSAO2 in the next frame.
+                // the viewport again, once. The capture camera must draw in that frame with its prepass, and the viewport, which becomes active at
+                // the end of that frame without being selected again, with SSAO2 in the next frame.
                 if (!prePassRenderer.enabled) {
                     throw new Error("The viewport has SSAO2, but the prepass is disabled");
                 }
@@ -459,7 +459,6 @@ const runScenarioAsync = async (page: Page, scenario: Scenario): Promise<Scenari
                         }
                         if (switchFrame && result.activeCameraAfterSwitch === undefined) {
                             result.activeCameraAfterSwitch = scene.activeCamera?.name;
-                            scene.activeCamera = viewport;
                         } else if (switchFrame) {
                             engine.stopRenderLoop();
                             resolve();
@@ -772,16 +771,18 @@ export const evaluatePrePassCameraOutputTests = (engineName: EngineName) => {
         expect(result.attachmentsAtViewportDraw).toEqual({ depth: true, normal: true });
     });
 
-    test(`Observers switching cameras on every prepass check make the camera checked last active and draw it with its prepass on ${engineName}`, async ({ page }) => {
+    test(`Observers switching cameras on every prepass check draw the camera checked last with its prepass, and their last camera in the next frame on ${engineName}`, async ({
+        page,
+    }) => {
         const result = await runScenarioAsync(page, "imageProcessingSwitchLimit");
 
-        // The capture camera, prepared by the fourth check, becomes active and draws in the frame of the switch, and the viewport, made active
-        // again, draws in the next frame with SSAO2.
+        // The capture camera, prepared by the fourth check, draws in the frame of the switch, and the viewport, which the observer selected last,
+        // becomes active at the end of that frame and draws in the next frame with SSAO2.
         expect(result.draws).toEqual([
             { camera: "capture", prePass: { enabled: false, sceneTarget: false, ssao: false }, depth: false, normal: false },
             { camera: "viewport", prePass: viewportPrePass, depth: true, normal: true },
         ]);
-        expect(result.activeCameraAfterSwitch).toBe("capture");
+        expect(result.activeCameraAfterSwitch).toBe("viewport");
     });
 
     test(`A camera-inheriting render target after one with its own SSAO2 camera uses the screenshot camera on ${engineName}`, async ({ page }) => {
