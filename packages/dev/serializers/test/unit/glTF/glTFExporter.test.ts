@@ -13,6 +13,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Logger } from "core/Misc/logger";
+import { Tools } from "core/Misc/tools";
 import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
@@ -798,5 +799,23 @@ describe("glTF exporter", () => {
                 ]);
             });
         }
+
+        it("loads the image of a map loaded from a URL without keeping its bytes only once", async () => {
+            const url = "https://example.invalid/color.png";
+            // The mock is typed after the last overload of LoadFileAsync, which loads a string, so cast the one that loads bytes.
+            const loadBytesAsync = async () => twoPixelRgbaPng.slice().buffer;
+            const load = vi.spyOn(Tools, "LoadFileAsync").mockImplementation(loadBytesAsync as unknown as typeof Tools.LoadFileAsync);
+            const color = new Texture(url, testScene.scene);
+            color.name = "color";
+            material.specularColorTexture = color;
+
+            const { gltf, imageBytes } = await exportGltfAsync();
+
+            // Once to check that the map can be written on a NullEngine, and the exporter writes those bytes.
+            expect(load.mock.calls.filter(([loaded]) => loaded === url)).toHaveLength(1);
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, specularColorTexture: { index: 0 }, extensions: edgeColor });
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            expect(warnings).toEqual([]);
+        });
     });
 });

@@ -221,6 +221,10 @@ export class GLTFMaterialExporter {
     // Mapping of internal textures to images to avoid exporting duplicate images
     private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
 
+    // The image bytes looked up for each internal texture and requested MIME type, shared by whatever asks for them
+    // during the export, so that the bytes of a texture loaded from a URL without keeping them are loaded only once
+    private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
+
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
@@ -1067,17 +1071,30 @@ export class GLTFMaterialExporter {
     /**
      * Gets the image bytes a texture was loaded from, when the exporter writes them as they are rather than reading
      * the texture back: bytes of a type glTF supports, and of the type the texture asks for, if it asks for one.
+     * The bytes are looked up once per internal texture and requested MIME type for the export.
      * @param babylonTexture The texture
      * @returns The bytes and their MIME type, or null when the exporter reads the texture back
      * @internal
      */
     public async _getCachedImageToExportAsync(babylonTexture: BaseTexture): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
-        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
-        const cache = await GetCachedImageAsync(babylonTexture);
-        if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
-            return { data: cache.data, mimeType: cache.mimeType };
+        const internalTexture = babylonTexture.getInternalTexture();
+        if (!internalTexture) {
+            return null;
         }
-        return null;
+        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+        const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
+        let lookup = this._cachedImageLookups.get(key);
+        if (!lookup) {
+            lookup = (async () => {
+                const cache = await GetCachedImageAsync(babylonTexture);
+                if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
+                    return { data: cache.data, mimeType: cache.mimeType };
+                }
+                return null;
+            })();
+            this._cachedImageLookups.set(key, lookup);
+        }
+        return await lookup;
     }
 
     private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
