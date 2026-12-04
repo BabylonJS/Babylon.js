@@ -156,5 +156,14 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8
         }
     }
     // Read the texels as stored, without the display gamma a render target readback otherwise applies to a linear texture
-    return EncodeLinearRGBAsSRGB(await GetTextureDataAsync(texture, undefined, undefined, 0, 0, false, 0, false));
+    const texels = EncodeLinearRGBAsSRGB(await GetTextureDataAsync(texture, undefined, undefined, 0, 0, false, 0, false));
+    // WebGPU reads BGRA textures back in storage order, as the KTX2 encoder also handles
+    if (texture.textureFormat === Constants.TEXTUREFORMAT_BGRA && texture.getInternalTexture()?.getEngine().isWebGPU) {
+        for (let i = 0; i < texels.length; i += 4) {
+            const blue = texels[i];
+            texels[i] = texels[i + 2];
+            texels[i + 2] = blue;
+        }
+    }
+    return texels;
 }
