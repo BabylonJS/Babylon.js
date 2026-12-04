@@ -29,6 +29,8 @@ export interface ISaveResult {
 export interface IDocumentService extends IService<typeof DocumentServiceIdentity> {
     /** The current document. Deeply read-only; change it through the service operations. */
     readonly document: DeepReadonly<IPlaygroundDocument>;
+    /** Increments on new, load, or other wholesale replacement, but not on file edits, metadata changes, saves, or forks. */
+    readonly documentGeneration: number;
     /** Snippet metadata. */
     readonly metadata: Readonly<IDocumentMetadata>;
     /** Where the document came from. */
