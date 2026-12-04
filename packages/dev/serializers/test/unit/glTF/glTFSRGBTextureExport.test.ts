@@ -328,11 +328,11 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         } as unknown as ReturnType<InternalTexture["getEngine"]>);
     }
 
-    // Linear textures with nonzero RGB and alpha whose texels cannot be read back without drawing them, or on their engine.
-    // The export as stored would read them back the same way.
+    // Textures with nonzero RGB and alpha whose texels cannot be read back without drawing them, or on their engine. The
+    // export as stored would read them back the same way. The second element is the cause, which the readback reports.
     const unreadableTextures: [string, string, () => Texture][] = [
         [
-            "float texture on an engine that cannot read it back",
+            "linear float texture on an engine that cannot read it back",
             "float",
             () => {
                 const texture = createFloatTexture("float", Constants.TEXTUREFORMAT_RGBA, false);
@@ -343,7 +343,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
             },
         ],
         [
-            "compressed texture",
+            "linear compressed texture",
             "compressed",
             () => {
                 const texture = createTexture("compressed", linearTexels, true);
@@ -352,7 +352,16 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
             },
         ],
         [
-            "3D texture",
+            "compressed texture that stores sRGB",
+            "compressed",
+            () => {
+                const texture = createTexture("srgbCompressed", linearTexels, true);
+                texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+                return texture;
+            },
+        ],
+        [
+            "linear 3D texture",
             "3D",
             () => {
                 const texture = createTexture("volume", linearTexels, true);
@@ -362,42 +371,47 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         ],
     ];
 
-    it.each(unreadableTextures)("omits a linear %s if it has no cached image file, without reading it back or drawing it", async (_, reason, create) => {
-        const texture = create();
-        await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow(reason);
-        const readPixels = vi.spyOn(texture, "readPixels");
-        const material = createMaterial("specular", texture);
-        material.metallicReflectanceTexture = texture;
-        // A blend mode other than the post-process default, which drawing the texture would replace
+    // The specular slots a texture can fill, and how a material fills them with it.
+    const specularSlots: [string[], (material: PBRMaterial, texture: Texture) => void][] = [
+        [["specularColorTexture"], (material, texture) => (material.reflectanceTexture = texture)],
+        [
+            ["specularTexture"],
+            (material, texture) => {
+                material.reflectanceTexture = null;
+                material.metallicReflectanceTexture = texture;
+            },
+        ],
+        [
+            ["specularColorTexture", "specularTexture"],
+            (material, texture) => {
+                material.reflectanceTexture = texture;
+                material.metallicReflectanceTexture = texture;
+            },
+        ],
+    ];
+
+    // Each unreadable texture in each slot: its description, the slots, its cause, how it is created, and how a material fills the slots
+    const unreadableSlotCases: [string, string, string, () => Texture, string[], (material: PBRMaterial, texture: Texture) => void][] = [];
+    for (const [name, reason, create] of unreadableTextures) {
+        for (const [slots, assign] of specularSlots) {
+            unreadableSlotCases.push([name, slots.join(" and "), reason, create, slots, assign]);
+        }
+    }
+
+    // Detects drawing on the engine: a draw replaces this blend mode, and a drawn readback ends by reading the framebuffer,
+    // which a NullEngine cannot do.
+    function watchEngineState() {
         engine.setAlphaMode(Constants.ALPHA_ADD);
         const setAlphaMode = vi.spyOn(engine, "setAlphaMode");
-        // A NullEngine cannot read its framebuffer back, which reading a texture back by drawing it ends with.
         const readFramebuffer = vi.spyOn(engine, "readPixels").mockImplementation(async (_x, _y, width, height) => new Uint8Array(width * height * 4));
-        const warn = vi.spyOn(Logger, "Warn");
-        try {
-            const { gltf } = await exportAsync();
-
-            expect(readPixels).not.toHaveBeenCalled();
+        return () => {
             expect(readFramebuffer).not.toHaveBeenCalled();
             expect(setAlphaMode).not.toHaveBeenCalled();
             expect(engine.getAlphaMode()).toBe(Constants.ALPHA_ADD);
-            // No image, texture or sampler is written for it, and the extension keeps its factor.
-            expect(gltf.images ?? []).toHaveLength(0);
-            expect(gltf.textures ?? []).toHaveLength(0);
-            expect(gltf.samplers ?? []).toHaveLength(0);
-            expect(gltf.materials![0].extensions?.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "${texture.name}" stores linear RGB`));
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining("no cached image file to export as stored. It is not exported."));
-            expect(warn).toHaveBeenCalledWith(
-                `Material "specular" is exported without its KHR_materials_specular specularColorTexture and specularTexture, since texture "${texture.name}" is not exported.`
-            );
-        } finally {
-            warn.mockRestore();
-        }
-    });
+        };
+    }
 
-    it.each(unreadableTextures)("exports the cached image file of a linear %s as stored, without reading it back or drawing it", async (_, reason) => {
-        const texture = createCachedTexture(reason);
+    function setCause(texture: Texture, reason: string): void {
         const internal = texture.getInternalTexture()!;
         if (reason === "float") {
             internal.type = Constants.TEXTURETYPE_FLOAT;
@@ -407,26 +421,76 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         } else {
             internal.is3D = true;
         }
+    }
+
+    it.each(unreadableSlotCases)("omits a %s that has no cached image file from %s, without reading it back or drawing it", async (_, __, reason, create, slots, assign) => {
+        const texture = create();
+        await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow(reason);
         const readPixels = vi.spyOn(texture, "readPixels");
-        engine.setAlphaMode(Constants.ALPHA_ADD);
-        const setAlphaMode = vi.spyOn(engine, "setAlphaMode");
-        const warn = vi.spyOn(Logger, "Warn");
         const material = createMaterial("specular", texture);
-        material.emissiveTexture = texture;
+        assign(material, texture);
+        const checkEngineState = watchEngineState();
+        const warn = vi.spyOn(Logger, "Warn");
         try {
-            const { gltf, specular, imageTexelsAsync } = await exportAsync();
+            const { gltf } = await exportAsync();
 
             expect(readPixels).not.toHaveBeenCalled();
-            expect(setAlphaMode).not.toHaveBeenCalled();
-            expect(engine.getAlphaMode()).toBe(Constants.ALPHA_ADD);
-            // The cached image file is written once, for both slots.
-            expect(specular(material).color).toBe(gltf.materials![0].emissiveTexture!.index);
-            expect(gltf.images).toHaveLength(1);
-            expect(await imageTexelsAsync(specular(material).color)).toEqual(Array.from(OnePixelRedPng));
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "${reason}.png" stores linear RGB`));
+            checkEngineState();
+            // No image, texture or sampler is written for it, and the extension keeps its factor.
+            expect(gltf.images ?? []).toHaveLength(0);
+            expect(gltf.textures ?? []).toHaveLength(0);
+            expect(gltf.samplers ?? []).toHaveLength(0);
+            expect(gltf.materials![0].extensions?.KHR_materials_specular).toEqual({ specularFactor: 0.5 });
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "${texture.name}" is not exported, since`));
+            for (const slot of slots) {
+                expect(warn).toHaveBeenCalledWith(`Material "specular" is exported without its KHR_materials_specular ${slot}, since texture "${texture.name}" is not exported.`);
+            }
         } finally {
             warn.mockRestore();
         }
+    });
+
+    it("does not refer to the export as stored that another slot writes for a specular texture it omits", async () => {
+        const color = createTexture("color", linearTexels, true);
+        const weight = unreadableTextures[0][2]();
+        const material = createMaterial("specular", color);
+        material.metallicReflectanceTexture = weight;
+        // The emissive slot is exported as stored, as in any slot.
+        material.emissiveTexture = weight;
+        const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+        expect(gltf.materials![0].emissiveTexture).toBeDefined();
+        expect(specular(material).weight).toBeUndefined();
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
+    });
+
+    it.each(
+        unreadableSlotCases.map(
+            ([name, slots, reason, , slotNames, assign]) => [name.replace("linear ", ""), slots, reason, slotNames, assign] as [string, string, string, string[], typeof assign]
+        )
+    )("exports the cached image file of a %s as stored in %s, shared with another slot, without reading it back or drawing it", async (name, _, reason, slots, assign) => {
+        const texture = createCachedTexture(reason);
+        setCause(texture, reason);
+        if (name.includes("sRGB")) {
+            texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+        }
+        const readPixels = vi.spyOn(texture, "readPixels");
+        const checkEngineState = watchEngineState();
+        const material = createMaterial("specular", texture);
+        assign(material, texture);
+        material.emissiveTexture = texture;
+        const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+        expect(readPixels).not.toHaveBeenCalled();
+        checkEngineState();
+        // The cached image file is written once, for every slot.
+        const emissiveIndex = gltf.materials![0].emissiveTexture!.index;
+        const exported = specular(material);
+        for (const slot of slots) {
+            expect(slot === "specularColorTexture" ? exported.color : exported.weight).toBe(emissiveIndex);
+        }
+        expect(gltf.images).toHaveLength(1);
+        expect(await imageTexelsAsync(emissiveIndex)).toEqual(Array.from(OnePixelRedPng));
     });
 
     it("expands a single-channel float readback to RGBA before encoding it", async () => {

@@ -1,4 +1,4 @@
-import { type IMaterial, type IKHRMaterialsSpecular, type IEXTMaterialsSpecularEdgeColor } from "babylonjs-gltf2interface";
+import { type IMaterial, type IKHRMaterialsSpecular, type IEXTMaterialsSpecularEdgeColor, type ITextureInfo } from "babylonjs-gltf2interface";
 import { type IGLTFExporterExtensionV2 } from "../glTFExporterExtension";
 import { GLTFExporter } from "../glTFExporter";
 import { type Material } from "core/Materials/material";
@@ -6,8 +6,15 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
 import { Logger } from "core/Misc/logger";
+import { type Nullable } from "core/types";
 
 const NAME = "KHR_materials_specular";
+
+// The textures a PBR material's specular slots were exported from, and their exports. A slot whose texture is not exported has none.
+type ExportedSpecularTextures = Pick<PBRMaterial, "reflectanceTexture" | "metallicReflectanceTexture"> & {
+    specularColorTexture: Nullable<ITextureInfo>;
+    specularTexture: Nullable<ITextureInfo>;
+};
 
 /**
  * [Specification](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_specular/README.md)
@@ -27,8 +34,8 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
 
     private _wasUsed = false;
 
-    // The textures each PBR material's specular slots were exported from, which the material refers to even if it changes meanwhile
-    private _exportedTextures = new Map<Material, Pick<PBRMaterial, "reflectanceTexture" | "metallicReflectanceTexture">>();
+    // The specular textures each PBR material was exported with, which the material refers to even if it changes meanwhile
+    private _exportedTextures = new Map<Material, ExportedSpecularTextures>();
 
     constructor(exporter: GLTFExporter) {
         this._exporter = exporter;
@@ -55,18 +62,30 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (babylonMaterial instanceof PBRMaterial) {
             if (this._isExtensionEnabled(babylonMaterial)) {
                 const { metallicReflectanceTexture, reflectanceTexture } = babylonMaterial;
-                this._exportedTextures.set(babylonMaterial, { metallicReflectanceTexture, reflectanceTexture });
+                const exported: ExportedSpecularTextures = { metallicReflectanceTexture, reflectanceTexture, specularColorTexture: null, specularTexture: null };
+                this._exportedTextures.set(babylonMaterial, exported);
+                // The textures are exported here rather than returned, so that neither is drawn or written from texels the engine
+                // cannot read back
+                const materialExporter = this._exporter._materialExporter;
                 if (reflectanceTexture) {
                     // glTF reads the specular color texture as sRGB, so a reflectance texture that stores linear RGB is encoded as sRGB
-                    if (!(await this._exporter._materialExporter.exportTextureAsync(reflectanceTexture, null, true))) {
-                        const slots = metallicReflectanceTexture === reflectanceTexture ? "specularColorTexture and specularTexture" : "specularColorTexture";
-                        Logger.Warn(`Material "${babylonMaterial.name}" is exported without its ${NAME} ${slots}, since texture "${reflectanceTexture.name}" is not exported.`);
-                    }
+                    exported.specularColorTexture = await materialExporter.exportVerifiedTextureAsync(reflectanceTexture, true);
                 }
                 // glTF reads the specular texture from alpha, which the encoding keeps, so a metallic reflectance texture
                 // that is also the reflectance texture is exported once, as the color texture
-                if (metallicReflectanceTexture && metallicReflectanceTexture !== reflectanceTexture) {
-                    additionalTextures.push(metallicReflectanceTexture);
+                if (metallicReflectanceTexture) {
+                    exported.specularTexture =
+                        metallicReflectanceTexture === reflectanceTexture
+                            ? exported.specularColorTexture
+                            : await materialExporter.exportVerifiedTextureAsync(metallicReflectanceTexture);
+                }
+                for (const [slot, texture, textureInfo] of [
+                    ["specularColorTexture", reflectanceTexture, exported.specularColorTexture],
+                    ["specularTexture", metallicReflectanceTexture, exported.specularTexture],
+                ] as const) {
+                    if (texture && !textureInfo) {
+                        Logger.Warn(`Material "${babylonMaterial.name}" is exported without its ${NAME} ${slot}, since texture "${texture.name}" is not exported.`);
+                    }
                 }
                 return additionalTextures;
             }
@@ -108,12 +127,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 node.extensions = node.extensions || {};
 
                 const materialExporter = this._exporter._materialExporter;
-                const textures = this._exportedTextures.get(babylonMaterial) ?? babylonMaterial;
-                const reflectanceTexture = materialExporter.getTextureInfo(textures.reflectanceTexture, true) ?? undefined;
+                const exported = this._exportedTextures.get(babylonMaterial);
+                const reflectanceTexture = (exported ? exported.specularColorTexture : materialExporter.getTextureInfo(babylonMaterial.reflectanceTexture, true)) ?? undefined;
                 const metallicReflectanceTexture =
-                    textures.metallicReflectanceTexture === textures.reflectanceTexture
-                        ? reflectanceTexture
-                        : (materialExporter.getTextureInfo(textures.metallicReflectanceTexture) ?? undefined);
+                    (exported
+                        ? exported.specularTexture
+                        : babylonMaterial.metallicReflectanceTexture === babylonMaterial.reflectanceTexture
+                          ? reflectanceTexture
+                          : materialExporter.getTextureInfo(babylonMaterial.metallicReflectanceTexture)) ?? undefined;
                 const metallicF0Factor = babylonMaterial.metallicF0Factor == 1.0 ? undefined : babylonMaterial.metallicF0Factor;
                 const metallicReflectanceColor = babylonMaterial.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0)
                     ? undefined
