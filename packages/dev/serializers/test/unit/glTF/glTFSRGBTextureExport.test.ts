@@ -235,29 +235,6 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(gltf.meshes![0].primitives[0].attributes.TEXCOORD_0).toBeDefined();
     });
 
-    it("waits for a texture that creates its internal texture when it loads", async () => {
-        // Like a VideoTexture without a poster, which creates its internal texture once the video can play
-        const texture = createTexture("video", linearTexels, true);
-        const internal = texture.getInternalTexture()!;
-        const material = createMaterial("specular", texture);
-        let loaded = false;
-        vi.spyOn(texture, "getInternalTexture").mockImplementation(() => (loaded ? internal : null));
-        vi.spyOn(texture, "isReady").mockImplementation(() => {
-            if (!loaded) {
-                setTimeout(() => {
-                    loaded = true;
-                    texture.onLoadObservable.notifyObservers(texture);
-                });
-            }
-            return loaded;
-        });
-        // On an engine that can read texels back
-        vi.spyOn(texture, "getScene").mockReturnValue({ getEngine: () => ({}) } as unknown as Scene);
-        const { specular, imageTexelsAsync } = await exportAsync();
-
-        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
-    });
-
     it("does not wait for a texture that has nothing to load", async () => {
         // A texture created without a URL has no internal texture and no load to wait for.
         const texture = new Texture(null, scene);

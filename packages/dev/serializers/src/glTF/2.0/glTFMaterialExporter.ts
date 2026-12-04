@@ -1124,9 +1124,8 @@ export class GLTFMaterialExporter {
         let readError: unknown;
         if (readable) {
             try {
-                // A Texture created without a URL has no internal texture, and never loads until it is given one. Other textures, such as
-                // a VideoTexture, can create their internal texture when they load.
-                if (!internalTexture && babylonTexture.constructor === Texture && !(babylonTexture as Texture).url) {
+                // A texture that has no internal texture once its delayed load has started, such as one created without a URL, never loads
+                if (!internalTexture) {
                     throw new Error("it has nothing to load");
                 }
                 // A loader can set the color space of a texture once it has loaded
