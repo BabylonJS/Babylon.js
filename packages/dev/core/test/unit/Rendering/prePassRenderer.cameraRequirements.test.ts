@@ -7,6 +7,7 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { PrePassRenderTarget } from "core/Materials/Textures/prePassRenderTarget";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { Color4 } from "core/Maths/math.color";
 import { Vector3 } from "core/Maths/math.vector";
 import { type Nullable } from "core/types";
 import { ImageProcessingPostProcess } from "core/PostProcesses/imageProcessingPostProcess";
@@ -311,6 +312,65 @@ describe("PrePassRenderer camera requirements", () => {
         expect(names(frame.bound)).toEqual(["other"]);
         expect(names(frame.cleared)).toEqual(["other"]);
     });
+
+    it.each([{ activeCameras: false }, { activeCameras: true }])(
+        "binds and clears the output render target of a camera whose only prepass effect an image processing observer detaches during the check after the render targets (active cameras: $activeCameras)",
+        ({ activeCameras }) => {
+            // The viewport draws to an output render target, and has image processing and an effect that needs depth.
+            const viewport = scene.activeCamera!;
+            const output = new RenderTargetTexture("viewportOutput", 16, scene);
+            output.clearColor = new Color4(1, 0, 0, 1);
+            viewport.outputRenderTarget = output;
+            new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+            const effect = addEffect(viewport, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+            if (activeCameras) {
+                scene.activeCameras = [viewport];
+            }
+            // The null engine has no draw buffers to bind the prepass attachments to.
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            scene.render();
+            expect(prePassRenderer.enabled).toBe(true);
+
+            // A scene render target makes the check after the render targets update the prepass for the viewport. An observer of the notification
+            // of that update detaches the effect, which the viewport alone needed, without switching cameras.
+            const target = new RenderTargetTexture("target", 16, scene);
+            target.renderList = [];
+            scene.customRenderTargets.push(target);
+            let detaching = false;
+            target.onAfterRenderObservable.addOnce(() => {
+                prePassRenderer.markAsDirty();
+                detaching = true;
+            });
+            scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+                if (detaching) {
+                    detaching = false;
+                    viewport.detachPostProcess(effect);
+                }
+            });
+            // Whether the output render target is bound at each clear of it, and whether that clear includes the color.
+            const clears: { bound: boolean; color: boolean }[] = [];
+            const clear = engine.clear;
+            vi.spyOn(engine, "clear").mockImplementation((color, backBuffer, depth, stencil) => {
+                if (color === output.clearColor) {
+                    clears.push({ bound: engine._currentRenderTarget === output.renderTarget, color: backBuffer });
+                }
+                clear.call(engine, color, backBuffer, depth, stencil);
+            });
+            const atDraw: boolean[] = [];
+            scene.onBeforeCameraRenderObservable.add(() => {
+                atDraw.push(prePassRenderer.enabled);
+            });
+
+            scene.render();
+
+            // The check runs again for the viewport, whose prepass is disabled: its output render target is bound and its color cleared before it
+            // draws.
+            expect(viewport._postProcesses.indexOf(effect)).toBe(-1);
+            expect(atDraw).toEqual([false]);
+            expect(clears[0]).toEqual({ bound: true, color: true });
+            expect(clears.every((entry) => entry.bound)).toBe(true);
+        }
+    );
 
     it("draws a camera that an image processing observer makes active during the check after the render targets with the prepass of its effect", () => {
         const viewport = scene.activeCamera!;
