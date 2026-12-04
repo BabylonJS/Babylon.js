@@ -415,7 +415,10 @@ export class TransmissionHelper {
     /**
      * Get the mesh the opaque target draws for a mesh of its render list, as it prepares a pass: the LOD level selected for the
      * mesh's distance to the camera. It is selected as the target selects it next, and recorded for the frame like the target and
-     * the scene record it, so that the target doesn't select it again.
+     * the scene record it, so that the target doesn't select it again. A selection that runs application code (the scene's custom
+     * selector, or the callback of the mesh that has the levels) may change the materials meshes are drawn with in the pass, or their
+     * submeshes: the meshes drawn through LOD levels get their own submeshes back before it, and are resolved again after it (see
+     * _leaveOutTranslucentSubMeshes). The meshes the target dispatched before are dispatched already.
      * @param mesh - The mesh
      * @returns The mesh drawn, or null if none is
      */
@@ -429,6 +432,11 @@ export class TransmissionHelper {
         const currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD;
         let selected = currentLOD.get(camera);
         if (!selected || selected[1] !== frameId) {
+            const source = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : (mesh as Mesh);
+            // Unset unless the application sets them, though typed as always set.
+            if (!!scene.customLODSelector || !!source.onLODLevelSelection) {
+                this._restoreLODSubMeshes();
+            }
             const lod = scene.customLODSelector ? scene.customLODSelector(mesh, camera) : mesh.getLOD(camera);
             if (selected) {
                 selected[0] = lod;
@@ -452,7 +460,8 @@ export class TransmissionHelper {
      * whatever runs after (see _restoreLODSubMeshes). They are found by the materials the target draws them with in the pass, rather
      * than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still drawn for
      * its source, and a material's transmission can be turned on or off without a notification. They are found once per pass for all
-     * the meshes drawn as the mesh, as the instances of a source that select the same level.
+     * the meshes drawn as the mesh, as the instances of a source that select the same level, unless a selection that may change the
+     * materials comes in between (see _getMeshDrawnInCapture).
      * @param drawnMesh - The mesh drawn
      * @returns Whether the target draws none of its submeshes
      */
@@ -496,7 +505,8 @@ export class TransmissionHelper {
     /**
      * Give the meshes drawn through LOD levels the submeshes the pass the opaque target dispatched swapped out of them (see
      * _leaveOutTranslucentSubMeshes): the rendering manager draws the submeshes dispatched to it, so none is drawn differently, and a
-     * submesh the application adds to such a mesh as the target renders is added to the mesh's own submeshes.
+     * submesh the application adds to such a mesh as the target renders is added to the mesh's own submeshes. The meshes are resolved
+     * again in the next pass, or after a selection that may change their materials (see _getMeshDrawnInCapture).
      */
     private _restoreLODSubMeshes(): void {
         const swappedEntries = this._lodSubMeshesSwappedInPass.entries();

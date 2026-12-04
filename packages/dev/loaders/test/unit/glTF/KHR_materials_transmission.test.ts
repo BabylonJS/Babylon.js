@@ -767,6 +767,40 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         isTranslucent.mockRestore();
     });
 
+    it("should find the translucent submeshes of an LOD level again after a selection callback, which may change its materials", async () => {
+        await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
+        await scene.whenReadyAsync();
+
+        const helper = getTransmissionHelper(scene);
+        const source = CreateBox("source", {}, scene);
+        source.material = new PBRMaterial("plain", scene);
+        source.position.z = 100;
+        source.isVisible = false;
+        const lowDetail = CreateBox("lowDetail", {}, scene);
+        const lowDetailMaterial = new PBRMaterial("lowDetailMaterial", scene);
+        lowDetail.material = lowDetailMaterial;
+        source.addLODLevel(50, lowDetail);
+        const distant = source.createInstance("distant");
+        distant.position.z = 200;
+        // The application turns the refraction of the level on for the meshes drawn as it farther than a distance.
+        let refractionDistance = 250;
+        source.onLODLevelSelection = (distance) => {
+            lowDetailMaterial.subSurface.isRefractionEnabled = distance > refractionDistance;
+        };
+        await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const drawCaptureMeshes = () => drawCapture(target, [source, lowDetail, distant]).map((subMesh) => subMesh.getMesh());
+
+        expect(drawCaptureMeshes()).toContain(lowDetail);
+        // In the next frame, the hidden source, first in the render list, selects the level with its refraction off, but only the
+        // distant instance draws it, with its refraction on.
+        refractionDistance = 150;
+        (scene as any)._frameId++;
+        const drawnMeshes = drawCaptureMeshes();
+        expect(lowDetailMaterial.subSurface.isRefractionEnabled).toBe(true);
+        expect(drawnMeshes).not.toContain(lowDetail);
+    });
+
     it("should draw all the submeshes of a mirrored instance into the capture again once the mixed material of its source is replaced", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
