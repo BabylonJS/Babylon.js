@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { BezierCurve } from "../../../src/Maths/math.path";
+import { BezierCurve, Path3D } from "../../../src/Maths/math.path";
+import { Vector3 } from "../../../src/Maths/math.vector";
 import { BezierCurveEase } from "../../../src/Animations/easing";
 
 // The y value of the curve at x = t, found by bisection on the curve parameter
@@ -79,5 +80,35 @@ describe("BezierCurveEase", () => {
         const ease = new BezierCurveEase(0.4, 0, 1, 1);
         expect(ease.ease(1)).toBe(1);
         expect(ease.ease(0)).toBe(0);
+    });
+});
+
+describe("Path3D.slice", () => {
+    it.each([
+        { end: 0.5, x: [0, 2] },
+        { end: 0.75, x: [0, 2, 3] },
+        { end: 1, x: [0, 2, 4] },
+    ])("keeps a single endpoint at $end", ({ end, x }) => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(4, 0, 0)]);
+        const sliced = path.slice(0, end);
+        expect(sliced.getPoints().map((point) => point.x)).toEqual(x);
+        expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
+    });
+
+    it("keeps one endpoint when interpolation rounds back to the previous vertex", () => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(7, 0, 0), new Vector3(100, 0, 0)]);
+        const sliced = path.slice(0, 0.07);
+        expect(sliced.getPoints().map((point) => point.x)).toEqual([0, 7]);
+        expect(sliced.getTangentAt(1).asArray()).toEqual([1, 0, 0]);
+    });
+
+    it("keeps a two-point path when the slice starts and ends at the same vertex", () => {
+        const path = new Path3D([new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(4, 0, 0)]);
+        expect(
+            path
+                .slice(0.5, 0.5)
+                .getPoints()
+                .map((point) => point.x)
+        ).toEqual([2, 2]);
     });
 });

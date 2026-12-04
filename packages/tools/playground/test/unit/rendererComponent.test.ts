@@ -31,7 +31,7 @@ function createMockGlobalState() {
     return {
         MobileSizeTrigger: 768,
         runtimeMode: RuntimeMode.Editor,
-        fpsElement: { innerHTML: "" },
+        fpsElement: { textContent: "" },
         getRunnable: vi.fn(),
         onRunRequiredObservable: new Observable<void>(),
         onDownloadRequiredObservable: new Observable<void>(),

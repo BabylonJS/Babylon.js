@@ -46,6 +46,6 @@ export class RemapDisplayManager implements IDisplayManager {
         const targetRangeY = remapBlock.targetMax.isConnected ? this._extractInputValue(remapBlock.targetMax) : remapBlock.targetRange.y;
 
         contentArea.classList.add(styles["remap-block"]);
-        contentArea.innerHTML = `[${sourceRangeX}, ${sourceRangeY}] -> [${targetRangeX}, ${targetRangeY}]`;
+        contentArea.textContent = `[${sourceRangeX}, ${sourceRangeY}] -> [${targetRangeX}, ${targetRangeY}]`;
     }
 }

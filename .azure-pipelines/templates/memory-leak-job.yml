@@ -36,7 +36,6 @@ jobs:
       displayName: ${{ parameters.displayName }}
       dependsOn:
           - Build
-          - FormatLint
       continueOnError: true
       timeoutInMinutes: 45
       steps:

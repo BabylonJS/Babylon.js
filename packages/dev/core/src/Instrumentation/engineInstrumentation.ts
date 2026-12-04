@@ -26,7 +26,9 @@ export class EngineInstrumentation implements IDisposable {
 
     // Properties
     /**
-     * Gets the perf counter used for GPU frame time
+     * Gets the perf counter used for GPU frame time.
+     * With WebGPU, a sample is the GPU time elapsed between the stamps recorded when the frame begins and ends, idle time between
+     * its submissions included: it is not GPU busy time. A frame whose sample cannot be taken or read back leaves the last sample unchanged.
      */
     public get gpuFrameTimeCounter(): PerfCounter {
         return this.engine.getGPUFrameTimeCounter();

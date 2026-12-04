@@ -1,0 +1,238 @@
+name: CI
+
+# Checks that need neither secrets nor the snapshot deployed by the Azure DevOps
+# Monorepo CI pipeline (.azure-pipelines/ci-monorepo.yml). Browser suites that
+# test the deployed snapshot, BrowserStack runs, and deployment stay in Azure DevOps.
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - .build/config.json
+      - CHANGELOG.md
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  format-lint:
+    name: Format, lint, and more
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+
+      - name: Formatting
+        run: npm run format:check
+
+      - name: Linting
+        run: npm run lint:check-ci
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+
+  typedoc:
+    name: TypeDoc check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # The pull request merge commit's first parent is the base branch tip, so
+      # HEAD^1..HEAD is exactly the pull request's change set.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+
+      - name: Run TypeDoc test
+        run: npm run test:docs
+        env:
+          GIT_CHANGES_COMMAND: git diff --name-only --relative HEAD^1 HEAD
+
+  unit-tests:
+    name: Unit tests
+    needs: format-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+        with:
+          skip-puppeteer-download: "false"
+
+      - name: Unit tests
+        run: npm run test:unit -- --retry=2
+        env:
+          HEADLESS: "true"
+
+  dependency-compatibility:
+    # Exercise both supported Node minimums on Windows, plus Node 22 on Linux.
+    # The other jobs cover Node 24 on Linux.
+    name: Dependency compatibility (${{ matrix.name }})
+    needs: format-lint
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows, Node 22
+            os: windows-latest
+            node-version: "22.22.2"
+          - name: Windows, Node 24
+            os: windows-latest
+            node-version: "24.16.0"
+          - name: Linux, Node 22
+            os: ubuntu-latest
+            node-version: "22.22.2"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+        with:
+          node-version: ${{ matrix.node-version }}
+          npm-version: "11.18.0"
+
+      - name: Build development packages
+        run: npm run build:source
+
+      - name: Unit tests
+        run: npm run test:unit -- --maxWorkers=2
+
+      - name: Build UMD libraries with Nx and Rollup
+        run: npm run build:umd:libs -- --maxParallel=2
+        env:
+          NX_DAEMON: "false"
+
+      - name: Build an ESM MCP server
+        run: npm run build -w @tools/nme-mcp-server
+
+      - name: Build viewer analysis bundle
+        run: npm run bundle:analyze -w @tools/viewer
+
+  es6:
+    # The ES6 visualization tests (BrowserStack) and the file-size report upload
+    # (deployment token) stay in Azure DevOps.
+    name: ES6 build, tree-shaking, and package checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+
+      - name: Build ES6 packages
+        run: npm run build:es6
+
+      - name: Make sure ES6 packages are ready
+        run: npx nx run-many --target=prepublishOnly --all
+
+      # The internal release pipeline is network-isolated, so the standalone
+      # MCP server packages are verified here, on every PR and master commit.
+      - name: Verify standalone MCP server packages
+        run: npm run verify:mcp-packages
+
+      - name: Test ES6 packages
+        run: npm run test:es6-packages -w @tools/tests
+
+  viewer-tests:
+    name: Viewer tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and install dependencies
+        uses: ./.github/actions/setup-node-and-install
+
+      - name: Build
+        run: npm run build:dev
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps
+
+      - name: Run viewer tests
+        run: |
+          npm run serve -w @tools/viewer > "$RUNNER_TEMP/viewer-server.log" 2>&1 &
+          for attempt in $(seq 1 120); do
+            if curl --silent --output /dev/null http://localhost:1342/; then
+              break
+            fi
+            if [ "$attempt" -eq 120 ]; then
+              cat "$RUNNER_TEMP/viewer-server.log"
+              echo "::error::The viewer dev server did not start within 120 seconds."
+              exit 1
+            fi
+            sleep 1
+          done
+          npm run test:playwright -w @tools/tests -- --project=viewer
+        env:
+          BROWSER: Chrome
+
+  # Single, stable check for the branch ruleset. Jobs can be added, renamed, or
+  # expanded into matrices without changing the required status checks.
+  ci-result:
+    name: CI result
+    if: always()
+    needs:
+      - format-lint
+      - typedoc
+      - unit-tests
+      - dependency-compatibility
+      - es6
+      - viewer-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS" > /dev/null

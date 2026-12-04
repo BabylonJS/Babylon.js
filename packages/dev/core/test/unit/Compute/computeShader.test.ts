@@ -20,6 +20,75 @@ const createComputeShader = (dispatch: () => boolean, getCompilationError: () =>
     return { computeShader, dispatchSpy };
 };
 
+describe("ComputeShader context invalidation", () => {
+    it.each([
+        // An explicit trigger makes fast mode check the context once. Only a changed binding rebuilds it.
+        { fastMode: true, trigger: true, changed: false, clears: [], checks: 1 },
+        { fastMode: true, trigger: true, changed: true, clears: [false], checks: 1 },
+        { fastMode: true, trigger: false, changed: true, clears: [], checks: 0 },
+        { fastMode: false, trigger: true, changed: false, clears: [], checks: 3 },
+        { fastMode: false, trigger: true, changed: true, clears: [false], checks: 3 },
+        { fastMode: false, trigger: false, changed: true, clears: [true], checks: 3 },
+        { fastMode: false, trigger: false, changed: false, clears: [], checks: 3 },
+    ])("clears the context only for a changed binding (fastMode=$fastMode, trigger=$trigger, changed=$changed)", ({ fastMode, trigger, changed, clears, checks }) => {
+        const computeShader = Object.create(ComputeShader.prototype) as ComputeShader;
+        const clear = vi.fn();
+        const isReady = vi.fn(() => true);
+        Object.assign(computeShader, {
+            fastMode,
+            triggerContextRebuild: trigger,
+            _bindings: { data: { type: ComputeBindingType.DataBuffer, object: {} } },
+            _contextIsDirty: changed,
+            _context: { clear },
+            _options: { bindingsMapping: { data: { group: 0, binding: 0 } } },
+            _engine: { computeDispatch: vi.fn() },
+            isReady,
+        });
+        for (let i = 0; i < 3; ++i) {
+            expect(computeShader.dispatch(1)).toBe(true);
+        }
+        expect(clear.mock.calls).toEqual(clears.map((reuseMatchingGroups) => [reuseMatchingGroups]));
+        expect(isReady).toHaveBeenCalledTimes(checks);
+        expect(computeShader.triggerContextRebuild).toBe(false);
+    });
+});
+
+describe("ComputeShader context check with a uniform buffer", () => {
+    it.each([
+        // A uniform buffer that switched to another GPU buffer keeps the groups that still match, whether the check was triggered or not.
+        { fastMode: true, trigger: true, replaced: false, switched: true, clears: [true] },
+        { fastMode: false, trigger: true, replaced: false, switched: true, clears: [true] },
+        { fastMode: false, trigger: false, replaced: false, switched: true, clears: [true] },
+        // A binding replaced through a setter drops them on a triggered check, with or without a buffer switch.
+        { fastMode: true, trigger: true, replaced: true, switched: true, clears: [false] },
+        { fastMode: true, trigger: true, replaced: true, switched: false, clears: [false] },
+        { fastMode: false, trigger: false, replaced: true, switched: true, clears: [true] },
+        { fastMode: true, trigger: true, replaced: false, switched: false, clears: [] },
+    ])(
+        "keeps matching groups unless a binding was replaced (fastMode=$fastMode, trigger=$trigger, replaced=$replaced, switched=$switched)",
+        ({ fastMode, trigger, replaced, switched, clears }) => {
+            const computeShader = Object.create(ComputeShader.prototype) as ComputeShader;
+            const clear = vi.fn();
+            const first = {};
+            const second = {};
+            const ubo = { getBuffer: () => (switched ? second : first) };
+            Object.assign(computeShader, {
+                fastMode,
+                triggerContextRebuild: trigger,
+                _bindings: { params: { type: ComputeBindingType.UniformBuffer, object: ubo, buffer: first } },
+                _contextIsDirty: replaced,
+                _context: { clear },
+                _options: { bindingsMapping: { params: { group: 0, binding: 0 } } },
+                _engine: { computeDispatch: vi.fn() },
+                isReady: () => true,
+            });
+            expect(computeShader.dispatch(1)).toBe(true);
+            expect(clear.mock.calls).toEqual(clears.map((reuseMatchingGroups) => [reuseMatchingGroups]));
+            expect(computeShader.triggerContextRebuild).toBe(false);
+        }
+    );
+});
+
 describe("ComputeShader.dispatchWhenReady", () => {
     afterEach(() => {
         vi.useRealTimers();
