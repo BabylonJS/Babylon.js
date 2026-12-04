@@ -5249,7 +5249,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
         // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        this._engine.currentRenderPassId = this._getCameraRenderPassId(camera);
 
         // Meshes
         this._evaluateActiveMeshes();
@@ -5451,14 +5451,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.activeCameras = selection.cameras;
             }
         } else if (this._isCameraInScene(selection.camera)) {
-            // Its observers are notified with its render pass, as for the camera restored after the render targets.
-            this._engine.currentRenderPassId = selection.camera.renderPassId;
+            // Its observers are notified with the render pass its materials are drawn with, as for the camera restored after the render targets.
+            this._engine.currentRenderPassId = this._getCameraRenderPassId(selection.camera);
             this.activeCamera = selection.camera;
         } else {
             // The camera the frame drew, selected without onActiveCameraChanged, stays active: its observers are notified now, with its render pass.
-            this._engine.currentRenderPassId = selection.preparedCamera.renderPassId;
+            this._engine.currentRenderPassId = this._getCameraRenderPassId(selection.preparedCamera);
             this.onActiveCameraChanged.notifyObservers(this);
         }
+    }
+
+    /**
+     * Gets the render pass that a camera draws its materials with: that of its output render target, if it has one.
+     * @param camera The camera
+     * @returns the render pass ID
+     */
+    private _getCameraRenderPassId(camera: Camera): number {
+        return camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
     }
 
     private _isCameraInScene(camera: Nullable<Camera>): camera is Camera {
