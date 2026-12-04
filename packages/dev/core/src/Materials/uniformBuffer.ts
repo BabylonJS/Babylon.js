@@ -701,10 +701,17 @@ export class UniformBuffer {
             return;
         }
 
+        // Frame rollover first, so a flush in a new frame never acts on the previous frame's buffer protection (no-op after setDataBuffer())
+        this._checkNewFrame();
+
         if (this._createBufferOnWrite && this._needSync && !this._dynamic && this._buffer) {
             // Values still pending from an earlier frame, while a draw encoded again from its recorded commands references the current buffer:
-            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with
-            this._createNewBuffer();
+            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with. Not needed when the current buffer
+            // already holds these values: the comparison below then skips the upload and the buffer stays bound
+            const shadow = this._buffers.length > 1 ? this._buffers[this._bufferIndex][1] : undefined;
+            if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+                this._createNewBuffer();
+            }
         }
 
         this.bindUniformBuffer();

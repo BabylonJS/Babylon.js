@@ -162,6 +162,54 @@ describe("UniformBuffer checks for recorded draws", () => {
         expect(((shared as any)._buffers[1][0] as MockGpuBuffer).gpu[0]).toBe(2);
     });
 
+    it("runs the frame rollover before a flush without a write, so a buffer referenced by a draw of the frame is not written again", () => {
+        const shared = new UniformBuffer(engine as any, undefined, false, "shared-test");
+        shared.addUniform("value", 4);
+        shared.create();
+        shared.updateFloat4("value", 1, 1, 1, 1);
+        shared.update();
+        // the next frame: values staged, a draw encoded again binds the first buffer, nothing flushed
+        engine.frameId = 2;
+        shared.updateFloat4("value", 2, 2, 2, 2);
+        shared._markBufferUsed();
+        // the frame after: a flush without a write, then a draw referencing the bound buffer
+        engine.frameId = 3;
+        shared.update();
+        const drawBuffer = shared.getBuffer() as unknown as MockGpuBuffer;
+        expect(drawBuffer.gpu[0]).toBe(2);
+        // the same values written and flushed again, then other values
+        shared.updateFloat4("value", 2, 2, 2, 2);
+        shared.update();
+        shared.updateFloat4("value", 3, 3, 3, 3);
+        shared.update();
+        expect(drawBuffer.gpu[0]).toBe(2);
+        expect((shared.getBuffer() as unknown as MockGpuBuffer).gpu[0]).toBe(3);
+    });
+
+    it("keeps the current buffer bound, without an upload, when it already holds the values pending from an earlier frame", () => {
+        const shared = new UniformBuffer(engine as any, undefined, false, "shared-test");
+        shared.addUniform("value", 4);
+        shared.create();
+        // two frames with values 1 then 2: the first buffer holds 1 and the second 2 (the CPU copy of each is kept from the second frame)
+        for (const frameId of [1, 2]) {
+            engine.frameId = frameId;
+            shared.updateFloat4("value", 1, 1, 1, 1);
+            shared.update();
+            shared.updateFloat4("value", 2, 2, 2, 2);
+            shared.update();
+        }
+        const second = (shared as any)._buffers[1][0] as MockGpuBuffer;
+        // the next frame: the first buffer's values staged again, a draw encoded again binds the first buffer, then a flush
+        engine.frameId = 3;
+        shared.updateFloat4("value", 1, 1, 1, 1);
+        shared._markBufferUsed();
+        const upload = vi.spyOn(engine, "updateUniformBuffer");
+        shared.update();
+        expect(upload).not.toHaveBeenCalled();
+        expect(shared._isFirstBufferBound()).toBe(true);
+        expect(second.gpu[0]).toBe(2);
+    });
+
     describe("a draw encoded again from its recorded commands, which references the slot of its draw context", () => {
         const slotOf = (owner: WebGPUDrawContext) => (ubo as any)._buffers[(ubo as any)._slotByOwner.get(owner)][0] as MockGpuBuffer;
 
