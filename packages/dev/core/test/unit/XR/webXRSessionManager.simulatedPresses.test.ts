@@ -445,4 +445,38 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect(log.length).toBe(4);
         near.dispose();
     });
+    /**
+     * XR disposed while a near touch is held, with near interaction as the only feature: dispose() clears onXRSessionEnded
+     * before the session ends, so nothing detaches the feature. The touch is the session's, and its end cancels it, once.
+     */
+    it("cancels a near touch held when XR is disposed, though no end observer detaches near interaction", async () => {
+        const { end } = await startSession();
+        const { input } = createInput("input-0");
+        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
+        near.attach();
+        sessionManager.onXRSessionEnded.add(() => near.detach());
+        const nearId: number = (near as any)._controllers["input-0"].id;
+        (near as any)._controllers["input-0"].touchCollisionMesh.isPickable = false;
+        const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
+        nearTarget.position.x = 3;
+        nearTarget.computeWorldMatrix(true);
+        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = nearTarget;
+            pick.pickedPoint = new Vector3(2.5, 0, 0);
+            pick.distance = 0.01;
+            return pick;
+        });
+        frame();
+        expect(log).toEqual([`xr-near ${nearId} down`]);
+
+        sessionManager.dispose();
+        end();
+
+        expect(near.attached).toBe(true);
+        expect(log).toEqual([`xr-near ${nearId} down`, `xr-near ${nearId} up canceled`]);
+        expect(heldPointers()).toEqual([]);
+        near.dispose();
+    });
 });
