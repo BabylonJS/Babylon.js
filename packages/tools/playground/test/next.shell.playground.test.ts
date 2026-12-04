@@ -38,32 +38,111 @@ test.describe("Playground next workspace", () => {
     });
 
     test("switches panes on narrow screens without detaching them", async ({ page }) => {
-        await page.setViewportSize({ width: 600, height: 800 });
+        await page.setViewportSize({ width: 320, height: 800 });
         await OpenWorkspaceAsync(page);
 
         const codePane = page.getByTestId("playground-next-code-pane");
         const previewPane = page.getByTestId("playground-next-preview-pane");
         const codeButton = page.getByRole("button", { name: "Code view" });
         const previewButton = page.getByRole("button", { name: "Preview view" });
-        await expect(codeButton).toHaveAttribute("aria-pressed", "true");
         await expect(codePane).toBeVisible();
         await expect(previewPane).toBeHidden();
+        await expect(codeButton).toHaveAttribute("aria-pressed", "true");
+        await expect(codeButton).toHaveCSS("border-bottom-width", "2px");
 
-        await codePane.getByRole("textbox").evaluate((editor) => editor.setAttribute("data-original-editor", ""));
+        await codePane
+            .getByTestId("playground-next-monaco")
+            .locator(".monaco-editor")
+            .evaluate((editor) => editor.setAttribute("data-original-editor", ""));
         await page.getByTestId("playground-next-mock-runner").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
         const originalEditor = codePane.locator("[data-original-editor]");
         const originalRunner = previewPane.locator("[data-original-runner]");
 
+        await expect(previewButton).toBeInViewport({ ratio: 1 });
         await previewButton.click();
+        await expect(previewButton).toHaveAttribute("aria-pressed", "true");
+        await expect(previewButton).toHaveCSS("border-bottom-width", "2px");
+        await expect(codeButton).toHaveAttribute("aria-pressed", "false");
         await expect(codePane).toBeHidden();
         await expect(originalEditor).toBeAttached();
         await expect(previewPane).toBeVisible();
         await expect(originalRunner).toBeAttached();
 
+        const run = page.getByRole("button", { name: "Run", exact: true });
+        await expect(run).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("button", { name: "Enter fullscreen" })).toBeInViewport({ ratio: 1 });
+        await expect(page.getByRole("link", { name: "Classic" })).toBeInViewport({ ratio: 1 });
+        await expect(run).toBeDisabled();
+        await page.getByRole("button", { name: "More actions" }).click();
+        await expect(page.getByRole("menuitem", { name: "Stop" })).toBeDisabled();
+        await expect(page.getByRole("menuitem", { name: "Save" })).toBeDisabled();
+        await page.keyboard.press("Escape");
+
         await codeButton.click();
         await expect(originalEditor).toBeVisible();
         await expect(previewPane).toBeHidden();
         await expect(originalRunner).toBeAttached();
+    });
+
+    test("does not promise execution or persistence in the deployed preview", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const status = page.getByRole("group", { name: "Playground status" });
+        await expect(status.getByText("Babylon.js ESM")).toBeVisible();
+        await expect(status.getByText("Version 0.0.0-mock")).toBeVisible();
+        await expect(page.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+
+        const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Keep this until confirmed");
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
+        await editor.press("Alt+Enter");
+        await editor.press("ControlOrMeta+s");
+        await expect(status.getByText("Preview execution unavailable")).toBeVisible();
+        await expect(status.getByText("Save unavailable")).toBeVisible();
+        await expect(status.getByText(/WebGL|WebGPU|FPS/)).toHaveCount(0);
+
+        await page.getByRole("button", { name: "New", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Start a new snippet?" })).toBeVisible();
+    });
+
+    test("keeps every status visible when enlarged text wraps on a narrow screen", async ({ page }) => {
+        await page.setViewportSize({ width: 320, height: 800 });
+        await OpenWorkspaceAsync(page);
+        await page.addStyleTag({ content: '[aria-label="Playground status"] { zoom: 2; }' });
+
+        const status = page.getByRole("group", { name: "Playground status" });
+        const profile = status.getByText("Babylon.js ESM");
+        const preview = status.getByText("Preview execution unavailable");
+        await expect(profile).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Version 0.0.0-mock")).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Not saved", { exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(status.getByText("Save unavailable", { exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(preview).toBeInViewport({ ratio: 1 });
+        expect((await preview.boundingBox())!.y).toBeGreaterThan((await profile.boundingBox())!.y);
+    });
+
+    test("confirms before replacing a snippet with unsaved edits", async ({ page }) => {
+        await OpenWorkspaceAsync(page);
+
+        const editor = page.getByTestId("playground-next-code-pane").getByRole("textbox");
+        const status = page.getByRole("group", { name: "Playground status" });
+        await editor.press("ControlOrMeta+a");
+        await page.keyboard.insertText("// Keep this until confirmed");
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
+        const newSnippet = page.getByRole("button", { name: "New", exact: true });
+        const confirmation = page.getByRole("dialog", { name: "Start a new snippet?" });
+
+        await newSnippet.click();
+        await confirmation.getByRole("button", { name: "Cancel" }).click();
+        await expect(confirmation).toBeHidden();
+        await expect(status.getByText("Unsaved changes")).toBeVisible();
+
+        await newSnippet.click();
+        await confirmation.getByRole("button", { name: "Discard and start new" }).click();
+        await expect(confirmation).toBeHidden();
+        await expect(status.getByText("Not saved", { exact: true })).toBeVisible();
     });
 
     test("resizes from an off-center grab without jumping", async ({ page }) => {
@@ -156,7 +235,7 @@ test.describe("Playground next workspace", () => {
         await OpenWorkspaceAsync(page);
 
         const workspace = page.getByTestId("playground-next-workspace");
-        const themeMenu = page.locator("button[aria-haspopup='menu']");
+        const themeMenu = page.locator("button[aria-haspopup='menu']:not([aria-label='More actions'])");
         await page.getByRole("button", { name: "Enter fullscreen" }).click();
         await expect(page.locator("html:fullscreen")).toBeAttached();
         await themeMenu.click();

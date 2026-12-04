@@ -3,6 +3,7 @@ export type { ILoadSnippetOptions } from "./snippetLoader";
 export { ParseDataSnippetResponse } from "./parseDataSnippetResponse";
 export { FetchSnippet, DEFAULT_SNIPPET_URL } from "./fetchSnippet";
 export { SaveSnippet } from "./saveSnippet";
+export { ParseBabylonLiteSnippetResponse, type IBabylonLiteManifest, type IBabylonLiteSnippet } from "./babylonLiteSnippet";
 export {
     BuildPlaygroundDocumentEnvelope,
     BuildPlaygroundDocumentPayload,

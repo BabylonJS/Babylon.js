@@ -10,7 +10,7 @@ import { type BackendPreference, type EffectiveBackend, type IFrameworkPin, type
  */
 
 /** Bridge protocol version. Increment on any breaking message change. */
-export const RunnerProtocolVersion = 1;
+export const RunnerProtocolVersion = 2;
 
 /** Channel tag on every bridge message. */
 export const RunnerChannel = "babylon-playground-runner";

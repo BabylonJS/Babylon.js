@@ -53,7 +53,7 @@ export class NodePort {
 
     public refreshLabel() {
         if (this._portLabelElement) {
-            this._portLabelElement.innerHTML = this.portData.name;
+            this._portLabelElement.textContent = this.portData.name;
             (this._portLabelElement as HTMLElement).title = this.portData.name;
         }
     }
@@ -225,7 +225,7 @@ export class NodePort {
         if (!displayManager || displayManager.shouldDisplayPortLabels(portData)) {
             const portLabel = root.ownerDocument.createElement("div");
             portLabel.classList.add(commonStyles["port-label"]);
-            portLabel.innerHTML = portData.name;
+            portLabel.textContent = portData.name;
             portLabel.title = portData.name;
             portContainer.appendChild(portLabel);
         }
