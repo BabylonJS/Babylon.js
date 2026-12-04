@@ -87,21 +87,6 @@ function IsSupportedMimeType(mimeType?: string): mimeType is ImageMimeType {
 }
 
 /**
- * Gets the key of the image source an internal texture was loaded from, under the buffer object it keeps, so that
- * internal textures loaded from one image source share the image written from its bytes: its URL, whether it was
- * flipped, and the MIME type its texture asks for.
- * @param internalTexture The internal texture
- * @param requestedMimeType The MIME type the texture asks for, or "none"
- * @returns The key, or null when the internal texture was not loaded from a URL with a buffer it keeps
- */
-function GetImageSourceKey(internalTexture: InternalTexture, requestedMimeType: string): Nullable<string> {
-    if (internalTexture.source !== InternalTextureSource.Url || !internalTexture._buffer || !internalTexture.url) {
-        return null;
-    }
-    return `${internalTexture.url}|${internalTexture.invertY}|${requestedMimeType}`;
-}
-
-/**
  * Computes the metallic factor from specular glossiness values.
  * @param diffuse diffused value
  * @param specular specular value
@@ -239,9 +224,10 @@ export class GLTFMaterialExporter {
     // every export of the texture shares; under "readback:" keys are the images written from texels read back instead.
     private _internalTextureToImage: { [uniqueId: number]: { [key: string]: Promise<Nullable<number>> } } = {};
 
-    // The image bytes looked up for an image not written yet, by internal texture and requested MIME type, which the
-    // image writer takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once.
-    // The writer drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
+    // The image bytes looked up for an image not written yet, by image key (see _getImageKey), which the image writer
+    // takes, so that the bytes of a texture loaded from a URL without keeping them are loaded only once, and so that
+    // the internal textures loaded from one image source write the bytes a check looked up for any of them. The writer
+    // drops a lookup once it has it, so that the bytes are not kept for the rest of the export.
     private _cachedImageLookups = new Map<string, Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>>>();
 
     // The image a check approved for each texture (see _canWriteImageWithoutReadbackAsync): its internal texture and
@@ -254,11 +240,19 @@ export class GLTFMaterialExporter {
     // which the graph then resolves to nothing rather than to an export for a material.
     private _graphTextureMap = new Map<BaseTexture, Nullable<ITextureInfo>>();
 
-    // The images written from the bytes an internal texture was loaded from (see _internalTextureToImage), by the image
-    // source those bytes came from: the buffer object the internal texture keeps, and its URL. The glTF loader loads an
-    // image once and gives the same buffer and URL to the internal texture it makes for each sampler the image is
-    // sampled with, so they share one image, while another image with the same bytes keeps its own.
-    private _internalTextureSourceToImage = new Map<unknown, { [key: string]: Promise<Nullable<number>> }>();
+    // The images written from the bytes an internal texture was loaded from (see _internalTextureToImage), by the key of
+    // the image source those bytes came from (see _getImageKey). The glTF loader loads an image once and gives the same
+    // buffer and URL to the internal texture it makes for each sampler the image is sampled with, so they share one
+    // image, while another image with the same bytes keeps its own.
+    private _imageSourceToImage = new Map<string, Promise<Nullable<number>>>();
+
+    // An id for each buffer object an internal texture keeps, for the keys of image sources (see _getImageKey).
+    private _imageSourceBufferIds = new Map<unknown, number>();
+
+    // The internal texture each glTF texture was exported for, by glTF texture index, so that only exports of the same
+    // internal texture share a glTF texture, as two internal textures share an image only when loaded from one image
+    // source, and a graph can tell the textures of an import apart even when they sample it the same way.
+    private _textureInternalTextures = new Map<number, InternalTexture>();
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
@@ -307,6 +301,9 @@ export class GLTFMaterialExporter {
         if (this._graphTextureMap.has(babylonTexture)) {
             return undefined;
         }
+        // The sampler is taken as the texture is sampled now, and added only once the image is written.
+        const sampler = this._getTextureSampler(babylonTexture, samplingMode);
+        const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
         let imageIndex: number;
         try {
             imageIndex = await this._exportTextureImageAsync(babylonTexture, true, scene);
@@ -315,7 +312,10 @@ export class GLTFMaterialExporter {
             return e ?? new Error(`Failed to export the image of texture ${babylonTexture.name}.`);
         }
         if (!this._graphTextureMap.get(babylonTexture)) {
-            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), { samplingMode, imageIndex });
+            await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._graphTextureMap.set(babylonTexture, textureInfo), {
+                sampler,
+                image: { index: imageIndex, internalTexture },
+            });
         }
         return undefined;
     }
@@ -1152,23 +1152,28 @@ export class GLTFMaterialExporter {
 
     /**
      * Exports the sampler and image of a texture, and the glTF texture that refers to them, which is shared with any
-     * other export of the same image and sampler. The texture info is kept before the extensions are told the texture
-     * was exported, so that they can look it up.
+     * other export of the same image and sampler for the same internal texture. The texture info is kept before the
+     * extensions are told the texture was exported, so that they can look it up.
      * @param babylonTexture The texture
      * @param keep Keeps the texture info where the export looks it up
-     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and the
-     * image already exported for it, if any
+     * @param options How to export the texture: the sampler to export instead of that of the texture, and the image
+     * already exported for it, with the internal texture it was exported for, if any
      * @returns The texture info
      */
     private async _exportTextureInfoAsync(
         babylonTexture: BaseTexture,
         keep: (textureInfo: ITextureInfo) => void,
-        options?: { samplingMode?: number; imageIndex?: number }
+        options?: { sampler?: ISampler; image?: { index: number; internalTexture: InternalTexture | undefined } }
     ): Promise<ITextureInfo> {
-        const samplerIndex = this._exportTextureSampler(babylonTexture, options?.samplingMode);
-        const imageIndex = options?.imageIndex ?? (await this._exportTextureImageAsync(babylonTexture));
+        const samplerIndex = this._exportSampler(options?.sampler ?? this._getTextureSampler(babylonTexture));
+        let image = options?.image;
+        if (!image) {
+            // The image writer exports the image of this internal texture, which it gets the same way.
+            const internalTexture = this._getImageSource(babylonTexture)?.internalTexture;
+            image = { index: await this._exportTextureImageAsync(babylonTexture), internalTexture };
+        }
 
-        const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
+        const textureInfo = this._exportTextureInfo(image.index, samplerIndex, babylonTexture.coordinatesIndex, image.internalTexture);
         keep(textureInfo);
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
@@ -1193,7 +1198,7 @@ export class GLTFMaterialExporter {
         }
         const { internalTexture, requestedMimeType } = source;
         const image = this._getEncodedImage(internalTexture, requestedMimeType);
-        const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
+        const key = this._getImageKey(internalTexture, requestedMimeType).key;
         const canWrite =
             image !== undefined
                 ? image.then(
@@ -1255,7 +1260,7 @@ export class GLTFMaterialExporter {
         requestedMimeType: string,
         take = false
     ): Promise<Nullable<{ data: ArrayBuffer; mimeType: ImageMimeType }>> {
-        const key = `${internalTexture.uniqueId}|${requestedMimeType}`;
+        const { key } = this._getImageKey(internalTexture, requestedMimeType);
         let lookup = this._cachedImageLookups.get(key);
         if (!lookup) {
             lookup = (async () => {
@@ -1290,18 +1295,10 @@ export class GLTFMaterialExporter {
                 const cache = await this._lookUpCachedImageAsync(babylonTexture, internalTexture, requestedMimeType, true);
                 return cache ? await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType })) : null;
             })();
-            const sourceKey = GetImageSourceKey(internalTexture, requestedMimeType);
-            if (sourceKey) {
-                let sourceImages = this._internalTextureSourceToImage.get(internalTexture._buffer);
-                if (!sourceImages) {
-                    sourceImages = {};
-                    this._internalTextureSourceToImage.set(internalTexture._buffer, sourceImages);
-                }
-                sourceImages[sourceKey] = encoded;
+            const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
+            if (isSource) {
+                this._imageSourceToImage.set(key, encoded);
             }
-        } else if (images[requestedMimeType] === undefined) {
-            // The image of another internal texture loaded from the same source: drop any lookup a check made for this one.
-            this._cachedImageLookups.delete(`${internalTexture.uniqueId}|${requestedMimeType}`);
         }
         images[requestedMimeType] = encoded;
         const encodedIndex = await encoded;
@@ -1364,8 +1361,30 @@ export class GLTFMaterialExporter {
     }
 
     /**
+     * Gets the key of the image bytes an internal texture was loaded from, for the texture's requested MIME type. An
+     * internal texture loaded from a URL that keeps the buffer it was loaded from has the key of that image source: the
+     * buffer object, the URL and whether it was flipped, which the glTF loader gives every internal texture it makes of
+     * one image. Any other internal texture has a key of its own.
+     * @param internalTexture The internal texture
+     * @param requestedMimeType The MIME type the texture asks for, or "none"
+     * @returns The key, and whether it is the key of an image source
+     */
+    private _getImageKey(internalTexture: InternalTexture, requestedMimeType: string): { key: string; isSource: boolean } {
+        const buffer = internalTexture._buffer;
+        if (internalTexture.source !== InternalTextureSource.Url || !buffer || !internalTexture.url) {
+            return { key: `${internalTexture.uniqueId}|${requestedMimeType}`, isSource: false };
+        }
+        let bufferId = this._imageSourceBufferIds.get(buffer);
+        if (bufferId === undefined) {
+            bufferId = this._imageSourceBufferIds.size;
+            this._imageSourceBufferIds.set(buffer, bufferId);
+        }
+        return { key: `source:${bufferId}|${internalTexture.invertY}|${requestedMimeType}|${internalTexture.url}`, isSource: true };
+    }
+
+    /**
      * Gets the image written, or being written, from the bytes an internal texture was loaded from, or from the same
-     * image source (see _internalTextureSourceToImage).
+     * image source (see _getImageKey).
      * @param internalTexture The internal texture
      * @param requestedMimeType The MIME type the texture asks for, or "none"
      * @returns The index of the image, or null when the bytes cannot be written as they are, or undefined when none is
@@ -1375,8 +1394,8 @@ export class GLTFMaterialExporter {
         if (image !== undefined) {
             return image;
         }
-        const sourceKey = GetImageSourceKey(internalTexture, requestedMimeType);
-        return sourceKey ? this._internalTextureSourceToImage.get(internalTexture._buffer)?.[sourceKey] : undefined;
+        const { key, isSource } = this._getImageKey(internalTexture, requestedMimeType);
+        return isSource ? this._imageSourceToImage.get(key) : undefined;
     }
 
     private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {
@@ -1413,16 +1432,21 @@ export class GLTFMaterialExporter {
         return images.length - 1;
     }
 
-    private _exportTextureInfo(imageIndex: number, samplerIndex: number, coordinatesIndex?: number): ITextureInfo {
+    private _exportTextureInfo(imageIndex: number, samplerIndex: number, coordinatesIndex?: number, internalTexture?: InternalTexture): ITextureInfo {
         const textures = this._exporter._textures;
         // An extension can hold the image of a texture instead of its source (see GetTextureImageSource).
-        let textureIndex = textures.findIndex((t) => t.sampler == samplerIndex && GetTextureImageSource(t) === imageIndex);
+        let textureIndex = textures.findIndex(
+            (t, index) => t.sampler == samplerIndex && GetTextureImageSource(t) === imageIndex && this._textureInternalTextures.get(index) === internalTexture
+        );
         if (textureIndex === -1) {
             textureIndex = textures.length;
             textures.push({
                 source: imageIndex,
                 sampler: samplerIndex,
             });
+            if (internalTexture) {
+                this._textureInternalTextures.set(textureIndex, internalTexture);
+            }
         }
 
         const textureInfo: ITextureInfo = { index: textureIndex };
@@ -1432,9 +1456,11 @@ export class GLTFMaterialExporter {
         return textureInfo;
     }
 
-    private _exportTextureSampler(texture: Nullable<BaseTexture>, samplingMode?: number): number {
-        const sampler = this._getTextureSampler(texture, samplingMode);
+    private _exportTextureSampler(texture: Nullable<BaseTexture>): number {
+        return this._exportSampler(this._getTextureSampler(texture));
+    }
 
+    private _exportSampler(sampler: ISampler): number {
         // if a pre-existing sampler with identical parameters exists, then reuse the previous sampler
         const samplers = this._exporter._samplers;
         const samplerIndex = samplers.findIndex(

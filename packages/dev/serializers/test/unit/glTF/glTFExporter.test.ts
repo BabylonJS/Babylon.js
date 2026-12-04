@@ -1094,6 +1094,97 @@ describe("glTF exporter", () => {
             });
         }
 
+        // Internal textures of one image that the export samples the same way, as the glTF loader makes when it loads
+        // the image into an sRGB buffer for a base color texture and a linear one for another: the graph can reference
+        // the two textures apart, so they share the image but not the glTF texture.
+        it("keeps a glTF texture of its own for each internal texture loaded from one image that is sampled the same way", async () => {
+            const bytes = twoPixelRgbaPng.slice();
+            const base = new Texture("shared.png", testScene.scene, { buffer: bytes, mimeType: "image/png" });
+            base.name = "base";
+            const weight = new Texture("weight.png", testScene.scene, { buffer: bytes, mimeType: "image/png" });
+            weight.name = "weight";
+            for (const map of [base, weight]) {
+                map.getInternalTexture()!._buffer = bytes;
+                map.getInternalTexture()!.url = "shared.png";
+            }
+            expect(weight.getInternalTexture()).not.toBe(base.getInternalTexture());
+            material.baseColorTexture = base;
+            material.specularWeightTexture = weight;
+            const resolved: (number | undefined)[] = [];
+            const options: IExportOptions = {
+                exportWithoutWaitingForScene: true,
+                khrInteractivity: {
+                    required: false,
+                    additionalExtensionsUsed: [],
+                    additionalExtensionsRequired: [],
+                    build: (context) => {
+                        resolved.push(context.getRootIndex!("textures", base), context.getRootIndex!("textures", weight));
+                        resolved.push(context.getRootIndex!("images", base), context.getRootIndex!("images", weight));
+                        return { graphs: [{}] };
+                    },
+                    getReferencedMaterials: () => [material],
+                    getReferencedTextures: () => [base, weight],
+                },
+            };
+
+            const { gltf, imageBytes } = await exportWithGraphAsync(options);
+
+            const [baseTexture, weightTexture, baseImage, weightImage] = resolved;
+            expect(imageBytes).toEqual([twoPixelRgbaPng]);
+            expect(baseImage).toBe(0);
+            expect(weightImage).toBe(0);
+            expect(baseTexture).toBe(baseColorTextureIndex(gltf));
+            expect(weightTexture).toBeDefined();
+            expect(weightTexture).not.toBe(baseTexture);
+            expect(gltfTextures(gltf)[weightTexture!].sampler).toBe(gltfTextures(gltf)[baseTexture!].sampler);
+        });
+
+        it("writes for the graph the sampler a map has when its image starts to be exported", async () => {
+            const weight = createTrilinearMap("weight");
+            material.specularWeightTexture = weight;
+            type ExportImage = (...args: unknown[]) => Promise<number>;
+            const prototype = GLTFMaterialExporter.prototype as unknown as Record<string, ExportImage>;
+            const exportImageAsync = prototype._exportTextureImageAsync;
+            vi.spyOn(prototype, "_exportTextureImageAsync").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+                // The application changes the wrapping of the map while its image is exported.
+                weight.wrapU = Texture.WRAP_ADDRESSMODE;
+                weight.wrapV = Texture.MIRROR_ADDRESSMODE;
+                return await exportImageAsync.apply(this, args);
+            });
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(weight, [weight], resolved));
+
+            expect((gltf.samplers as object[])[resolved[2]!]).toEqual({ magFilter: 9729, minFilter: 9729, wrapS: 33071 });
+        });
+
+        it("writes the image bytes a check approved for a map when another map of the same image source is written after they change", async () => {
+            const bytes = twoPixelRgbaPng.slice();
+            const checked = new Texture("shared.png", testScene.scene, { buffer: bytes, mimeType: "image/png" });
+            const other = new Texture("other.png", testScene.scene, { buffer: bytes, mimeType: "image/png" });
+            for (const map of [checked, other]) {
+                map.getInternalTexture()!._buffer = bytes;
+                map.getInternalTexture()!.url = "shared.png";
+            }
+            expect(other.getInternalTexture()).not.toBe(checked.getInternalTexture());
+            const exporter = new GLTFExporter(testScene.scene);
+            try {
+                const materialExporter = exporter._materialExporter;
+                expect(await materialExporter._canWriteImageWithoutReadbackAsync(checked, new AbortController().signal)).toBe(true);
+                // The bytes change after the check, before either map is written.
+                bytes.fill(0);
+                await materialExporter.exportTextureAsync(other);
+                await materialExporter.exportTextureAsync(checked);
+
+                // Both maps are written as the image the check approved, which they share.
+                expect(exporter._images).toHaveLength(1);
+                const written = new Uint8Array(await exporter._imageData[exporter._images[0].uri!].arrayBuffer());
+                expect(written).toEqual(twoPixelRgbaPng);
+            } finally {
+                exporter.dispose();
+            }
+        });
+
         it("writes the image bytes a map has when it is exported to a GLB, even if they change before the binary is written", async () => {
             const map = createMap("map");
             const buffer = twoPixelRgbaPng.slice().buffer;

@@ -2267,9 +2267,11 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
     // An imported image that a base color texture and a texture with another sampler share, so that the loader makes an
     // internal texture of it for each. The second is assigned as a weight map read from red, which the export repacks
     // into a copy and, as the graph references the image, also exports as it is. The graph references the image
-    // through every texture of the import that samples it, so they must all resolve to one exported image. Two images
+    // through every texture of the import that samples it, so they must all resolve to one exported image. With the
+    // same sampler, the base color texture is loaded into an sRGB buffer and the specular texture into a linear one, so
+    // the loader still makes an internal texture for each, and the graph references the two textures apart. Two images
     // with the same bytes stay two images, which the graph references apart.
-    for (const images of ["shared", "distinct"] as const) {
+    for (const images of ["shared", "sharedWithSameSampler", "distinct"] as const) {
         test(`resolves an imported image a base color map and a specular map share for KHR_interactivity (${images})`, async () => {
             await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
             const result = await page.evaluate(async (images) => {
@@ -2288,12 +2290,12 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                         { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
                         { bufferView: 1, componentType: 5126, count: 3, type: "VEC2" },
                     ],
-                    images: images === "shared" ? [{ uri: `data:image/png;base64,${png}` }] : [{ uri: `data:image/png;base64,${png}` }, { uri: `data:image/png;base64,${png}` }],
+                    images: images === "distinct" ? [{ uri: `data:image/png;base64,${png}` }, { uri: `data:image/png;base64,${png}` }] : [{ uri: `data:image/png;base64,${png}` }],
                     // Filtered differently, so that each texture gets an internal texture of its own.
                     samplers: [{}, { magFilter: 9728, minFilter: 9728 }],
                     textures: [
                         { source: 0, sampler: 0 },
-                        { source: images === "shared" ? 0 : 1, sampler: 1 },
+                        { source: images === "distinct" ? 1 : 0, sampler: images === "sharedWithSameSampler" ? 0 : 1 },
                     ],
                     materials: [
                         {
@@ -2311,13 +2313,12 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                             graphs: [
                                 {
                                     types: [{ signature: "ref" }],
-                                    variables:
-                                        images === "shared"
-                                            ? [{ type: 0, value: ["/images/0"] }]
-                                            : [
-                                                  { type: 0, value: ["/images/0"] },
-                                                  { type: 0, value: ["/images/1"] },
-                                              ],
+                                    variables: (images === "shared"
+                                        ? ["/images/0"]
+                                        : images === "distinct"
+                                          ? ["/images/0", "/images/1"]
+                                          : ["/images/0", "/textures/0", "/textures/1"]
+                                    ).map((reference) => ({ type: 0, value: [reference] })),
                                 },
                             ],
                             graph: 0,
@@ -2326,7 +2327,7 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 };
                 await BABYLON.AppendSceneAsync(`data:${JSON.stringify(gltf)}`, scene, {
                     pluginExtension: ".gltf",
-                    pluginOptions: { gltf: { useOpenPBR: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
+                    pluginOptions: { gltf: { useOpenPBR: true, useSRGBBuffers: true, extensionOptions: { KHR_interactivity: { autoStart: false } } } },
                 });
                 const material = scene.materials.find((material) => material.name === "referenced") as InstanceType<typeof BABYLON.OpenPBRMaterial>;
                 const baseColor = material.baseColorTexture!;
@@ -2355,7 +2356,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
                 const specularTexture = exportedMaterial.extensions.KHR_materials_specular.specularTexture.index as number;
                 return {
                     separate,
-                    imageReferences: (json.extensions.KHR_interactivity.graphs[0].variables as { value: string[] }[]).map((variable) => variable.value[0]),
+                    references: (json.extensions.KHR_interactivity.graphs[0].variables as { value: string[] }[]).map((variable) => variable.value[0]),
+                    baseColorTextureIndex: exportedMaterial.pbrMetallicRoughness.baseColorTexture.index as number,
                     baseColorImage: baseColorTexture.source,
                     // The textures that sample the image of the base color map, besides the repacked copy.
                     texturesOfImage: textures.filter((texture, index) => index !== specularTexture && texture.source === baseColorTexture.source).length,
@@ -2365,13 +2367,17 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
 
             expect(result.separate).toBe(true);
             expect(result.error).toBeUndefined();
-            expect(result.imageReferences![0]).toBe(`/images/${result.baseColorImage}`);
-            // Shared, the base color map and the weight map exported for the graph share the image, each with its own
-            // sampler, next to the image of the repacked copy. Distinct, the weight map has an image of its own, which
-            // the graph's second reference resolves to.
-            expect(result.texturesOfImage).toBe(images === "shared" ? 2 : 1);
-            expect(result.imageCount).toBe(images === "shared" ? 2 : 3);
-            expect(new Set(result.imageReferences).size).toBe(result.imageReferences!.length);
+            // The graph's first reference is the image of the base color map, and with the same sampler its second is
+            // the base color texture.
+            const known = images === "sharedWithSameSampler" ? 2 : 1;
+            expect(result.references!.slice(0, known)).toEqual([`/images/${result.baseColorImage}`, `/textures/${result.baseColorTextureIndex}`].slice(0, known));
+            // Shared, the base color map and the weight map exported for the graph share the image, each with a glTF
+            // texture of its own, next to the image of the repacked copy. Distinct, the weight map has an image of its
+            // own, which the graph's second reference resolves to.
+            expect(result.texturesOfImage).toBe(images === "distinct" ? 1 : 2);
+            expect(result.imageCount).toBe(images === "distinct" ? 3 : 2);
+            // References to different textures or images stay different.
+            expect(new Set(result.references).size).toBe(result.references!.length);
         });
     }
 
