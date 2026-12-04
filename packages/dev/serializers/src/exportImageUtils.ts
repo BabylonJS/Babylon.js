@@ -161,9 +161,9 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8
     await WhenTextureReadyAsync(texture);
     const internalTexture = texture.getInternalTexture()!;
     const engine = internalTexture.getEngine();
-    // readPixels reads a whole 2D texture, but not a slice of a 3D texture, a face of a cube or a layer of an array
-    if (texture.isCube || texture.is3D || texture.is2DArray || internalTexture.is3D || internalTexture.is2DArray) {
-        throw new Error("only the texels of a 2D texture are read back");
+    // readPixels reads the first face of a cube or layer of an array, as the export as stored does, but cannot select a slice of a 3D texture
+    if (texture.is3D || internalTexture.is3D) {
+        throw new Error("the texels of a 3D texture are not read back");
     }
     // Compressed texels could only be read back by drawing them, which would change the engine's state
     if (IsCompressedSRGBFormat(texture.textureFormat) !== undefined) {

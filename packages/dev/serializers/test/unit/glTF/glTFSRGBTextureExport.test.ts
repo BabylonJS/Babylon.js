@@ -275,16 +275,23 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         }
     });
 
-    it("reads back only 2D textures", async () => {
+    it.each(["isCube", "is2DArray"] as const)("encodes the first face or layer of a texture where %s", async (kind) => {
+        const texture = createTexture("layered", linearTexels, true);
+        texture.getInternalTexture()![kind] = true;
+        const material = createMaterial("specular", texture);
+        const { specular, imageTexelsAsync } = await exportAsync();
+
+        // The face or layer that the export as stored would read, encoded as sRGB
+        expect(texture.readPixels).toHaveBeenCalledWith(0, 0, null, true, false, 0, 0, 2, 2);
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
+    });
+
+    it("does not read back a 3D texture", async () => {
         const texture = createTexture("volume", linearTexels, true);
-        const internal = texture.getInternalTexture()!;
-        const readPixels = vi.spyOn(texture, "readPixels");
-        for (const kind of ["is3D", "is2DArray", "isCube"] as const) {
-            internal[kind] = true;
-            await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow("2D");
-            internal[kind] = false;
-        }
-        expect(readPixels).not.toHaveBeenCalled();
+        texture.getInternalTexture()!.is3D = true;
+
+        await expect(ReadTexelsAsSRGBAsync(texture)).rejects.toThrow("3D");
+        expect(texture.readPixels).not.toHaveBeenCalled();
     });
 
     it("exports a delayed linear texture that has no internal texture yet", async () => {
