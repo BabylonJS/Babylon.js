@@ -50,7 +50,10 @@ test.describe("Playground next workspace", () => {
         await expect(codeButton).toHaveAttribute("aria-pressed", "true");
         await expect(codeButton).toHaveCSS("border-bottom-width", "2px");
 
-        await codePane.getByRole("textbox").evaluate((editor) => editor.setAttribute("data-original-editor", ""));
+        await codePane
+            .getByTestId("playground-next-monaco")
+            .locator(".monaco-editor")
+            .evaluate((editor) => editor.setAttribute("data-original-editor", ""));
         await page.getByTestId("playground-next-mock-runner").evaluate((runner) => runner.setAttribute("data-original-runner", ""));
         const originalEditor = codePane.locator("[data-original-editor]");
         const originalRunner = previewPane.locator("[data-original-runner]");

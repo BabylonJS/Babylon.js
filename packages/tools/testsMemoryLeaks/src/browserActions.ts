@@ -30,8 +30,8 @@ export interface IPlaygroundSceneBrowserOptions {
  * Browser-side options used to mount a viewer scenario in memlab.
  */
 export interface IViewerSceneBrowserOptions {
-    /** Viewer HTML that should be attached to the DOM. */
-    viewerHtml: string;
+    /** Attributes to set on the viewer before attaching it to the DOM. */
+    viewerAttributes: ReadonlyArray<readonly [name: string, value: string]>;
     /** Minimum rendered frame count before the action is considered stable. */
     minFrameCount?: number;
     /** Time to wait after the viewer becomes idle. */
@@ -1237,7 +1237,11 @@ export async function EvaluateMountViewerScenario(options: IViewerSceneBrowserOp
 
         const container = document.createElement("div");
         container.id = "__babylonMemlabViewerRoot";
-        container.innerHTML = options.viewerHtml;
+        const viewer = document.createElement("babylon-viewer");
+        for (const [name, value] of options.viewerAttributes) {
+            viewer.setAttribute(name, value);
+        }
+        container.appendChild(viewer);
         document.body.appendChild(container);
 
         const waitForConditionAsync = async (predicate: () => boolean, timeoutMs: number, errorMessage: string, startTime = Date.now()) => {
