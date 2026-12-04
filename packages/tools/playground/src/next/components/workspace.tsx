@@ -1,4 +1,16 @@
-import { type ComponentType, type FunctionComponent, type KeyboardEvent, type PointerEvent, memo, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+    type ComponentType,
+    type FunctionComponent,
+    type KeyboardEvent,
+    type PointerEvent,
+    type ReactNode,
+    memo,
+    useCallback,
+    useId,
+    useLayoutEffect,
+    useRef,
+    useState,
+} from "react";
 
 import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 
@@ -36,6 +48,7 @@ type WorkspaceProps = {
     editorService: IEditorService;
     runService: IRunService;
     controller: IWorkspaceController;
+    footer: ReactNode;
 };
 
 const MinimumPanePercent = 20;
@@ -145,7 +158,7 @@ const MemoizedEditor = memo(EditorContent);
  * @returns The peer-pane workspace.
  */
 export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
-    const { editorService, runService, controller } = props;
+    const { editorService, runService, controller, footer } = props;
     const classes = useStyles();
     const panesRef = useRef<HTMLDivElement>(null);
     const resizerRef = useRef<HTMLDivElement>(null);
@@ -280,6 +293,7 @@ export const Workspace: FunctionComponent<WorkspaceProps> = (props) => {
                     <div ref={previewHostRef} className={classes.previewHost} data-testid="playground-next-preview-host" />
                 </div>
             </div>
+            {footer}
         </div>
     );
 };

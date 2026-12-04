@@ -1,15 +1,41 @@
-import { type FunctionComponent, useCallback } from "react";
+import { type FunctionComponent, useCallback, useState } from "react";
 
-import { Caption1, Subtitle2Stronger, makeStyles, tokens } from "@fluentui/react-components";
-import { CodeRegular, FullScreenMaximizeRegular, FullScreenMinimizeRegular, LayoutColumnTwoRegular, WindowDevToolsRegular } from "@fluentui/react-icons";
+import {
+    Body1,
+    Caption1,
+    Menu,
+    MenuItem,
+    MenuList,
+    MenuPopover,
+    MenuTrigger,
+    Subtitle2Stronger,
+    buttonClassNames,
+    makeStyles,
+    mergeClasses,
+    tokens,
+} from "@fluentui/react-components";
+import {
+    AddRegular,
+    CodeRegular,
+    FullScreenMaximizeRegular,
+    FullScreenMinimizeRegular,
+    LayoutColumnTwoRegular,
+    MoreHorizontalRegular,
+    PlayRegular,
+    SaveRegular,
+    StopRegular,
+    WindowDevToolsRegular,
+} from "@fluentui/react-icons";
 
 import { BabylonLogo } from "shared-ui-components/fluent/icons";
 import { Button } from "shared-ui-components/fluent/primitives/button";
+import { Dialog } from "shared-ui-components/fluent/primitives/dialog";
 import { Link } from "shared-ui-components/fluent/primitives/link";
 import { ToggleButton } from "shared-ui-components/fluent/primitives/toggleButton";
 import { useObservableState } from "shared-ui-components/modularTool/hooks/observableHooks";
 
-import { type IDocumentService } from "../contracts/services";
+import { type IDocumentService, type IRunService } from "../contracts/services";
+import { type WorkspaceActions } from "../shell/workspaceActions";
 import { type IWorkspaceController, type WorkspaceView, NarrowWorkspaceQuery } from "./workspace";
 
 type WorkspaceIdentityProps = {
@@ -20,7 +46,15 @@ type WorkspaceViewControlsProps = {
     controller: IWorkspaceController;
 };
 
+type WorkspaceCommandBarProps = {
+    actions: WorkspaceActions;
+    documentService: IDocumentService;
+    runService: IRunService;
+};
+
 const NarrowStylesMediaQuery = `@media ${NarrowWorkspaceQuery}`;
+const CompactActionsMediaQuery = "@media (max-width: 900px)";
+const CompactIdentityMediaQuery = "@media (max-width: 430px)";
 const CurrentPlaygroundUrl = import.meta.env.DEV ? `${location.protocol}//${location.hostname}:${import.meta.env.PLAYGROUND_LEGACY_PORT}/` : "../index.html";
 
 const useStyles = makeStyles({
@@ -39,6 +73,9 @@ const useStyles = makeStyles({
         alignItems: "baseline",
         gap: tokens.spacingHorizontalS,
         minWidth: 0,
+        [CompactIdentityMediaQuery]: {
+            display: "none",
+        },
     },
     snippetTitle: {
         overflow: "hidden",
@@ -60,6 +97,36 @@ const useStyles = makeStyles({
             display: "none",
         },
     },
+    viewControls: {
+        [NarrowStylesMediaQuery]: {
+            "& button[aria-pressed='true']": {
+                borderBottom: `${tokens.strokeWidthThick} solid ${tokens.colorBrandStroke1}`,
+            },
+        },
+    },
+    command: {
+        minWidth: 0,
+        [CompactActionsMediaQuery]: {
+            paddingInline: tokens.spacingHorizontalXS,
+            columnGap: tokens.spacingHorizontalXXS,
+        },
+        [CompactIdentityMediaQuery]: {
+            [`& > .${buttonClassNames.icon}`]: {
+                display: "none",
+            },
+        },
+    },
+    secondaryActions: {
+        [CompactActionsMediaQuery]: {
+            display: "none",
+        },
+    },
+    moreActions: {
+        display: "none",
+        [CompactActionsMediaQuery]: {
+            display: "flex",
+        },
+    },
 });
 
 /**
@@ -73,7 +140,7 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
     const snippetTitle = useObservableState(() => documentService.metadata.name.trim() || "Untitled", documentService.onChanged);
 
     return (
-        <div className={classes.identity} data-testid="playground-next-identity">
+        <div className={classes.identity} role="group" aria-label={`Babylon.js Playground: ${snippetTitle}`} data-testid="playground-next-identity">
             <BabylonLogo className={classes.logo} aria-hidden />
             <div className={classes.title}>
                 <Subtitle2Stronger>Playground</Subtitle2Stronger>
@@ -88,6 +155,111 @@ export const WorkspaceIdentity: FunctionComponent<WorkspaceIdentityProps> = (pro
  * @returns The link to the current Playground.
  */
 export const CurrentPlaygroundLink: FunctionComponent = () => <Link url={CurrentPlaygroundUrl} target="current" size="small" value="Classic" title="Open the current Playground" />;
+
+/**
+ * Renders the commands supported by the current document and run services.
+ * @param props The services and workspace actions.
+ * @returns The responsive command bar.
+ */
+export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = (props) => {
+    const { actions, documentService, runService } = props;
+    const classes = useStyles();
+    const canRun = useObservableState(
+        useCallback(() => actions.canRun, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const canStop = useObservableState(
+        useCallback(() => actions.canStop, [actions]),
+        actions.onChanged,
+        runService.onChanged
+    );
+    const canSave = useObservableState(
+        useCallback(() => actions.canSave, [actions]),
+        actions.onChanged
+    );
+    const canChangeDocument = useObservableState(
+        useCallback(() => actions.canChangeDocument, [actions]),
+        actions.onChanged
+    );
+    const [confirmNew, setConfirmNew] = useState(false);
+
+    const requestNewAsync = async () => {
+        if (documentService.isDirty) {
+            setConfirmNew(true);
+        } else {
+            await actions.newDocumentAsync();
+        }
+    };
+
+    return (
+        <div className={classes.controls} role="group" aria-label="Playground actions">
+            <Button
+                className={classes.command}
+                appearance="primary"
+                icon={PlayRegular}
+                label="Run"
+                title={actions.availability.run ? "Run (Alt+Enter)" : "Preview execution unavailable"}
+                disabled={!canRun}
+                onClick={() => {
+                    // A cancelled resolver may still be pending after Run becomes available.
+                    void actions.runAsync();
+                }}
+            />
+            <div className={mergeClasses(classes.controls, classes.secondaryActions)}>
+                <Button className={classes.command} appearance="subtle" icon={StopRegular} label="Stop" disabled={!canStop} onClick={actions.stopAsync} />
+                <Button
+                    className={classes.command}
+                    appearance="subtle"
+                    icon={SaveRegular}
+                    label="Save"
+                    title={actions.availability.save ? "Save (Ctrl+S or Cmd+S)" : "Save unavailable"}
+                    disabled={!canSave}
+                    onClick={actions.saveAsync}
+                />
+                <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
+            </div>
+            <div className={classes.moreActions}>
+                <Menu>
+                    <MenuTrigger disableButtonEnhancement>
+                        <Button appearance="subtle" icon={MoreHorizontalRegular} title="More actions" />
+                    </MenuTrigger>
+                    <MenuPopover>
+                        <MenuList>
+                            <MenuItem icon={<StopRegular />} disabled={!canStop} onClick={actions.stopAsync}>
+                                Stop
+                            </MenuItem>
+                            <MenuItem icon={<SaveRegular />} disabled={!canSave} onClick={actions.saveAsync}>
+                                Save
+                            </MenuItem>
+                            <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>
+                                New
+                            </MenuItem>
+                        </MenuList>
+                    </MenuPopover>
+                </Menu>
+            </div>
+            <Dialog
+                title="Start a new snippet?"
+                open={confirmNew}
+                onDismiss={() => setConfirmNew(false)}
+                actions={[
+                    { label: "Cancel", onClick: () => setConfirmNew(false) },
+                    {
+                        label: "Discard and start new",
+                        appearance: "primary",
+                        onClick: () => {
+                            setConfirmNew(false);
+                            void actions.newDocumentAsync();
+                        },
+                    },
+                ]}
+            >
+                <Body1>Your unsaved changes will be lost.</Body1>
+            </Dialog>
+        </div>
+    );
+};
 
 /**
  * Renders the layout and fullscreen controls in the shared toolbar.
@@ -130,7 +302,7 @@ export const WorkspaceViewControls: FunctionComponent<WorkspaceViewControlsProps
     };
 
     return (
-        <div className={classes.controls} role="group" aria-label="Workspace view">
+        <div className={mergeClasses(classes.controls, classes.viewControls)} role="group" aria-label="Workspace view">
             <div className={classes.splitToggle}>
                 <ToggleButton
                     title="Split code and preview"
