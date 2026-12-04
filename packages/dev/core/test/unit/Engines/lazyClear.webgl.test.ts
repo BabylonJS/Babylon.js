@@ -72,6 +72,7 @@ interface IUniform {
 interface IEffect {
     _samplerList: string[];
     _pipelineContext: WebGLPipelineContext;
+    getUniform: (name: string) => WebGLUniformLocation;
 }
 
 interface IContext {
@@ -129,8 +130,12 @@ interface IContext {
      * (_fillEffectInformation): the sampler list gives the unit of each sampler
      */
     useEffect: (uniforms: IUniform[], samplerList: string[]) => IEffect;
+    /** Makes current another effect of the program of an effect, as a cached pipeline is set up for a new effect: its locations are its own */
+    useEffectOf: (effect: IEffect, samplerList: string[]) => IEffect;
     /** How many times the engine asked the context for the type of a uniform */
     uniformQueries: () => number;
+    /** Draws with the current effect: each sampler uniform of its program reads the unit the context holds for it */
+    drawWithProgram: (what: string) => void;
     /** Another InternalTexture, which wraps the WebGL texture of a: it is created before any clear is recorded */
     aAlias: InternalTexture;
     /** What the browser shows of the canvas, were the frame presented now */
@@ -520,7 +525,25 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         const uniform = program.uniforms[index];
         return { name: uniform.size ? `${uniform.name}[0]` : uniform.name, type: typeOf[uniform.type], size: uniform.size ?? 1 };
     };
+    // A new location at each call, as the browser returns: the value of a uniform is a state of its program, whatever the location
+    // it is written through (OpenGL ES 3.0, 2.12.6), and it is 0 once the program is linked
     gl.getUniformLocation = (program: { uniforms?: IUniform[] } | null, name: string) => (program?.uniforms?.some((uniform) => uniform.name === name) ? { program, name } : null);
+    const uniformValues = new Map<unknown, Record<string, number[]>>();
+    const valuesOf = (program: unknown) => uniformValues.get(program) ?? uniformValues.set(program, {}).get(program)!;
+    gl.uniform1i = (location: { program: unknown; name: string }, value: number) => {
+        (valuesOf(location.program)[location.name] ||= [])[0] = value;
+    };
+    gl.uniform1iv = (location: { program: unknown; name: string }, values: ArrayLike<number>) => {
+        const held = (valuesOf(location.program)[location.name] ||= []);
+        Array.from(values).forEach((value, index) => (held[index] = value));
+    };
+    // the samplers of the program of the current effect, on the units the context holds for them
+    const samplersOfProgram = (): ISampler[] => {
+        const program = (engine as any)._currentEffect._pipelineContext.program as { uniforms: IUniform[] };
+        return program.uniforms.flatMap((uniform) =>
+            Array.from({ length: uniform.size ?? 1 }, (_, element) => ({ unit: valuesOf(program)[uniform.name]?.[element] ?? 0, type: uniform.type }))
+        );
+    };
     const drawn = () => {
         calls.push(`draw ${label} into ${nameOf(state.drawFramebuffer)}`);
         if (state.rasterizerDiscard || !isComplete("draw into")) {
@@ -717,15 +740,23 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         delete contents[name];
     }
 
+    const useEffectOf = (pipelineContext: WebGLPipelineContext, samplerList: string[]): IEffect => {
+        const locations: Record<string, unknown> = {};
+        const effect = {
+            _samplerList: samplerList,
+            _pipelineContext: pipelineContext,
+            getUniform: (name: string) => locations[name] as WebGLUniformLocation,
+            bindUniformBlock: () => {},
+        };
+        pipelineContext._fillEffectInformation(effect as any, {}, samplerList.slice(), locations as any, samplerList, {}, [], []);
+        (engine as any)._currentEffect = effect;
+        return effect;
+    };
     const useEffect = (uniforms: IUniform[], samplerList: string[]): IEffect => {
         const pipelineContext = new WebGLPipelineContext();
         pipelineContext.engine = engine;
         pipelineContext.program = { id: ++nextId, kind: "program", uniforms } as unknown as WebGLProgram;
-        const locations: Record<string, unknown> = {};
-        const effect = { _samplerList: samplerList, _pipelineContext: pipelineContext, getUniform: (name: string) => locations[name], bindUniformBlock: () => {} };
-        pipelineContext._fillEffectInformation(effect as any, {}, samplerList.slice(), locations as any, samplerList, {}, [], []);
-        (engine as any)._currentEffect = effect;
-        return effect;
+        return useEffectOf(pipelineContext, samplerList);
     };
 
     const draw = (what = "mesh", uses: ISampler[] = []) => {
@@ -788,7 +819,9 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             draw("material again", samplers);
         },
         useEffect,
+        useEffectOf: (effect, samplerList) => useEffectOf(effect._pipelineContext, samplerList),
         uniformQueries: () => uniformQueries,
+        drawWithProgram: (what) => draw(what, samplersOfProgram()),
         aAlias,
         present: () => {
             reads.push(`presented: ${JSON.stringify(held(null))}`);
@@ -1233,9 +1266,9 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
             (c) => c.draw(),
         ],
     },
-    // Effect.setTextureArray gives the elements of an array of samplers the units that follow the unit of the array: a sampler declared
-    // after the array moves to another unit, where it reads the texture kept there
-    "is sampled by another target through a sampler that a texture array moves to the unit that keeps its texture": {
+    // A sampler reads the unit its uniform is set to, which the engine (a texture array) or the application can change without binding a
+    // texture: the sampler then reads the texture kept on that unit, here the texture of a (OpenGL ES 3.0, 2.12.6)
+    "is sampled by another target through a sampler moved to the unit that keeps its texture": {
         target: "a",
         steps: [
             (c) => c.engine.bindFramebuffer(c.b),
@@ -1250,16 +1283,62 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
                     { name: "sampler", type: "2D" },
                 ];
                 const effect = c.useEffect(uniforms, ["array", "sampler"]);
-                c.draw("material", [
-                    { unit: 0, type: "2D array" },
-                    { unit: 1, type: "2D" },
-                ]);
-                effect._samplerList.splice(1, 0, "arrayEx0");
-                c.draw("material with the array", [
-                    { unit: 0, type: "2D array" },
-                    { unit: 1, type: "2D array" },
-                    { unit: 2, type: "2D" },
-                ]);
+                c.engine.setIntArray(effect.getUniform("array"), new Int32Array([0, 1]));
+                c.engine.setInt(effect.getUniform("sampler"), 3);
+                c.drawWithProgram("material");
+                c.engine.setInt(effect.getUniform("sampler"), 2);
+                c.drawWithProgram("material moved");
+            },
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    // The array sampler on unit 1 and the 2D sampler on unit 0, the other way around from the sampler list: the 2D sampler reads the
+    // texture of a, which stays bound to unit 0
+    "is sampled by another target through a sampler set to the unit that keeps its texture, against the order of the sampler list": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(0, c.a.texture, "sampler"),
+            (c) => c.draw("other", [{ unit: 0, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => {
+                const uniforms: IUniform[] = [
+                    { name: "array", type: "2D array" },
+                    { name: "sampler", type: "2D" },
+                ];
+                const effect = c.useEffect(uniforms, ["array", "sampler"]);
+                effect._pipelineContext.setInt("array", 1);
+                effect._pipelineContext.setInt("sampler", 0);
+                c.drawWithProgram("material");
+            },
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
+    // Two effects share a program (a cached pipeline), each with locations of its own: what one sets is what the other's draw reads
+    "is sampled by another target through a sampler that another effect of the same program sets to the unit that keeps its texture": {
+        target: "a",
+        steps: [
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.engine._bindTexture(1, c.a.texture, "sampler"),
+            (c) => c.draw("other", [{ unit: 1, type: "2D" }]),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => {
+                const uniforms: IUniform[] = [
+                    { name: "cube", type: "cube" },
+                    { name: "sampler", type: "2D" },
+                ];
+                const first = c.useEffect(uniforms, ["cube", "sampler"]);
+                const second = c.useEffectOf(first, ["sampler", "cube"]);
+                c.engine.setInt(first.getUniform("sampler"), 1);
+                c.engine.setInt(first.getUniform("cube"), 2);
+                (c.engine as any)._currentEffect = second;
+                c.drawWithProgram("second material");
             },
             (c) => c.engine.bindFramebuffer(c.a),
             (c) => c.draw(),
@@ -1627,12 +1706,20 @@ describe("Lazy clear with WebGL", () => {
         const a = RunScenario("is not sampled by another target through a unit that keeps its 2D texture, with a 2D array, a cube or a 3D sampler", true);
         expect(a.calls.slice(-6)).toEqual(["draw material again into b", "draw material again into b", "draw material again into b", "bind a", "clear a", "draw mesh into a"]);
 
-        // the sampler moved to the unit by a texture array reads the texture kept there: the clear comes first
-        const moved = RunScenario("is sampled by another target through a sampler that a texture array moves to the unit that keeps its texture", true);
-        expect(moved.calls.slice(-7)).toEqual(["draw material into b", "bind a", "clear a", "bind b", "draw material with the array into b", "bind a", "draw mesh into a"]);
+        // the sampler moved to the unit reads the texture kept there: the clear comes first
+        const moved = RunScenario("is sampled by another target through a sampler moved to the unit that keeps its texture", true);
+        expect(moved.calls.slice(-7)).toEqual(["draw material into b", "bind a", "clear a", "bind b", "draw material moved into b", "bind a", "draw mesh into a"]);
+        // the units the sampler uniforms are set to, not the order of the sampler list, nor the effect whose locations set them
+        for (const name of [
+            "is sampled by another target through a sampler set to the unit that keeps its texture, against the order of the sampler list",
+            "is sampled by another target through a sampler that another effect of the same program sets to the unit that keeps its texture",
+        ]) {
+            const lazy = RunScenario(name, true);
+            expect(lazy.calls.slice(-6)).toEqual(["bind a", "clear a", "bind b", expect.stringMatching(/^draw (second )?material into b$/), "bind a", "draw mesh into a"]);
+        }
     });
 
-    it("captures the target each sampler reads when the program is set up, and asks nothing of the context at a draw", () => {
+    it("captures the sampler uniforms when the program is set up, keeps their units as they are written, and asks nothing of the context at a draw", () => {
         const context = CreateContext(true);
         const engine = context.engine as any;
         context.engine.bindFramebuffer(context.a);
@@ -1646,21 +1733,27 @@ describe("Lazy clear with WebGL", () => {
             ],
             ["array", "cube", "volume"]
         );
-        expect(effect._pipelineContext._samplerTargets).toEqual([2, 1, 3]);
+        // the target of each, plus 4 for an array; the units are 0 once the program is linked
+        expect(effect._pipelineContext._samplerTargets).toEqual([6, 1, 3]);
+        expect(effect._pipelineContext._samplerUnits).toEqual([0, 0, 0]);
         const queries = context.uniformQueries();
         const targets = effect._pipelineContext._samplerTargets;
+        const units = effect._pipelineContext._samplerUnits;
         for (let frame = 0; frame < 4; frame++) {
             context.draw("material");
         }
         expect(engine._lazyClearPending).toBe(true);
         expect(context.uniformQueries()).toBe(queries);
+
+        // another effect of the program, with a sampler list in another order: the units are the program's, written through either
+        context.engine.setInt(effect.getUniform("cube"), 5);
+        const other = context.useEffectOf(effect, ["volume", "cube", "array"]);
+        context.engine.setInt(other.getUniform("volume"), 7);
+        context.engine.setIntArray(other.getUniform("array"), new Int32Array([3, 4]));
+        expect(units).toEqual([-1, 5, 7]);
         expect(effect._pipelineContext._samplerTargets).toBe(targets);
-        // the units a texture array adds read what the array reads
-        effect._samplerList.splice(1, 0, "arrayEx0");
-        context.draw("material");
-        expect(effect._pipelineContext._samplerTargets).toEqual([2, 2, 1, 3]);
-        expect(effect._pipelineContext._samplerTargets).toBe(targets);
-        expect(context.uniformQueries()).toBe(queries);
+        expect(targets).toEqual([6, 1, 3]);
+        expect(effect._pipelineContext._samplerUnits).toBe(units);
     });
 
     it("resolves the depth and the stencil of a render target without issuing the clear of a target it shares only its color with", () => {

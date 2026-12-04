@@ -4580,15 +4580,24 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const resolvesColors = texture.resolveMSAAColors && resolveColors;
         const resolvesDepth = texture.resolveMSAADepth && !!texture._depthStencilTexture;
 
-        if (this._lazyClearTarget && (resolvesColors || (resolvesDepth && this._lazyClearDepth))) {
+        const target = this._lazyClearTarget;
+        if (target && (resolvesColors || resolvesDepth)) {
             // The recorded clear is issued first if it writes what the resolve reads or writes (the colors the render passes resolve
             // themselves are resolved with the recorded clear, in the next render pass of the target). The colors are resolved by a
             // render pass over every attachment of the render target, which loads and stores each; the depth by a render pass that
-            // samples the multisampled depth texture and writes its resolve target, and nothing else.
+            // samples the multisampled depth texture and writes its single-sampled resolve target, and nothing else. That target can
+            // be the color attachment of another render target: it is checked against the color of the clear, the source against its depth.
             if (resolvesColors) {
                 this._flushLazyClearOfAttachments(texture);
             } else {
-                this._flushLazyClearOfTexture(texture._depthStencilTexture);
+                const depthTexture = texture._depthStencilTexture!;
+                const resource = depthTexture._hardwareTexture?.underlyingResource;
+                if (
+                    (this._lazyClearDepth && (target._depthStencilTexture === depthTexture || (!!resource && resource === this._lazyClearDepthResource))) ||
+                    (this._lazyClearHasColor && (target.texture === depthTexture || (!!resource && resource === this._lazyClearColorResource)))
+                ) {
+                    this._flushLazyClear();
+                }
             }
         }
 

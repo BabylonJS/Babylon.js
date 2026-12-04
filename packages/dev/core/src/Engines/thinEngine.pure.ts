@@ -1206,19 +1206,20 @@ export class ThinEngine extends AbstractEngine {
         if (!this._lazyClearTarget || !effect) {
             return;
         }
-        // The samplers of an effect use the units 0 to n-1. A sampler reads the texture bound to the target its type names (OpenGL ES
-        // 3.0, 2.12.6), which may be another one than the last texture bound to its unit: the target of each unit was captured when
-        // the program was set up. Every target of a unit whose target is unknown is checked.
+        // A sampler reads the texture bound to the target its type names (OpenGL ES 3.0, 2.12.6), on the unit its uniform is set to,
+        // which may be another one than the last texture bound to that unit: both were captured before the draw (see
+        // WebGLPipelineContext._samplerUnits). An array of samplers, or a sampler whose unit is unknown, is checked on every unit.
         const boundTextures = this._boundTexturesByTarget;
         const targetCount = ThinEngine._TextureTargetCount;
-        const samplerList = effect._samplerList;
-        const samplerTargets = (effect._pipelineContext as Nullable<WebGLPipelineContext>)?._getSamplerTargets(samplerList);
-        const units = Math.min(samplerList.length, boundTextures.length / targetCount);
-        for (let unit = 0; unit < units; unit++) {
-            const target = samplerTargets ? samplerTargets[unit] : -1;
-            const last = target >= 0 ? target : targetCount - 1;
-            for (let index = target >= 0 ? target : 0; index <= last; index++) {
-                const texture = boundTextures[unit * targetCount + index];
+        const unitCount = boundTextures.length / targetCount;
+        const pipelineContext = effect._pipelineContext as Nullable<WebGLPipelineContext>;
+        const targets = pipelineContext ? pipelineContext._samplerTargets : null;
+        const units = pipelineContext ? pipelineContext._samplerUnits : null;
+        for (let sampler = 0; sampler < (targets ? targets.length : targetCount); sampler++) {
+            const target = targets ? targets[sampler] & 3 : sampler;
+            const unit = targets && targets[sampler] < 4 ? units![sampler] : -1;
+            for (let index = unit < 0 ? 0 : unit; index < (unit < 0 ? unitCount : Math.min(unit + 1, unitCount)); index++) {
+                const texture = boundTextures[index * targetCount + target];
                 if (texture) {
                     this._flushLazyClearOfTexture(texture);
                     if (!this._lazyClearPending) {
@@ -1226,6 +1227,18 @@ export class ThinEngine extends AbstractEngine {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Keeps the unit a sampler uniform is set to (see WebGLPipelineContext._samplerUnits)
+     * @param uniform the location written
+     * @param unit the unit it is set to (-1: unknown)
+     */
+    private _setSamplerUnit(uniform: WebGLUniformLocation, unit: number): void {
+        const units = uniform._samplerUnits;
+        if (units) {
+            units[uniform._samplerIndex!] = unit;
         }
     }
 
@@ -2740,6 +2753,7 @@ export class ThinEngine extends AbstractEngine {
         }
 
         this._gl.uniform1i(uniform, value);
+        this._setSamplerUnit(uniform, value);
 
         return true;
     }
@@ -2810,6 +2824,7 @@ export class ThinEngine extends AbstractEngine {
         }
 
         this._gl.uniform1iv(uniform, array);
+        this._setSamplerUnit(uniform, array.length === 1 ? array[0] : -1);
 
         return true;
     }
@@ -4409,6 +4424,7 @@ export class ThinEngine extends AbstractEngine {
         }
         this._gl.uniform1i(uniform, destination);
         uniform._currentState = destination;
+        this._setSamplerUnit(uniform, destination);
     }
 
     private _getTextureWrapMode(mode: number): number {
@@ -4551,6 +4567,7 @@ export class ThinEngine extends AbstractEngine {
             }
         }
         this._gl.uniform1iv(uniform, this._textureUnits);
+        this._setSamplerUnit(uniform, textures.length === 1 ? this._textureUnits[0] : -1);
 
         for (let index = 0; index < textures.length; index++) {
             this._setTexture(this._textureUnits[index], textures[index], true);

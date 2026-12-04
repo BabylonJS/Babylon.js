@@ -206,13 +206,19 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
             return Promise.resolve(new Uint8Array(4));
         },
         // The depth resolve is a render pass of its own on the command encoder: it samples the multisampled depth texture and writes
-        // its resolve target, and nothing else
-        resolveMSAADepthTexture: (msaaTexture: { name: string }, outputTexture: { name: string }) => {
+        // its single-sampled resolve target, and nothing else. A resolve target with a color format is a color texture, which another
+        // render target can attach.
+        resolveMSAADepthTexture: (msaaTexture: { name: string }, outputTexture: { name: string; format?: string }) => {
             if (currentPass) {
                 reads.push(`error: the depth resolve of ${outputTexture.name} begins while the render pass of ${currentPass.color} is open`);
             }
             passes.push(`${outputTexture.name} (depth resolve)`);
-            buffers(`${outputTexture.name} resolved`).depth = [...buffers(msaaTexture.name).depth];
+            const depth = buffers(msaaTexture.name).depth;
+            if (outputTexture.format && !outputTexture.format.startsWith("depth")) {
+                buffers(outputTexture.name).color = [`resolved depth ${depth.join(", ")}`];
+            } else {
+                buffers(`${outputTexture.name} resolved`).depth = [...depth];
+            }
         },
         destroyDeferredTextures: () => {},
         setCommandEncoder: () => {},
@@ -244,7 +250,7 @@ function CreateContext(lazy: boolean, options: { useReverseDepthBuffer?: boolean
         texture.isReady = true;
         // the multisampled texture of a texture is drawn into, and resolved into it, as one
         texture._hardwareTexture = {
-            underlyingResource: { name },
+            underlyingResource: { name, format: hardwareFormat },
             format: hardwareFormat,
             getMSAATexture: () => ({ name, format: hardwareFormat }),
             release: () => {},
@@ -914,6 +920,25 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
             (c) => c.draw(),
         ],
     },
+    // The depth resolve writes a single-sampled texture of its own, which a is given as its color texture: what the resolve writes
+    // there comes after the clear of the color of a, and before its draw
+    "is cleared without its depth, and is given as its color the resolve target of the depth of a multisampled render target resolved while another target is bound": {
+        target: "a",
+        steps: [
+            (c) => c.multisampled.setDepthStencilTexture(DepthResolvedInto(c, "msaa depth", "depth resolve"), false),
+            (c) => c.a.setTexture(ColorOver(c, c.multisampled._depthStencilTexture!), 0, false),
+            (c) => ResolveOnly(c.multisampled, { depth: true }),
+            (c) => c.engine.bindFramebuffer(c.multisampled),
+            (c) => c.draw("multisampled"),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.clearLazily(Blue, false, false),
+            (c) => c.engine.bindFramebuffer(c.b),
+            (c) => c.draw("b"),
+            (c) => c.multisampled.resolveMSAATextures(),
+            (c) => c.engine.bindFramebuffer(c.a),
+            (c) => c.draw(),
+        ],
+    },
     "wraps its color in a multisampled render target whose colors only are resolved while it is bound": {
         target: "a",
         steps: [
@@ -926,6 +951,36 @@ const Scenarios: { [name: string]: { target?: "a" | "layers" | "depthOnly" | "mi
         ],
     },
 };
+
+/**
+ * A depth texture whose multisampled texture and single-sampled resolve target are two resources, as WebGPU keeps them: the resolve
+ * target has a color format
+ */
+function DepthResolvedInto(context: IContext, msaa: string, resolved: string): InternalTexture {
+    const texture = new InternalTexture(context.engine, InternalTextureSource.DepthStencil, true);
+    texture.width = texture.height = 16;
+    texture.format = Constants.TEXTUREFORMAT_DEPTH32_FLOAT;
+    texture.isReady = true;
+    texture._hardwareTexture = {
+        underlyingResource: { name: resolved, format: "r32float" },
+        format: "depth32float",
+        getMSAATexture: () => ({ name: msaa, format: "depth32float" }),
+        release: () => {},
+        reset: () => {},
+    } as any;
+    return texture;
+}
+
+/** A color texture that wraps the GPU texture of another texture */
+function ColorOver(context: IContext, texture: InternalTexture): InternalTexture {
+    const color = new InternalTexture(context.engine, InternalTextureSource.External, true);
+    color.width = color.height = 16;
+    color.format = Constants.TEXTUREFORMAT_R;
+    color.type = Constants.TEXTURETYPE_FLOAT;
+    color.isReady = true;
+    color._hardwareTexture = { ...texture._hardwareTexture!, format: "r32float" } as any;
+    return color;
+}
 
 /** Sets which attachments a resolve of a render target resolves */
 function ResolveOnly(target: RenderTargetWrapper, what: { colors?: boolean; depth?: boolean; stencil?: boolean }): void {
@@ -1100,6 +1155,15 @@ describe("Lazy clear with WebGPU", () => {
         expect(lazy.passes).toEqual(["a (clears color depth stencil)", "a (depth resolve)", "a: mesh"]);
         expect(lazy.contents["a resolved"].depth).toEqual(["cleared to 1"]);
         expect(lazy.reads).toEqual([]);
+
+        // the resolve target of the depth, given to a as its color: the clear of the color comes first, and the depth it resolves stays
+        const resolveTarget = RunScenario(
+            "is cleared without its depth, and is given as its color the resolve target of the depth of a multisampled render target resolved while another target is bound",
+            true
+        );
+        expect(resolveTarget.passes.slice(-3)).toEqual(["depth resolve (clears color)", "depth resolve (depth resolve)", "depth resolve: mesh"]);
+        expect(resolveTarget.contents["depth resolve"].color[0]).toMatch(/^resolved depth /);
+        expect(resolveTarget.reads).toEqual([]);
 
         // the colors: the resolve of the color they share comes after the clear
         const colors = RunScenario("wraps its color in a multisampled render target whose colors only are resolved while it is bound", true);

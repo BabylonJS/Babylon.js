@@ -29,16 +29,18 @@ export class WebGLPipelineContext implements IPipelineContext {
 
     /**
      * @internal
-     * The texture target each sampler uniform of the program reads, by name, from its type (OpenGL ES 3.0, 2.12.6): 0 for TEXTURE_2D,
-     * 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D. Captured when the program is set up.
+     * The sampler uniforms of the program, captured once when it is set up: the texture target each reads, from its type (OpenGL ES 3.0,
+     * 2.12.6): 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for TEXTURE_3D, plus 4 for an array of samplers
      */
-    public _samplerTargetsByName: { [name: string]: number } = {};
+    public _samplerTargets: number[] = [];
 
     /**
      * @internal
-     * The texture target each sampler unit of the effect reads (-1: unknown), built from _samplerTargetsByName for its sampler list
+     * The texture unit each sampler uniform of the program is set to (see _samplerTargets): 0 once the program is linked, then the
+     * value the engine last wrote (ThinEngine._setSamplerUnit), -1 when it is unknown. It is the state of the program, which effects
+     * that share it (cached pipelines) write through locations of their own: each location of a sampler points to its entry.
      */
-    public _samplerTargets: number[] = [];
+    public _samplerUnits: number[] = [];
 
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
@@ -103,7 +105,7 @@ export class WebGLPipelineContext implements IPipelineContext {
         samplerList.forEach((name, index) => {
             samplers[name] = index;
         });
-        this._captureSamplerTargets(samplerList);
+        this._captureSamplers(uniforms);
 
         for (const attr of engine.getAttributes(this, attributesNames)) {
             attributes.push(attr);
@@ -111,48 +113,36 @@ export class WebGLPipelineContext implements IPipelineContext {
     }
 
     /**
-     * Captures the texture target each sampler uniform of the program reads (see _samplerTargetsByName)
-     * @param samplerList the samplers of the effect, by unit
+     * Captures the sampler uniforms of the program (see _samplerTargets) the first time, and points the locations of the effect to
+     * the unit of each (see _samplerUnits)
+     * @param uniforms the locations of the uniforms of the effect, by name
      */
-    private _captureSamplerTargets(samplerList: string[]): void {
+    private _captureSamplers(uniforms: { [key: string]: Nullable<WebGLUniformLocation> }): void {
         const gl = this.engine._gl;
         const program = this.program;
-        const targets = this._samplerTargetsByName;
-        // null once the context is lost: the targets are then unknown
+        // null once the context is lost: the samplers are then unknown, and every unit is checked
         const count = gl && program ? gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) : 0;
-        for (let index = 0; index < count; index++) {
+        const targets = this._samplerTargets;
+        const units = this._samplerUnits;
+        const capture = !targets.length;
+        for (let index = 0, sampler = 0; index < count; index++) {
             const info = gl.getActiveUniform(program!, index);
             const target = info ? GetSamplerTarget(gl, info.type) : -1;
             if (target >= 0) {
+                if (capture) {
+                    targets.push(target + (info!.size > 1 ? 4 : 0));
+                    units.push(0);
+                }
                 // an array of samplers is named after its first element
                 const name = info!.name;
-                targets[name.endsWith("[0]") ? name.substring(0, name.length - 3) : name] = target;
+                const location = uniforms[name.endsWith("[0]") ? name.substring(0, name.length - 3) : name];
+                if (location) {
+                    location._samplerUnits = units;
+                    location._samplerIndex = sampler;
+                }
+                sampler++;
             }
         }
-        this._samplerTargets.length = 0;
-        this._getSamplerTargets(samplerList);
-    }
-
-    /**
-     * @internal
-     * Gets the texture target each sampler unit of the effect reads (see _samplerTargets). They are built again if the sampler list
-     * changed since: Effect.setTextureArray gives the elements of an array the units that follow the unit of the array.
-     * @param samplerList the samplers of the effect, by unit
-     * @returns the target each unit reads
-     */
-    public _getSamplerTargets(samplerList: string[]): number[] {
-        const targets = this._samplerTargets;
-        if (targets.length !== samplerList.length) {
-            const byName = this._samplerTargetsByName;
-            targets.length = 0;
-            for (let unit = 0; unit < samplerList.length; unit++) {
-                const name = samplerList[unit];
-                // the units Effect.setTextureArray adds for the elements of an array are named after it (name + "Ex" + index)
-                const ex = name.lastIndexOf("Ex");
-                targets.push(byName[name] ?? (ex > 0 ? byName[name.substring(0, ex)] : undefined) ?? -1);
-            }
-        }
-        return targets;
     }
 
     /**
