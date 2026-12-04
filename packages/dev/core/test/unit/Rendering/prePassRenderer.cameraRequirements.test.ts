@@ -1219,14 +1219,14 @@ describe("PrePassRenderer camera requirements", () => {
         const material = new StandardMaterial("material", scene);
         let helper: Nullable<PrePassRenderTarget> = null;
         let armed = false;
-        const setPrePassRenderer = material.setPrePassRenderer.bind(material);
+        const setPrePassRenderer = material.setPrePassRenderer;
         material.setPrePassRenderer = (renderer: PrePassRenderer) => {
             if (armed && !helper) {
                 const helperTexture = new RenderTargetTexture("helper", 16, scene);
                 helperTexture.useCameraPostProcesses = true;
                 helper = renderer._createRenderTarget("helper_prePassRTT", helperTexture);
             }
-            return setPrePassRenderer(renderer);
+            return setPrePassRenderer.call(material, renderer);
         };
 
         // A new render target that inherits the scene's camera is drawn with the drawing camera, and its update runs the hook.
@@ -1255,14 +1255,14 @@ describe("PrePassRenderer camera requirements", () => {
         const material = new StandardMaterial("material", scene);
         let helper: Nullable<PrePassRenderTarget> = null;
         let armed = false;
-        const setPrePassRenderer = material.setPrePassRenderer.bind(material);
+        const setPrePassRenderer = material.setPrePassRenderer;
         material.setPrePassRenderer = (renderer: PrePassRenderer) => {
             if (armed && !helper) {
                 const helperTexture = new RenderTargetTexture("helper", 16, scene);
                 helperTexture.useCameraPostProcesses = true;
                 helper = renderer._createRenderTarget("helper_prePassRTT", helperTexture);
             }
-            return setPrePassRenderer(renderer);
+            return setPrePassRenderer.call(material, renderer);
         };
 
         // The screenshot readiness check prepares the prepass for the screenshot camera while the viewport is still active.
