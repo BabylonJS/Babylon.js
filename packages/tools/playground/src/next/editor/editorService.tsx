@@ -155,18 +155,33 @@ function StripShaderComments(content: string, nestBlockComments: boolean): { sou
     return { source: source.join("") + content.slice(start), nestedBlock };
 }
 
-// A declaration needs a delimiter to tell it apart from WGSL with a colon that has not been typed yet.
-const ExplicitGlsl = /(?:^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(|\b(?:attribute|varying|precision)(?:\s+[A-Za-z_]\w*)+\s*(?:[;,]|\[))/m;
+const GlslPreamble = /^[ \t]*#[ \t]*version\b|\bvoid\s+main\s*\(/m;
+const GlslDeclarations = /\b(?:attribute|varying|precision)(?:\s+[A-Za-z_]\w*)+(?:[ \t]*\([^;\r\n]*\))?(?:\s*([;,]|\[)|[ \t]*$)/gm;
 const ExplicitWgsl =
     /(?:\bfn\s+\w+\s*\(|@\w+\s*\(|\b(?:attribute|varying)\s+[\p{XID_Start}_]\p{XID_Continue}*\s*:|\bvar\s*<\s*\w+(?:\s*,\s*\w+)?\s*>\s*[\p{XID_Start}_]\p{XID_Continue}*\s*(?::|=(?!=)))/u;
+
+function GetGlslEvidence(source: string): "explicit" | "incomplete" | "none" {
+    if (GlslPreamble.test(source)) {
+        return "explicit";
+    }
+    let incomplete = false;
+    for (const [, delimiter] of source.matchAll(GlslDeclarations)) {
+        if (delimiter) {
+            return "explicit";
+        }
+        incomplete = true;
+    }
+    return incomplete ? "incomplete" : "none";
+}
 
 function GetModelLanguage(path: string, fallback: "javascript" | "typescript", content: string, currentLanguage?: string) {
     if (ExtFromPath(path) !== "fx") {
         return MonacoLanguageFor(path, fallback);
     }
     const { source, nestedBlock } = StripShaderComments(content, true);
+    const glslEvidence = GetGlslEvidence(source);
     // Explicit GLSL syntax takes precedence over shared identifiers like textureSampler.
-    if (ExplicitGlsl.test(source)) {
+    if (glslEvidence === "explicit") {
         return "glsl";
     }
     if (ExplicitWgsl.test(source)) {
@@ -178,9 +193,13 @@ function GetModelLanguage(path: string, fallback: "javascript" | "typescript", c
     if (tryNonNesting) {
         const { source: glslSource } = StripShaderComments(content, false);
         // A stray closer means the GLSL scan exposed text from a nested comment.
-        if (!glslSource.includes("*/") && ExplicitGlsl.test(glslSource)) {
+        if (!glslSource.includes("*/") && GetGlslEvidence(glslSource) === "explicit") {
             return "glsl";
         }
+    }
+    // An unfinished declaration can keep GLSL mode, but cannot select it over WGSL.
+    if (glslEvidence === "incomplete" && currentLanguage === "glsl") {
+        return "glsl";
     }
     return "wgsl";
 }

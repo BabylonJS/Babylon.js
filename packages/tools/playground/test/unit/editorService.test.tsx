@@ -285,12 +285,29 @@ describe("PlaygroundEditorService", () => {
         ["attribute highp vec3 position;", "glsl"],
         ["varying highp\nvec2 uv[2];\nuniform sampler2D textureSampler;", "glsl"],
         ["#define UV_DECL vec2 vUV\nvarying UV_DECL;\nuniform sampler2D textureSampler;", "glsl"],
+        ["#define UV_DECL(name) vec2 name\nvarying UV_DECL(vUV);", "glsl"],
     ])("recognizes shader declarations in %s as %s", (source, language) => {
         const documentService = createDocumentService();
         documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": source } });
         const service = new PlaygroundEditorService(documentService);
 
         expect(models[0].language).toBe(language);
+        service.dispose();
+    });
+
+    test.each(["varying vec2 vUV", "#define UV_DECL(name) vec2 name\nvarying UV_DECL(vUV)"])("retains GLSL while editing the terminator in %s", (source) => {
+        const documentService = createDocumentService();
+        documentService.updateDocument({ ...documentService.document, entry: "shader.fx", files: { "shader.fx": `${source};` } });
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(models[0].language).toBe("glsl");
+        models[0].setValue(source);
+        expect(models[0].language).toBe("glsl");
+        models[0].setValue(`${source};`);
+        expect(models[0].language).toBe("glsl");
+        models[0].setValue(`${source}\n@fragment fn main() {}`);
+        expect(models[0].language).toBe("wgsl");
+
         service.dispose();
     });
 
