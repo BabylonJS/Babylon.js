@@ -10,8 +10,8 @@ import { type Nullable } from "core/types";
 
 const NAME = "KHR_materials_specular";
 
-// The textures a PBR material's specular slots were exported from, and their exports. A slot whose texture is not exported has none.
-type ExportedSpecularTextures = Pick<PBRMaterial, "reflectanceTexture" | "metallicReflectanceTexture"> & {
+// The exports of a PBR material's specular textures. A slot whose texture is not exported has none.
+type ExportedSpecularTextures = {
     specularColorTexture: Nullable<ITextureInfo>;
     specularTexture: Nullable<ITextureInfo>;
 };
@@ -62,14 +62,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (babylonMaterial instanceof PBRMaterial) {
             if (this._isExtensionEnabled(babylonMaterial)) {
                 const { metallicReflectanceTexture, reflectanceTexture } = babylonMaterial;
-                const exported: ExportedSpecularTextures = { metallicReflectanceTexture, reflectanceTexture, specularColorTexture: null, specularTexture: null };
+                const exported: ExportedSpecularTextures = { specularColorTexture: null, specularTexture: null };
                 this._exportedTextures.set(babylonMaterial, exported);
                 // The textures are exported here rather than returned, so that neither is drawn or written from texels the engine
                 // cannot read back
                 const materialExporter = this._exporter._materialExporter;
                 if (reflectanceTexture) {
                     // glTF reads the specular color texture as sRGB, so a reflectance texture that stores linear RGB is encoded as sRGB
-                    exported.specularColorTexture = await materialExporter.exportVerifiedTextureAsync(reflectanceTexture, true);
+                    exported.specularColorTexture = await materialExporter._exportVerifiedTextureAsync(reflectanceTexture, true);
                 }
                 // glTF reads the specular texture from alpha, which the encoding keeps, so a metallic reflectance texture
                 // that is also the reflectance texture is exported once, as the color texture
@@ -77,7 +77,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     exported.specularTexture =
                         metallicReflectanceTexture === reflectanceTexture
                             ? exported.specularColorTexture
-                            : await materialExporter.exportVerifiedTextureAsync(metallicReflectanceTexture);
+                            : await materialExporter._exportVerifiedTextureAsync(metallicReflectanceTexture);
                 }
                 for (const [slot, texture, textureInfo] of [
                     ["specularColorTexture", reflectanceTexture, exported.specularColorTexture],
@@ -99,16 +99,40 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (mat.unlit) {
             return false;
         }
+        return this._hasFactors(mat) || this._hasTexturesExtension(mat);
+    }
+
+    private _hasFactors(mat: PBRMaterial): boolean {
         return (
             (mat.metallicF0Factor != undefined && mat.metallicF0Factor != 1.0) ||
-            (mat.metallicReflectanceColor != undefined && !mat.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0)) ||
-            this._hasTexturesExtension(mat)
+            (mat.metallicReflectanceColor != undefined && !mat.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0))
         );
     }
 
     private _hasTexturesExtension(mat: PBRMaterial): boolean {
-        const { metallicReflectanceTexture, reflectanceTexture } = this._exportedTextures.get(mat) ?? mat;
-        return metallicReflectanceTexture != null || reflectanceTexture != null;
+        return mat.metallicReflectanceTexture != null || mat.reflectanceTexture != null;
+    }
+
+    /**
+     * Gets the specular textures a PBR material was exported with. A slot whose texture is not exported is empty.
+     * @param mat the material
+     * @returns the textures, or null if the material does not use this extension: it has no exported texture and default factors
+     */
+    private _getExportedTextures(mat: PBRMaterial): Nullable<Pick<IKHRMaterialsSpecular, "specularColorTexture" | "specularTexture">> {
+        if (mat.unlit) {
+            return null;
+        }
+        const materialExporter = this._exporter._materialExporter;
+        // The exports recorded before, which the material refers to even if it changes meanwhile, if the textures were exported
+        const exported = this._exportedTextures.get(mat);
+        const specularColorTexture = (exported ? exported.specularColorTexture : materialExporter.getTextureInfo(mat.reflectanceTexture, true)) ?? undefined;
+        const specularTexture =
+            (exported
+                ? exported.specularTexture
+                : mat.metallicReflectanceTexture === mat.reflectanceTexture
+                  ? specularColorTexture
+                  : materialExporter.getTextureInfo(mat.metallicReflectanceTexture)) ?? undefined;
+        return specularColorTexture || specularTexture || this._hasFactors(mat) ? { specularColorTexture, specularTexture } : null;
     }
 
     /**
@@ -121,20 +145,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     // eslint-disable-next-line no-restricted-syntax
     public postExportMaterialAsync?(context: string, node: IMaterial, babylonMaterial: Material): Promise<IMaterial> {
         return new Promise((resolve) => {
-            if (babylonMaterial instanceof PBRMaterial && this._isExtensionEnabled(babylonMaterial)) {
+            const exportedTextures = babylonMaterial instanceof PBRMaterial ? this._getExportedTextures(babylonMaterial) : null;
+            if (babylonMaterial instanceof PBRMaterial && exportedTextures) {
                 this._wasUsed = true;
 
                 node.extensions = node.extensions || {};
 
-                const materialExporter = this._exporter._materialExporter;
-                const exported = this._exportedTextures.get(babylonMaterial);
-                const reflectanceTexture = (exported ? exported.specularColorTexture : materialExporter.getTextureInfo(babylonMaterial.reflectanceTexture, true)) ?? undefined;
-                const metallicReflectanceTexture =
-                    (exported
-                        ? exported.specularTexture
-                        : babylonMaterial.metallicReflectanceTexture === babylonMaterial.reflectanceTexture
-                          ? reflectanceTexture
-                          : materialExporter.getTextureInfo(babylonMaterial.metallicReflectanceTexture)) ?? undefined;
+                const { specularColorTexture: reflectanceTexture, specularTexture: metallicReflectanceTexture } = exportedTextures;
                 const metallicF0Factor = babylonMaterial.metallicF0Factor == 1.0 ? undefined : babylonMaterial.metallicF0Factor;
                 const metallicReflectanceColor = babylonMaterial.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0)
                     ? undefined
@@ -147,7 +164,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     specularColorTexture: reflectanceTexture,
                 };
 
-                if (this._hasTexturesExtension(babylonMaterial)) {
+                if (reflectanceTexture || metallicReflectanceTexture) {
                     this._exporter._materialNeedsUVsSet.add(babylonMaterial);
                 }
 

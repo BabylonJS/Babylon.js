@@ -107,13 +107,24 @@ function IsCompressedSRGBFormat(format: number): boolean | undefined {
 }
 
 /**
+ * Whether a texture is stored compressed, and if so whether it stores sRGB. A raw texture can be uploaded compressed with
+ * an uncompressed format, which it then keeps along with the name of its compressed format.
+ * @param texture the texture
+ * @returns undefined for a texture that is not stored compressed, otherwise whether it stores sRGB
+ */
+function IsCompressedSRGBTexture(texture: BaseTexture): boolean | undefined {
+    const compression = texture.getInternalTexture()?._compression;
+    return compression ? compression.includes("SRGB") : IsCompressedSRGBFormat(texture.textureFormat);
+}
+
+/**
  * Whether a texture stores sRGB-encoded color: in gamma space, in an sRGB buffer, or in an sRGB format, which the
  * texture readback classifies alike.
  * @param texture the texture
  * @returns true if the texture stores sRGB
  */
 export function StoresSRGB(texture: BaseTexture): boolean {
-    return texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer || !!IsCompressedSRGBFormat(texture.textureFormat);
+    return texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer || !!IsCompressedSRGBTexture(texture);
 }
 
 /**
@@ -164,14 +175,22 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
         return "the texels of a 3D texture cannot be read back without drawing";
     }
     // Compressed texels could only be read back by drawing them, which would change the engine's state
-    if (IsCompressedSRGBFormat(texture.textureFormat) !== undefined) {
+    if (IsCompressedSRGBTexture(texture) !== undefined) {
         return "its compressed texels cannot be read back without drawing";
     }
-    // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them
+    // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them. Its float
+    // render capabilities only cover RGBA textures, and on WebGL 2 also R and RG ones: RGB, luminance and alpha float formats are
+    // not color-renderable.
     const textureType = texture.textureType;
     const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
-    if (renderable && !internalTexture.getEngine().getCaps()[renderable]) {
-        return "its float texels cannot be read back on this engine";
+    if (renderable) {
+        const engine = internalTexture.getEngine();
+        const format = texture.textureFormat;
+        const renderableFormat =
+            engine.isWebGPU || format === Constants.TEXTUREFORMAT_RGBA || ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
+        if (!renderableFormat || !engine.getCaps()[renderable]) {
+            return "its float texels cannot be read back on this engine";
+        }
     }
     return null;
 }
