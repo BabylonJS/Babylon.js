@@ -681,20 +681,30 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * the material binds a copy baked from it, or leaves it out on a NullEngine: its texels with their channels as
      * stored, written losslessly when they are read back, and the filtering it is sampled with, as for a bake. On a
      * NullEngine, a map without image bytes the export can write as they are is left out with a warning; a map whose
-     * loading is delayed starts loading first, as it gets an internal texture with the URL of its bytes only then.
+     * loading is delayed starts loading first, as it gets an internal texture with the URL of its bytes only then. A
+     * map without a scene, as a map created with an engine, is read back in the scene of the material, as it is baked.
+     * The material binds the baked copy whether or not the map is exported, so a map that fails to be read back or
+     * written is left out of the graph with a warning rather than failing the export.
      * @param material The OpenPBR material
      * @param texture The specular map
      * @param slot The specular texture of the material the map is
      */
     private async _exportOriginalForGraphAsync(material: OpenPBRMaterial, texture: BaseTexture, slot: "color" | "weight"): Promise<void> {
         texture.delayLoad();
+        const description = `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}, which KHR_interactivity may reference,`;
         if (this._isNullEngine(material) && !(await this._exporter._materialExporter._canWriteImageWithoutReadbackAsync(texture, this._disposal.signal))) {
-            Logger.Warn(
-                `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}, which KHR_interactivity may reference, has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.`
-            );
+            Logger.Warn(`${description} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.`);
             return;
         }
-        await this._exporter._materialExporter._exportTextureForGraphAsync(texture, GetEffectiveSamplingMode(texture));
+        try {
+            await this._exporter._materialExporter._exportTextureForGraphAsync(texture, GetEffectiveSamplingMode(texture), material.getScene());
+        } catch (e) {
+            // An export that failed otherwise meanwhile has its own error.
+            if (this._isDisposed) {
+                throw e;
+            }
+            Logger.Warn(`${description} is not exported for the graph, as exporting it failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
     }
 
     /**

@@ -17,6 +17,7 @@ import { Tools } from "core/Misc/tools";
 import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
+import { GLTFMaterialExporter } from "serializers/glTF/2.0/glTFMaterialExporter";
 import { KHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { type IGLTFExporterExtensionV2 } from "serializers/glTF/2.0/glTFExporterExtension";
 import {
@@ -1050,6 +1051,22 @@ describe("glTF exporter", () => {
             expect(imageBytes).toEqual([twoPixelRgbaPng]);
             expect(resolved[1]).toBe(0);
             expect(gltfTextures(gltf)[baseColorTextureIndex(gltf)].source).toBe(0);
+        });
+
+        it("leaves a map out of the graph with a warning, and still exports the material, when exporting the map for the graph fails", async () => {
+            const weight = createTrilinearMap("weight");
+            material.specularWeightTexture = weight;
+            vi.spyOn(GLTFMaterialExporter.prototype, "_exportTextureForGraphAsync").mockRejectedValue(new Error("Forced readback failure"));
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(weight, [weight], resolved));
+
+            expect(resolved).toEqual([undefined, undefined, undefined]);
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+            expect(warnings).toEqual([
+                leftOut("weight", "weight", red),
+                "KHR_materials_specular: the specular weight texture weight of material, which KHR_interactivity may reference, is not exported for the graph, as exporting it failed: Forced readback failure",
+            ]);
         });
 
         it("writes the image it checked when the map is given an image of another type while the check loads it", async () => {

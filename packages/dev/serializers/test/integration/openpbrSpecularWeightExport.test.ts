@@ -1,6 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import { evaluateDisposeEngine, evaluateCreateScene, evaluateInitEngine, getGlobalConfig, logPageErrors } from "@tools/test-tools";
 import { type OpenPBRMaterialLoadingAdapter } from "loaders/glTF/2.0/openpbrMaterialLoadingAdapter";
+import { skipOnPublishedBuildsUpToAsync } from "../../../../tools/tests/test/playwright/publishedBuild.utils";
 
 // The page (empty.html) exposes the full Babylon bundle, so both the glTF serializer (GLTF2Export)
 // and the glTF loader (SceneLoader + gltf plugin) are available for an export -> re-import round-trip.
@@ -2181,6 +2182,86 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             expect(result.textureCount).toBe(report === "unreferenced" ? 1 : 2);
         });
     }
+
+    // A weight map in linear space compressed as DXT5, which is read by rendering it, created with the engine rather
+    // than a scene. The export bakes it in the scene of the material, and reads it back there for the graph too. The
+    // provider does not report the textures the graph references, so the map is exported for the graph as it may be.
+    test("exports for KHR_interactivity a compressed specular map created with an engine, by a provider that does not report the textures it references", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const engine = scene.getEngine();
+            if (!engine.getCaps().s3tc) {
+                return { unsupported: true };
+            }
+            const material = new BABYLON.OpenPBRMaterial("referenced", scene);
+            material.specularWeight = 0.5;
+            BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene).material = material;
+            const TRILINEAR = BABYLON.Texture.TRILINEAR_SAMPLINGMODE;
+            // One DXT5 block, which every texel of the 4x4 texture takes: alpha 200, and the RGB565 color (16, 32, 8),
+            // which decodes to (132, 130, 66).
+            const block = new Uint8Array([200, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x84, 0x08, 0x84, 0, 0, 0, 0]);
+            const texture = new BABYLON.Texture(null, engine, true, false, TRILINEAR);
+            texture._texture = engine.createRawTexture(
+                block,
+                4,
+                4,
+                BABYLON.Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5,
+                false,
+                false,
+                TRILINEAR,
+                "COMPRESSED_RGBA_S3TC_DXT5_EXT"
+            );
+            texture.name = "engineWeight";
+            texture.gammaSpace = false;
+            material.specularWeightTexture = texture;
+            const sceneTextures = scene.textures.slice();
+            let json;
+            let exported;
+            try {
+                exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", {
+                    khrInteractivity: {
+                        required: false,
+                        additionalExtensionsUsed: [],
+                        additionalExtensionsRequired: [],
+                        build: () => ({ graphs: [{}] }),
+                        getReferencedMaterials: () => [material],
+                    },
+                });
+                json = JSON.parse(exported.files["rt.gltf"] as string);
+            } catch (e) {
+                return { unsupported: false, error: String(e) };
+            }
+            const bound = json.materials[0].extensions.KHR_materials_specular.specularTexture.index as number;
+            const other = (json.textures as { source: number }[]).findIndex((_, index) => index !== bound);
+            const readImageAsync = async (image: number) => {
+                const bitmap = await createImageBitmap(exported.files[json.images[image].uri] as Blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                const context = Object.assign(document.createElement("canvas"), { width: bitmap.width, height: bitmap.height }).getContext("2d")!;
+                context.drawImage(bitmap, 0, 0);
+                return Array.from(context.getImageData(0, 0, 1, 1).data);
+            };
+            return {
+                unsupported: false,
+                textureCount: json.textures.length as number,
+                imageCount: json.images.length as number,
+                originalTexel: other === -1 ? null : await readImageAsync(json.textures[other].source),
+                // The texture the map was read back through is gone, and the map keeps its internal texture.
+                sceneTexturesKept: scene.textures.length === sceneTextures.length && scene.textures.every((sceneTexture, index) => sceneTexture === sceneTextures[index]),
+                mapReady: texture.isReady() && texture.getInternalTexture() !== null,
+            };
+        });
+
+        // The test device supports DXT5 compression; skip rather than pass vacuously on one that does not.
+        test.skip(result.unsupported, "DXT5 compressed textures are not supported");
+        expect(result.error).toBeUndefined();
+        // The material binds the repacked copy, and the map is written for the graph with its channels as stored.
+        expect(result.textureCount).toBe(2);
+        expect(result.imageCount).toBe(2);
+        expect(result.originalTexel![3]).toBe(200);
+        expectTexelsClose([result.originalTexel!.slice(0, 3)], [[132, 130, 66]], 2, "the color of the map");
+        expect(result.sceneTexturesKept).toBe(true);
+        expect(result.mapReady).toBe(true);
+    });
 
     // A video texture without a poster created from several URLs, whose sources all fail to load, before the export or
     // while the export waits. The first source fails right away; the last one only once its response arrives.
