@@ -2474,6 +2474,55 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         });
     }
 
+    // An occlusion map that two OpenPBR materials share: the first merges it with its metallic and roughness maps, and
+    // binds the merged texture, which holds occlusion in red; the second exports its metallic-roughness map as it is,
+    // which does not hold that occlusion, so it binds the occlusion map itself.
+    test("binds an occlusion map packed by one material as it is for another material", async () => {
+        await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
+        const result = await page.evaluate(async () => {
+            const scene = window.scene!;
+            const map = (name: string, texel: number[]) => {
+                const texture = new BABYLON.RawTexture(new Uint8Array([0, 1, 2, 3].flatMap(() => texel)), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false, false);
+                texture.name = name;
+                return texture;
+            };
+            const occlusion = map("occlusion", [64, 64, 64, 255]);
+            const packing = new BABYLON.OpenPBRMaterial("packing", scene);
+            packing.baseMetalnessTexture = map("metalness", [0, 0, 200, 255]);
+            packing.specularRoughnessTexture = map("roughness", [0, 100, 0, 255]);
+            packing.ambientOcclusionTexture = occlusion;
+            const passThrough = new BABYLON.OpenPBRMaterial("passThrough", scene);
+            const metallicRoughness = map("metallicRoughness", [255, 150, 50, 255]);
+            passThrough.baseMetalnessTexture = metallicRoughness;
+            passThrough.specularRoughnessTexture = metallicRoughness;
+            passThrough._useMetallicFromMetallicTextureBlue = true;
+            passThrough._useRoughnessFromMetallicTextureGreen = true;
+            passThrough.ambientOcclusionTexture = occlusion;
+            // The packing material is exported first.
+            BABYLON.MeshBuilder.CreateBox("packing", { size: 1 }, scene).material = packing;
+            BABYLON.MeshBuilder.CreateBox("passThrough", { size: 1 }, scene).material = passThrough;
+
+            const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt");
+            const json = JSON.parse(exported.files["rt.gltf"] as string);
+            const textures = json.textures as { source: number }[];
+            const image = (info: { index: number }) => textures[info.index].source;
+            const [first, second] = ["packing", "passThrough"].map((name) => json.materials.find((material: { name: string }) => material.name === name));
+            return {
+                packedOcclusion: image(first.occlusionTexture) === image(first.pbrMetallicRoughness.metallicRoughnessTexture),
+                passThroughOcclusionImage: image(second.occlusionTexture),
+                passThroughMetallicRoughnessImage: image(second.pbrMetallicRoughness.metallicRoughnessTexture),
+                packedImage: image(first.pbrMetallicRoughness.metallicRoughnessTexture),
+                imageCount: json.images.length as number,
+            };
+        });
+
+        // The packing material binds the merged texture for occlusion; the other binds the occlusion map's own image.
+        expect(result.packedOcclusion).toBe(true);
+        expect(result.passThroughOcclusionImage).not.toBe(result.packedImage);
+        expect(result.passThroughOcclusionImage).not.toBe(result.passThroughMetallicRoughnessImage);
+        expect(result.imageCount).toBe(3);
+    });
+
     // A weight map read from red that two materials share, which the export reads back for the graph, and whose first
     // readback fails. The second material reads it back again, and the graph resolves the map.
     test("exports a specular map for KHR_interactivity when a later material reads it back after a readback failed", async () => {

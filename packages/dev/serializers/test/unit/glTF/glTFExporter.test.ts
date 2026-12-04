@@ -1299,6 +1299,26 @@ describe("glTF exporter", () => {
             expect(resolved).toEqual([metallicRoughnessIndex, occlusionIndex]);
         });
 
+        it("fails the export, rather than leave it pending, when the occlusion map of an OpenPBR material fails to export", async () => {
+            const metallicRoughness = createMap("metallicRoughness");
+            material.baseMetalnessTexture = metallicRoughness;
+            material.specularRoughnessTexture = metallicRoughness;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            // An image type glTF cannot store, so the exporter reads the map back, which fails.
+            const occlusion = createMap("occlusion", "image/gif");
+            occlusion.readPixels = () => null;
+            material.ambientOcclusionTexture = occlusion;
+
+            const exported = GLTF2Export.GLTFAsync(testScene.scene, "test", { exportWithoutWaitingForScene: true }).then(
+                () => "resolved",
+                (e: unknown) => String(e)
+            );
+            const pending = new Promise((resolve) => setTimeout(() => resolve("pending"), 2000));
+
+            expect(await Promise.race([exported, pending])).toContain("Failed to read pixels from texture occlusion");
+        });
+
         it("exports one glTF texture for a WEBP metallic-roughness map that holds occlusion", async () => {
             const packed = createMap("packed", "image/webp");
             const occlusion = packed.clone();

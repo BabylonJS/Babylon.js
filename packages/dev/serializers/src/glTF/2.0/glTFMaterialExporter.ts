@@ -235,6 +235,10 @@ export class GLTFMaterialExporter {
     // string key describing the inputs (and their sampling) of a merged texture
     private _textureMap = new Map<number | string | BaseTexture, ITextureInfo>();
 
+    // The texture info an occlusion texture is bound with when a metallic-roughness texture merged with it holds it,
+    // by the occlusion texture, apart from _textureMap, which keeps the export of the texture as it is.
+    private _packedOcclusionTextureMap = new Map<BaseTexture, ITextureInfo>();
+
     // Mapping of internal textures to images to avoid exporting duplicate images. Under the requested MIME type is the
     // image written from the bytes the texture was loaded from, or null when it has none to write as they are, which
     // every export of the texture shares; under "readback:" keys are the images written from texels read back instead.
@@ -276,7 +280,7 @@ export class GLTFMaterialExporter {
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
-        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId ?? babylonTexture) ?? null) : null;
+        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId ?? babylonTexture) ?? this._packedOcclusionTextureMap.get(babylonTexture) ?? null) : null;
     }
 
     /**
@@ -1066,7 +1070,8 @@ export class GLTFMaterialExporter {
             const ambientTexture = babylonPBRMaterial instanceof PBRBaseMaterial ? babylonPBRMaterial._ambientTexture : babylonPBRMaterial.ambientOcclusionTexture;
             if (ambientTexture) {
                 promises.push(
-                    new Promise<Nullable<ITextureInfo>>(async (resolve) => {
+                    // An async function rather than a promise executor, so that a failed export fails the material.
+                    (async (): Promise<Nullable<ITextureInfo>> => {
                         const metallicRoughnessTexture = glTFPbrMetallicRoughness.metallicRoughnessTexture;
                         if (
                             babylonPBRMaterial instanceof OpenPBRMaterial &&
@@ -1087,13 +1092,15 @@ export class GLTFMaterialExporter {
                                 ambientTexture.coordinatesIndex,
                                 this._textureInternalTextures.get(metallicRoughnessIndex)
                             );
-                            this._textureMap.set(ambientTexture.uniqueId ?? ambientTexture, textureInfo);
+                            // Kept apart from the exports of textures as they are, which another material can make of the
+                            // ambient texture, but still what getTextureInfo gives for it until then.
+                            this._packedOcclusionTextureMap.set(ambientTexture, textureInfo);
                             this._exporter._extensionsPostExportTextures("exporter", textureInfo, ambientTexture);
-                            return resolve(textureInfo);
+                            return textureInfo;
                         } else {
-                            return resolve(await this.exportTextureAsync(ambientTexture));
+                            return await this.exportTextureAsync(ambientTexture);
                         }
-                    }).then(async (glTFTexture) => {
+                    })().then(async (glTFTexture) => {
                         if (glTFTexture) {
                             const occlusionTexture: IMaterialOcclusionTextureInfo = {
                                 index: glTFTexture.index,
