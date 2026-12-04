@@ -401,7 +401,9 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 return scene;
             };
             vi.spyOn(scene, "simulatePointerMove").mockImplementation(record("move"));
-            vi.spyOn(scene, "simulatePointerDown").mockImplementation(record("down"));
+            vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation((pick: any) => {
+                record("down")(pick);
+            });
             vi.spyOn(scene, "simulatePointerUp").mockImplementation(record("up"));
             // A release that ends a press without completing it: no picking, no click
             vi.spyOn(scene._inputManager, "_simulatePointerCancel").mockImplementation((pick: any) => {

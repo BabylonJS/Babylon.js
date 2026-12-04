@@ -298,7 +298,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         this._addNewAttachObserver(this._options.xrInput.onControllerAddedObservable, this._attachController);
         this._addNewAttachObserver(this._options.xrInput.onControllerRemovedObservable, (controller) => {
             // REMOVE the controller
-            this._detachController(controller.uniqueId);
+            this._detachControllers([controller.uniqueId]);
         });
 
         this._scene.constantlyUpdateMeshUnderPointer = true;
@@ -316,31 +316,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             return false;
         }
 
-        // Every controller is torn down before any of their presses is released, and every press is released even if an
-        // observer of an earlier release throws (e.g. an application observer of the pointer up); the first error surfaces
-        // once all are.
-        const detached: ControllerData[] = [];
-        for (const controllerId of Object.keys(this._controllers)) {
-            const controllerData = this._tearDownController(controllerId);
-            if (controllerData) {
-                detached.push(controllerData);
-            }
-        }
-        let failed = false;
-        let firstError: unknown;
-        for (const controllerData of detached) {
-            try {
-                this._releaseDetachedPress(controllerData);
-            } catch (error) {
-                if (!failed) {
-                    failed = true;
-                    firstError = error;
-                }
-            }
-        }
-        if (failed) {
-            throw firstError;
-        }
+        this._detachControllers(Object.keys(this._controllers));
 
         return true;
     }
@@ -889,7 +865,9 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             } else if (type === PointerEventTypes.POINTERMOVE) {
                 this._scene.simulatePointerMove(pick, pointerEventInit);
             } else if (type === PointerEventTypes.POINTERDOWN) {
-                this._scene.simulatePointerDown(pick, pointerEventInit);
+                // The press belongs to the session: if it ends while the press is held, its cleanup cancels the press, even
+                // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down.
+                this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager);
             } else {
                 this._scene.simulatePointerUp(pick, pointerEventInit);
             }
@@ -920,16 +898,46 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         });
     }
 
-    private _detachController(xrControllerUniqueId: string) {
-        const controllerData = this._tearDownController(xrControllerUniqueId);
-        if (controllerData) {
-            this._releaseDetachedPress(controllerData);
+    /**
+     * Detaches controllers. First every controller is torn down, with no application code running. Then each controller's
+     * meshes are disposed and its held press is released, each step even if a listener of an earlier one throws (e.g. a scene
+     * onMeshRemovedObservable listener, or an observer of a pointer up). The first error surfaces once all are done.
+     * @param xrControllerUniqueIds the controllers' ids
+     */
+    private _detachControllers(xrControllerUniqueIds: string[]) {
+        const detached: ControllerData[] = [];
+        for (const xrControllerUniqueId of xrControllerUniqueIds) {
+            const controllerData = this._tearDownController(xrControllerUniqueId);
+            if (controllerData) {
+                detached.push(controllerData);
+            }
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        for (const controllerData of detached) {
+            try {
+                controllerData.touchCollisionMesh.dispose();
+            } catch (error) {
+                failure ||= { error };
+            }
+            try {
+                controllerData.pickedPointVisualCue.dispose();
+            } catch (error) {
+                failure ||= { error };
+            }
+            try {
+                this._releaseDetachedPress(controllerData);
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        if (failure) {
+            throw failure.error;
         }
     }
 
     /**
-     * Tears a controller down: removes its observers, listeners and meshes, and the controller itself. Runs no application code,
-     * so that every controller is torn down whatever an observer of a press's release then does (see _releaseDetachedPress).
+     * Tears a controller down: removes its observers and listeners, and the controller itself. Runs no application code, so
+     * that every controller is torn down whatever a listener of its meshes' disposal or of a press's release then does.
      * @param xrControllerUniqueId the controller's id
      * @returns the controller that was torn down, if there was one
      */
@@ -961,9 +969,6 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 }
             }
         }
-        controllerData.touchCollisionMesh.dispose();
-        controllerData.pickedPointVisualCue.dispose();
-
         // remove world scale observer
         if (controllerData._worldScaleObserver) {
             this._xrSessionManager.onWorldScaleFactorChangedObservable.remove(controllerData._worldScaleObserver);

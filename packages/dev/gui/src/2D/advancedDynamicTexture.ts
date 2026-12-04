@@ -1445,7 +1445,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
         }
-        if (controlOver) {
+        // Unless an observer of the release moved the pointer onto that control again: that hover is a new one, and stays.
+        if (controlOver && this._lastControlOver[pointerId] !== controlOver) {
             try {
                 controlOver._onPointerOut(controlOver, pi);
             } catch (error) {

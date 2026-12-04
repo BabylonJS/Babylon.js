@@ -32,6 +32,11 @@ export class GUI3DManager implements IDisposable {
     public _lastControlOver: { [pointerId: number]: Control3D } = {};
     /** @internal */
     public _lastControlDown: { [pointerId: number]: Control3D } = {};
+    /**
+     * Set by a control that takes the pointer's press for the pointer up being picked (see Control3D._processObservables).
+     * @internal
+     */
+    public _pointerUpTookPress = false;
 
     protected static MRTK_REALISTIC_SCALING: number = 0.032;
 
@@ -195,18 +200,30 @@ export class GUI3DManager implements IDisposable {
         }
 
         const control = <Control3D>pickingInfo.pickedMesh!.reservedDataStore?.GUI3D?.control;
-        if (!!control && !control._processObservables(pi.type, pickingInfo.pickedPoint!, pickingInfo.originMesh?.position || null, pointerId, buttonIndex, notifyClick)) {
-            if (pi.type === PointerEventTypes.POINTERMOVE) {
-                if (this._lastControlOver[pointerId]) {
-                    this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId]);
-                }
+        // Whether the control took the pointer's press for this pointer up, before its observers ran (see
+        // Control3D._processObservables): a press they start for this pointer is a new one, which stays down.
+        const outerPointerUpTookPress = this._pointerUpTookPress;
+        this._pointerUpTookPress = false;
+        let pointerUpTookPress: boolean;
+        try {
+            if (!!control && !control._processObservables(pi.type, pickingInfo.pickedPoint!, pickingInfo.originMesh?.position || null, pointerId, buttonIndex, notifyClick)) {
+                if (pi.type === PointerEventTypes.POINTERMOVE) {
+                    if (this._lastControlOver[pointerId]) {
+                        this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId]);
+                    }
 
-                delete this._lastControlOver[pointerId];
+                    delete this._lastControlOver[pointerId];
+                }
             }
+        } finally {
+            pointerUpTookPress = this._pointerUpTookPress;
+            this._pointerUpTookPress = outerPointerUpTookPress;
         }
 
         if (pi.type === PointerEventTypes.POINTERUP) {
-            this._releaseLastControlDown(pointerEvent.pointerId, notifyClick);
+            if (!pointerUpTookPress) {
+                this._releaseLastControlDown(pointerEvent.pointerId, notifyClick);
+            }
 
             if (pointerEvent.pointerType === "touch" || (pointerEvent.pointerType === "xr" && this._scene.getEngine().hostInformation.isMobile)) {
                 this._handlePointerOut(pointerId, false);

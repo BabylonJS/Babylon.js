@@ -673,7 +673,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
 
                     timer += this._scene.getEngine().getDeltaTime();
                     if (timer >= timeToSelect) {
-                        this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                        this._scene._inputManager._simulatePointerDown(controllerData.pick, pointerEventInit, this._xrSessionManager);
                         // this pointerdown event is not setting the controllerData.pointerDownTriggered to avoid a pointerUp event when this feature is detached
                         downTriggered = true;
                         // pointer up right after down, if disable on touch out
@@ -731,7 +731,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 return;
             }
             if (!downTriggered) {
-                this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                this._scene._inputManager._simulatePointerDown(controllerData.pick, pointerEventInit, this._xrSessionManager);
                 controllerData.pointerDownTriggered = true;
                 downTriggered = true;
                 if (this._options.disablePointerUpOnTouchOut) {
@@ -786,7 +786,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                             if (this._options.enablePointerSelectionOnAllControllers || xrController.uniqueId === this._attachedController) {
                                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                                 if (pressed) {
-                                    this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                                    this._scene._inputManager._simulatePointerDown(controllerData.pick, pointerEventInit, this._xrSessionManager);
                                     controllerData.pointerDownTriggered = true;
                                     (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshPickedColor;
                                     (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerPickedColor;
@@ -826,7 +826,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 this._xrSessionManager.onXRFrameObservable.addOnce(() => {
                     this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                     if (controllerData.xrController && event.inputSource === controllerData.xrController.inputSource && controllerData.pick) {
-                        this._scene.simulatePointerDown(controllerData.pick, pointerEventInit);
+                        this._scene._inputManager._simulatePointerDown(controllerData.pick, pointerEventInit, this._xrSessionManager);
                         controllerData.pointerDownTriggered = true;
                         (<StandardMaterial>controllerData.selectionMesh.material).emissiveColor = this.selectionMeshPickedColor;
                         (<StandardMaterial>controllerData.laserPointer.material).emissiveColor = this.laserPointerPickedColor;

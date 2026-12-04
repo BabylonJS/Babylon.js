@@ -498,10 +498,13 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
         }
 
         if (type === PointerEventTypes.POINTERUP || type === PointerEventTypes.POINTERDOUBLETAP) {
-            if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, notifyClick);
+            const lastControlDown = this._host._lastControlDown[pointerId];
+            if (lastControlDown) {
+                // Forgotten before the control's observers run: a press one of them starts for this pointer is a new one
+                delete this._host._lastControlDown[pointerId];
+                this._host._pointerUpTookPress = true;
+                lastControlDown._onPointerUp(this, pickedPoint, pointerId, buttonIndex, notifyClick);
             }
-            delete this._host._lastControlDown[pointerId];
             return true;
         }
 
