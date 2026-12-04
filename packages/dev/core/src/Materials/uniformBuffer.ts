@@ -701,6 +701,12 @@ export class UniformBuffer {
             return;
         }
 
+        if (this._createBufferOnWrite && this._needSync && !this._dynamic && this._buffer) {
+            // Values still pending from an earlier frame, while a draw encoded again from its recorded commands references the current buffer:
+            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with
+            this._createNewBuffer();
+        }
+
         this.bindUniformBuffer();
 
         if (!this._buffer) {

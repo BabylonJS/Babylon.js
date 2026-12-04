@@ -142,6 +142,26 @@ describe("UniformBuffer checks for recorded draws", () => {
         expect(shared._isFirstBufferBound()).toBe(false);
     });
 
+    it("flushes values still pending from an earlier frame to a new buffer when a draw encoded again binds the current one", () => {
+        const shared = new UniformBuffer(engine as any, undefined, false, "shared-test");
+        shared.addUniform("value", 4);
+        shared.create();
+        shared.updateFloat4("value", 1, 1, 1, 1);
+        shared.update();
+        const first = (shared as any)._buffers[0][0] as MockGpuBuffer;
+        // the next frame stages other values without flushing them
+        engine.frameId = 2;
+        shared.updateFloat4("value", 2, 2, 2, 2);
+        // the frame after: a draw encoded again binds the first buffer, then a write of the already staged values and a flush
+        engine.frameId = 3;
+        shared._markBufferUsed();
+        shared.updateFloat4("value", 2, 2, 2, 2);
+        shared.update();
+        expect(first.gpu[0]).toBe(1);
+        expect(shared._isFirstBufferBound()).toBe(false);
+        expect(((shared as any)._buffers[1][0] as MockGpuBuffer).gpu[0]).toBe(2);
+    });
+
     describe("a draw encoded again from its recorded commands, which references the slot of its draw context", () => {
         const slotOf = (owner: WebGPUDrawContext) => (ubo as any)._buffers[(ubo as any)._slotByOwner.get(owner)][0] as MockGpuBuffer;
 
