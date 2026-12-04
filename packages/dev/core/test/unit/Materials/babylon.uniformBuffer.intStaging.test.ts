@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
+import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
 
 /**
  * Integer uniforms are staged in the float staging array of the uniform buffer. As floats, some integers are -0 (0x80000000)
@@ -9,13 +10,13 @@ interface MockGpuBuffer {
     gpu: Float32Array;
 }
 
-function createEngine() {
+function createEngine(trackUbosInFrame = false) {
     const engine = {
         supportsUniformBuffers: true,
         frameId: 1,
         uploads: 0,
         _uniformBuffers: [] as UniformBuffer[],
-        _features: { trackUbosInFrame: false, checkUbosContentBeforeUpload: false, uniformBufferHardCheckMatrix: false },
+        _features: { trackUbosInFrame, checkUbosContentBeforeUpload: trackUbosInFrame, uniformBufferHardCheckMatrix: false },
         createUniformBuffer(data: Float32Array): MockGpuBuffer {
             return { gpu: data.slice() };
         },
@@ -120,6 +121,48 @@ describe("UniformBuffer integer staging", () => {
         ubo.update();
         expect(gpuInt32(ubo, "i")).toEqual([-4194305]);
         expect(gpuUInt32(ubo, "u")).toBe(0xff8000ff);
+    });
+
+    it("writes a dynamic int array with the padded array layout", () => {
+        const ubo = createUbo(true);
+        ubo.updateIntArray("ia", new Int32Array([-4194305, -1, 7]));
+        ubo.update();
+        // arrays of scalars are padded to a vec4 per element, as in a static buffer
+        expect(gpuInt32(ubo, "ia", 12)).toEqual([-4194305, 0, 0, 0, -1, 0, 0, 0, 7, 0, 0, 0]);
+    });
+
+    it("uploads 0x80000000 over a zero slot in an owner-keyed flush (WebGPU tracking)", () => {
+        engine = createEngine(true);
+        const ubo = createUbo();
+        const owner = new WebGPUDrawContext({} as any, {} as any);
+        ubo._updateOwnerKeyed(owner);
+        expect(gpuUInt32(ubo, "u")).toBe(0);
+        engine.frameId++;
+        ubo.updateUInt("u", 0x80000000);
+        ubo._updateOwnerKeyed(owner);
+        expect(gpuUInt32(ubo, "u")).toBe(0x80000000);
+        engine.frameId++;
+        ubo.updateUInt("u", 0);
+        ubo._updateOwnerKeyed(owner);
+        expect(gpuUInt32(ubo, "u")).toBe(0);
+    });
+
+    it("uploads 0x80000000 when update() goes back to a slot holding 0 (WebGPU tracking)", () => {
+        engine = createEngine(true);
+        const ubo = createUbo();
+        // frame 1: slot 0 is flushed, then a write in the same frame moves to slot 1, which receives 0x80000000; slot 0 keeps 0
+        ubo.updateUInt("u", 0);
+        ubo.update();
+        ubo.updateUInt("u", 0x80000000);
+        ubo.update();
+        expect(ubo._numBuffers).toBe(2);
+        expect(gpuUInt32(ubo, "u")).toBe(0x80000000);
+        // frame 2: back to slot 0, which still holds 0 on the GPU
+        engine.frameId++;
+        ubo.updateUInt("u", 0x80000000);
+        ubo.update();
+        expect((ubo as any)._bufferIndex).toBe(0);
+        expect(gpuUInt32(ubo, "u")).toBe(0x80000000);
     });
 
     it("still stages floats", () => {

@@ -63,6 +63,8 @@ export class UniformBuffer {
     private static _TempBuffer = new Float32Array(UniformBuffer._MAX_UNIFORM_SIZE);
     private static _TempBufferInt32View = new Int32Array(UniformBuffer._TempBuffer.buffer);
     private static _TempBufferUInt32View = new Uint32Array(UniformBuffer._TempBuffer.buffer);
+    // Uint32 views of the staging data and the slots' CPU copies, created once per array, for the word compare
+    private static _WordViews = new WeakMap<Float32Array, Uint32Array>();
 
     /**
      * Lambda to Update a 3x3 Matrix in a uniform buffer.
@@ -679,19 +681,31 @@ export class UniformBuffer {
         return this._currentEffect;
     }
 
+    // Compares the packed 32-bit words, not their float values: integer uniforms share the float storage, and as floats
+    // 0x80000000 (-0) equals 0 while words that are NaN (e.g. -1) never equal themselves.
     private _buffersEqual(buf1: Float32Array, buf2: Float32Array): boolean {
-        for (let i = 0; i < buf1.length; ++i) {
-            if (buf1[i] !== buf2[i]) {
+        const words1 = UniformBuffer._GetWordView(buf1);
+        const words2 = UniformBuffer._GetWordView(buf2);
+        for (let i = 0; i < words1.length; ++i) {
+            if (words1[i] !== words2[i]) {
                 return false;
             }
         }
         return true;
     }
 
-    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
-        for (let i = 0; i < src.length; ++i) {
-            dst[i] = src[i];
+    private static _GetWordView(buf: Float32Array): Uint32Array {
+        let words = UniformBuffer._WordViews.get(buf);
+        if (!words) {
+            words = new Uint32Array(buf.buffer, buf.byteOffset, buf.length);
+            UniformBuffer._WordViews.set(buf, words);
         }
+        return words;
+    }
+
+    // Copies the packed words, so a NaN word (an integer such as -1) reaches the CPU copy bit for bit
+    private _copyBuffer(src: Float32Array, dst: Float32Array): void {
+        UniformBuffer._GetWordView(dst).set(UniformBuffer._GetWordView(src));
     }
 
     /**
@@ -1090,9 +1104,19 @@ export class UniformBuffer {
                 this._dataGeneration++;
             }
         } else if (words) {
-            // No cache for dynamic
+            // No cache for dynamic. Same layout as the static path: each element padded to a vec4
+            let countToFour = 0;
+            let baseStride = 0;
             for (let i = 0; i < size; i++) {
-                this._bufferDataUInt32[location + i] = words[i];
+                this._bufferDataUInt32[location + baseStride * 4 + countToFour] = words[i];
+                countToFour++;
+                if (countToFour === arraySizes.strideSize) {
+                    for (; countToFour < 4; countToFour++) {
+                        this._bufferDataUInt32[location + baseStride * 4 + countToFour] = 0;
+                    }
+                    countToFour = 0;
+                    baseStride++;
+                }
             }
             this._dataGeneration++;
         } else {
