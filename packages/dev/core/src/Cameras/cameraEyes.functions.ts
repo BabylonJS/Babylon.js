@@ -29,9 +29,13 @@ export function GetCameraEyes(camera: Nullable<Camera> | undefined): Nullable<Ca
  * @internal
  */
 export function GetEyeIndex(camera: Nullable<Camera> | undefined): number {
-    const rigParent = camera?.rigParent;
-    if (!camera || !rigParent) {
+    if (!camera) {
         return 0;
+    }
+    const rigParent = camera.rigParent;
+    if (!rigParent) {
+        // an eye the object renderer task of a frame graph renders with its rig parent cleared
+        return camera._detachedEyeIndex > 0 ? camera._detachedEyeIndex : 0;
     }
     const index = rigParent._rigCameras.indexOf(camera);
     return index > 0 ? index : 0;

@@ -4,11 +4,15 @@ import { Skeleton } from "core/Bones/skeleton";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { type DataBuffer } from "core/Buffers/dataBuffer";
 import { type Camera } from "core/Cameras/camera";
+import { GetEyeIndex } from "core/Cameras/cameraEyes.functions";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import "core/Engines/Extensions/engine.multiRender";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { FrameGraph } from "core/FrameGraph/frameGraph";
+import { FrameGraphRenderContext } from "core/FrameGraph/frameGraphRenderContext";
+import { FrameGraphGeometryRendererTask } from "core/FrameGraph/Tasks/Rendering/geometryRendererTask";
 import { Effect } from "core/Materials/effect";
 import { MaterialHelperGeometryRendering } from "core/Materials/materialHelper.geometryrendering";
 import { BindBonesParameters } from "core/Materials/materialHelper.functions";
@@ -541,6 +545,87 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
                 }
             }
             motionBlur.dispose(camera);
+        });
+    });
+
+    describe("rendered by a frame graph", () => {
+        // The object renderer task renders each eye with its rig parent cleared (for the viewport of the eye): the geometry rendering must
+        // still read and write the history of the eye being rendered, not the first eye's
+        it("renders the velocity of each eye from the eye's previous frame, through the geometry renderer task", async () => {
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(FrameGraphRenderContext.prototype, "bindRenderTarget").mockImplementation(() => {});
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            scene.activeCamera = camera;
+            const frameGraph = new FrameGraph(scene);
+            // the null engine does not create the textures of the frame graph
+            vi.spyOn(frameGraph.textureManager, "_allocateTextures").mockImplementation(() => {});
+            vi.spyOn(FrameGraphRenderContext.prototype, "createRenderTarget").mockImplementation(() => ({ renderTargetWrapper: undefined, dispose: () => {} }) as never);
+            const task = new FrameGraphGeometryRendererTask("geometry", frameGraph, scene);
+            task.camera = camera;
+            task.objectList = { meshes: [mesh], particleSystems: [] };
+            task.textureDescriptions = [
+                { type: Constants.PREPASS_VELOCITY_TEXTURE_TYPE, textureType: Constants.TEXTURETYPE_HALF_FLOAT, textureFormat: Constants.TEXTUREFORMAT_RGBA },
+            ];
+            frameGraph.addTask(task);
+            await frameGraph.buildAsync(false);
+            const renderFrame = () => {
+                camera.update();
+                engine.beginFrame();
+                frameGraph.execute();
+                engine.endFrame();
+            };
+
+            // what each eye draws: its view-projection, and the previous one its velocity is rendered with
+            const draws: { eye: string; eyeIndex: number; slot: number; viewProjection: number[]; previousViewProjection: number[] }[] = [];
+            const bind = MaterialHelperGeometryRendering.Bind;
+            vi.spyOn(MaterialHelperGeometryRendering, "Bind").mockImplementation((renderPassId, effect, drawn, world, material) => {
+                bound = {};
+                bind(renderPassId, effect, drawn, world, material);
+                draws.push({
+                    eye: scene.activeCamera!.name,
+                    eyeIndex: [left, right].indexOf(scene.activeCamera!),
+                    // the slot of everything kept per eye (the geometry rendering, the instances)
+                    slot: GetEyeIndex(scene.activeCamera),
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    previousViewProjection: bound.previousViewProjection!,
+                });
+            });
+
+            // (the materials compile their geometry effects in the first frames)
+            await vi.waitFor(() => {
+                renderFrame();
+                expect(draws.length).toBeGreaterThan(0);
+            });
+            draws.length = 0;
+            for (let frame = 0; frame < Frames; frame++) {
+                // the head moves on the first frames, then stops
+                camera.position.x = Math.min(frame, 2) * 0.1;
+                renderFrame();
+            }
+
+            for (const [index, eye] of [left, right].entries()) {
+                const ofEye = draws.filter((draw) => draw.eye === eye.name);
+                // each eye draws the mesh once per frame, as itself (not as the head)
+                expect(ofEye.length).toBe(Frames);
+                expect(ofEye.every((draw) => draw.eyeIndex === index && draw.slot === index)).toBe(true);
+                for (let frame = 1; frame < Frames; frame++) {
+                    for (let i = 0; i < 16; i++) {
+                        expect(ofEye[frame].previousViewProjection[i]).toBeCloseTo(ofEye[frame - 1].viewProjection[i], 6);
+                    }
+                }
+                // a static frame: no velocity
+                expect(
+                    Velocity({
+                        ...(ofEye[Frames - 1] as unknown as Bound),
+                        world: Array.from(mesh.getWorldMatrix().asArray()),
+                        previousWorld: Array.from(mesh.getWorldMatrix().asArray()),
+                    })
+                ).toEqual([0, 0]);
+            }
+            // the eyes are rendered with their rig parent restored afterwards
+            expect(left.rigParent).toBe(camera);
+            expect(right.rigParent).toBe(camera);
+            frameGraph.dispose();
         });
     });
 

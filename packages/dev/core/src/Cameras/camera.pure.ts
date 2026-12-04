@@ -426,6 +426,9 @@ export class Camera extends Node {
      */
     public rigParent?: Camera;
 
+    /** @internal the index of this eye in its rig while a frame graph renders it with rigParent cleared, -1 otherwise (see GetEyeIndex) */
+    public _detachedEyeIndex = -1;
+
     /**
      * Render pass id used by the camera to render into the main framebuffer
      */
