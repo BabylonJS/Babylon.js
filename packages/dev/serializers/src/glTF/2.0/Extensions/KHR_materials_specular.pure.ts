@@ -13,6 +13,7 @@ import { WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Logger } from "core/Misc/logger";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine.pure";
+import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Nullable } from "core/types";
 import { type Scene } from "core/scene";
 import { GetSampledTextureKey } from "../glTFUtilities";
@@ -309,10 +310,17 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (!texture) {
             return null;
         }
+        const linear = "stores linear RGB, which glTF reads as sRGB";
+        // Whether the texture stores sRGB is known before it loads once it has an internal texture.
+        const internalTexture = texture.getInternalTexture();
+        const isKnownLinear = !texture.gammaSpace && !!internalTexture && !internalTexture._useSRGBBuffer;
+        if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isKnownLinear ? linear : null, false))) {
+            return null;
+        }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
         const isSRGB = texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer;
-        if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isSRGB ? null : "stores linear RGB, which glTF reads as sRGB"))) {
+        if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isSRGB ? null : linear, true))) {
             return null;
         }
         if (isSRGB) {
@@ -362,17 +370,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (weightSource.inAlpha && weightSource.texture === colorSource && !isColorLeftOut) {
             return colorTexture;
         }
+        const bakeReason = weightSource.inAlpha ? null : "stores the weight in red, which glTF reads from alpha";
+        if (!(await this._canExportWithoutRenderingAsync(weightSource.texture, material, "weight", bakeReason, false))) {
+            return null;
+        }
         // The repacked texture takes its size and texels from the source, and the exporter reads the image of a
         // texture exported as is, so wait for it to load.
         await this._whenTextureReadyAsync(weightSource.texture, material, "weight");
-        if (
-            !(await this._canExportWithoutRenderingAsync(
-                weightSource.texture,
-                material,
-                "weight",
-                weightSource.inAlpha ? null : "stores the weight in red, which glTF reads from alpha"
-            ))
-        ) {
+        if (!(await this._canExportWithoutRenderingAsync(weightSource.texture, material, "weight", bakeReason, true))) {
             return null;
         }
         if (weightSource.inAlpha) {
@@ -594,13 +599,23 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * Gets whether a specular texture of an OpenPBR material can be exported. On a NullEngine, the exporter can only
      * write a texture as the image bytes it was loaded from, so a texture that needs a bake, or that has no such bytes,
      * is left out with a warning rather than failing the export. On any other engine, every texture can be exported.
-     * @param texture The texture, which has loaded
+     * The export checks before it waits for the texture to load, as a texture known to need a bake, or with an internal
+     * texture not loaded from a URL, such as a raw texture, which a NullEngine never makes ready, cannot be exported
+     * whether it loads or not. Once the texture has loaded, it also checks that the exporter has its image bytes.
+     * @param texture The texture
      * @param material The OpenPBR material
      * @param slot The specular texture of the material the texture is
-     * @param bakeReason Why the texture needs a bake, or null when it is exported as is
+     * @param bakeReason Why the texture needs a bake, or null when it is exported as is or that is not known yet
+     * @param hasLoaded Whether the texture has loaded
      * @returns Whether the texture can be exported
      */
-    private async _canExportWithoutRenderingAsync(texture: BaseTexture, material: OpenPBRMaterial, slot: "color" | "weight", bakeReason: Nullable<string>): Promise<boolean> {
+    private async _canExportWithoutRenderingAsync(
+        texture: BaseTexture,
+        material: OpenPBRMaterial,
+        slot: "color" | "weight",
+        bakeReason: Nullable<string>,
+        hasLoaded: boolean
+    ): Promise<boolean> {
         if (!this._isNullEngine(material)) {
             return true;
         }
@@ -609,7 +624,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             Logger.Warn(`${description} ${bakeReason}; the export converts it by rendering, which a NullEngine cannot do, so it is not exported.`);
             return false;
         }
-        if (!(await this._exporter._materialExporter._getCachedImageToExportAsync(texture))) {
+        const internalTexture = texture.getInternalTexture();
+        const isNotFromURL = !!internalTexture && internalTexture.source !== InternalTextureSource.Url;
+        if (isNotFromURL || (hasLoaded && !(await this._exporter._materialExporter._getCachedImageToExportAsync(texture)))) {
             Logger.Warn(`${description} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`);
             return false;
         }

@@ -11,6 +11,7 @@ import { Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Texture } from "core/Materials/Textures/texture";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Logger } from "core/Misc/logger";
 import { type IAccessor, type ICamera, type IKHRMaterialsSpecular, type IMaterial } from "babylonjs-gltf2interface";
 import { GLTF2Export, type IExportOptions } from "serializers/glTF/2.0";
@@ -769,5 +770,33 @@ describe("glTF exporter", () => {
             expect(imageBytes).toEqual([twoPixelRgbaPng]);
             expect(warnings).toEqual([noImageData("weight", "weight")]);
         });
+
+        // A NullEngine never makes a raw texture ready, so the export must not wait for one.
+        for (const slot of ["weight read from red", "weight read from alpha", "linear color", "sRGB color"] as const) {
+            it(`leaves out a raw map without waiting for it (${slot})`, async () => {
+                const raw = RawTexture.CreateRGBATexture(new Uint8Array([255, 0, 0, 64, 0, 255, 0, 192]), 2, 1, testScene.scene);
+                raw.name = "raw";
+                raw.gammaSpace = slot === "sRGB color";
+                if (slot === "weight read from red") {
+                    material.specularWeightTexture = raw;
+                } else if (slot === "weight read from alpha") {
+                    material._setSpecularWeightTextureFromAlpha(raw);
+                } else {
+                    material.specularColorTexture = raw;
+                }
+
+                const { gltf } = await exportGltfAsync();
+
+                expect(gltf.textures).toBeUndefined();
+                expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+                expect(warnings).toEqual([
+                    slot === "weight read from red"
+                        ? leftOut("weight", "raw", red)
+                        : slot === "linear color"
+                          ? leftOut("color", "raw", linear)
+                          : noImageData(slot === "sRGB color" ? "color" : "weight", "raw"),
+                ]);
+            });
+        }
     });
 });
