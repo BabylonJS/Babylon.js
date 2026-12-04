@@ -5,6 +5,7 @@ import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
+import { Logger } from "core/Misc/logger";
 
 const NAME = "KHR_materials_specular";
 
@@ -57,7 +58,10 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                 this._exportedTextures.set(babylonMaterial, { metallicReflectanceTexture, reflectanceTexture });
                 if (reflectanceTexture) {
                     // glTF reads the specular color texture as sRGB, so a reflectance texture that stores linear RGB is encoded as sRGB
-                    await this._exporter._materialExporter.exportTextureAsync(reflectanceTexture, null, true);
+                    if (!(await this._exporter._materialExporter.exportTextureAsync(reflectanceTexture, null, true))) {
+                        const slots = metallicReflectanceTexture === reflectanceTexture ? "specularColorTexture and specularTexture" : "specularColorTexture";
+                        Logger.Warn(`Material "${babylonMaterial.name}" is exported without its ${NAME} ${slots}, since texture "${reflectanceTexture.name}" is not exported.`);
+                    }
                 }
                 // glTF reads the specular texture from alpha, which the encoding keeps, so a metallic reflectance texture
                 // that is also the reflectance texture is exported once, as the color texture

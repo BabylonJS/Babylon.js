@@ -152,6 +152,31 @@ export function EncodeLinearRGBAsSRGB(pixels: Uint8Array | Float32Array): Uint8A
 }
 
 /**
+ * Gets why the texels of a loaded texture cannot be read back directly, without drawing. The export as stored would read
+ * them back by drawing them, which changes the engine's state, or into a zero-filled buffer.
+ * @param texture the texture, which has an internal texture
+ * @returns the reason, or null if its texels can be read back directly
+ */
+export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string> {
+    const internalTexture = texture.getInternalTexture()!;
+    // readPixels reads the first face of a cube or layer of an array, as the export as stored does, but cannot select a slice of a 3D texture
+    if (texture.is3D || internalTexture.is3D) {
+        return "the texels of a 3D texture cannot be read back without drawing";
+    }
+    // Compressed texels could only be read back by drawing them, which would change the engine's state
+    if (IsCompressedSRGBFormat(texture.textureFormat) !== undefined) {
+        return "its compressed texels cannot be read back without drawing";
+    }
+    // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them
+    const textureType = texture.textureType;
+    const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
+    if (renderable && !internalTexture.getEngine().getCaps()[renderable]) {
+        return "its float texels cannot be read back on this engine";
+    }
+    return null;
+}
+
+/**
  * Reads the texels of a texture that stores linear RGB, with the RGB encoded as sRGB and the alpha unchanged.
  * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
  * @param texture the texture to read
@@ -159,22 +184,11 @@ export function EncodeLinearRGBAsSRGB(pixels: Uint8Array | Float32Array): Uint8A
  */
 export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8Array> {
     await WhenTextureReadyAsync(texture);
-    const internalTexture = texture.getInternalTexture()!;
-    const engine = internalTexture.getEngine();
-    // readPixels reads the first face of a cube or layer of an array, as the export as stored does, but cannot select a slice of a 3D texture
-    if (texture.is3D || internalTexture.is3D) {
-        throw new Error("the texels of a 3D texture are not read back");
+    const unreadable = GetUnreadableTexelsReason(texture);
+    if (unreadable) {
+        throw new Error(unreadable);
     }
-    // Compressed texels could only be read back by drawing them, which would change the engine's state
-    if (IsCompressedSRGBFormat(texture.textureFormat) !== undefined) {
-        throw new Error("its compressed texels cannot be read back without drawing");
-    }
-    // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them
-    const textureType = texture.textureType;
-    const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
-    if (renderable && !engine.getCaps()[renderable]) {
-        throw new Error("its float texels cannot be read back on this engine");
-    }
+    const engine = texture.getInternalTexture()!.getEngine();
 
     const { width, height } = texture.getSize();
     const data = await texture.readPixels(0, 0, null, true, false, 0, 0, width, height);
