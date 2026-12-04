@@ -1,7 +1,7 @@
 import { Engine } from "core/Engines/engine";
 import { type WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 import { Effect } from "core/Materials/effect";
-import { EffectWrapper } from "core/Materials/effectRenderer";
+import { EffectRenderer, EffectWrapper } from "core/Materials/effectRenderer";
 import { generatePipelineContext } from "core/Materials/effect.webgl.functions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateMockWebGL2Canvas } from "../Engines/mockWebGL2Canvas";
@@ -13,6 +13,7 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
     let engine: Engine;
     let deletedPrograms: Set<unknown>;
     let usedPrograms: unknown[];
+    let drawnPrograms: unknown[];
 
     beforeEach(() => {
         vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
@@ -24,6 +25,7 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
         let nextId = 0;
         deletedPrograms = new Set();
         usedPrograms = [];
+        drawnPrograms = [];
         Object.assign(context, {
             createShader: () => ({ shader: nextId++ }),
             createProgram: () => ({ program: nextId++ }),
@@ -33,6 +35,9 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
             getAttribLocation: () => 0,
             deleteProgram: (program: unknown) => deletedPrograms.add(program),
             useProgram: (program: unknown) => usedPrograms.push(program),
+            createVertexArray: () => ({ vertexArray: nextId++ }),
+            // The program a draw call uses is the last one bound
+            drawElements: () => drawnPrograms.push(usedPrograms[usedPrograms.length - 1]),
         });
         engine = new Engine(canvas, false);
     });
@@ -75,7 +80,12 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
         // Drawing with the wrapper uses the live program
         engine.enableEffect(wrapper.drawWrapper);
         expect(usedPrograms[usedPrograms.length - 1]).toBe(program);
+        const renderer = new EffectRenderer(engine);
+        renderer.render(wrapper);
+        expect(drawnPrograms).toEqual([program]);
+        expect(deletedPrograms.has(program)).toBe(false);
 
+        renderer.dispose();
         wrapper.dispose(true);
         expect(deletedPrograms.has(program)).toBe(true);
     });

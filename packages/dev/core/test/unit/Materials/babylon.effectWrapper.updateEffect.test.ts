@@ -1,6 +1,7 @@
 import { NullEngine } from "core/Engines/nullEngine";
 import { Effect } from "core/Materials/effect";
 import { EffectWrapper } from "core/Materials/effectRenderer";
+import { Logger } from "core/Misc/logger";
 
 // EffectWrapper.updateEffect replaces the effect of the wrapper: the replaced one must give back the reference the wrapper took, so
 // that it leaves the engine's compiled effects once nothing uses it (#19130)
@@ -23,6 +24,7 @@ describe("EffectWrapper.updateEffect", () => {
     });
 
     afterEach(() => {
+        vi.restoreAllMocks();
         engine.dispose();
     });
 
@@ -134,8 +136,11 @@ describe("EffectWrapper.updateEffect", () => {
         created.length = 0;
         const compiled: Effect[] = [];
         const wrapperEffects: Effect[] = [];
-        // The null engine compiles a new effect synchronously, so the effect constructor calls onCompiled before it returns
-        wrapper.updateEffect("#define VARIANT_B", null, null, undefined, (effect) => {
+        const receivers: unknown[] = [];
+        // The null engine compiles a new effect synchronously, so the effect constructor calls onCompiled before it returns.
+        // A regular function still gets the effect as its receiver, as when the effect calls it as its own method.
+        wrapper.updateEffect("#define VARIANT_B", null, null, undefined, function (this: unknown, effect: Effect) {
+            receivers.push(this);
             compiled.push(effect);
             wrapperEffects.push(wrapper.effect);
             if (compiled.length === 1) {
@@ -147,6 +152,7 @@ describe("EffectWrapper.updateEffect", () => {
         expect(compiled.length).toBe(1);
         expect(compiled[0].defines).toContain("VARIANT_B");
         expect(wrapperEffects).toEqual(compiled);
+        expect(receivers).toEqual(compiled);
         expect(compiled[0].isDisposed).toBe(true);
         expect(last.defines).toContain("VARIANT_C");
         expect(created).toEqual([last]);
@@ -160,6 +166,135 @@ describe("EffectWrapper.updateEffect", () => {
         wrapper.dispose(true);
         other.dispose(true);
         expect(cachedEffects()).toEqual([]);
+    });
+
+    it("calls an onCompiled that compiles later with the effect as its receiver", async () => {
+        let endInitialization!: () => void;
+        const initialization = new Promise<void>((resolve) => (endInitialization = resolve));
+        const wrapper = new EffectWrapper({
+            engine,
+            name: shaderName,
+            vertexShader: shaderName,
+            fragmentShader: shaderName,
+            attributeNames: ["position"],
+            uniformNames: [],
+            samplerNames: [],
+            defines: "#define VARIANT_A",
+            useShaderStore: true,
+            extraInitializationsAsync: async () => await initialization,
+        });
+        const receivers: unknown[] = [];
+        wrapper.updateEffect("#define VARIANT_B", null, null, undefined, function (this: unknown) {
+            receivers.push(this);
+        });
+        const effect = wrapper.effect;
+        expect(receivers).toEqual([]);
+
+        endInitialization();
+        await effect.whenCompiledAsync();
+
+        expect(receivers).toEqual([effect]);
+        wrapper.dispose(true);
+    });
+
+    it("calls a synchronous onError once the failed effect replaced the previous one, so that it can update the effect again", () => {
+        // Variants defining FAIL fail synchronously while the effect is created
+        const prepare = engine._preparePipelineContextAsync.bind(engine);
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation((...args: Parameters<typeof prepare>) => {
+            if (args[7]?.includes("FAIL")) {
+                throw new Error("synchronous compilation failure");
+            }
+            return prepare(...args);
+        });
+        vi.spyOn(Logger, "Error").mockImplementation(() => {});
+
+        const wrapper = createWrapper("#define VARIANT_A");
+        const other = createWrapper("#define VARIANT_A");
+        const shared = wrapper.effect;
+        expect(other.effect).toBe(shared);
+
+        const failed: Effect[] = [];
+        const wrapperEffects: Effect[] = [];
+        const receivers: unknown[] = [];
+        wrapper.updateEffect("#define FAIL", null, null, undefined, undefined, function (this: unknown, effect: Effect) {
+            receivers.push(this);
+            failed.push(effect);
+            wrapperEffects.push(wrapper.effect);
+            wrapper.updateEffect("#define VARIANT_C");
+        });
+        const last = wrapper.effect;
+
+        expect(failed.length).toBe(1);
+        expect(failed[0].getCompilationError()).toContain("synchronous compilation failure");
+        // The callback ran with the failed effect committed, and its update is the one the wrapper keeps
+        expect(wrapperEffects).toEqual(failed);
+        expect(receivers).toEqual(failed);
+        expect(last.defines).toContain("VARIANT_C");
+        expect(last.isReady()).toBe(true);
+        expect(failed[0].isDisposed).toBe(true);
+        // The other wrapper still draws with the shared effect, which kept one reference
+        expect(other.effect).toBe(shared);
+        expect(shared.isDisposed).toBe(false);
+        expect(shared._refCount).toBe(1);
+        expect(last._refCount).toBe(1);
+        expect(new Set(cachedEffects())).toEqual(new Set([shared, last]));
+
+        wrapper.dispose(true);
+        other.dispose(true);
+        expect(cachedEffects()).toEqual([]);
+    });
+
+    it("does not report a second error for a shared effect that failed after a wrapper replaced it", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(Logger, "Error").mockImplementation(() => {});
+            let failInitialization!: (error: Error) => void;
+            const initialization = new Promise<void>((_, reject) => (failInitialization = reject));
+            const createPendingWrapper = () =>
+                new EffectWrapper({
+                    engine,
+                    name: shaderName,
+                    vertexShader: shaderName,
+                    fragmentShader: shaderName,
+                    attributeNames: ["position"],
+                    uniformNames: [],
+                    samplerNames: [],
+                    defines: "#define VARIANT_A",
+                    useShaderStore: true,
+                    extraInitializationsAsync: async () => await initialization,
+                });
+            const wrapper = createPendingWrapper();
+            const other = createPendingWrapper();
+            const shared = wrapper.effect;
+            expect(other.effect).toBe(shared);
+            const sharedErrors: string[] = [];
+            engine.onEffectErrorObservable.add(({ effect, errors }) => {
+                if (effect === shared) {
+                    sharedErrors.push(errors);
+                }
+            });
+
+            wrapper.updateEffect("#define VARIANT_B");
+            failInitialization(new Error("initialization failed"));
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(sharedErrors.length).toBe(1);
+            expect(sharedErrors[0]).toContain("initialization failed");
+            // The retired reference went back once the compilation settled, the other wrapper keeps the effect
+            expect(shared.isDisposed).toBe(false);
+            expect(shared._refCount).toBe(1);
+
+            // No readiness watchdog left to time out and replace the real cause
+            await vi.advanceTimersByTimeAsync(130000);
+            expect(sharedErrors.length).toBe(1);
+            expect(shared.getCompilationError()).toContain("initialization failed");
+
+            wrapper.dispose(true);
+            other.dispose(true);
+            expect(shared.isDisposed).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it("lets the compilation waits of a replaced effect still preparing its shaders settle", async () => {

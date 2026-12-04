@@ -145,7 +145,8 @@ export class ThinPassCubePostProcess extends EffectWrapper {
     }
 
     public set face(value: number) {
-        if (value < 0 || value > 5) {
+        // Only the six face indices select a shader variant (and a slot for its effect)
+        if (!Number.isInteger(value) || value < 0 || value > 5) {
             return;
         }
 

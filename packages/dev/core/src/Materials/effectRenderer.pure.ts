@@ -597,18 +597,29 @@ export class EffectWrapper {
         // The wrapper holds one reference to its current effect (createEffect counts every caller that gets a cached effect)
         const previousEffect = this._drawWrapper.effect;
 
-        // The new effect can call onCompiled before it is returned (shaders prepared synchronously, a cached WebGL2 pipeline).
-        // The callback then runs once the new effect is committed and the previous one released, so that an updateEffect()
-        // call from the callback starts from the current effect of the wrapper.
+        // The new effect can call onCompiled or onError before it is returned (shaders prepared synchronously, a cached WebGL2
+        // pipeline, a synchronous compilation failure). Such a callback then runs once the new effect is committed and the previous
+        // one released, so that an updateEffect() call from the callback starts from the current effect of the wrapper.
+        // The callbacks keep the receiver they were called with (the effect, when it calls them as its own methods).
         const userOnCompiled = this.options.useShaderStore ? (onCompiled ?? this.options.onCompiled) : onCompiled || this.options.onCompiled;
+        const userOnError = onError ?? this.options.onError;
         let isCreatingEffect = true;
-        let compiledWhileCreating: Nullable<Effect> = null;
+        const callbacksWhileCreating: (() => void)[] = [];
         const onEffectCompiled = userOnCompiled
-            ? (effect: Effect) => {
+            ? function (this: unknown, effect: Effect) {
                   if (isCreatingEffect) {
-                      compiledWhileCreating = effect;
+                      callbacksWhileCreating.push(() => userOnCompiled.call(this, effect));
                   } else {
-                      userOnCompiled(effect);
+                      userOnCompiled.call(this, effect);
+                  }
+              }
+            : null;
+        const onEffectError = userOnError
+            ? function (this: unknown, effect: Effect, errors: string) {
+                  if (isCreatingEffect) {
+                      callbacksWhileCreating.push(() => userOnError.call(this, effect, errors));
+                  } else {
+                      userOnError.call(this, effect, errors);
                   }
               }
             : null;
@@ -625,7 +636,7 @@ export class EffectWrapper {
                     defines: defines !== null ? defines : "",
                     fallbacks: null,
                     onCompiled: onEffectCompiled,
-                    onError: onError ?? this.options.onError,
+                    onError: onEffectError,
                     indexParameters: indexParameters || this.options.indexParameters,
                     processCodeAfterIncludes: customShaderCodeProcessing?.processCodeAfterIncludes
                         ? (shaderType: string, code: string) => customShaderCodeProcessing.processCodeAfterIncludes!(this.name, shaderType, code)
@@ -648,7 +659,7 @@ export class EffectWrapper {
                 defines,
                 undefined,
                 onEffectCompiled,
-                onError ?? this.options.onError,
+                onEffectError,
                 undefined,
                 undefined,
                 this.options.shaderLanguage,
@@ -665,8 +676,8 @@ export class EffectWrapper {
             EffectWrapper._ReleaseReplacedEffect(previousEffect, effect);
         }
 
-        if (compiledWhileCreating) {
-            userOnCompiled!(compiledWhileCreating);
+        for (const callback of callbacksWhileCreating) {
+            callback();
         }
 
         // An updateEffect() call from onCompiled already notified the observers with the effect that replaced this one
@@ -694,8 +705,13 @@ export class EffectWrapper {
             return;
         }
 
+        // Only observe the settlement: executeWhenCompiled() would start a readiness watchdog of its own, which, when the
+        // compilation fails while another owner keeps the effect alive, would report a second (timeout) error.
+        // The effect drives its own compilation and notifies one of these observables.
         EffectWrapper._PendingReleases.set(previousEffect, 1);
         const release = () => {
+            previousEffect.onCompileObservable.remove(compileObserver);
+            previousEffect.onErrorObservable.remove(errorObserver);
             const count = EffectWrapper._PendingReleases.get(previousEffect);
             if (count === undefined) {
                 return;
@@ -705,8 +721,8 @@ export class EffectWrapper {
                 previousEffect.dispose();
             }
         };
-        previousEffect.executeWhenCompiled(release);
-        previousEffect.onErrorObservable.addOnce(release);
+        const compileObserver = previousEffect.onCompileObservable.addOnce(release);
+        const errorObserver = previousEffect.onErrorObservable.addOnce(release);
     }
 
     private static _PendingReleases = /*#__PURE__*/ new WeakMap<Effect, number>();
