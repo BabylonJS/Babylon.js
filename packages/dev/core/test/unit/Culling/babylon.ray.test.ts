@@ -39,13 +39,17 @@ describe("Babylon Ray", function () {
      * Ray tests.
      */
     describe("#ray", () => {
-        it("picks camera-relative meshes with the active camera immediately after an alternate camera pick", () => {
+        it("picks camera-relative meshes with both cameras even when an observer reads their position", () => {
             const scene = new Scene(subject);
             scene.activeCamera = new FreeCamera("active", new Vector3(0, 0, -10), scene);
             const otherCamera = new FreeCamera("other", new Vector3(10, 0, -10), scene);
             const box = MeshBuilder.CreateBox("camera-relative box", {}, scene);
             box.position.z = 10;
             box.infiniteDistance = true;
+            const observedPositions: number[] = [];
+            box.onAfterWorldMatrixUpdateObservable.add((node) => {
+                observedPositions.push(node.absolutePosition.x);
+            });
 
             const alternatePick = scene.pick(128, 128, undefined, false, otherCamera);
             const defaultPick = scene.pick(128, 128);
@@ -54,6 +58,7 @@ describe("Babylon Ray", function () {
             expect(alternatePick.pickedPoint?.x).toBeCloseTo(10);
             expect(defaultPick.pickedMesh).toBe(box);
             expect(defaultPick.pickedPoint?.x).toBeCloseTo(0);
+            expect(observedPositions).toEqual([10, 0]);
         });
 
         it("pickWithRay", () => {

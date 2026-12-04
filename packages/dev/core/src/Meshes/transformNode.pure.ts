@@ -76,6 +76,7 @@ export class TransformNode extends Node {
     private _isAbsoluteSynced = false;
     // Undefined for camera-independent matrices; null when a camera-dependent matrix was computed without a camera.
     private _worldMatrixCamera: Nullable<Camera> | undefined;
+    private _isNotifyingWorldMatrixUpdate = false;
 
     @serialize("billboardMode")
     private _billboardMode = TransformNode.BILLBOARDMODE_NONE;
@@ -1095,7 +1096,7 @@ export class TransformNode extends Node {
         if (
             !this._isDirty &&
             !force &&
-            (this._worldMatrixCamera === undefined || this._worldMatrixCamera === (camera || scene.activeCamera)) &&
+            (this._worldMatrixCamera === undefined || this._worldMatrixCamera === (camera || scene.activeCamera) || (!camera && this._isNotifyingWorldMatrixUpdate)) &&
             (this._currentRenderId === currentRenderId || this.isSynchronized())
         ) {
             this._currentRenderId = currentRenderId;
@@ -1341,8 +1342,18 @@ export class TransformNode extends Node {
         this._absolutePosition.copyFromFloats(this._worldMatrix.m[12], this._worldMatrix.m[13], this._worldMatrix.m[14]);
         this._isAbsoluteSynced = false;
 
-        // Callbacks
-        this.onAfterWorldMatrixUpdateObservable.notifyObservers(this);
+        if (this._worldMatrixCamera === undefined) {
+            this.onAfterWorldMatrixUpdateObservable.notifyObservers(this);
+        } else {
+            // Implicit reads from observers should see the matrix being reported, not switch to the active camera.
+            const wasNotifying = this._isNotifyingWorldMatrixUpdate;
+            this._isNotifyingWorldMatrixUpdate = true;
+            try {
+                this.onAfterWorldMatrixUpdateObservable.notifyObservers(this);
+            } finally {
+                this._isNotifyingWorldMatrixUpdate = wasNotifying;
+            }
+        }
 
         if (!this._poseMatrix) {
             this._poseMatrix = Matrix.Invert(this._worldMatrix);
