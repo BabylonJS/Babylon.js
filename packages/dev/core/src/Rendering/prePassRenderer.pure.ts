@@ -331,6 +331,8 @@ export class PrePassRenderer {
     private readonly _createdRenderTargetCameras = new Map<PrePassRenderTarget, Nullable<Camera>>();
     /** Whether an update is configuring the prepass, which it does not start again for the render targets created or drawn meanwhile */
     private _isUpdating = false;
+    /** The render targets created while an update configures the prepass, whose camera it uses until it has recorded the requirements */
+    private readonly _renderTargetsCreatedDuringUpdate: PrePassRenderTarget[] = [];
     /**
      * Whether the observers of the image processing configuration are notified of whether image processing is applied by post-process: null if
      * not, otherwise whether the notification is that of an update
@@ -498,12 +500,6 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
-        // A render target created while an update configures the prepass (by a registration hook or an effect creating its post-process) is
-        // configured by that update, or by the next check if the update recorded the requirements already.
-        if (this._isUpdating) {
-            return rt;
-        }
-
         // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
         // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
         // requirement may then not match the cameras of the last check, so the next check compares the requirements again.
@@ -515,6 +511,13 @@ export class PrePassRenderer {
             activeCamera !== this._inheritedCameraForUpdate
         ) {
             this._createdRenderTargetCameras.set(rt, activeCamera);
+        }
+
+        // A render target created while an update configures the prepass (by a registration hook or an effect creating its post-process) is
+        // configured by that update, or by the next check if the update recorded the requirements already.
+        if (this._isUpdating) {
+            this._renderTargetsCreatedDuringUpdate.push(rt);
+            return rt;
         }
 
         try {
@@ -1384,6 +1387,13 @@ export class PrePassRenderer {
             applyByPostProcess = this._updateRenderTargets(camera, inheritedCamera, cameras);
         } finally {
             this._isUpdating = false;
+            // The render targets created meanwhile were configured for the camera drawing them, until the requirements were recorded.
+            for (let i = 0; i < this._renderTargetsCreatedDuringUpdate.length; i++) {
+                if (this._createdRenderTargetCameras.delete(this._renderTargetsCreatedDuringUpdate[i])) {
+                    this._hasCameraOverride = true;
+                }
+            }
+            this._renderTargetsCreatedDuringUpdate.length = 0;
         }
 
         // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and
