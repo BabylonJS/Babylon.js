@@ -40,8 +40,9 @@ export class WebGPUCacheBindGroups {
     public static NumBindGroupsNoLookupLastFrame = 0;
 
     private static _Cache: WebGPUBindGroupCacheNode = new WebGPUBindGroupCacheNode();
-    // A whole-set miss often changes a mesh group but leaves the view group untouched.
-    private static _LastBufferGroups = new WeakMap<GPUBindGroupLayout, GPUBufferBinding & { binding: number; group: GPUBindGroup }>();
+    // A whole-set miss often changes a mesh group but leaves the view group untouched. Two eye passes without
+    // multiview alternate the view buffer, so each layout keeps its two most recently used one-buffer groups.
+    private static _RecentBufferGroups = new WeakMap<GPUBindGroupLayout, (GPUBufferBinding & { group: GPUBindGroup })[]>();
 
     private static _NumBindGroupsCreatedCurrentFrame = 0;
     private static _NumBindGroupsLookupCurrentFrame = 0;
@@ -64,7 +65,7 @@ export class WebGPUCacheBindGroups {
 
     public static ResetCache() {
         WebGPUCacheBindGroups._Cache = new WebGPUBindGroupCacheNode();
-        WebGPUCacheBindGroups._LastBufferGroups = new WeakMap();
+        WebGPUCacheBindGroups._RecentBufferGroups = new WeakMap();
         WebGPUCacheBindGroups.NumBindGroupsCreatedTotal = 0;
         WebGPUCacheBindGroups.NumBindGroupsCreatedLastFrame = 0;
         WebGPUCacheBindGroups.NumBindGroupsLookupLastFrame = 0;
@@ -280,7 +281,8 @@ export class WebGPUCacheBindGroups {
                         const resource = entries[j].resource as GPUBufferBinding;
                         resource.buffer = webgpuBuffer;
                         resource.size = dataBuffer.capacity;
-                        if (!cacheIsDisabled && setDefinition.length === 1) {
+                        // A one-buffer group cannot hold an external texture, so it stays reusable when one forces bind group creation.
+                        if (!this.disabled && setDefinition.length === 1) {
                             singleBuffer = resource;
                         }
                     } else {
@@ -302,22 +304,36 @@ export class WebGPUCacheBindGroups {
     }
 
     private _getSingleBufferGroup(layout: GPUBindGroupLayout, entries: GPUBindGroupEntry[], resource: GPUBufferBinding): GPUBindGroup {
-        const binding = entries[0].binding;
+        // The layout fixes the binding number, so the buffer range is all that can differ.
         const { buffer, offset, size } = resource;
-        const last = WebGPUCacheBindGroups._LastBufferGroups.get(layout);
-        if (last && last.binding === binding && last.buffer === buffer && last.offset === offset && last.size === size) {
-            return last.group;
+        let recent = WebGPUCacheBindGroups._RecentBufferGroups.get(layout);
+        if (!recent) {
+            recent = [];
+            WebGPUCacheBindGroups._RecentBufferGroups.set(layout, recent);
+        }
+        // The last slot holds the most recently used group, so a third buffer replaces the least recently used one.
+        for (let slot = 0; slot < recent.length; ++slot) {
+            const cached = recent[slot];
+            if (cached.buffer === buffer && cached.offset === offset && cached.size === size) {
+                if (slot === 0 && recent.length === 2) {
+                    recent[0] = recent[1];
+                    recent[1] = cached;
+                }
+                return cached.group;
+            }
         }
 
         const group = this._device.createBindGroup({ layout, entries });
-        if (last) {
-            last.binding = binding;
-            last.buffer = buffer;
-            last.offset = offset;
-            last.size = size;
-            last.group = group;
+        if (recent.length === 2) {
+            const record = recent[0];
+            recent[0] = recent[1];
+            recent[1] = record;
+            record.buffer = buffer;
+            record.offset = offset;
+            record.size = size;
+            record.group = group;
         } else {
-            WebGPUCacheBindGroups._LastBufferGroups.set(layout, { binding, buffer, offset, size, group });
+            recent.push({ buffer, offset, size, group });
         }
         return group;
     }
