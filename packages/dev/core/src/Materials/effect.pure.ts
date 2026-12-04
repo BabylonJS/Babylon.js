@@ -144,7 +144,8 @@ export interface IEffectCreationOptions {
     /**
      * The draw wrapper of the material (or of the material and submesh) that requests the effect. When the effect is in the engine cache,
      * the lookups with the same requester are retries of one request (like a material that looks the effect up again in every frame until
-     * it is compiled): the request gets the result of a compilation once, and is cancelled when the draw wrapper or its material is disposed.
+     * it is compiled): the request gets the result of a compilation once, and is cancelled when the draw wrapper or its material is disposed,
+     * or when the requester selects another effect, also one that is not in the engine cache.
      */
     requester?: DrawWrapper;
 }
@@ -377,7 +378,13 @@ export class Effect implements IDisposable {
             this.defines = options.defines;
             this.onError = options.onError;
             this.onCompiled = options.onCompiled;
-            this._creator = options.requester && new WeakSet([options.requester]);
+            const requester = options.requester;
+            if (requester) {
+                this._creator = new WeakSet([requester]);
+                // Like a lookup in the engine cache, the selection of a new effect supersedes the pending request of the requester for a
+                // cached effect (see _getFromCache), which the effect does not take over: it calls the callbacks it is created with itself
+                requester._pendingEffect = null;
+            }
             this._fallbacks = options.fallbacks;
             this._indexParameters = options.indexParameters;
             this._transformFeedbackVaryings = options.transformFeedbackVaryings || null;
@@ -734,6 +741,10 @@ export class Effect implements IDisposable {
             if (onCompiled || onError) {
                 // isReady() can complete a parallel compilation (WebGL): it returns false if a callback of the effect then throws, but the result is set
                 const compiled = this.isReady() || this._isReady;
+                if (requester && requester._pendingLookup !== lookup) {
+                    // A callback the readiness check called looked an effect up for the requester: that lookup owns the request now
+                    return this;
+                }
                 if (compiled || (this._allFallbacksProcessed && this._compilationError)) {
                     this._callCacheHit(compiled, requester, onCompiled, onError);
                 } else if (!requester || !this._cacheHits?.has(requester)) {

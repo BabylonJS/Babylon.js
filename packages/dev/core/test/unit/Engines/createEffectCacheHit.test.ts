@@ -8,6 +8,7 @@ import { Vector3 } from "core/Maths/math.vector";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { Effect, type IEffectCreationOptions } from "core/Materials/effect";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
+import { EffectWrapper } from "core/Materials/effectRenderer";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -442,6 +443,40 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         expect(fourthOnCompiled).not.toHaveBeenCalled();
     });
 
+    it("does not call the callback of an effect wrapper disposed while the effect it got from the engine cache is compiling", async () => {
+        // The effect wrappers look their effect up in the engine
+        Object.assign(engine, { createEffect });
+        Effect.RegisterShader("cacheHitWrapper", shaders.fragmentSource, shaders.vertexSource);
+        try {
+            const createWrapper = (onCompiled: (effect: Effect) => void) =>
+                new EffectWrapper({
+                    engine,
+                    name: "wrapper",
+                    vertexShader: "cacheHitWrapper",
+                    fragmentShader: "cacheHitWrapper",
+                    useShaderStore: true,
+                    onCompiled,
+                    extraInitializationsAsync: deferCompilation,
+                });
+            const onCompiled = vi.fn();
+            const disposedOnCompiled = vi.fn();
+
+            const wrapper = createWrapper(onCompiled);
+            const disposed = createWrapper(disposedOnCompiled);
+            const effect = wrapper.effect;
+            expect(disposed.effect).toBe(effect);
+            expect(effect.isReady()).toBe(false);
+            disposed.dispose();
+            await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(effect);
+            expect(disposedOnCompiled).not.toHaveBeenCalled();
+        } finally {
+            delete Effect.ShadersStore["cacheHitWrapperPixelShader"];
+            delete Effect.ShadersStore["cacheHitWrapperVertexShader"];
+        }
+    });
+
     it("does not call a request whose requester goes back to a ready effect it created before the effect of the request is compiled", async () => {
         const onCompiled = vi.fn();
         const requester = new DrawWrapper(engine);
@@ -457,6 +492,42 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
         await vi.waitFor(() => expect(replacement.isReady()).toBe(true));
 
         expect(onCompiled).toHaveBeenCalledExactlyOnceWith(created);
+    });
+
+    it("does not call the pending request of a requester for a cached effect once the requester switches to an uncached variant", async () => {
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const cached = createWithOptions({ defines: "#define CACHED" });
+
+        // Like a material that waits for a variant another material is compiling, then switches to a variant the engine has not cached
+        createWithOptions({ defines: "#define CACHED", onCompiled, onError, requester });
+        const uncached = createWithOptions({ defines: "#define UNCACHED", onCompiled, onError, requester });
+        expect(uncached).not.toBe(cached);
+        expect(cached.isReady()).toBe(false);
+        await vi.waitFor(() => expect(cached.isReady() && uncached.isReady()).toBe(true));
+
+        expect(onCompiled).toHaveBeenCalledExactlyOnceWith(uncached);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("does not report the compilation error of a cached effect to the pending request of a requester once the requester switches to an uncached variant", async () => {
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(() => {
+            throw new Error("Shader stage creation failed");
+        });
+        const onCompiled = vi.fn();
+        const onError = vi.fn();
+        const requester = new DrawWrapper(engine);
+        const cached = createWithOptions({ defines: "#define CACHED" });
+
+        createWithOptions({ defines: "#define CACHED", onCompiled, onError, requester });
+        const uncached = createWithOptions({ defines: "#define UNCACHED", onCompiled, onError, requester });
+        expect(uncached).not.toBe(cached);
+        expect(cached.allFallbacksProcessed()).toBe(false);
+        await vi.waitFor(() => expect(cached.allFallbacksProcessed() && uncached.allFallbacksProcessed()).toBe(true));
+
+        expect(onError).toHaveBeenCalledExactlyOnceWith(uncached, uncached.getCompilationError());
+        expect(onCompiled).not.toHaveBeenCalled();
     });
 
     it("does not call a request that an earlier one cancels while the readiness check of its lookup completes the compilation", async () => {
@@ -533,6 +604,39 @@ describe.each(engineVariants)("%s.createEffect cache hits", (_name, createEffect
 
             compilation.expectCompletedByReadinessCheck();
             expect(onCompiled).toHaveBeenCalledExactlyOnceWith(first);
+        } finally {
+            compilation.restore();
+        }
+    });
+
+    it("calls neither callback when an earlier waiter looks the effect up for the requester with only onError while the readiness check of its lookup completes the compilation", async () => {
+        const compilation = useParallelCompilation();
+        try {
+            const onCompiled = vi.fn();
+            const nestedOnError = vi.fn();
+            const requester = new DrawWrapper(engine);
+            let nested: Effect | undefined;
+
+            const first = createWithOptions();
+            // Called before the request of the requester: its lookup for the requester with only onError removes onCompiled from the request
+            createWithOptions({
+                onCompiled: () => {
+                    nested = createWithOptions({ onError: nestedOnError, requester });
+                },
+            });
+            createWithOptions({ onCompiled, requester });
+            await vi.waitFor(() => expect(getContext(first)?.onCompiled).toBeDefined());
+
+            compilation.completed = true;
+            compilation.getProgramParameter.mockClear();
+            createWithOptions({ onCompiled, requester });
+
+            // The lookup of the requester completed the compilation, whose callbacks made the nested lookup before it resumed
+            compilation.expectCompletedByReadinessCheck();
+            expect(first["_isReady"]).toBe(true);
+            expect(nested).toBe(first);
+            expect(onCompiled).not.toHaveBeenCalled();
+            expect(nestedOnError).not.toHaveBeenCalled();
         } finally {
             compilation.restore();
         }

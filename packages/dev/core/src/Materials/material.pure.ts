@@ -1876,6 +1876,10 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         const currentHotSwapingState = this.allowShaderHotSwapping;
         this.allowShaderHotSwapping = false; // Turned off to let us evaluate the real compilation state
 
+        // One temporary submesh for the whole operation: its draw wrapper requests the effect once, so the callbacks of the material
+        // are not requested again by every poll (see IEffectCreationOptions.requester)
+        let tempSubMesh: SubMesh | undefined;
+
         const checkReady = () => {
             if (!this._scene || !this._scene.getEngine()) {
                 return;
@@ -1891,7 +1895,7 @@ export class Material implements IAnimatable, IClipPlanesHolder {
                 let allDone = true,
                     lastError = null;
                 if (mesh.subMeshes) {
-                    const tempSubMesh = new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
+                    tempSubMesh ??= new SubMesh(0, 0, 0, 0, 0, mesh, undefined, false, false);
                     if (tempSubMesh.materialDefines) {
                         tempSubMesh.materialDefines._renderId = -1;
                     }
