@@ -230,6 +230,12 @@ export class InternalTexture extends TextureSampler {
     public _isDisabled: boolean = false;
     /** @internal */
     public _compression: Nullable<string> = null;
+    /**
+     * The compressed format of the texels last uploaded to the GPU, or null if they were uploaded uncompressed. Unlike
+     * _compression, which is kept to restore a lost context, it is recorded for every upload.
+     * @internal
+     */
+    public _uploadedCompressedFormat: Nullable<number> = null;
     /** @internal */
     public _sphericalPolynomial: Nullable<SphericalPolynomial> = null;
     /** @internal */

@@ -3612,6 +3612,8 @@ export class ThinEngine extends AbstractEngine {
             }
         }
 
+        texture._uploadedCompressedFormat = internalFormat;
+
         if (texture.generateMipMaps) {
             const webGLHardwareTexture = texture._hardwareTexture as WebGLHardwareTexture;
             if (!webGLHardwareTexture.memoryAllocated) {

@@ -3585,6 +3585,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
 
+        texture._uploadedCompressedFormat = internalFormat;
         this._textureHelper.updateTexture(data, texture, width, height, texture.depth, gpuTextureWrapper.format, faceIndex, lod, false, false, 0, 0);
     }
 
