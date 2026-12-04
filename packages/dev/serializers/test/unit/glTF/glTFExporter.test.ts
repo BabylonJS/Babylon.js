@@ -1072,6 +1072,23 @@ describe("glTF exporter", () => {
             expect(warnings).toEqual([]);
         });
 
+        it("exports for a graph a map that needs a bake whose loading is delayed", async () => {
+            const url = "https://example.invalid/weight.png";
+            holdRequest("https://example.invalid/unused.png");
+            testScene.scene.useDelayedTextureLoading = true;
+            const weight = new Texture(url, testScene.scene);
+            weight.name = "weight";
+            expect(weight.getInternalTexture()).toBeNull();
+            material.specularWeightTexture = weight;
+            const resolved: (number | undefined)[] = [];
+
+            const { imageBytes } = await exportWithGraphAsync(graphResolving(weight, [weight], resolved));
+
+            expect(resolved[0]).toBeDefined();
+            expect(imageBytes[resolved[1]!]).toEqual(twoPixelRgbaPng);
+            expect(warnings).toEqual([leftOut("weight", "weight", red)]);
+        });
+
         it("loads the image of a map two materials share and a graph references only once", async () => {
             const url = "https://example.invalid/weight.png";
             const loadBytesAsync = async () => twoPixelRgbaPng.slice().buffer;
@@ -1096,6 +1113,29 @@ describe("glTF exporter", () => {
             } finally {
                 exporter.dispose();
             }
+        });
+
+        it("exports for a graph a linear color map left out of the material when its gamma space changes during the export", async () => {
+            const color = createMap("color");
+            color.gammaSpace = false;
+            material.specularColorTexture = color;
+            const url = "https://example.invalid/weight.png";
+            const { isRequested, release } = holdRequest(url);
+            const weight = new Texture(url, testScene.scene);
+            weight.name = "weight";
+            material._setSpecularWeightTextureFromAlpha(weight);
+            const resolved: (number | undefined)[] = [];
+
+            const exported = exportWithGraphAsync(graphResolving(color, [color], resolved));
+            // The color map was left out as linear; the export now waits for the image bytes of the weight map.
+            await isRequested;
+            color.gammaSpace = true;
+            release();
+            const { imageBytes } = await exported;
+
+            expect(resolved[0]).toBeDefined();
+            expect(imageBytes[resolved[1]!]).toEqual(twoPixelRgbaPng);
+            expect(warnings).toEqual([leftOut("color", "color", linear)]);
         });
     });
 });

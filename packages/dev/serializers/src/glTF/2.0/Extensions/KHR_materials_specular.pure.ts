@@ -274,9 +274,11 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             );
             let colorTexture: Nullable<BaseTexture>;
             let specularTexture: Nullable<BaseTexture>;
+            // The textures found to need a bake, whether baked or, on a NullEngine, left out, as decided then.
+            const bakeSources = new Set<BaseTexture>();
             try {
-                colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource);
-                specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture);
+                colorTexture = await this._exportedOpenPBRSpecularColorTextureAsync(babylonMaterial, colorSource, bakeSources);
+                specularTexture = await this._exportedOpenPBRSpecularTextureAsync(babylonMaterial, weightSource, colorSource, colorTexture, bakeSources);
             } finally {
                 for (const disposalObserver of disposalObservers) {
                     disposalObserver?.texture.onDisposeObservable.remove(disposalObserver.observer);
@@ -287,8 +289,6 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             // weight map read from red) is also exported as it is when the graph may reference it, whether the material
             // binds the copy or, on a NullEngine, leaves the map out.
             if (hasGraph && !this._isDisposed) {
-                const needsBake = (source: BaseTexture, slot: "color" | "weight") =>
-                    slot === "color" ? !source.gammaSpace && !source.getInternalTexture()?._useSRGBBuffer : !weightSource!.inAlpha;
                 const originals = new Map<BaseTexture, "color" | "weight">();
                 for (const [source, slot] of [
                     [colorSource, "color"],
@@ -299,7 +299,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                         !originals.has(source) &&
                         source !== colorTexture &&
                         source !== specularTexture &&
-                        needsBake(source, slot) &&
+                        bakeSources.has(source) &&
                         this._exporter._mayInteractivityGraphReferenceTexture(source)
                     ) {
                         originals.set(source, slot);
@@ -329,9 +329,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * source. A texture in gamma space or in a hardware sRGB buffer already stores sRGB bytes and is exported as is.
      * @param material The OpenPBR material
      * @param texture The specular color texture of the material
+     * @param bakeSources The textures found to need a bake, which this adds the texture to when it does
      * @returns The texture, or null when the material has no specular color texture
      */
-    private async _exportedOpenPBRSpecularColorTextureAsync(material: OpenPBRMaterial, texture: Nullable<BaseTexture>): Promise<Nullable<BaseTexture>> {
+    private async _exportedOpenPBRSpecularColorTextureAsync(
+        material: OpenPBRMaterial,
+        texture: Nullable<BaseTexture>,
+        bakeSources: Set<BaseTexture>
+    ): Promise<Nullable<BaseTexture>> {
         if (!texture) {
             return null;
         }
@@ -339,12 +344,18 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         // Whether the texture stores sRGB is known before it loads once it has an internal texture.
         const internalTexture = texture.getInternalTexture();
         const isKnownLinear = !texture.gammaSpace && !!internalTexture && !internalTexture._useSRGBBuffer;
+        if (isKnownLinear) {
+            bakeSources.add(texture);
+        }
         if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isKnownLinear ? linear : null, false))) {
             return null;
         }
         // The encoded texture takes its size and texels from the source, so wait for it to load.
         await this._whenTextureReadyAsync(texture, material, "color");
         const isSRGB = texture.gammaSpace || !!texture.getInternalTexture()?._useSRGBBuffer;
+        if (!isSRGB) {
+            bakeSources.add(texture);
+        }
         if (!(await this._canExportWithoutRenderingAsync(texture, material, "color", isSRGB ? null : linear, true))) {
             return null;
         }
@@ -378,13 +389,15 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * @param weightSource The texture the material reads its specular weight from, and whether from alpha
      * @param colorSource The specular color texture of the material
      * @param colorTexture The texture exported as the glTF specular color texture of the material
+     * @param bakeSources The textures found to need a bake, which this adds the weight texture to when it does
      * @returns The texture, or null when the material has no specular weight texture
      */
     private async _exportedOpenPBRSpecularTextureAsync(
         material: OpenPBRMaterial,
         weightSource: ReturnType<typeof GetOpenPBRSpecularWeightSource>,
         colorSource: Nullable<BaseTexture>,
-        colorTexture: Nullable<BaseTexture>
+        colorTexture: Nullable<BaseTexture>,
+        bakeSources: Set<BaseTexture>
     ): Promise<Nullable<BaseTexture>> {
         if (!weightSource) {
             return null;
@@ -396,6 +409,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
             return colorTexture;
         }
         const bakeReason = weightSource.inAlpha ? null : "stores the weight in red, which glTF reads from alpha";
+        if (bakeReason) {
+            bakeSources.add(weightSource.texture);
+        }
         if (!(await this._canExportWithoutRenderingAsync(weightSource.texture, material, "weight", bakeReason, false))) {
             return null;
         }
@@ -664,12 +680,14 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
      * Exports a specular map of an OpenPBR material as it is, for a KHR_interactivity graph that may reference it, when
      * the material binds a copy baked from it, or leaves it out on a NullEngine: its texels with their channels as
      * stored, written losslessly when they are read back, and the filtering it is sampled with, as for a bake. On a
-     * NullEngine, a map without image bytes the export can write as they are is left out with a warning.
+     * NullEngine, a map without image bytes the export can write as they are is left out with a warning; a map whose
+     * loading is delayed starts loading first, as it gets an internal texture with the URL of its bytes only then.
      * @param material The OpenPBR material
      * @param texture The specular map
      * @param slot The specular texture of the material the map is
      */
     private async _exportOriginalForGraphAsync(material: OpenPBRMaterial, texture: BaseTexture, slot: "color" | "weight"): Promise<void> {
+        texture.delayLoad();
         if (this._isNullEngine(material) && !(await this._exporter._materialExporter._canWriteImageWithoutReadbackAsync(texture, this._disposal.signal))) {
             Logger.Warn(
                 `${NAME}: the specular ${slot} texture ${texture.name} of ${material.name}, which KHR_interactivity may reference, has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.`
