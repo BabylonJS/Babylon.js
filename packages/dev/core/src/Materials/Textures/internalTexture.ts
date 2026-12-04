@@ -276,6 +276,13 @@ export class InternalTexture extends TextureSampler {
     /** @internal */
     public _gammaSpace: Nullable<boolean> = null;
 
+    /**
+     * Set while Texture.clone gives this image its source's gamma space provisionally, and cleared as soon as a wrapper reads
+     * or sets the gamma space: a clone that fails takes the gamma space back only while no wrapper has used it.
+     * @internal
+     */
+    public _gammaSpaceIsProvisional = false;
+
     /** @internal */
     public _premulAlpha = false;
 

@@ -1079,10 +1079,12 @@ export class Texture extends BaseTexture {
         // so an observer that disposes this texture while the clone is created cannot release the image.
         internalTexture?.incrementReferences();
         // Give a shared image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first,
-        // during the clone's construction or after it, cannot set its own. A clone that fails takes this back.
+        // during the clone's construction or after it, cannot set its own. It stays provisional until the clone succeeds:
+        // a clone that fails takes it back, unless a wrapper read or set the gamma space in the meantime.
         const setsGammaSpace = !!internalTexture && internalTexture._gammaSpace === null;
         if (setsGammaSpace) {
             internalTexture._gammaSpace = this._gammaSpace;
+            internalTexture._gammaSpaceIsProvisional = true;
         }
         let texture: Nullable<Texture> = null;
         try {
@@ -1104,13 +1106,22 @@ export class Texture extends BaseTexture {
             if (irradianceTexture) {
                 clone.irradianceTexture = irradianceTexture.isRenderTarget ? irradianceTexture : irradianceTexture.clone();
             }
+            // The clone wraps the image now, so the gamma space stays, also when it is provisional for a clone
+            // of the image that an observer is still constructing.
+            if (internalTexture) {
+                internalTexture._gammaSpaceIsProvisional = false;
+            }
             return clone;
         } catch (e) {
             // Release the clone's reference to its image exactly once, even if disposing the clone throws.
             const clone = texture as Nullable<Texture>;
             const image = clone ? clone._texture : internalTexture;
-            if (setsGammaSpace && internalTexture._gammaSpace === this._gammaSpace) {
-                internalTexture._gammaSpace = null;
+            // Only the clone that set the gamma space takes it back, not one an observer of that clone failed to construct.
+            if (setsGammaSpace) {
+                if (internalTexture._gammaSpaceIsProvisional && internalTexture._gammaSpace === this._gammaSpace) {
+                    internalTexture._gammaSpace = null;
+                }
+                internalTexture._gammaSpaceIsProvisional = false;
             }
             if (clone) {
                 clone._texture = null;
