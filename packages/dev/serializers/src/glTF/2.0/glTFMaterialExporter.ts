@@ -231,8 +231,9 @@ async function CreateOcclusionMetallicRoughnessTextureAsync(
  */
 export class GLTFMaterialExporter {
     // Mapping to store textures
-    // Keyed by texture uniqueId, or by a string key describing the inputs (and their sampling) of a merged texture
-    private _textureMap = new Map<number | string, ITextureInfo>();
+    // Keyed by texture uniqueId, or by the texture itself for a texture without one, as created with an engine, or by a
+    // string key describing the inputs (and their sampling) of a merged texture
+    private _textureMap = new Map<number | string | BaseTexture, ITextureInfo>();
 
     // Mapping of internal textures to images to avoid exporting duplicate images. Under the requested MIME type is the
     // image written from the bytes the texture was loaded from, or null when it has none to write as they are, which
@@ -275,7 +276,7 @@ export class GLTFMaterialExporter {
     constructor(private readonly _exporter: GLTFExporter) {}
 
     public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
-        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId) ?? null) : null;
+        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId ?? babylonTexture) ?? null) : null;
     }
 
     /**
@@ -287,7 +288,7 @@ export class GLTFMaterialExporter {
      * @internal
      */
     public _getTextureInfoForGraph(babylonTexture: BaseTexture): Nullable<ITextureInfo> {
-        // A texture without a uniqueId, as created with an engine, could otherwise find another one in _textureMap.
+        // A texture left out of the graph does not resolve to its export for a material either.
         return this._graphTextureMap.has(babylonTexture) ? this._graphTextureMap.get(babylonTexture)! : this.getTextureInfo(babylonTexture);
     }
 
@@ -1086,7 +1087,7 @@ export class GLTFMaterialExporter {
                                 ambientTexture.coordinatesIndex,
                                 this._textureInternalTextures.get(metallicRoughnessIndex)
                             );
-                            this._textureMap.set(ambientTexture.uniqueId, textureInfo);
+                            this._textureMap.set(ambientTexture.uniqueId ?? ambientTexture, textureInfo);
                             this._exporter._extensionsPostExportTextures("exporter", textureInfo, ambientTexture);
                             return resolve(textureInfo);
                         } else {
@@ -1179,12 +1180,12 @@ export class GLTFMaterialExporter {
     }
 
     public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
-        const textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
+        const textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId ?? babylonTexture);
         if (textureInfo) {
             return textureInfo;
         }
 
-        return await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo));
+        return await this._exportTextureInfoAsync(babylonTexture, (textureInfo) => this._textureMap.set(overrideId ?? babylonTexture.uniqueId ?? babylonTexture, textureInfo));
     }
 
     /**

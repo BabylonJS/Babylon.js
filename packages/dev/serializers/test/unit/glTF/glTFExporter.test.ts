@@ -1223,6 +1223,41 @@ describe("glTF exporter", () => {
             expect(resolved).toEqual([0, 0]);
         });
 
+        // Textures created with an engine have no uniqueId, by which the exporter otherwise keeps their texture info.
+        it("exports each texture created with an engine as its own texture, and resolves a graph reference to it", async () => {
+            const base = createEngineMap("base");
+            const normal = createEngineMap("normal");
+            const normalBytes = twoPixelRgbaPng.slice();
+            normalBytes[normalBytes.length - 1] ^= 0xff;
+            normal.getInternalTexture()!._buffer = normalBytes;
+            material.baseColorTexture = base;
+            material.geometryNormalTexture = normal;
+            const resolved: (number | undefined)[] = [];
+            const options: IExportOptions = {
+                exportWithoutWaitingForScene: true,
+                khrInteractivity: {
+                    required: false,
+                    additionalExtensionsUsed: [],
+                    additionalExtensionsRequired: [],
+                    build: (context) => {
+                        resolved.push(context.getRootIndex!("textures", base), context.getRootIndex!("textures", normal));
+                        return { graphs: [{}] };
+                    },
+                    getReferencedMaterials: () => [material],
+                    getReferencedTextures: () => [base, normal],
+                },
+            };
+
+            const { gltf, imageBytes } = await exportWithGraphAsync(options);
+
+            const exported = (gltf.materials as IMaterial[])[0];
+            const baseIndex = exported.pbrMetallicRoughness!.baseColorTexture!.index;
+            const normalIndex = exported.normalTexture!.index;
+            expect(normalIndex).not.toBe(baseIndex);
+            expect(imageBytes[gltfTextures(gltf)[normalIndex].source]).toEqual(normalBytes);
+            expect(resolved).toEqual([baseIndex, normalIndex]);
+        });
+
         // An OpenPBR material whose metallic-roughness map is exported as it is, with an occlusion map of its own that has
         // another image and the same sampler: the metallic-roughness map does not hold that occlusion.
         it("exports the occlusion map of an OpenPBR material whose metallic-roughness map is exported as it is", async () => {
