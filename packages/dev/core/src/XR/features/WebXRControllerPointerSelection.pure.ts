@@ -1392,10 +1392,10 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     }
 
     /**
-     * Moves a pointer whose last move was over something onto nothing, so that what it hovered hears that it left (Pointer
-     * Events: pointerout), when this feature stops moving it: near interaction takes the input over, or selection switches to
-     * another controller. Its pick hits nothing, and its ray, of length 0, reaches nothing wherever a pre-pointer observer (e.g.
-     * a utility layer) picks along it. During a pointer event this feature is delivering, it waits for the next frame.
+     * Ends the hover of a pointer whose last move was over something, when this feature stops moving it: near interaction
+     * takes the input over, or selection switches to another controller. Every hover owner (the scene, utility layers, GUI)
+     * hears that the pointer left (Pointer Events: pointerout) directly, with no pick (see InputManager._simulatePointerOut).
+     * During a pointer event this feature is delivering, it waits for the next frame.
      * @param controllerData the controller
      */
     private _moveOffEverything(controllerData: (typeof this._controllers)[string]): void {
@@ -1403,14 +1403,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             return;
         }
         controllerData.hovering = false;
-        const pointerEventInit: PointerEventInit = {
-            pointerId: controllerData.id,
-            pointerType: "xr",
-        };
-        this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-        const pick = new PickingInfo();
-        pick.ray = new Ray(controllerData.tmpRay.origin.clone(), controllerData.tmpRay.direction.clone(), 0);
-        this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
+        this._scene._inputManager._simulatePointerOut(controllerData.id);
     }
 
     /**

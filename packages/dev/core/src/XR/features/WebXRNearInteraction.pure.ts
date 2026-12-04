@@ -680,7 +680,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 !controllerData.xrController ||
                 (!controllerData.xrController.inputSource.hand && (!this._options.nearInteractionControllerMode || !controllerData.xrController.inputSource.gamepad))
             ) {
-                this._moveOffEverything(controllerData, pointerEventInit);
+                this._moveOffEverything(controllerData);
                 return;
             }
             if (controllerData.pick) {
@@ -708,7 +708,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
             if (!moved) {
                 // No longer near anything, or far selection has the pointer again
-                this._moveOffEverything(controllerData, pointerEventInit);
+                this._moveOffEverything(controllerData);
             }
         });
 
@@ -816,21 +816,17 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
     }
 
     /**
-     * Moves a pointer whose last move was over something onto nothing, so that what it hovered hears that it left (Pointer
-     * Events: pointerout), when this feature stops moving it: far selection or another controller has the input, or the
-     * fingertip left. Its pick hits nothing, and its ray, of length 0, reaches nothing wherever a pre-pointer observer (e.g. a
-     * utility layer) picks along it.
+     * Ends the hover of a pointer whose last move was over something, when this feature stops moving it: far selection or
+     * another controller has the input, or the fingertip left. Every hover owner (the scene, utility layers, GUI) hears that
+     * the pointer left (Pointer Events: pointerout) directly, with no pick (see InputManager._simulatePointerOut).
      * @param controllerData the controller
-     * @param pointerEventInit the pointer's id and type
      */
-    private _moveOffEverything(controllerData: ControllerData, pointerEventInit: PointerEventInit) {
+    private _moveOffEverything(controllerData: ControllerData) {
         if (!controllerData.hovering) {
             return;
         }
         controllerData.hovering = false;
-        const pick = new PickingInfo();
-        pick.ray = new Ray(controllerData.grabRay.origin.clone(), controllerData.grabRay.direction.clone(), 0);
-        this._scene.simulatePointerMove(pick, pointerEventInit);
+        this._scene._inputManager._simulatePointerOut(controllerData.id);
     }
 
     /**

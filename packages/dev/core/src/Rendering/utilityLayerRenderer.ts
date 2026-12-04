@@ -160,6 +160,7 @@ export class UtilityLayerRenderer implements IDisposable {
     private _afterRenderObserver: Nullable<Observer<Camera>>;
     private _sceneDisposeObserver: Nullable<Observer<Scene>>;
     private _originalPointerObserver: Nullable<Observer<PointerInfoPre>>;
+    private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     /**
      * Instantiates a UtilityLayerRenderer
      * @param originalScene the original scene that will be rendered on top of
@@ -184,6 +185,11 @@ export class UtilityLayerRenderer implements IDisposable {
         this.utilityLayerScene.detachControl();
 
         if (handleEvents) {
+            // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) is no longer over this
+            // layer; its consumer (e.g. GUI3DManager) retires the hover it tracks itself.
+            this._simulatedPointerOutObserver = originalScene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+                delete this._lastPointerEvents[pointerId];
+            });
             this._originalPointerObserver = originalScene.onPrePointerObservable.add((prePointerInfo) => {
                 if (!this.utilityLayerScene.activeCamera) {
                     return;
@@ -463,6 +469,7 @@ export class UtilityLayerRenderer implements IDisposable {
         if (this._originalPointerObserver) {
             this.originalScene.onPrePointerObservable.remove(this._originalPointerObserver);
         }
+        this.originalScene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
         this.utilityLayerScene.dispose();
     }
 

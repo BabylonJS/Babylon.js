@@ -25,6 +25,7 @@ export class GUI3DManager implements IDisposable {
     private _rootContainer: Container3D;
     private _pointerObserver: Nullable<Observer<PointerInfo>>;
     private _pointerOutObserver: Nullable<Observer<number>>;
+    private _simulatedPointerOutObserver: Nullable<Observer<number>>;
     private _customControlScaling = 1.0;
     /** @internal */
     public _lastPickedControl: Control3D;
@@ -132,6 +133,12 @@ export class GUI3DManager implements IDisposable {
 
         this._pointerObserver = utilityLayerScene.onPointerObservable.add((pi) => {
             this._doPicking(pi);
+        });
+        // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
+        this._simulatedPointerOutObserver = this._scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+            if (this._lastControlOver[pointerId]) {
+                this._handlePointerOut(pointerId, false);
+            }
         });
 
         // Scene
@@ -307,6 +314,8 @@ export class GUI3DManager implements IDisposable {
             this._utilityLayer.onPointerOutObservable.remove(this._pointerOutObserver);
             this._pointerOutObserver = null;
         }
+        this._scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
+        this._simulatedPointerOutObserver = null;
 
         this.onPickedPointChangedObservable.clear();
         this.onPickingObservable.clear();
