@@ -165,6 +165,48 @@ describe("UniformBuffer integer staging", () => {
         expect(gpuUInt32(ubo, "u")).toBe(0x80000000);
     });
 
+    it("keeps a single slot's CPU copy in step, so reusing it for its initial NaN word uploads (WebGPU tracking)", () => {
+        engine = createEngine(true);
+        const ubo = new UniformBuffer(engine as any, undefined, false, "int-staging-test");
+        ubo.addUniform("u", [NaN]); // slot 0 is created holding the NaN word 0x7fc00000
+        ubo.create();
+        ubo.update();
+        expect(gpuUInt32(ubo, "u")).toBe(0x7fc00000);
+        // frame 2: slot 0 is still the only slot and is overwritten, then a second write in the frame moves to slot 1
+        engine.frameId++;
+        ubo.updateUInt("u", 5);
+        ubo.update();
+        expect(ubo._numBuffers).toBe(1);
+        expect(gpuUInt32(ubo, "u")).toBe(5);
+        ubo.updateUInt("u", 6);
+        ubo.update();
+        expect(ubo._numBuffers).toBe(2);
+        // frame 3: back to slot 0, which holds 5 on the GPU, with its initial word staged
+        engine.frameId++;
+        ubo.updateUInt("u", 0x7fc00000);
+        ubo.update();
+        expect((ubo as any)._bufferIndex).toBe(0);
+        expect(gpuUInt32(ubo, "u")).toBe(0x7fc00000);
+    });
+
+    it("copies dynamic int arrays word for word for flat uniforms and already padded input", () => {
+        const ubo = new UniformBuffer(engine as any, undefined, true, "int-staging-test");
+        ubo.addUniform("packed", 4);
+        ubo.addUniform("ia", 1, 3);
+        ubo.addUniform("after", 4);
+        ubo.create();
+        ubo.update();
+        // a flat uniform has no array layout: the words are copied as they come
+        ubo.updateUIntArray("packed", new Uint32Array([0xff8000ff, 0x80000000, 1, 2]));
+        ubo.updateInt4("after", 11, 12, 13, 14);
+        // input already padded to a vec4 per element is not padded a second time (it would overwrite "after")
+        ubo.updateIntArray("ia", new Int32Array([-4194305, 0, 0, 0, -1, 0, 0, 0, 7, 0, 0, 0]));
+        ubo.update();
+        expect(gpuInt32(ubo, "packed", 4).map((v) => v >>> 0)).toEqual([0xff8000ff, 0x80000000, 1, 2]);
+        expect(gpuInt32(ubo, "ia", 12)).toEqual([-4194305, 0, 0, 0, -1, 0, 0, 0, 7, 0, 0, 0]);
+        expect(gpuInt32(ubo, "after", 4)).toEqual([11, 12, 13, 14]);
+    });
+
     it("still stages floats", () => {
         const ubo = createUbo();
         ubo.updateFloat("i", 0.1);

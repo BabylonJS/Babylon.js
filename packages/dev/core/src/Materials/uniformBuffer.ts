@@ -730,14 +730,16 @@ export class UniformBuffer {
             return;
         }
 
-        if (this._buffers && this._buffers.length > 1 && this._buffers[this._bufferIndex][1]) {
-            if (this._buffersEqual(this._bufferData, this._buffers[this._bufferIndex][1]!)) {
+        // Keep the CPU copy of the current buffer in step with every upload, also while it is the only buffer (no comparison then):
+        // once another buffer is added, the comparisons above and below rely on it
+        const currentShadow = this._buffers && this._bufferIndex >= 0 ? this._buffers[this._bufferIndex]?.[1] : undefined;
+        if (currentShadow) {
+            if (this._buffers.length > 1 && this._buffersEqual(this._bufferData, currentShadow)) {
                 this._needSync = false;
                 this._createBufferOnWrite = this._trackUBOsInFrame;
                 return;
-            } else {
-                this._copyBuffer(this._bufferData, this._buffers[this._bufferIndex][1]!);
             }
+            this._copyBuffer(this._bufferData, currentShadow);
         }
 
         this._bufferUpdatedLastFrame = true;
@@ -1103,8 +1105,9 @@ export class UniformBuffer {
             if (changed) {
                 this._dataGeneration++;
             }
-        } else if (words) {
-            // No cache for dynamic. Same layout as the static path: each element padded to a vec4
+        } else if (words && arraySizes && size <= arraySizes.arraySize * arraySizes.strideSize) {
+            // No cache for dynamic. Packed input for a registered array: same layout as the static path, each element padded to a vec4.
+            // Flat uniforms and input that is already padded are copied word for word below
             let countToFour = 0;
             let baseStride = 0;
             for (let i = 0; i < size; i++) {
@@ -1117,6 +1120,12 @@ export class UniformBuffer {
                     countToFour = 0;
                     baseStride++;
                 }
+            }
+            this._dataGeneration++;
+        } else if (words) {
+            // No cache for dynamic
+            for (let i = 0; i < size; i++) {
+                this._bufferDataUInt32[location + i] = words[i];
             }
             this._dataGeneration++;
         } else {
