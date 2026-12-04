@@ -83,6 +83,16 @@ describe("BezierCurveEase", () => {
     });
 });
 
+describe("Path3D interpolated frames", () => {
+    it.each([0.5, 1])("uses the vertex frame at position %s", (position) => {
+        const path = new Path3D([Vector3.Zero(), new Vector3(2, 0, 0), new Vector3(2, 2, 0)]);
+        expect(Vector3.Distance(path.getTangentAt(position, true), path.getTangentAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getNormalAt(position, true), path.getNormalAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getBinormalAt(position, true), path.getBinormalAt(position))).toBeLessThan(1e-6);
+        expect(Vector3.Distance(path.getTangentAt(position - 1e-8, true), path.getTangentAt(position, true))).toBeLessThan(1e-6);
+    });
+});
+
 describe("Path3D.slice", () => {
     it.each([
         { end: 0.5, x: [0, 2] },

@@ -1033,25 +1033,18 @@ export class Path3D {
      */
     private _updateInterpolationMatrix() {
         this._pointAtData.interpolationMatrix = Matrix.Identity();
-        const parentIndex = this._pointAtData.previousPointArrayIndex;
+        const { point, previousPointArrayIndex: index, subPosition } = this._pointAtData;
+        const from = Quaternion.RotationQuaternionFromAxis(this._normals[index].clone(), this._binormals[index].clone(), this._tangents[index].clone());
 
-        if (parentIndex !== this._tangents.length - 1) {
-            const index = parentIndex + 1;
-
-            const tangentFrom = this._tangents[parentIndex].clone();
-            const normalFrom = this._normals[parentIndex].clone();
-            const binormalFrom = this._binormals[parentIndex].clone();
-
-            const tangentTo = this._tangents[index].clone();
-            const normalTo = this._normals[index].clone();
-            const binormalTo = this._binormals[index].clone();
-
-            const quatFrom = Quaternion.RotationQuaternionFromAxis(normalFrom, binormalFrom, tangentFrom);
-            const quatTo = Quaternion.RotationQuaternionFromAxis(normalTo, binormalTo, tangentTo);
-            const quatAt = Quaternion.Slerp(quatFrom, quatTo, this._pointAtData.subPosition);
-
-            quatAt.toRotationMatrix(this._pointAtData.interpolationMatrix);
+        // At an exact vertex, the cached point is the vertex itself and there is no segment to interpolate.
+        if (point === this._curve[index]) {
+            from.toRotationMatrix(this._pointAtData.interpolationMatrix);
+            return;
         }
+
+        const nextIndex = index + 1;
+        const to = Quaternion.RotationQuaternionFromAxis(this._normals[nextIndex].clone(), this._binormals[nextIndex].clone(), this._tangents[nextIndex].clone());
+        Quaternion.Slerp(from, to, subPosition).toRotationMatrix(this._pointAtData.interpolationMatrix);
     }
 }
 
