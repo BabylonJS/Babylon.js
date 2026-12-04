@@ -327,9 +327,10 @@ export class PrePassRenderer {
      * the next check compares the requirements with those of its cameras even if they are the cameras of the last update.
      */
     private _hasCameraOverride = false;
-    /** A render target being created, configured for the camera drawing it rather than the camera it inherits at the last update */
-    private _createdRenderTarget: Nullable<PrePassRenderTarget> = null;
-    private _createdRenderTargetCamera: Nullable<Camera> = null;
+    /** The render targets being created, configured for the camera drawing them rather than the camera they inherit at the last update */
+    private readonly _createdRenderTargetCameras = new Map<PrePassRenderTarget, Nullable<Camera>>();
+    /** Whether an update is in progress, which configures the render targets that its observers create */
+    private _isUpdating = false;
     private readonly _materialIdsForUpdate: number[] = [];
 
     /**
@@ -491,19 +492,22 @@ export class PrePassRenderer {
         // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
         // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
         // requirement may then not match the cameras of the last check, so the next check compares the requirements again.
-        // An observer notified during the update can create another render target: the configuration of this one is restored after it.
-        const enclosingRenderTarget = this._createdRenderTarget;
-        const enclosingRenderTargetCamera = this._createdRenderTargetCamera;
         const activeCamera = this._scene.activeCamera;
-        const configuredForActiveCamera =
-            !!renderTargetTexture?.useCameraPostProcesses &&
+        if (
+            renderTargetTexture?.useCameraPostProcesses &&
             !renderTargetTexture.activeCamera &&
             !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate) &&
-            activeCamera !== this._inheritedCameraForUpdate;
-        if (configuredForActiveCamera) {
-            this._createdRenderTarget = rt;
-            this._createdRenderTargetCamera = activeCamera;
+            activeCamera !== this._inheritedCameraForUpdate
+        ) {
+            this._createdRenderTargetCameras.set(rt, activeCamera);
         }
+
+        // An observer notified during an update can create another render target. The update in progress configures it with the other render
+        // targets, which it goes through after its notifications, rather than another update starting before it records their requirements.
+        if (this._isUpdating) {
+            return rt;
+        }
+
         try {
             if (this._enabled) {
                 this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
@@ -516,11 +520,7 @@ export class PrePassRenderer {
                 }
             }
         } finally {
-            if (configuredForActiveCamera) {
-                this._createdRenderTarget = enclosingRenderTarget;
-                this._createdRenderTargetCamera = enclosingRenderTargetCamera;
-                this._hasCameraOverride = true;
-            }
+            this._endCameraOverrides();
         }
 
         return rt;
@@ -1219,7 +1219,7 @@ export class PrePassRenderer {
             const renderTargetCamera =
                 renderTargetTexture.activeCamera ??
                 this._getOwnerCamera(renderTargetTexture, cameras) ??
-                (prePassRenderTarget === this._createdRenderTarget ? this._createdRenderTargetCamera : inheritedCamera);
+                (this._createdRenderTargetCameras.has(prePassRenderTarget) ? this._createdRenderTargetCameras.get(prePassRenderTarget)! : inheritedCamera);
             return renderTargetCamera ? renderTargetCamera._postProcesses : null;
         }
 
@@ -1355,7 +1355,31 @@ export class PrePassRenderer {
         return true;
     }
 
+    /**
+     * Ends the configuration of new render targets for the camera drawing them, once their requirements are recorded: the next check compares
+     * them with those of its cameras.
+     */
+    private _endCameraOverrides(): void {
+        if (this._createdRenderTargetCameras.size) {
+            this._createdRenderTargetCameras.clear();
+            this._hasCameraOverride = true;
+        }
+    }
+
     private _update(camera = this._getCameraForUpdate(), inheritedCamera = this._scene.activeCamera, cameras = this._scene.activeCameras) {
+        const isUpdating = this._isUpdating;
+        this._isUpdating = true;
+        try {
+            this._updateRenderTargets(camera, inheritedCamera, cameras);
+        } finally {
+            this._isUpdating = isUpdating;
+            if (!isUpdating) {
+                this._endCameraOverrides();
+            }
+        }
+    }
+
+    private _updateRenderTargets(camera: Nullable<Camera>, inheritedCamera: Nullable<Camera>, cameras: Nullable<Camera[]>) {
         this._cameraForUpdate = camera;
         this._inheritedCameraForUpdate = inheritedCamera;
         this._setCamerasForUpdate(cameras);
