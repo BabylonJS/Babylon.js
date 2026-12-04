@@ -5049,6 +5049,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const entries = Array.isArray(options) ? options : [options];
         const promises: Promise<GPURenderPipeline>[] = [];
         const cache = this._cacheRenderPipeline;
+        let prewarmAlphaState: Nullable<AlphaState> = null;
 
         for (const entry of entries) {
             // Render target formats
@@ -5067,11 +5068,24 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (alphaMode === Constants.ALPHA_DISABLE) {
                 cache.setAlphaBlendEnabled([false], 0);
             } else {
-                const prevAlphaMode = this._alphaMode[0];
-                this.setAlphaMode(alphaMode);
-                cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
-                cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
-                this.setAlphaMode(prevAlphaMode);
+                let alpha = this._alphaState;
+                if (alphaMode !== this._alphaMode[0] || !alpha._alphaBlend[0]) {
+                    // The cache retains these arrays by reference. Don't change the live blend factors or depth mask to build a pipeline key.
+                    if (!prewarmAlphaState) {
+                        prewarmAlphaState = new AlphaState(this._caps.blendParametersPerTarget);
+                        if (alpha._numTargetEnabled > Number(alpha._alphaBlend[0])) {
+                            prewarmAlphaState._alphaBlend = alpha._alphaBlend.slice();
+                            prewarmAlphaState._numTargetEnabled = alpha._numTargetEnabled;
+                            prewarmAlphaState._blendFunctionParameters = alpha._blendFunctionParameters.slice();
+                            prewarmAlphaState._blendEquationParameters = alpha._blendEquationParameters.slice();
+                        }
+                        prewarmAlphaState.setAlphaBlend(true);
+                    }
+                    alpha = prewarmAlphaState;
+                    alpha.setAlphaMode(alphaMode, 0);
+                }
+                cache.setAlphaBlendEnabled(alpha._alphaBlend, alpha._numTargetEnabled);
+                cache.setAlphaBlendFactors(alpha._blendFunctionParameters, alpha._blendEquationParameters);
             }
 
             // Depth / stencil state
