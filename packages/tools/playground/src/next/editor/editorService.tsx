@@ -14,6 +14,7 @@ import * as monaco from "monaco-editor/editor/editor.api";
 
 import { ExtFromPath, MonacoLanguageFor } from "../../tools/monaco/utils/path";
 import { type IDocumentService, type IEditorDiagnostic, type IEditorService, DocumentServiceIdentity, EditorServiceIdentity } from "../contracts/services";
+import { BabylonTypeEnvironment } from "./babylonTypeEnvironment";
 import { RegisterGlsl } from "./glsl";
 
 const useStyles = makeStyles({
@@ -212,6 +213,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     private readonly _id = RandomGUID();
     private readonly _models = new Map<string, EditorModel>();
+    private readonly _typeEnvironment = new BabylonTypeEnvironment();
     private readonly _viewStates = new Map<string, monaco.editor.ICodeEditorViewState | null>();
     private readonly _documentObserver: IObserver;
     private _editor: monaco.editor.IStandaloneCodeEditor | undefined;
@@ -297,6 +299,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         this._documentObserver.remove(true);
         this._editor?.dispose();
         this._editor = undefined;
+        this._typeEnvironment.dispose();
         this._clearModels();
         this.onDiagnosticsChanged.clear();
         this.onActiveFileChanged.clear();
@@ -344,6 +347,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     private _synchronizeModels(): void {
         const { document, documentGeneration } = this.documentService;
+        this._typeEnvironment.update(document.runtime, document.framework);
         const replaced = documentGeneration !== this._documentGeneration;
         if (replaced) {
             this._editor?.setModel(null);

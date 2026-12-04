@@ -24,6 +24,14 @@ type ModelMock = {
     onDidChangeContent: (callback: () => void) => void;
 };
 
+const typeLibDisposables = vi.hoisted(() => [] as Array<{ dispose: ReturnType<typeof vi.fn> }>);
+const addExtraLib = vi.hoisted(() =>
+    vi.fn(() => {
+        const disposable = { dispose: vi.fn() };
+        typeLibDisposables.push(disposable);
+        return disposable;
+    })
+);
 const models: ModelMock[] = [];
 const setModel = vi.fn();
 const setPosition = vi.fn();
@@ -46,6 +54,25 @@ const createEditor = vi.fn((_host: HTMLElement, _options: { ariaLabel: string; m
 const registerLanguage = vi.fn();
 
 vi.mock("monaco-editor/editor/editor.main", () => ({}));
+vi.mock("monaco-editor/languages/features/register.all", () => ({
+    typescript: {
+        ModuleKind: { ESNext: 99 },
+        ModuleResolutionKind: { NodeJs: 2 },
+        ScriptTarget: { ESNext: 99 },
+        javascriptDefaults: {
+            addExtraLib,
+            setCompilerOptions: vi.fn(),
+            setDiagnosticsOptions: vi.fn(),
+            setEagerModelSync: vi.fn(),
+        },
+        typescriptDefaults: {
+            addExtraLib,
+            setCompilerOptions: vi.fn(),
+            setDiagnosticsOptions: vi.fn(),
+            setEagerModelSync: vi.fn(),
+        },
+    },
+}));
 vi.mock("monaco-editor/editor/editor.api", () => ({
     Uri: {
         from: ({ path }: { path: string }) => ({ path }),
@@ -143,7 +170,12 @@ function createDocumentService(): DocumentServiceMock {
 describe("PlaygroundEditorService", () => {
     beforeEach(() => {
         models.length = 0;
+        typeLibDisposables.length = 0;
         vi.clearAllMocks();
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async () => new Response("declare namespace BABYLON { class Scene {} }"))
+        );
     });
 
     test("creates one model per document file and navigates between them", () => {
@@ -191,6 +223,18 @@ describe("PlaygroundEditorService", () => {
         });
         expect(service.activeFile).toBe("replacement.js");
 
+        service.dispose();
+    });
+
+    test("disposes Babylon typings when the runtime profile changes", async () => {
+        const documentService = createDocumentService();
+        const service = new PlaygroundEditorService(documentService);
+        await vi.waitFor(() => expect(typeLibDisposables.length).toBeGreaterThan(0));
+        const esmDisposables = [...typeLibDisposables];
+
+        documentService.updateDocument({ ...documentService.document, runtime: "esm-module" });
+
+        expect(esmDisposables.every((disposable) => disposable.dispose.mock.calls.length === 1)).toBe(true);
         service.dispose();
     });
 
