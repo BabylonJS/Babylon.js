@@ -345,6 +345,7 @@ export function RegisterEnginesExtensionsEngineRawTexture(): void {
             const level = 0;
 
             this._bindTextureDirectly(gl.TEXTURE_CUBE_MAP, texture, true);
+            texture._uploadedCompressedFormat = compression ? (<any>this.getCaps().s3tc)[compression] : null;
 
             for (let faceIndex = 0; faceIndex < 6; faceIndex++) {
                 if (compression) {

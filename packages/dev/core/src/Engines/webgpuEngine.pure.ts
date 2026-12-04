@@ -3610,6 +3610,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, width, height);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         const data = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
@@ -3632,6 +3634,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         if (!texture._hardwareTexture?.underlyingResource) {
             gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
+            // A WebGPU texture keeps the format it is created with
+            texture._uploadedCompressedFormat = null;
         }
 
         if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
