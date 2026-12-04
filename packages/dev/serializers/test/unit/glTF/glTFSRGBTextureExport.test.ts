@@ -1,6 +1,26 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { RawTexture } from "core/Materials/Textures/rawTexture";
+import { Texture } from "core/Materials/Textures/texture";
+import { type Material } from "core/Materials/material";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Scene } from "core/scene";
+import { type IGLTF } from "babylonjs-gltf2interface";
 
+import { GLTF2Export } from "serializers/glTF/2.0";
+import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { EncodeLinearRGBAsSRGB } from "serializers/exportImageUtils";
+
+// Without a GPU, images cannot be encoded, so they are written as their raw RGBA texels.
+vi.mock("core/Misc/dumpTools", async (importOriginal) => {
+    const original = await importOriginal<typeof import("core/Misc/dumpTools")>();
+    return {
+        ...original,
+        EncodeImageAsync: async (pixels: Uint8Array) => new Blob([pixels.slice()], { type: "image/png" }),
+    };
+});
 
 const SRGB = (linear: number) => (linear <= 0.0031308 ? linear * 12.92 : 1.055 * linear ** (1 / 2.4) - 0.055);
 
@@ -19,5 +39,138 @@ describe("EncodeLinearRGBAsSRGB", () => {
         const encoded = EncodeLinearRGBAsSRGB(new Float32Array([0.5, 0.002, 1.5, 0.5, -1, 0, 1, 2]));
         // A linear 0.002 quantizes to byte 1, which encodes as 13, so encoding the float keeps the dark value.
         expect(Array.from(encoded)).toEqual([188, 7, 255, 128, 0, 0, 255, 255]);
+    });
+});
+
+describe("glTF Exporter - sRGB-encoded specular color texture", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    const linearTexels = [200, 128, 50, 224, 50, 200, 100, 128, 100, 50, 230, 255, 250, 250, 20, 176];
+
+    beforeEach(() => {
+        RegisterKHR_interactivity();
+        engine = new NullEngine();
+        scene = new Scene(engine);
+    });
+
+    afterEach(() => {
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // A 2x2 texture whose texels read back as given. Its scene's engine is reported as not being a NullEngine, so the
+    // exporter treats it as readable.
+    function createTexture(name: string, texels: number[], linear: boolean): RawTexture {
+        const texture = new RawTexture(new Uint8Array(texels), 2, 2, Constants.TEXTUREFORMAT_RGBA, scene, false, false, Texture.TRILINEAR_SAMPLINGMODE);
+        texture.name = name;
+        texture.gammaSpace = !linear;
+        // A NullEngine never finishes uploading a raw texture.
+        texture.getInternalTexture()!.isReady = true;
+        vi.spyOn(texture, "getScene").mockReturnValue({ getEngine: () => ({}) } as unknown as Scene);
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(texels));
+        return texture;
+    }
+
+    function createMaterial(name: string, reflectanceTexture: Texture): PBRMaterial {
+        const material = new PBRMaterial(name, scene);
+        material.metallic = 0;
+        material.roughness = 0.5;
+        material.metallicF0Factor = 0.5;
+        material.reflectanceTexture = reflectanceTexture;
+        CreateBox(name, { size: 1 }, scene).material = material;
+        return material;
+    }
+
+    async function exportAsync(rootTexture?: Texture) {
+        const roots: Record<string, number | undefined> = {};
+        const result = await GLTF2Export.GLTFAsync(scene, "out", {
+            exportWithoutWaitingForScene: true,
+            khrInteractivity: rootTexture
+                ? {
+                      required: false,
+                      additionalExtensionsUsed: [],
+                      additionalExtensionsRequired: [],
+                      build: (context) => {
+                          for (const collection of ["textures", "images", "samplers"] as const) {
+                              roots[collection] = context.getRootIndex?.(collection, rootTexture);
+                          }
+                          return { graphs: [{}] };
+                      },
+                  }
+                : undefined,
+        });
+        const gltf = JSON.parse(result.files["out.gltf"] as string) as IGLTF;
+        const imageTexelsAsync = async (textureIndex: number | undefined) => {
+            const image = gltf.images![gltf.textures![textureIndex!].source!];
+            return Array.from(new Uint8Array(await (result.files[image.uri!] as Blob).arrayBuffer()));
+        };
+        const specular = (material: Material) => {
+            const extension = gltf.materials![gltf.materials!.findIndex((m) => m.name === material.name)].extensions?.KHR_materials_specular as
+                { specularTexture?: { index: number }; specularColorTexture?: { index: number } } | undefined;
+            return { color: extension?.specularColorTexture?.index, weight: extension?.specularTexture?.index };
+        };
+        return { gltf, roots, imageTexelsAsync, specular };
+    }
+
+    const encodedTexels = Array.from(EncodeLinearRGBAsSRGB(new Uint8Array(linearTexels)));
+
+    it("encodes a linear reflectance texture apart from its export as stored, sharing its sampler", async () => {
+        const texture = createTexture("linear", linearTexels, true);
+        const material = createMaterial("specular", texture);
+        const reflectanceOnly = await exportAsync(texture);
+
+        const colorIndex = reflectanceOnly.specular(material).color;
+        expect(await reflectanceOnly.imageTexelsAsync(colorIndex)).toEqual(encodedTexels);
+        // A KHR_interactivity provider resolves the texture to the export written for its slot.
+        const colorTexture = reflectanceOnly.gltf.textures![colorIndex!];
+        expect(reflectanceOnly.roots).toEqual({ textures: colorIndex, images: colorTexture.source, samplers: colorTexture.sampler });
+
+        // Also the emissive texture, the texture is exported as stored too, and resolves to that export.
+        material.emissiveTexture = texture;
+        const both = await exportAsync(texture);
+        const color = both.gltf.textures![both.specular(material).color!];
+        const emissiveIndex = both.gltf.materials![0].emissiveTexture!.index;
+        const emissive = both.gltf.textures![emissiveIndex];
+        expect(await both.imageTexelsAsync(both.specular(material).color)).toEqual(encodedTexels);
+        expect(await both.imageTexelsAsync(emissiveIndex)).toEqual(linearTexels);
+        expect(color.source).not.toBe(emissive.source);
+        expect(color.sampler).toBe(emissive.sampler);
+        expect(both.gltf.samplers![color.sampler!]).toEqual({ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 });
+        expect(both.roots.textures).toBe(emissiveIndex);
+    });
+
+    it("shares the sRGB encoding of a reflectance texture between materials", async () => {
+        const texture = createTexture("linear", linearTexels, true);
+        const first = createMaterial("first", texture);
+        const second = createMaterial("second", texture);
+        const { gltf, specular } = await exportAsync();
+
+        expect(specular(first).color).toBeDefined();
+        expect(specular(second).color).toBe(specular(first).color);
+        expect(gltf.images).toHaveLength(1);
+    });
+
+    it("exports a metallic reflectance texture that is also the reflectance texture once, as the encoded color texture", async () => {
+        const texture = createTexture("linear", linearTexels, true);
+        const material = createMaterial("specular", texture);
+        material.metallicReflectanceTexture = texture;
+        const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+        expect(specular(material).weight).toBe(specular(material).color);
+        expect(gltf.images).toHaveLength(1);
+        expect(gltf.textures).toHaveLength(1);
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
+    });
+
+    it("exports a reflectance texture in gamma space as stored, shared with its other slots", async () => {
+        const texture = createTexture("gamma", linearTexels, false);
+        const material = createMaterial("specular", texture);
+        material.emissiveTexture = texture;
+        const { gltf, specular, imageTexelsAsync } = await exportAsync();
+
+        expect(specular(material).color).toBe(gltf.materials![0].emissiveTexture!.index);
+        expect(gltf.images).toHaveLength(1);
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
     });
 });

@@ -970,6 +970,12 @@ export class GLTFExporter {
         return this._materialMap.get(material);
     }
 
+    // A texture resolves to its export as stored, or else to its export as sRGB color data, such as a linear
+    // KHR_materials_specular color texture
+    private _getRootTextureIndex(texture: BaseTexture): number | undefined {
+        return (this._materialExporter.getTextureInfo(texture) ?? this._materialExporter.getTextureInfo(texture, true))?.index;
+    }
+
     /** @internal */
     public _getRootIndex(collection: KhrInteractivityRootCollection, entity: object): number | undefined {
         switch (collection) {
@@ -986,9 +992,9 @@ export class GLTFExporter {
                 return nodeIndex === undefined ? undefined : this._nodes[nodeIndex]?.mesh;
             }
             case "textures":
-                return this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                return this._getRootTextureIndex(entity as BaseTexture);
             case "images": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._getRootTextureIndex(entity as BaseTexture);
                 if (textureIndex === undefined) {
                     return undefined;
                 }
@@ -1002,7 +1008,7 @@ export class GLTFExporter {
                 return texture?.source;
             }
             case "samplers": {
-                const textureIndex = this._materialExporter.getTextureInfo(entity as BaseTexture)?.index;
+                const textureIndex = this._getRootTextureIndex(entity as BaseTexture);
                 return textureIndex === undefined ? undefined : this._textures[textureIndex]?.sampler;
             }
             case "skins": {

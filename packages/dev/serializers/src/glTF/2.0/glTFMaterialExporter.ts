@@ -29,6 +29,7 @@ import { type Scene } from "core/scene";
 
 import { type GLTFExporter } from "./glTFExporter";
 import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine";
 import { EncodeImageAsync } from "core/Misc/dumpTools";
 
 import { type Material } from "core/Materials/material";
@@ -37,7 +38,7 @@ import { PBRBaseMaterial } from "core/Materials/PBR/pbrBaseMaterial";
 import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
-import { GetCachedImageAsync, GetFileExtensionFromMimeType } from "../../exportImageUtils";
+import { GetCachedImageAsync, GetFileExtensionFromMimeType, ReadTexelsAsSRGBAsync } from "../../exportImageUtils";
 import { CopyTextureSampling, GetSampledTextureKey } from "./glTFUtilities";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 
@@ -215,16 +216,51 @@ async function CreateOcclusionMetallicRoughnessTextureAsync(
  */
 export class GLTFMaterialExporter {
     // Mapping to store textures
-    // Keyed by texture uniqueId, or by a string key describing the inputs (and their sampling) of a merged texture
+    // Keyed by texture uniqueId, by "sRGB|" and the uniqueId for a texture encoded as sRGB (see _getTextureKey),
+    // or by a string key describing the inputs (and their sampling) of a merged texture
     private _textureMap = new Map<number | string, ITextureInfo>();
 
     // Mapping of internal textures to images to avoid exporting duplicate images
+    // Keyed by requested mime type, with an "|sRGB" suffix for images encoded as sRGB
     private _internalTextureToImage: { [uniqueId: number]: { [mimeType: string]: Promise<number> } } = {};
 
     constructor(private readonly _exporter: GLTFExporter) {}
 
-    public getTextureInfo(babylonTexture: Nullable<BaseTexture>): Nullable<ITextureInfo> {
-        return babylonTexture ? (this._textureMap.get(babylonTexture.uniqueId) ?? null) : null;
+    /**
+     * Gets the glTF texture info of an exported texture.
+     * @param babylonTexture the texture
+     * @param asSRGB whether to get the export of the texture as sRGB color data (see exportTextureAsync)
+     * @returns the texture info, or null if the texture was not exported that way
+     */
+    public getTextureInfo(babylonTexture: Nullable<BaseTexture>, asSRGB = false): Nullable<ITextureInfo> {
+        return babylonTexture ? (this._textureMap.get(this._getTextureKey(babylonTexture, asSRGB)) ?? null) : null;
+    }
+
+    /**
+     * Whether exporting a texture as sRGB color data encodes its RGB as sRGB. A texture in gamma space or in an sRGB
+     * buffer already stores sRGB. A NullEngine cannot read texels back, so there a linear texture is exported as stored.
+     * @param babylonTexture the texture
+     * @param warn whether to warn when a linear texture is exported as stored
+     * @returns true if the texture stores linear RGB that is encoded as sRGB on export
+     */
+    private _encodesAsSRGB(babylonTexture: BaseTexture, warn = false): boolean {
+        if (babylonTexture.gammaSpace || babylonTexture.getInternalTexture()?._useSRGBBuffer) {
+            return false;
+        }
+        if (babylonTexture.getScene()?.getEngine() instanceof NullEngine) {
+            if (warn) {
+                Tools.Warn(
+                    `Texture "${babylonTexture.name}" stores linear RGB, which glTF reads as sRGB here, but a NullEngine cannot read it back to encode it. It is exported as stored.`
+                );
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private _getTextureKey(babylonTexture: BaseTexture, asSRGB: boolean): number | string {
+        // An sRGB-encoded texture gets its own glTF texture and image, apart from an export of the texture as stored
+        return asSRGB && this._encodesAsSRGB(babylonTexture) ? `sRGB|${babylonTexture.uniqueId}` : babylonTexture.uniqueId;
     }
 
     public async exportStandardMaterialAsync(babylonStandardMaterial: StandardMaterial, hasUVs: boolean): Promise<number> {
@@ -1048,23 +1084,31 @@ export class GLTFMaterialExporter {
         return materials.length - 1;
     }
 
-    public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
-        let textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
+    /**
+     * Exports a texture, once per key.
+     * @param babylonTexture the texture
+     * @param overrideId the key to record the export under, instead of the texture's
+     * @param asSRGB whether glTF reads the texture as sRGB color data, so a texture that stores linear RGB is encoded as sRGB
+     * @returns the texture info
+     */
+    public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null, asSRGB = false): Promise<Nullable<ITextureInfo>> {
+        const key = overrideId ?? this._getTextureKey(babylonTexture, asSRGB);
+        let textureInfo = this._textureMap.get(key);
         if (textureInfo) {
             return textureInfo;
         }
 
         const samplerIndex = this._exportTextureSampler(babylonTexture);
-        const imageIndex = await this._exportTextureImageAsync(babylonTexture);
+        const imageIndex = await this._exportTextureImageAsync(babylonTexture, asSRGB && this._encodesAsSRGB(babylonTexture, true));
 
         textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
-        this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
+        this._textureMap.set(key, textureInfo);
 
         this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
         return textureInfo;
     }
 
-    private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
+    private async _exportTextureImageAsync(babylonTexture: BaseTexture, encodeAsSRGB: boolean): Promise<number> {
         const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
@@ -1072,12 +1116,13 @@ export class GLTFMaterialExporter {
         const internalTextureToImage = this._internalTextureToImage;
         const internalTextureUniqueId = babylonTexture.getInternalTexture()!.uniqueId;
         internalTextureToImage[internalTextureUniqueId] = internalTextureToImage[internalTextureUniqueId] || {};
-        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][requestedMimeType];
+        const imageKey = encodeAsSRGB ? `${requestedMimeType}|sRGB` : requestedMimeType;
+        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][imageKey];
 
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
-                // Try to get the image from memory first, if applicable
-                const cache = await GetCachedImageAsync(babylonTexture);
+                // Try to get the image from memory first, if applicable. Encoding as sRGB needs the texels, so it reads them back.
+                const cache = encodeAsSRGB ? null : await GetCachedImageAsync(babylonTexture);
                 if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
                     return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
                 }
@@ -1094,13 +1139,13 @@ export class GLTFMaterialExporter {
                 }
 
                 const size = babylonTexture.getSize();
-                const pixels = await GetTextureDataAsync(babylonTexture);
+                const pixels = encodeAsSRGB ? await ReadTexelsAsSRGBAsync(babylonTexture) : await GetTextureDataAsync(babylonTexture);
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
                 return await this._exportImageAsync(babylonTexture.name, imageData);
             })();
 
-            internalTextureToImage[internalTextureUniqueId][requestedMimeType] = imageIndexPromise;
+            internalTextureToImage[internalTextureUniqueId][imageKey] = imageIndexPromise;
         }
 
         return await imageIndexPromise;

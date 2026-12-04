@@ -6,6 +6,7 @@ import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { PBRMetallicRoughnessMaterial } from "core/Materials/PBR/pbrMetallicRoughnessMaterial";
 import { Color3 } from "core/Maths/math.color";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Logger } from "core/Misc/logger";
 import { Tools } from "core/Misc/tools";
 import { Scene } from "core/scene";
 
@@ -111,6 +112,35 @@ describe("glTF Exporter - NullEngine / cached texture path", () => {
             expect(loadFileSpy).toHaveBeenCalledWith("/assets/red.png");
         } finally {
             loadFileSpy.mockRestore();
+        }
+    });
+
+    // glTF reads the specular color texture as sRGB, and a linear one is encoded from its texels, which a NullEngine
+    // cannot read back, so there its cached image is exported as stored, as before.
+    it("exports a cached linear reflectance texture as stored, with a warning", async () => {
+        const box = CreateBox("box", { size: 1 }, scene);
+        const material = new PBRMaterial("mat", scene);
+        material.metallic = 0;
+        material.roughness = 1;
+        const texture = new Texture("specular.png", scene);
+        texture.gammaSpace = false;
+        texture.getInternalTexture()!._buffer = OnePixelRedPng;
+        (texture as any)._mimeType = "image/png";
+        material.reflectanceTexture = texture;
+        box.material = material;
+        const warnSpy = vi.spyOn(Logger, "Warn");
+
+        try {
+            const result = await GLTF2Export.GLTFAsync(scene, "output");
+            const gltf = JSON.parse(result.files["output.gltf"] as string);
+            const specularColorTexture = gltf.materials[0].extensions?.KHR_materials_specular?.specularColorTexture;
+
+            expect(specularColorTexture).toBeDefined();
+            const image = gltf.images[gltf.textures[specularColorTexture.index].source];
+            expect(new Uint8Array(await (result.files[image.uri] as Blob).arrayBuffer())).toEqual(OnePixelRedPng);
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(`Texture "specular.png" stores linear RGB`));
+        } finally {
+            warnSpy.mockRestore();
         }
     });
 });
