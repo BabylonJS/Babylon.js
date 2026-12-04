@@ -952,4 +952,47 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.enabled).toBe(true);
         expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
     });
+
+    it("configures within the update for a new render target another one that an observer of that update draws, without starting another update", () => {
+        // The viewport has no post-process, and the drawing camera has image processing and an effect that needs depth: the update for a new render
+        // target drawn with it applies image processing by post-process.
+        const viewport = scene.activeCamera!;
+        const drawing = new FreeCamera("drawing", Vector3.Zero(), scene);
+        new ImageProcessingPostProcess("drawingImageProcessing", 1, drawing);
+        addEffect(drawing, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.enabled).toBe(false);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(false);
+
+        const createTarget = (name: string) => {
+            const target = new RenderTargetTexture(name, 16, scene);
+            target.renderList = [];
+            target.useCameraPostProcesses = true;
+            return target;
+        };
+        // An observer draws a new helper render target, using the scene camera's post-processes, whenever image processing becomes applied by
+        // post-process. It stops after three, which another update for each helper would reach.
+        const helpers: RenderTargetTexture[] = [];
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (scene.imageProcessingConfiguration.applyByPostProcess && helpers.length < 3) {
+                const helper = createTarget(`helper${helpers.length}`);
+                helpers.push(helper);
+                helper.render();
+            }
+        });
+        scene.activeCamera = drawing;
+        const target = createTarget("target");
+
+        target.render();
+
+        // The update for the new render target configures the helper with it, for the drawing camera, and applies image processing once.
+        expect(helpers.length).toBe(1);
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(target._prePassRenderTarget?.enabled).toBe(true);
+        expect(helpers[0]._prePassRenderTarget?.enabled).toBe(true);
+        expect(viewport._postProcesses.length).toBe(0);
+    });
 });
