@@ -117,12 +117,15 @@ describe("glTF Exporter - NullEngine / cached texture path", () => {
 
     // glTF reads the specular color texture as sRGB, and a linear one is encoded from its texels, which a NullEngine
     // cannot read back, so there its cached image is exported as stored, as before.
-    it("exports a cached linear reflectance texture as stored, with a warning", async () => {
+    it.each([
+        ["a scene", () => scene],
+        ["its engine, without a scene", () => engine],
+    ])("exports a cached linear reflectance texture created with %s as stored, with a warning", async (_, owner) => {
         const box = CreateBox("box", { size: 1 }, scene);
         const material = new PBRMaterial("mat", scene);
         material.metallic = 0;
         material.roughness = 1;
-        const texture = new Texture("specular.png", scene);
+        const texture = new Texture("specular.png", owner(), { invertY: false });
         texture.gammaSpace = false;
         texture.getInternalTexture()!._buffer = OnePixelRedPng;
         (texture as any)._mimeType = "image/png";
@@ -138,7 +141,9 @@ describe("glTF Exporter - NullEngine / cached texture path", () => {
             expect(specularColorTexture).toBeDefined();
             const image = gltf.images[gltf.textures[specularColorTexture.index].source];
             expect(new Uint8Array(await (result.files[image.uri] as Blob).arrayBuffer())).toEqual(OnePixelRedPng);
-            expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining(`Texture "specular.png" stores linear RGB`));
+            expect(warnSpy).toHaveBeenCalledWith(
+                expect.stringContaining(`Texture "specular.png" stores linear RGB, which glTF reads as sRGB here, but a NullEngine cannot read it back`)
+            );
         } finally {
             warnSpy.mockRestore();
         }

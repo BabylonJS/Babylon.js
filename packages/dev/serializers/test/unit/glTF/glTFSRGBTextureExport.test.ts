@@ -2,16 +2,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { type Material } from "core/Materials/material";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { Logger } from "core/Misc/logger";
 import { Scene } from "core/scene";
 import { type IGLTF } from "babylonjs-gltf2interface";
 
 import { GLTF2Export } from "serializers/glTF/2.0";
 import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
-import { EncodeLinearRGBAsSRGB } from "serializers/exportImageUtils";
+import { EncodeLinearRGBAsSRGB, StoresSRGB } from "serializers/exportImageUtils";
 
 // Without a GPU, images cannot be encoded, so they are written as their raw RGBA texels.
 vi.mock("core/Misc/dumpTools", async (importOriginal) => {
@@ -21,6 +23,13 @@ vi.mock("core/Misc/dumpTools", async (importOriginal) => {
         EncodeImageAsync: async (pixels: Uint8Array) => new Blob([pixels.slice()], { type: "image/png" }),
     };
 });
+
+// Minimal 1x1 red PNG, written unchanged when a texture is exported as stored
+const OnePixelRedPng = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
+    0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0x99, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x5b, 0x82, 0x5c, 0x17, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
 
 const SRGB = (linear: number) => (linear <= 0.0031308 ? linear * 12.92 : 1.055 * linear ** (1 / 2.4) - 0.055);
 
@@ -59,16 +68,30 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         engine.dispose();
     });
 
-    // A 2x2 texture whose texels read back as given. Its scene's engine is reported as not being a NullEngine, so the
-    // exporter treats it as readable.
+    // Reports a texture's engine as not being a NullEngine, so that the exporter treats its texels as readable.
+    function makeReadable(texture: Texture): void {
+        vi.spyOn(texture.getInternalTexture()!, "getEngine").mockReturnValue({} as ReturnType<InternalTexture["getEngine"]>);
+    }
+
+    // A readable 2x2 texture whose texels read back as given.
     function createTexture(name: string, texels: number[], linear: boolean): RawTexture {
         const texture = new RawTexture(new Uint8Array(texels), 2, 2, Constants.TEXTUREFORMAT_RGBA, scene, false, false, Texture.TRILINEAR_SAMPLINGMODE);
         texture.name = name;
         texture.gammaSpace = !linear;
         // A NullEngine never finishes uploading a raw texture.
         texture.getInternalTexture()!.isReady = true;
-        vi.spyOn(texture, "getScene").mockReturnValue({ getEngine: () => ({}) } as unknown as Scene);
+        makeReadable(texture);
         vi.spyOn(texture, "readPixels").mockImplementation(async () => new Uint8Array(texels));
+        return texture;
+    }
+
+    // A readable linear texture with a cached PNG file, which the exporter writes as is when it exports it as stored.
+    function createCachedTexture(name: string): Texture {
+        const texture = new Texture(`${name}.png`, scene, { invertY: false });
+        texture.gammaSpace = false;
+        texture.getInternalTexture()!._buffer = OnePixelRedPng;
+        (texture as any)._mimeType = "image/png";
+        makeReadable(texture);
         return texture;
     }
 
@@ -172,5 +195,68 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         expect(specular(material).color).toBe(gltf.materials![0].emissiveTexture!.index);
         expect(gltf.images).toHaveLength(1);
         expect(await imageTexelsAsync(specular(material).color)).toEqual(linearTexels);
+    });
+
+    it("treats gamma-space, sRGB-buffer and sRGB-format textures as storing sRGB", () => {
+        const texture = new RawTexture(new Uint8Array(16), 2, 2, Constants.TEXTUREFORMAT_RGBA, scene);
+        texture.gammaSpace = false;
+        expect(StoresSRGB(texture)).toBe(false);
+        const internal = texture.getInternalTexture()!;
+        for (const format of [Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, Constants.TEXTUREFORMAT_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR]) {
+            internal.format = format;
+            expect(StoresSRGB(texture)).toBe(true);
+        }
+        internal.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+        expect(StoresSRGB(texture)).toBe(false);
+        internal._useSRGBBuffer = true;
+        expect(StoresSRGB(texture)).toBe(true);
+        internal._useSRGBBuffer = false;
+        texture.gammaSpace = true;
+        expect(StoresSRGB(texture)).toBe(true);
+    });
+
+    it("exports a texture in an sRGB format as stored, without reading it back", async () => {
+        const texture = createCachedTexture("srgbFormat");
+        texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+        const readPixels = vi.spyOn(texture, "readPixels");
+        const material = createMaterial("specular", texture);
+        const { specular, imageTexelsAsync } = await exportAsync();
+
+        expect(readPixels).not.toHaveBeenCalled();
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(Array.from(OnePixelRedPng));
+    });
+
+    it("exports a linear texture as stored, with a warning, when it cannot be read back", async () => {
+        const texture = createCachedTexture("unreadable");
+        vi.spyOn(texture, "readPixels").mockImplementation(async () => {
+            throw new Error("no readback");
+        });
+        const warn = vi.spyOn(Logger, "Warn");
+        const material = createMaterial("specular", texture);
+        try {
+            const { specular, imageTexelsAsync } = await exportAsync();
+
+            expect(await imageTexelsAsync(specular(material).color)).toEqual(Array.from(OnePixelRedPng));
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "unreadable.png" stores linear RGB`));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("decides the encoding once the texture has loaded, and finds the export it recorded", async () => {
+        // A loader can set the color space once the texture loads, as KTX2 does from its metadata.
+        const texture = createTexture("loading", linearTexels, false);
+        const internal = texture.getInternalTexture()!;
+        internal.isReady = false;
+        const material = createMaterial("specular", texture);
+        const exported = exportAsync();
+        setTimeout(() => {
+            texture.gammaSpace = false;
+            internal.isReady = true;
+            texture.onLoadObservable.notifyObservers(texture);
+        });
+        const { specular, imageTexelsAsync } = await exported;
+
+        expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
     });
 });

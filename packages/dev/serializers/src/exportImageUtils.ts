@@ -6,6 +6,7 @@ import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Texture } from "core/Materials/Textures/texture";
 import { Clamp } from "core/Maths/math.scalar.functions";
 import { GetMimeType } from "core/Misc/fileTools";
+import { MapSRGBToLinear } from "core/Misc/textureFormat.functions";
 import { GetTextureDataAsync, WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Tools } from "core/Misc/tools";
 import { type Nullable } from "core/types";
@@ -83,6 +84,22 @@ export async function GetCachedImageAsync(babylonTexture: BaseTexture): Promise<
     }
 
     return null;
+}
+
+/**
+ * Whether a texture stores sRGB-encoded color: in gamma space, in an sRGB buffer, or in an sRGB format, which the
+ * texture readback classifies alike.
+ * @param texture the texture
+ * @returns true if the texture stores sRGB
+ */
+export function StoresSRGB(texture: BaseTexture): boolean {
+    const format = texture.textureFormat;
+    return (
+        texture.gammaSpace ||
+        !!texture.getInternalTexture()?._useSRGBBuffer ||
+        MapSRGBToLinear(format) !== null ||
+        format === Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
+    );
 }
 
 /**
