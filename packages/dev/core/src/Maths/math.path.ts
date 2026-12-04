@@ -808,7 +808,8 @@ export class Path3D {
         }
 
         slicePoints.push(...curvePoints.slice(startIndex, endIndex));
-        if (end !== 1.0 || start === 1.0) {
+        // An end at an existing vertex is already included. Keep two points for a zero-length slice.
+        if ((end !== 1.0 || start === 1.0) && (slicePoints.length < 2 || !slicePoints[slicePoints.length - 1].equals(endPoint))) {
             slicePoints.push(endPoint);
         }
         return new Path3D(slicePoints, this.getNormalAt(start), this._raw, this._alignTangentsWithPath);
