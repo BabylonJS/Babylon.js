@@ -364,7 +364,9 @@ export class PrePassRenderer {
             this._currentTarget = prePassRenderTarget;
         } else {
             this._currentTarget = this.defaultRT;
-            this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
+            // The render pass the camera draws its materials with, as set when it starts rendering: that of its output render target, if it has one.
+            const camera = this._scene.activeCamera;
+            this._engine.currentRenderPassId = camera ? this._scene._getCameraRenderPassId(camera) : this._currentTarget.renderPassId;
         }
     }
 
