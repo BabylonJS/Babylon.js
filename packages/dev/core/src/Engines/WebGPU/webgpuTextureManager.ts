@@ -523,8 +523,14 @@ export const renderableTextureFormatToIndex: { [name: string]: number } = {
 
 /** @internal */
 export class WebGPUTextureManager {
-    // Largest raw data upload of updateTexture that goes through queue.writeTexture even when its rows could be copied from a staging buffer
-    private static readonly _MaxQueueWriteByteLength = 64 * 1024;
+    /**
+     * Size in bytes of the largest raw data texture upload (such as a level of a compressed mip chain) that is written with
+     * queue.writeTexture when its rows could also be copied from a staging buffer. Larger uploads with rows aligned to 256 bytes
+     * use a mapped staging buffer and a submission. The default (65536) suits browsers, where the main-thread cost of writeTexture
+     * grows with the size of the data. Hosts whose writeTexture copies the data in-process (native WebGPU implementations) can
+     * raise it; Infinity always uses writeTexture, 0 uses the staging buffer for every upload with aligned rows.
+     */
+    public static MaxWriteTextureUploadSize = 65536;
 
     private _engine: WebGPUEngine;
     private _device: GPUDevice;
@@ -1718,8 +1724,8 @@ export class WebGPUTextureManager {
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
             // Up to this size, a staging buffer and a submission per upload (one per level of a compressed mip chain) cost more than
-            // the queue's copy of the data. Above it, the queue's copy costs more main-thread time in Chromium than writing a mapped buffer.
-            if (aligned && imageBitmap.byteLength > WebGPUTextureManager._MaxQueueWriteByteLength) {
+            // the queue's copy of the data (see MaxWriteTextureUploadSize).
+            if (aligned && imageBitmap.byteLength > WebGPUTextureManager.MaxWriteTextureUploadSize) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(

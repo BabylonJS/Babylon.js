@@ -1,5 +1,5 @@
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // A texture manager whose device takes both upload paths: queue.writeTexture, and a mapped staging buffer copied by a submitted encoder.
 function createManager() {
@@ -102,5 +102,51 @@ describe("WebGPUTextureManager raw data uploads", () => {
         expect(writeTexture).toHaveBeenCalledOnce();
         expect(writeTexture.mock.calls[0][2]).toEqual({ offset: 0, bytesPerRow: 12, rowsPerImage: 8192 });
         expect(submit).not.toHaveBeenCalled();
+    });
+
+    describe("MaxWriteTextureUploadSize", () => {
+        const defaultLimit = WebGPUTextureManager.MaxWriteTextureUploadSize;
+
+        afterEach(() => {
+            WebGPUTextureManager.MaxWriteTextureUploadSize = defaultLimit;
+        });
+
+        it("defaults to 65536 bytes", () => {
+            expect(defaultLimit).toBe(65536);
+        });
+
+        it.each([
+            ["astc-4x4-unorm", 64, 1028, 65792],
+            ["rgba8unorm", 64, 8192, 2097152],
+        ] as const)("sends a large %s upload with aligned rows (%ix%i, %i bytes) through the queue when set to Infinity", (format, width, height, byteLength) => {
+            WebGPUTextureManager.MaxWriteTextureUploadSize = Infinity;
+            const { manager, writeTexture, createCommandEncoder, submit } = createManager();
+            const bytes = createSubview(byteLength);
+            WebGPUTextureManager.prototype.updateTexture.call(manager, bytes, texture, width, height, 1, format);
+            expect(writeTexture).toHaveBeenCalledOnce();
+            expect(writeTexture.mock.calls[0][1]).toBe(bytes);
+            expect(createCommandEncoder).not.toHaveBeenCalled();
+            expect(submit).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            ["rgba8unorm", 64, 2, 512],
+            ["bc1-rgba-unorm", 128, 8, 512],
+        ] as const)("sends a small %s upload with aligned rows (%ix%i, %i bytes) through the staging buffer when set to 0", (format, width, height, byteLength) => {
+            WebGPUTextureManager.MaxWriteTextureUploadSize = 0;
+            const { manager, writeTexture, copyBufferToTexture, submit } = createManager();
+            WebGPUTextureManager.prototype.updateTexture.call(manager, createSubview(byteLength), texture, width, height, 1, format);
+            expect(writeTexture).not.toHaveBeenCalled();
+            expect(copyBufferToTexture).toHaveBeenCalledOnce();
+            expect(submit).toHaveBeenCalledOnce();
+        });
+
+        it("still writes an upload whose rows aren't aligned to 256 bytes through the queue when set to 0", () => {
+            WebGPUTextureManager.MaxWriteTextureUploadSize = 0;
+            const { manager, writeTexture, submit } = createManager();
+            WebGPUTextureManager.prototype.updateTexture.call(manager, createSubview(64), texture, 3, 5, 2, "astc-4x4-unorm");
+            expect(writeTexture).toHaveBeenCalledOnce();
+            expect(submit).not.toHaveBeenCalled();
+        });
     });
 });
