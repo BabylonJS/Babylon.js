@@ -1056,6 +1056,9 @@ export class Texture extends BaseTexture {
         const loadUrl = this.delayLoadState === Constants.DELAYLOADSTATE_NOTLOADED ? this._getDelayLoadUrl() : this.url;
         const url = this._texture?.url || loadUrl;
         const internalTexture = url ? undefined : (this._texture ?? undefined);
+        // Taken before any observer runs: one may release this texture's image and then set this texture's gamma space,
+        // which no longer applies to the image the clone keeps.
+        const gammaSpace = this._gammaSpace;
         const options: ITextureCreationOptions = {
             noMipmap: this._noMipmap,
             invertY: this._invertY,
@@ -1072,7 +1075,7 @@ export class Texture extends BaseTexture {
             forcedExtension: this._forcedExtension,
             internalTexture,
             // An image has no gamma space until a wrapper first reads it, and then takes that wrapper's.
-            gammaSpace: this._gammaSpace,
+            gammaSpace,
         };
 
         // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
@@ -1080,11 +1083,10 @@ export class Texture extends BaseTexture {
         internalTexture?.incrementReferences();
         // Give a shared image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first,
         // during the clone's construction or after it, cannot set its own. It stays provisional until the clone succeeds:
-        // a clone that fails takes it back, unless a wrapper read or set the gamma space in the meantime.
+        // a clone that fails takes it back, unless a wrapper read the gamma space or a wrapper or a loader set it in the meantime.
         const setsGammaSpace = !!internalTexture && internalTexture._gammaSpace === null;
         if (setsGammaSpace) {
-            internalTexture._gammaSpace = this._gammaSpace;
-            internalTexture._gammaSpaceIsProvisional = true;
+            internalTexture._setProvisionalGammaSpace(gammaSpace);
         }
         let texture: Nullable<Texture> = null;
         try {
@@ -1106,22 +1108,22 @@ export class Texture extends BaseTexture {
             if (irradianceTexture) {
                 clone.irradianceTexture = irradianceTexture.isRenderTarget ? irradianceTexture : irradianceTexture.clone();
             }
-            // The clone wraps the image now, so the gamma space stays, also when it is provisional for a clone
-            // of the image that an observer is still constructing.
-            if (internalTexture) {
-                internalTexture._gammaSpaceIsProvisional = false;
+            // The clone wraps the image now. If no wrapper has read the gamma space and nothing has set it yet, it becomes the
+            // one this texture had when the clone started, and stays: also when it was provisional for a clone of another wrapper
+            // of the image that an observer is still constructing, so that clone failing cannot take it back. A gamma space a
+            // wrapper has read, or a wrapper or a loader has set, is kept.
+            if (internalTexture?._gammaSpaceIsProvisional) {
+                internalTexture._gammaSpace = gammaSpace;
             }
             return clone;
         } catch (e) {
             // Release the clone's reference to its image exactly once, even if disposing the clone throws.
             const clone = texture as Nullable<Texture>;
             const image = clone ? clone._texture : internalTexture;
-            // Only the clone that set the gamma space takes it back, not one an observer of that clone failed to construct.
-            if (setsGammaSpace) {
-                if (internalTexture._gammaSpaceIsProvisional && internalTexture._gammaSpace === this._gammaSpace) {
-                    internalTexture._gammaSpace = null;
-                }
-                internalTexture._gammaSpaceIsProvisional = false;
+            // Only the clone that set the gamma space takes it back, not one an observer of that clone failed to construct,
+            // and only while it is still provisional: reading or setting the gamma space ends that.
+            if (setsGammaSpace && internalTexture._gammaSpaceIsProvisional) {
+                internalTexture._gammaSpace = null;
             }
             if (clone) {
                 clone._texture = null;

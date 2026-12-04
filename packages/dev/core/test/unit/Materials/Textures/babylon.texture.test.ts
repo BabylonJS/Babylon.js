@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { _KTXTextureLoader } from "core/Materials/Textures/Loaders/ktxTextureLoader";
 import { Texture } from "core/Materials/Textures/texture";
 import { Scene } from "core/scene";
 
@@ -313,6 +315,155 @@ describe("Texture.clone of a shared image", () => {
         expect(other.gammaSpace).toBe(false);
         expect(inner!.gammaSpace).toBe(false);
         expect(source.gammaSpace).toBe(false);
+    });
+
+    it("gives a clone of another wrapper of the image, made while the clone is constructed, its own source's gamma space when the clone fails", () => {
+        const { image, source, other } = wrapLinearImageWithOtherWrapper();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        let inner: Texture | undefined;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            inner = other.clone();
+            throw new Error("init failed");
+        });
+
+        expect(() => source.clone()).toThrow("init failed");
+
+        expect(inner!.getInternalTexture()).toBe(image);
+        expect(inner!.gammaSpace).toBe(true);
+        expect(other.gammaSpace).toBe(true);
+        expect(source.gammaSpace).toBe(true);
+        // the failed clone released its reference, the inner clone keeps its own
+        inner!.dispose();
+        other.dispose();
+        expect(release).not.toHaveBeenCalled();
+        source.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+
+    it.each([
+        ["reads", (texture: Texture) => texture.gammaSpace],
+        [
+            "sets",
+            (texture: Texture) => {
+                texture.gammaSpace = false;
+            },
+        ],
+    ])("keeps the gamma space another wrapper of the image %s before a clone of it is made while the clone is constructed when the clone fails", (_, useGammaSpace) => {
+        const { source, other } = wrapLinearImageWithOtherWrapper();
+        let inner: Texture | undefined;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            useGammaSpace(other);
+            inner = other.clone();
+            throw new Error("init failed");
+        });
+
+        expect(() => source.clone()).toThrow("init failed");
+
+        expect(inner!.gammaSpace).toBe(false);
+        expect(other.gammaSpace).toBe(false);
+        expect(source.gammaSpace).toBe(false);
+    });
+
+    it("gives the image the gamma space of a clone of another wrapper made while the clone is constructed when both clones succeed", () => {
+        const { image, source, other } = wrapLinearImageWithOtherWrapper();
+        let inner: Texture | undefined;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            inner = other.clone();
+        });
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).toBe(image);
+        expect(inner!.gammaSpace).toBe(true);
+        expect(clone.gammaSpace).toBe(true);
+        expect(other.gammaSpace).toBe(true);
+        expect(source.gammaSpace).toBe(true);
+    });
+
+    // An observer can release the source's image and then set the gamma space of the source, which no longer wraps it.
+    const detachSourceAndSetItsGammaSpace = (source: Texture) => {
+        source.releaseInternalTexture();
+        source.gammaSpace = true;
+    };
+
+    it("gives a shared image the source's gamma space from when the clone started when an observer detaches the source and sets its gamma space", () => {
+        const { image, source, other } = wrapLinearImageWithOtherWrapper();
+        engine.onBeforeTextureInitObservable.addOnce(() => detachSourceAndSetItsGammaSpace(source));
+
+        const clone = source.clone();
+
+        expect(source.getInternalTexture()).toBeNull();
+        expect(clone.getInternalTexture()).toBe(image);
+        expect(clone.gammaSpace).toBe(false);
+        expect(other.gammaSpace).toBe(false);
+    });
+
+    it("leaves a shared image's gamma space unread when an observer detaches the source and sets its gamma space and the clone fails", () => {
+        const { image, source, other } = wrapLinearImageWithOtherWrapper();
+        const release = vi.spyOn(engine, "_releaseTexture");
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            detachSourceAndSetItsGammaSpace(source);
+            throw new Error("init failed");
+        });
+
+        expect(() => source.clone()).toThrow("init failed");
+
+        // the other wrapper, which reads the image first, gives it its own gamma space
+        expect(other.gammaSpace).toBe(true);
+        expect(release).not.toHaveBeenCalled();
+        other.dispose();
+        expect(release).toHaveBeenCalledExactlyOnceWith(image);
+    });
+
+    // An observer can load data into the shared image: the KTX loader gives an image with compressed sRGB data the sRGB gamma space.
+    const loadSRGBKtxData = (image: InternalTexture) => {
+        const data = new Uint8Array(64);
+        data.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x31, 0x31, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const header = new DataView(data.buffer, 12);
+        header.setUint32(0, 0x04030201, true); // endianness
+        header.setUint32(4, 0, true); // glType: compressed
+        header.setUint32(8, 1, true); // glTypeSize
+        header.setUint32(16, Constants.TEXTUREFORMAT_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC, true); // glInternalFormat
+        header.setUint32(24, 4, true); // pixelWidth
+        header.setUint32(28, 4, true); // pixelHeight
+        header.setUint32(40, 1, true); // numberOfFaces
+        header.setUint32(44, 1, true); // numberOfMipmapLevels
+        new _KTXTextureLoader().loadData(data, image, () => {});
+        expect(image._gammaSpace).toBe(true);
+    };
+
+    it("keeps the gamma space a loader gives a shared image while the clone is constructed", () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        const source = new Texture(null, scene, { internalTexture: image, gammaSpace: false });
+        // sRGB data in a buffer that is not sRGB, so the gamma space is what the wrappers report
+        vi.spyOn(engine, "_getUseSRGBBuffer").mockReturnValue(false);
+        engine.onBeforeTextureInitObservable.addOnce(() => loadSRGBKtxData(image));
+
+        const clone = source.clone();
+
+        expect(clone.getInternalTexture()).toBe(image);
+        expect(clone.gammaSpace).toBe(true);
+        expect(source.gammaSpace).toBe(true);
+    });
+
+    it("keeps the gamma space a loader gives a shared image while the clone is constructed when the clone fails", () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        // the loader gives the image the same gamma space as the source's, sRGB
+        const source = new Texture(null, scene, { internalTexture: image });
+        image.incrementReferences();
+        const other = new Texture(null, scene, { internalTexture: image, gammaSpace: false });
+        vi.spyOn(engine, "_getUseSRGBBuffer").mockReturnValue(false);
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            loadSRGBKtxData(image);
+            throw new Error("init failed");
+        });
+
+        expect(() => source.clone()).toThrow("init failed");
+
+        expect(other.gammaSpace).toBe(true);
+        expect(source.gammaSpace).toBe(true);
     });
 
     it("keeps the source's gamma space on a shared image when a clone made while the clone is constructed fails", () => {
