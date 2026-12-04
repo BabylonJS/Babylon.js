@@ -57,8 +57,9 @@ export interface IWebXRLayersOptions {
     preferMultiviewOnInit?: boolean;
 
     /**
-     * Optional configuration for the base projection layer. On WebGPU, textureUsage
-     * defaults to GPUTextureUsage.RENDER_ATTACHMENT; specify the full mask when overriding it.
+     * Optional configuration for the base projection layer. On WebGPU, textureUsage adds usages
+     * (for example GPUTextureUsage.TEXTURE_BINDING) to GPUTextureUsage.RENDER_ATTACHMENT, which is always
+     * kept because Babylon renders into the layer. It applies to the layer's depth/stencil texture too.
      */
     projectionLayerInit?: Partial<XRProjectionLayerInit> & Pick<XRGPUProjectionLayerInit, "textureUsage">;
 }
@@ -77,6 +78,7 @@ export interface IWebXRCompositionLayerCreationOptions<TWebGLInit, TWebGPUInit> 
     /**
      * WebGPU-specific initialization overrides.
      * Shared spatial and layout values are copied from `layerInit` before these overrides are applied.
+     * GPUTextureUsage.RENDER_ATTACHMENT is always kept in `textureUsage` because Babylon renders into the layer.
      */
     gpuLayerInit?: Partial<TWebGPUInit>;
     /**
@@ -458,6 +460,8 @@ export class WebXRLayers extends WebXRAbstractFeature {
             } as TWebGPUInit;
             copyWebGPUSpecificInit(populatedParams, gpuParams);
             Object.assign(gpuParams, options.gpuLayerInit);
+            // The WebXR/WebGPU binding requires an overriding textureUsage to include RENDER_ATTACHMENT (0x10).
+            gpuParams.textureUsage = (gpuParams.textureUsage ?? 0) | 0x10;
             if (layerType === "XRCubeLayer" && gpuParams.viewPixelWidth !== gpuParams.viewPixelHeight) {
                 throw new Error("WebXR cube layer faces must have equal pixel width and height.");
             }
@@ -604,7 +608,8 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
-        init.textureUsage = this._options.projectionLayerInit?.textureUsage ?? init.textureUsage;
+        // The WebXR/WebGPU binding requires an overriding textureUsage to include RENDER_ATTACHMENT (0x10).
+        init.textureUsage = (this._options.projectionLayerInit?.textureUsage ?? 0) | 0x10;
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this.addXRSessionLayer(layer);

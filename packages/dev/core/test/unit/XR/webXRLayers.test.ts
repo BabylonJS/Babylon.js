@@ -299,13 +299,15 @@ describe("WebXRLayers", () => {
     });
 
     describe("WebGPU projection layer initialization", () => {
+        // Babylon renders color and depth into the layer, so RENDER_ATTACHMENT (0x10) stays in every mask: the binding
+        // spec requires callers that override textureUsage to include it. Expected masks are spelled out as literals.
         it.each([
-            [undefined, undefined],
-            [0.75, TextureUsage.RenderAttachment | TextureUsage.CopySrc],
-            [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding],
-            [undefined, 0],
-            [undefined, TextureUsage.TextureBinding],
-        ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage) => {
+            [undefined, undefined, 0x10],
+            [0.75, TextureUsage.RenderAttachment | TextureUsage.CopySrc, 0x11],
+            [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding, 0x14],
+            [undefined, 0, 0x10],
+            [undefined, TextureUsage.TextureBinding, 0x14],
+        ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage, expectedUsage) => {
             const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
             testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
                 return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
@@ -319,7 +321,7 @@ describe("WebXRLayers", () => {
             expect(createProjectionLayer).toHaveBeenCalledExactlyOnceWith({
                 colorFormat: "rgba8unorm",
                 depthStencilFormat: "depth24plus-stencil8",
-                textureUsage: textureUsage ?? TextureUsage.RenderAttachment,
+                textureUsage: expectedUsage,
                 scaleFactor: scaleFactor ?? 1,
             });
         });
@@ -568,8 +570,8 @@ describe("WebXRLayers", () => {
                 layerInit: { radius: 3, centralAngle: 1.25, aspectRatio: 1.5, isStatic: true },
                 gpuLayerInit: { depthStencilFormat: "depth24plus", space: gpuSpace, viewPixelWidth: 256 },
             });
-            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI } });
-            feature.createCubeLayer();
+            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI }, gpuLayerInit: { textureUsage: TextureUsage.TextureBinding } });
+            feature.createCubeLayer({ gpuLayerInit: { textureUsage: TextureUsage.RenderAttachment | TextureUsage.CopySrc } });
 
             expect(binding.createCylinderLayer).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -587,8 +589,9 @@ describe("WebXRLayers", () => {
             expect(cylinder!.getWidth()).toBe(256);
             sessionManager.onXRReferenceSpaceChanged.notifyObservers({ name: "recentered" } as unknown as XRReferenceSpace);
             expect(cylinderLayer.space).toBe(gpuSpace);
-            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI }));
-            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace }));
+            // An overriding mask keeps RENDER_ATTACHMENT (0x10): Babylon renders into the layer.
+            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI, textureUsage: 0x14 }));
+            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace, textureUsage: 0x11 }));
             expect(() => feature.createCubeLayer({ gpuLayerInit: { viewPixelWidth: 256, viewPixelHeight: 128 } })).toThrow(
                 "WebXR cube layer faces must have equal pixel width and height."
             );
