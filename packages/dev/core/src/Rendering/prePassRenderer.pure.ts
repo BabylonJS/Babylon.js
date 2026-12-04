@@ -346,6 +346,8 @@ export class PrePassRenderer {
     private _applyByPostProcessToNotify = false;
     /** The number of updates that configured the prepass, to notice an update started while the effects create their post-processes */
     private _updateCount = 0;
+    /** Whether image processing is applied by post-process according to the latest update, whatever the pass drawn since sets */
+    private _latestUpdateApplyByPostProcess = false;
     /** Whether the effects are creating their post-processes, which the updates their render targets start do not do again */
     private _isCreatingPostProcesses = false;
     private readonly _materialIdsForUpdate: number[] = [];
@@ -967,6 +969,8 @@ export class PrePassRenderer {
         }
 
         let created = false;
+        // A render target an effect draws changes the render target the prepass draws to, such as the one whose clear started the update.
+        const currentTarget = this._currentTarget;
         this._isCreatingPostProcesses = true;
         try {
             // An update started meanwhile can register more effects, which are created in turn.
@@ -979,6 +983,7 @@ export class PrePassRenderer {
             }
         } finally {
             this._isCreatingPostProcesses = false;
+            this._currentTarget = currentTarget;
             if (created) {
                 this._buildPostProcessChains();
             }
@@ -1461,6 +1466,7 @@ export class PrePassRenderer {
         this._isUpdatingForCreatedRenderTarget = forCreatedRenderTarget;
         try {
             applyByPostProcess = this._updateRenderTargets(camera, inheritedCamera, cameras);
+            this._latestUpdateApplyByPostProcess = applyByPostProcess;
         } finally {
             this._isUpdating = false;
             this._isUpdatingForCreatedRenderTarget = false;
@@ -1474,11 +1480,15 @@ export class PrePassRenderer {
         }
 
         // The effects create their post-processes once the prepass is configured, so that a render target they create and draw is configured
-        // before it draws. The update it starts then notifies the observers of its own setting, which is the latest.
+        // before it draws. The update it starts then notifies the observers of its own setting, which is the latest, and the draw that follows
+        // sets the setting of its own pass: the setting of the latest update applies again, with a notification if the draw changed it.
         const updateCount = this._updateCount;
         this._createEffectPostProcesses();
         if (this._updateCount !== updateCount) {
-            return;
+            applyByPostProcess = this._latestUpdateApplyByPostProcess;
+            if (this._scene.imageProcessingConfiguration.applyByPostProcess === applyByPostProcess) {
+                return;
+            }
         }
 
         // The observers of the image processing configuration are notified once the prepass is configured, so that a render target they create and

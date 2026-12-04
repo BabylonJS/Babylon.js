@@ -1217,6 +1217,76 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
     });
 
+    /**
+     * Gives the viewport an effect that needs depth, whose factory draws a helper render target with its own camera, once armed. The helper
+     * camera's effect needs the normal attachment.
+     * @returns a function arming the factory, and the helper once drawn
+     */
+    const addDrawingEffectFactory = () => {
+        const configuration = addEffect(scene.activeCamera!, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE])._prePassEffectConfiguration;
+        const helperCamera = new FreeCamera("helperCamera", Vector3.Zero(), scene);
+        addEffect(helperCamera, "helperEffect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE]);
+        const factory = { armed: false, helper: null as Nullable<RenderTargetTexture> };
+        configuration.createPostProcess = () => {
+            if (factory.armed && !factory.helper) {
+                const helper = new RenderTargetTexture("helper", 16, scene);
+                factory.helper = helper;
+                helper.renderList = [];
+                helper.useCameraPostProcesses = true;
+                helper.activeCamera = helperCamera;
+                helper.render();
+            }
+            return null as unknown as PostProcess;
+        };
+        return factory;
+    };
+
+    it("clears the prepass target of a render target whose clear updates the prepass when an effect factory draws a helper during that update", () => {
+        const factory = addDrawingEffectFactory();
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        target.useCameraPostProcesses = true;
+        target.render();
+        expect(target._prePassRenderTarget).toBeTruthy();
+
+        // The prepass is dirty as the target clears, so its clear updates it, and the effect factory draws the helper during that update.
+        const atClear: boolean[] = [];
+        target.onClearObservable.add(() => {
+            atClear.push(prePassRenderer.getRenderTarget() === target._prePassRenderTarget);
+        });
+        factory.armed = true;
+        prePassRenderer.markAsDirty();
+        target.render();
+
+        // The target's clear binds and clears its own prepass target, not the helper's.
+        expect(factory.helper).not.toBeNull();
+        expect(atClear).toEqual([true]);
+    });
+
+    it("applies image processing by post-process as the latest update sets it after an effect factory draws a helper without image processing", () => {
+        // The viewport has image processing, and the helper camera's effect has none.
+        const viewport = scene.activeCamera!;
+        new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        const factory = addDrawingEffectFactory();
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+
+        // The update started by the helper applies image processing by post-process for the viewport, and the helper's draw does not.
+        factory.armed = true;
+        prePassRenderer.markAsDirty();
+        prePassRenderer.update();
+
+        expect(factory.helper).not.toBeNull();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+        prePassRenderer.update();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+    });
+
     it("does not notify an image processing observer again while a render target it draws as image processing stops being applied by post-process draws", () => {
         // The viewport has image processing, and the helper camera has an effect that needs depth and no image processing.
         const viewport = scene.activeCamera!;
