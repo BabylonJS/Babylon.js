@@ -1843,7 +1843,8 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
         // The other material keeps its map on the box with TEXCOORD_1, and a copy without it for the other box.
         expect(result.primitives!.otherWithUV2).toMatchObject({ specularTexture: true, missingTexCoords: [] });
         expect(result.primitives!.otherWithoutUV2).toMatchObject({ specularTexture: false, missingTexCoords: [] });
-        // Both maps are still repacked and written, as a graph can reference a texture itself.
+        // Both maps are still repacked and written, as a graph can reference a texture itself. The graph references no
+        // texture, as its export plan reports, so neither map is written as it is.
         expect(result.bakes).toBe(2);
         expect(result.imageCount).toBe(2);
         expect(result.warnings).toEqual([expect.stringContaining("specular weight texture referenced weight of referenced is not bound to the material")]);
@@ -2013,6 +2014,171 @@ test.describe("OpenPBR KHR_materials_specular weight map glTF round-trip", () =>
             for (const name of ["triangle", "withUV2", "withoutUV2"]) {
                 expect(result.primitives![name], name).toEqual({ material: 0, specularTexture: move === "toEveryPrimitive", missingTexCoords: [] });
             }
+        });
+    }
+
+    // A KHR_interactivity graph that references a specular map which the export bakes into a copy: a weight map read
+    // from red, which is repacked with the weight in alpha, a color map that stores linear RGB, which is encoded as sRGB,
+    // or a weight map in linear space compressed as DXT5, which is read by rendering it. Each is sampled trilinearly
+    // without mipmaps, so linearly. The graph resolves the map itself, as a texture, an image and a sampler.
+    for (const map of ["redWeight", "linearColor", "compressedLinearWeight"] as const) {
+        test(`resolves a specular map exported as a baked copy to the map itself for KHR_interactivity (${map})`, async () => {
+            const result = await page.evaluate(
+                async ({ map, weightTexels, colorTexels }) => {
+                    const scene = window.scene!;
+                    const engine = scene.getEngine();
+                    const material = new BABYLON.OpenPBRMaterial("referenced", scene);
+                    material.specularWeight = 0.5;
+                    BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene).material = material;
+                    const TRILINEAR = BABYLON.Texture.TRILINEAR_SAMPLINGMODE;
+                    let texture: InstanceType<typeof BABYLON.Texture>;
+                    if (map === "compressedLinearWeight") {
+                        if (!engine.getCaps().s3tc) {
+                            return { unsupported: true };
+                        }
+                        // One DXT5 block, which every texel of the 4x4 texture takes: alpha 200, and the RGB565 color
+                        // (16, 32, 8), which decodes to (132, 130, 66).
+                        const block = new Uint8Array([200, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x84, 0x08, 0x84, 0, 0, 0, 0]);
+                        texture = new BABYLON.Texture(null, scene, true, false, TRILINEAR);
+                        texture._texture = engine.createRawTexture(
+                            block,
+                            4,
+                            4,
+                            BABYLON.Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5,
+                            false,
+                            false,
+                            TRILINEAR,
+                            "COMPRESSED_RGBA_S3TC_DXT5_EXT"
+                        );
+                    } else {
+                        const texels = map === "redWeight" ? weightTexels : colorTexels;
+                        texture = new BABYLON.RawTexture(new Uint8Array(texels.flat()), 2, 2, BABYLON.Constants.TEXTUREFORMAT_RGBA, scene, false, false, TRILINEAR);
+                    }
+                    texture.name = map;
+                    if (map === "linearColor") {
+                        texture.gammaSpace = false;
+                        material.specularColorTexture = texture;
+                    } else {
+                        texture.gammaSpace = map !== "compressedLinearWeight";
+                        material.specularWeightTexture = texture;
+                    }
+                    const resolved: { texture?: number; image?: number; sampler?: number } = {};
+                    const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", {
+                        khrInteractivity: {
+                            required: false,
+                            additionalExtensionsUsed: [],
+                            additionalExtensionsRequired: [],
+                            build: (context) => {
+                                resolved.texture = context.getRootIndex!("textures", texture);
+                                resolved.image = context.getRootIndex!("images", texture);
+                                resolved.sampler = context.getRootIndex!("samplers", texture);
+                                return { graphs: [{}] };
+                            },
+                            getReferencedMaterials: () => [material],
+                            getReferencedTextures: () => [texture],
+                        },
+                    });
+                    const json = JSON.parse(exported.files["rt.gltf"] as string);
+                    const specular = json.materials[0].extensions.KHR_materials_specular;
+                    const bound = (map === "linearColor" ? specular.specularColorTexture : specular.specularTexture) as { index: number } | undefined;
+                    // The texels of an exported image, alpha as stored.
+                    const readImageAsync = async (image: number) => {
+                        const bitmap = await createImageBitmap(exported.files[json.images[image].uri] as Blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+                        const context = Object.assign(document.createElement("canvas"), { width: bitmap.width, height: bitmap.height }).getContext("2d")!;
+                        context.drawImage(bitmap, 0, 0);
+                        const pixels = Array.from(context.getImageData(0, 0, bitmap.width, bitmap.height).data);
+                        return [0, 1, 2, 3].map((i) => pixels.slice(i * 4, i * 4 + 4));
+                    };
+                    return {
+                        unsupported: false,
+                        resolved,
+                        boundTexture: bound?.index ?? null,
+                        resolvedTextureImage: resolved.texture === undefined ? null : (json.textures[resolved.texture].source as number),
+                        resolvedTextureSampler: resolved.texture === undefined ? null : (json.textures[resolved.texture].sampler as number),
+                        resolvedSampler: resolved.sampler === undefined ? null : (json.samplers[resolved.sampler] as { magFilter?: number; minFilter?: number }),
+                        resolvedTexels: resolved.image === undefined ? null : await readImageAsync(resolved.image),
+                        boundTexels: bound ? await readImageAsync(json.textures[bound.index].source) : null,
+                    };
+                },
+                { map, weightTexels: WeightTexels, colorTexels: ColorTexels }
+            );
+
+            // The test device supports DXT5 compression; skip rather than pass vacuously on one that does not.
+            test.skip(result.unsupported, "DXT5 compressed textures are not supported");
+            // The graph resolves the map to a texture, an image and a sampler of its own, not to the baked copy the
+            // material binds.
+            expect(result.resolved!.texture, "the texture the graph resolves").toBeDefined();
+            expect(result.resolved!.image, "the image the graph resolves").toBe(result.resolvedTextureImage);
+            expect(result.resolved!.sampler, "the sampler the graph resolves").toBe(result.resolvedTextureSampler);
+            expect(result.boundTexture).not.toBeNull();
+            expect(result.resolved!.texture).not.toBe(result.boundTexture);
+            // Sampled linearly, as the map has no mipmaps (9729 is LINEAR).
+            expect(result.resolvedSampler).toMatchObject({ magFilter: 9729, minFilter: 9729 });
+            // The resolved image has the texels of the map, with their channels as stored, which the baked copy does not:
+            // the copy has the weight from red in alpha, or the color encoded as sRGB.
+            const texels = map === "redWeight" ? WeightTexels : map === "linearColor" ? ColorTexels : [0, 1, 2, 3].map(() => [132, 130, 66, 200]);
+            expect(channel(result.resolvedTexels!, 3), "the alpha of the map").toEqual(channel(texels, 3));
+            expectTexelsClose(
+                result.resolvedTexels!.map((texel) => texel.slice(0, 3)),
+                texels.map((texel) => texel.slice(0, 3)),
+                2,
+                "the color of the map"
+            );
+            if (map === "linearColor") {
+                expect(channel(result.boundTexels!, 0), "the encoded red of the copy").not.toEqual(channel(texels, 0));
+            } else {
+                expectTexelsClose(channel(result.boundTexels!, 3), channel(texels, 0), 1, "the weight in the alpha of the copy");
+            }
+        });
+    }
+
+    // A KHR_interactivity graph that does not reference a weight map read from red, which the export repacks into a
+    // copy, by a provider that reports the textures the graph references, cannot tell (undefined), or does not
+    // implement the report.
+    for (const report of ["unreferenced", "unknown", "unimplemented"] as const) {
+        test(`exports the map a specular copy is baked from only when KHR_interactivity may reference it (${report})`, async () => {
+            const result = await page.evaluate(
+                async ({ report, weightTexels }) => {
+                    const scene = window.scene!;
+                    const material = new BABYLON.OpenPBRMaterial("referenced", scene);
+                    material.specularWeight = 0.5;
+                    BABYLON.MeshBuilder.CreateBox("box", { size: 1 }, scene).material = material;
+                    const texture = new BABYLON.RawTexture(
+                        new Uint8Array(weightTexels.flat()),
+                        2,
+                        2,
+                        BABYLON.Constants.TEXTUREFORMAT_RGBA,
+                        scene,
+                        false,
+                        false,
+                        BABYLON.Texture.BILINEAR_SAMPLINGMODE
+                    );
+                    material.specularWeightTexture = texture;
+                    const exported = await BABYLON.GLTF2Export.GLTFAsync(scene, "rt", {
+                        khrInteractivity: {
+                            required: false,
+                            additionalExtensionsUsed: [],
+                            additionalExtensionsRequired: [],
+                            build: () => ({ graphs: [{}] }),
+                            getReferencedMaterials: () => [material],
+                            ...(report === "unimplemented" ? {} : { getReferencedTextures: () => (report === "unreferenced" ? [] : undefined) }),
+                        },
+                    });
+                    const json = JSON.parse(exported.files["rt.gltf"] as string);
+                    return {
+                        imageCount: (json.images?.length ?? 0) as number,
+                        textureCount: (json.textures?.length ?? 0) as number,
+                        specularTexture: (json.materials[0].extensions.KHR_materials_specular.specularTexture?.index ?? null) as number | null,
+                    };
+                },
+                { report, weightTexels: WeightTexels }
+            );
+
+            // The material binds the repacked copy. The map itself is written too unless the provider reports that the
+            // graph does not reference it.
+            expect(result.specularTexture).not.toBeNull();
+            expect(result.imageCount).toBe(report === "unreferenced" ? 1 : 2);
+            expect(result.textureCount).toBe(report === "unreferenced" ? 1 : 2);
         });
     }
 

@@ -725,7 +725,7 @@ export class GLTFMaterialExporter {
         return metallicRoughness;
     }
 
-    private _getTextureSampler(texture: Nullable<BaseTexture>): ISampler {
+    private _getTextureSampler(texture: Nullable<BaseTexture>, samplingMode?: number): ISampler {
         const sampler: ISampler = {};
         if (!texture || !(texture instanceof Texture)) {
             return sampler;
@@ -741,7 +741,7 @@ export class GLTFMaterialExporter {
             sampler.wrapT = wrapT;
         }
 
-        switch (texture.samplingMode) {
+        switch (samplingMode ?? texture.samplingMode) {
             case Texture.LINEAR_LINEAR: {
                 sampler.magFilter = TextureMagFilter.LINEAR;
                 sampler.minFilter = TextureMinFilter.LINEAR;
@@ -1059,14 +1059,27 @@ export class GLTFMaterialExporter {
         return materials.length - 1;
     }
 
-    public async exportTextureAsync(babylonTexture: BaseTexture, overrideId: Nullable<number | string> = null): Promise<Nullable<ITextureInfo>> {
+    /**
+     * Exports a texture, once: a texture exported before keeps the texture info it was exported with.
+     * @param babylonTexture The texture
+     * @param overrideId The key to keep the texture info under, instead of the uniqueId of the texture
+     * @param options How to export the texture: the sampling mode to export instead of that of the texture, and whether
+     * to keep its channels as stored, so that a texture read back is read without display gamma (which a texture in
+     * linear space that must be rendered to be read, such as a compressed one, otherwise gets) and written as PNG
+     * @returns The texture info
+     */
+    public async exportTextureAsync(
+        babylonTexture: BaseTexture,
+        overrideId: Nullable<number | string> = null,
+        options?: { samplingMode?: number; preserveChannels?: boolean }
+    ): Promise<Nullable<ITextureInfo>> {
         let textureInfo = this._textureMap.get(overrideId ?? babylonTexture.uniqueId);
         if (textureInfo) {
             return textureInfo;
         }
 
-        const samplerIndex = this._exportTextureSampler(babylonTexture);
-        const imageIndex = await this._exportTextureImageAsync(babylonTexture);
+        const samplerIndex = this._exportTextureSampler(babylonTexture, options?.samplingMode);
+        const imageIndex = await this._exportTextureImageAsync(babylonTexture, options?.preserveChannels);
 
         textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
         this._textureMap.set(overrideId ?? babylonTexture.uniqueId, textureInfo);
@@ -1162,7 +1175,7 @@ export class GLTFMaterialExporter {
         }
     }
 
-    private async _exportTextureImageAsync(babylonTexture: BaseTexture): Promise<number> {
+    private async _exportTextureImageAsync(babylonTexture: BaseTexture, preserveChannels = false): Promise<number> {
         const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
         // TODO: Add an official way for users to export using a different mime type
         // than the one they loaded with (which is denoted by Texture.mimeType)
@@ -1171,7 +1184,9 @@ export class GLTFMaterialExporter {
         const internalTexture = this._checkedImageSources.get(babylonTexture) ?? babylonTexture.getInternalTexture()!;
         const internalTextureUniqueId = internalTexture.uniqueId;
         internalTextureToImage[internalTextureUniqueId] = internalTextureToImage[internalTextureUniqueId] || {};
-        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][requestedMimeType];
+        // Texels read back with their channels kept can differ from texels read as previewed, so keep their images apart.
+        const imageKey = preserveChannels ? `${requestedMimeType}:channels` : requestedMimeType;
+        let imageIndexPromise = internalTextureToImage[internalTextureUniqueId][imageKey];
 
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
@@ -1181,9 +1196,9 @@ export class GLTFMaterialExporter {
                     return await this._exportImageAsync(babylonTexture.name, new Blob([cache.data], { type: cache.mimeType }));
                 }
 
-                // Preserve texture mime type if defined
+                // Preserve texture mime type if defined, unless the channels are kept, which needs a lossless image
                 let mimeType = ImageMimeType.PNG;
-                if (requestedMimeType !== "none") {
+                if (requestedMimeType !== "none" && !preserveChannels) {
                     if (IsSupportedMimeType(requestedMimeType)) {
                         mimeType = requestedMimeType;
                     } else {
@@ -1193,13 +1208,13 @@ export class GLTFMaterialExporter {
                 }
 
                 const size = babylonTexture.getSize();
-                const pixels = await GetTextureDataAsync(babylonTexture);
+                const pixels = await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, !preserveChannels);
                 const imageData = await EncodeImageAsync(pixels, size.width, size.height, mimeType);
 
                 return await this._exportImageAsync(babylonTexture.name, imageData);
             })();
 
-            internalTextureToImage[internalTextureUniqueId][requestedMimeType] = imageIndexPromise;
+            internalTextureToImage[internalTextureUniqueId][imageKey] = imageIndexPromise;
         }
 
         return await imageIndexPromise;
@@ -1257,8 +1272,8 @@ export class GLTFMaterialExporter {
         return textureInfo;
     }
 
-    private _exportTextureSampler(texture: Nullable<BaseTexture>): number {
-        const sampler = this._getTextureSampler(texture);
+    private _exportTextureSampler(texture: Nullable<BaseTexture>, samplingMode?: number): number {
+        const sampler = this._getTextureSampler(texture, samplingMode);
 
         // if a pre-existing sampler with identical parameters exists, then reuse the previous sampler
         const samplers = this._exporter._samplers;

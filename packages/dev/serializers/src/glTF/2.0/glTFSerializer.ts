@@ -4,6 +4,7 @@ import { type Animation } from "core/Animations/animation";
 import { type AnimationGroup } from "core/Animations/animationGroup";
 import { type Camera } from "core/Cameras/camera";
 import { type Material } from "core/Materials/material";
+import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type IKHRInteractivity } from "babylonjs-gltf2interface";
 import { type GLTFData } from "./glTFData";
 import { GLTFExporter } from "./glTFExporter";
@@ -94,6 +95,14 @@ export interface IKHRInteractivityExportProvider {
      * @returns the referenced Babylon materials, or undefined when the provider cannot tell
      */
     getReferencedMaterials?(): readonly Material[] | undefined;
+    /**
+     * Gets the textures the graphs reference, as textures, images or samplers, before the export. An OpenPBR specular
+     * map that is exported as a baked copy is also exported as it is when the graphs may reference it, so that they
+     * resolve the map itself. When the provider cannot tell which textures the graphs reference, it returns undefined,
+     * or does not implement this, and every texture counts as referenced.
+     * @returns the referenced Babylon textures, or undefined when the provider cannot tell
+     */
+    getReferencedTextures?(): readonly BaseTexture[] | undefined;
 }
 
 /**

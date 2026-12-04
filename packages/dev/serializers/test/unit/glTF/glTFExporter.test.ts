@@ -921,5 +921,97 @@ describe("glTF exporter", () => {
                 exporter.dispose();
             }
         });
+
+        // A KHR_interactivity graph that resolves a map as a texture, an image and a sampler, by a provider that reports
+        // the textures the graph references.
+        const graphResolving = (map: Texture, referencedTextures: Texture[] | undefined, resolved: (number | undefined)[]): IExportOptions => ({
+            exportWithoutWaitingForScene: true,
+            khrInteractivity: {
+                required: false,
+                additionalExtensionsUsed: [],
+                additionalExtensionsRequired: [],
+                build: (context) => {
+                    resolved.push(context.getRootIndex!("textures", map), context.getRootIndex!("images", map), context.getRootIndex!("samplers", map));
+                    return { graphs: [{}] };
+                },
+                getReferencedMaterials: () => [material],
+                getReferencedTextures: () => referencedTextures,
+            },
+        });
+        const exportWithGraphAsync = async (options: IExportOptions) => {
+            const data = await GLTF2Export.GLTFAsync(testScene.scene, "test", options);
+            const gltf = ParseGltfJson(GetTextFile(data.files["test.gltf"]));
+            const images = (gltf.images ?? []) as { uri: string }[];
+            const imageBytes = await Promise.all(images.map(async (image) => new Uint8Array(await GetBlobFile(data.files[image.uri]).arrayBuffer())));
+            return { gltf, imageBytes };
+        };
+        // A map sampled trilinearly without mipmaps, so linearly, and clamped in U.
+        const createTrilinearMap = (name: string) => {
+            const map = new Texture(`${name}.png`, testScene.scene, {
+                buffer: twoPixelRgbaPng,
+                mimeType: "image/png",
+                noMipmap: true,
+                samplingMode: Texture.TRILINEAR_SAMPLINGMODE,
+            });
+            map.getInternalTexture()!._buffer = twoPixelRgbaPng;
+            map.name = name;
+            map.wrapU = Texture.CLAMP_ADDRESSMODE;
+            return map;
+        };
+
+        // A map that needs a bake, which a NullEngine leaves out of the material, can still be written as it is for the graph.
+        for (const slot of ["weight read from red", "linear color"] as const) {
+            it(`exports a map that needs a bake as it is for a KHR_interactivity graph that references it (${slot})`, async () => {
+                const map = createTrilinearMap("map");
+                if (slot === "linear color") {
+                    map.gammaSpace = false;
+                    material.specularColorTexture = map;
+                } else {
+                    material.specularWeightTexture = map;
+                }
+                const resolved: (number | undefined)[] = [];
+
+                const { gltf, imageBytes } = await exportWithGraphAsync(graphResolving(map, [map], resolved));
+
+                // The graph resolves the map to a texture with its own image, which has the bytes of the map, its
+                // channels as stored, and its own sampler, which has the filtering the map is sampled with.
+                const [texture, image, sampler] = resolved;
+                expect(texture).toBeDefined();
+                const textures = gltf.textures as { source: number; sampler: number }[];
+                expect(textures[texture!]).toEqual({ source: image, sampler });
+                expect(imageBytes[image!]).toEqual(twoPixelRgbaPng);
+                expect((gltf.samplers as object[])[sampler!]).toEqual({ magFilter: 9729, minFilter: 9729, wrapS: 33071 });
+                // The material still leaves the map out, as it cannot bake it.
+                expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+                expect(warnings).toEqual([slot === "linear color" ? leftOut("color", "map", linear) : leftOut("weight", "map", red)]);
+            });
+        }
+
+        it("does not export a map that needs a bake as it is when the KHR_interactivity graph does not reference it", async () => {
+            const map = createTrilinearMap("map");
+            material.specularWeightTexture = map;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(map, [], resolved));
+
+            expect(gltf.textures).toBeUndefined();
+            expect(resolved).toEqual([undefined, undefined, undefined]);
+        });
+
+        it("leaves out with a warning a map a KHR_interactivity graph references that has no image bytes to write as they are", async () => {
+            const raw = RawTexture.CreateRGBATexture(new Uint8Array([255, 0, 0, 64, 0, 255, 0, 192]), 2, 1, testScene.scene);
+            raw.name = "raw";
+            material.specularWeightTexture = raw;
+            const resolved: (number | undefined)[] = [];
+
+            const { gltf } = await exportWithGraphAsync(graphResolving(raw, [raw], resolved));
+
+            expect(gltf.textures).toBeUndefined();
+            expect(resolved).toEqual([undefined, undefined, undefined]);
+            expect(warnings).toEqual([
+                leftOut("weight", "raw", red),
+                "KHR_materials_specular: the specular weight texture raw of material, which KHR_interactivity may reference, has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported for the graph.",
+            ]);
+        });
     });
 });

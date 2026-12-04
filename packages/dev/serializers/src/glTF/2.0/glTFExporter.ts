@@ -295,6 +295,9 @@ export class GLTFExporter {
     // The materials the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
     private _khrInteractivityMaterials?: Nullable<Set<Material>>;
 
+    // The textures the KHR_interactivity graph references, once read from its provider, or null when it cannot tell
+    private _khrInteractivityTextures?: Nullable<Set<BaseTexture>>;
+
     // glTF material index of an OpenPBR material -> copies of the material without the KHR_materials_specular textures
     // that primitives lacking their UV sets cannot sample, by the missing UV sets
     private readonly _openPBRSpecularMaterialCopies = new Map<number, Map<string, number>>();
@@ -1188,6 +1191,25 @@ export class GLTFExporter {
             this._khrInteractivityMaterials = referenced ? new Set(referenced) : null;
         }
         return this._khrInteractivityMaterials?.has(material) ?? true;
+    }
+
+    /**
+     * Gets whether the KHR_interactivity graph of the export may reference a texture, as a texture, an image or a
+     * sampler, as its provider reports before the export. The provider is asked once, the first time this is called.
+     * When it cannot tell, every texture counts as referenced.
+     * @param texture The texture
+     * @returns Whether the graph may reference the texture, or false when the export writes no graph
+     * @internal
+     */
+    public _mayInteractivityGraphReferenceTexture(texture: BaseTexture): boolean {
+        if (!this._hasInteractivityGraph()) {
+            return false;
+        }
+        if (this._khrInteractivityTextures === undefined) {
+            const referenced = this._options.khrInteractivity?.getReferencedTextures?.();
+            this._khrInteractivityTextures = referenced ? new Set(referenced) : null;
+        }
+        return this._khrInteractivityTextures?.has(texture) ?? true;
     }
 
     private _shouldExportNode(babylonNode: Node): boolean {
