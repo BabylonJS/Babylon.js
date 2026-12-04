@@ -1,9 +1,12 @@
 import { ImageMimeType } from "babylonjs-gltf2interface";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Texture } from "core/Materials/Textures/texture";
+import { Clamp } from "core/Maths/math.scalar.functions";
 import { GetMimeType } from "core/Misc/fileTools";
+import { GetTextureDataAsync, WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { Tools } from "core/Misc/tools";
 import { type Nullable } from "core/types";
 
@@ -80,4 +83,59 @@ export async function GetCachedImageAsync(babylonTexture: BaseTexture): Promise<
     }
 
     return null;
+}
+
+/**
+ * Encodes a linear color channel value as sRGB, with the exact sRGB transfer function.
+ * @param value linear value in [0, 1]
+ * @returns sRGB-encoded value in [0, 1]
+ */
+function LinearToSRGB(value: number): number {
+    return value <= 0.0031308 ? value * 12.92 : 1.055 * Math.pow(value, 1 / 2.4) - 0.055;
+}
+
+/** The sRGB byte of each linear byte, built when first needed */
+let LinearToSRGBBytes: Nullable<Uint8Array> = null;
+
+/**
+ * Encodes the RGB of RGBA texels that store linear values as sRGB, and keeps their alpha.
+ * Float texels are encoded before they are quantized to bytes, so that dark values keep their precision.
+ * @param pixels RGBA texels, as bytes or as floats in [0, 1]
+ * @returns RGBA bytes with sRGB-encoded RGB and unchanged alpha
+ */
+export function EncodeLinearRGBAsSRGB(pixels: Uint8Array | Float32Array): Uint8Array {
+    const result = new Uint8Array(pixels.length);
+    if (pixels instanceof Float32Array) {
+        for (let i = 0; i < pixels.length; i++) {
+            const value = Clamp(pixels[i]);
+            result[i] = Math.round((i % 4 === 3 ? value : LinearToSRGB(value)) * 255);
+        }
+        return result;
+    }
+
+    const table = (LinearToSRGBBytes ??= Uint8Array.from({ length: 256 }, (_, byte) => Math.round(LinearToSRGB(byte / 255) * 255)));
+    for (let i = 0; i < pixels.length; i++) {
+        result[i] = i % 4 === 3 ? pixels[i] : table[pixels[i]];
+    }
+    return result;
+}
+
+/**
+ * Reads the texels of a texture that stores linear RGB, with the RGB encoded as sRGB and the alpha unchanged.
+ * @param texture the texture to read
+ * @returns RGBA bytes of the texture's first level
+ */
+export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8Array> {
+    await WhenTextureReadyAsync(texture);
+    const textureType = texture.textureType;
+    if (textureType === Constants.TEXTURETYPE_FLOAT || textureType === Constants.TEXTURETYPE_HALF_FLOAT) {
+        // Encode float texels as read, rather than after they are quantized to bytes
+        const { width, height } = texture.getSize();
+        const pixels = await texture.readPixels(0, 0, null, true, false, 0, 0, width, height);
+        if (pixels instanceof Float32Array && pixels.length === width * height * 4) {
+            return EncodeLinearRGBAsSRGB(pixels);
+        }
+    }
+    // Read the texels as stored, without the display gamma a render target readback otherwise applies to a linear texture
+    return EncodeLinearRGBAsSRGB(await GetTextureDataAsync(texture, undefined, undefined, 0, 0, false, 0, false));
 }
