@@ -419,6 +419,7 @@
         "Materials/meshDebugPluginMaterial.js",
         "Materials/multiMaterial.js",
         "Materials/shaderMaterial.js",
+        "Materials/shadowDepthWrapper.js",
         "Materials/standardMaterial.js",
         "Maths/math.color.js",
         "Maths/math.vector.js",

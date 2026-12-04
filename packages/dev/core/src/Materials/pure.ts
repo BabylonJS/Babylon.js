@@ -24,7 +24,6 @@ export * from "./uniformBuffer";
 export * from "./materialFlags";
 export * from "./Node/pure";
 export * from "./effectRenderer.pure";
-export * from "./shadowDepthWrapper";
 export * from "./drawWrapper.functions";
 export * from "./drawWrapper";
 export * from "./materialPluginBase.pure";

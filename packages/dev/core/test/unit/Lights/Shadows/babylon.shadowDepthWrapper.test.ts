@@ -5,6 +5,7 @@ import { DirectionalLight } from "core/Lights/directionalLight";
 import { PointLight } from "core/Lights/pointLight";
 import { ShadowGenerator } from "core/Lights/Shadows/shadowGenerator";
 import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
+import { type Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
 import { MaterialPluginBase } from "core/Materials/materialPluginBase";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
@@ -141,6 +142,30 @@ class GatePlugin extends MaterialPluginBase {
         return "ShadowDepthWrapperTestGatePlugin";
     }
 }
+
+// A ShaderMaterial source whose vertex shader scales the positions, the scale showing in the code of the depth effect built from it
+const scaledVertexSource = (scale: string) => `precision highp float;
+attribute vec3 position;
+uniform mat4 world;
+uniform mat4 viewProjection;
+void main(void) {
+    vec4 worldPos = world * vec4(position * ${scale}, 1.0);
+    gl_Position = viewProjection * worldPos;
+}
+`;
+const plainFragmentSource = `precision highp float;
+void main(void) {
+    gl_FragColor = vec4(1.0);
+}
+`;
+const createScaledShaderMaterial = (scene: Scene, scale: string, storeEffectOnSubMeshes = true) =>
+    new ShaderMaterial(
+        "source",
+        scene,
+        { vertexSource: scaledVertexSource(scale), fragmentSource: plainFragmentSource },
+        { attributes: ["position"], uniforms: ["world", "viewProjection"] },
+        storeEffectOnSubMeshes
+    );
 
 /**
  * Adding a plugin to a material that has already been rendered recreates its uniform buffer, whose layout is rebuilt
@@ -953,5 +978,117 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         // The buffer must hold every uniform of the layout, the plugin's included, and not just the first update.
         expect(ubo.getData().length).toBeGreaterThan(4);
         expect((ubo as unknown as { _uniformLocations: Record<string, number> })._uniformLocations["tintColor"]).toBeDefined();
+    });
+    it("draws a standalone ShaderMaterial source that keeps its effect itself in every shadow map and every face of a cube shadow map", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        sphere.material = cameraMaterial;
+        // the material keeps its effect in its own draw wrapper, created once for every pass with the same defines
+        const sourceMaterial = createScaledShaderMaterial(scene, "1.0", false);
+        cameraMaterial.shadowDepthWrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+
+        const generators = [0, 1].map((index) => {
+            const light = new DirectionalLight(`light${index}`, new Vector3(-1, -2, index - 1), scene);
+            light.position = new Vector3(5, 10, 5);
+            return new ShadowGenerator(64, light);
+        });
+        const cubeGenerator = new ShadowGenerator(64, new PointLight("point", Vector3.Zero(), scene));
+        // the null engine does not give its cube render targets a cube texture: render the six faces as a cube texture would
+        Object.defineProperty(cubeGenerator.getShadowMap()!, "isCube", { get: () => true });
+        generators.push(cubeGenerator);
+        const drawnPasses = new Set<number>();
+        for (const generator of generators) {
+            generator.addShadowCaster(sphere);
+            generator.onBeforeShadowMapRenderObservable.add(() => drawnPasses.add(engine.currentRenderPassId));
+        }
+
+        // every pass of every shadow map compiles its depth effect before the first frame...
+        const compiled = await Promise.race([
+            Promise.all(generators.map(async (generator) => await generator.forceCompilationAsync())).then(() => true),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
+        ]);
+        expect(compiled).toBe(true);
+
+        // ...and draws the caster
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+        const renderPassIds = generators.flatMap((generator) => [...generator.getShadowMap()!.renderPassIds]);
+        expect(renderPassIds.length).toBe(8);
+        expect(renderPassIds.filter((renderPassId) => !drawnPasses.has(renderPassId))).toEqual([]);
+    });
+
+    it("builds the depth effect from the new code of a standalone source whose effect changes with the same defines", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        sphere.material = cameraMaterial;
+        const sourceMaterial = createScaledShaderMaterial(scene, "1.0");
+        cameraMaterial.shadowDepthWrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        expect(drawnSources.filter((source) => !source.includes("position * 1.0"))).toEqual([]);
+
+        // new code, same defines: the source material creates a new effect in the shadow map pass
+        sourceMaterial.shaderPath = { vertexSource: scaledVertexSource("0.5"), fragmentSource: plainFragmentSource };
+        sphere.resetDrawCache(generator.getShadowMap()!.renderPassId);
+
+        drawnSources.length = 0;
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.at(-1)).toContain("position * 0.5");
+        });
+        drawnSources.length = 0;
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+        expect(drawnSources.length).toBeGreaterThan(0);
+        expect(drawnSources.filter((source) => !source.includes("position * 0.5"))).toEqual([]);
+    });
+
+    it("keeps the depth effect of each face of a cube shadow map whose standalone source differs from a face to another", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        sphere.material = cameraMaterial;
+        const sourceMaterial = new StandardMaterial("source", scene);
+        new DisplacePlugin(sourceMaterial);
+        new SecondMapPlugin(sourceMaterial);
+        cameraMaterial.shadowDepthWrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+
+        const generator = new ShadowGenerator(64, new PointLight("light", Vector3.Zero(), scene));
+        generator.addShadowCaster(sphere);
+        const shadowMap = generator.getShadowMap()!;
+        Object.defineProperty(shadowMap, "isCube", { get: () => true });
+        // the source material has the SECONDMAP define in the pass of one face only
+        SecondMapPlugin.RenderPassId = shadowMap.renderPassIds[3];
+        const drawnEffects = new Set<Effect>();
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnEffects.add(effect));
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnEffects.size).toBe(2);
+        });
+        scene.render();
+        const refCounts = [...drawnEffects].map((effect) => effect._refCount);
+
+        // the faces keep their depth effect from one frame to the next: nothing is built again...
+        const createEffect = vi.spyOn(engine, "createEffect");
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+        expect(createEffect).not.toHaveBeenCalled();
+        expect(drawnEffects.size).toBe(2);
+        // ...and each face holds one reference to its depth effect: five faces share one, the sixth has its own
+        expect([...drawnEffects].map((effect) => effect._refCount)).toEqual(refCounts);
+        expect(refCounts.slice().sort()).toEqual([1, 5]);
     });
 });

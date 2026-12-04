@@ -172,6 +172,7 @@
         "Materials/multiMaterial.types.ts": ["declare-module"],
         "Materials/shaderMaterial.ts": ["top-level-call"],
         "Materials/shaderMaterial.types.ts": ["declare-module"],
+        "Materials/shadowDepthWrapper.ts": ["top-level-call"],
         "Materials/standardMaterial.decalMap.ts": ["top-level-call"],
         "Materials/standardMaterial.decalMap.types.ts": ["declare-module"],
         "Materials/standardMaterial.ts": ["top-level-call"]
