@@ -2262,8 +2262,11 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             let copy = textureClones?.get(texture);
             if (!copy) {
                 const source = texture.getInternalTexture()?.source;
+                // Babylon Native creates a dynamic texture's image as a raw texture, so check the wrapper as well.
+                // The class name avoids importing DynamicTexture, which this module does not otherwise depend on.
                 const isLiveTexture =
                     texture.isRenderTarget ||
+                    texture.getClassName() === "DynamicTexture" ||
                     source === InternalTextureSource.RenderTarget ||
                     source === InternalTextureSource.MultiRenderTarget ||
                     source === InternalTextureSource.Depth ||

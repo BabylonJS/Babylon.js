@@ -11,6 +11,10 @@ import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { SubMesh } from "core/Meshes/subMesh";
 import { OpenPBRMaterial, OpenPBRMaterialDefines } from "core/Materials/PBR/openpbrMaterial";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { type ICanvas } from "core/Engines/ICanvas";
+import "core/Engines/Extensions/engine.dynamicTexture";
+import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
+import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { ThinTexture } from "core/Materials/Textures/thinTexture";
@@ -346,6 +350,28 @@ describe("OpenPBRMaterial", () => {
 
             expect(clone.baseColorTexture === texture).toBe(true);
             expect(clone.backgroundRefractionTexture === texture).toBe(true);
+            expect(cloneTexture).not.toHaveBeenCalled();
+
+            const dispose = vi.spyOn(texture, "dispose");
+            clone.dispose(false, true);
+            expect(dispose).not.toHaveBeenCalled();
+        });
+
+        it("keeps a dynamic texture bound to the clone when its image is a raw texture, as on Babylon Native", () => {
+            // Babylon Native creates the image of a dynamic texture as a raw texture.
+            vi.spyOn(engine, "createDynamicTexture").mockImplementation((width, height, generateMipMaps, samplingMode) =>
+                engine.createRawTexture(new Uint8Array(width * height * 4), width, height, Constants.TEXTUREFORMAT_RGBA, generateMipMaps, false, samplingMode)
+            );
+            vi.spyOn(engine, "createCanvas").mockReturnValue({ width: 0, height: 0, getContext: () => ({}) } as unknown as ICanvas);
+            const texture = new DynamicTexture("dynamic", 16, scene);
+            expect(texture.getInternalTexture()?.source).toBe(InternalTextureSource.Raw);
+            const cloneTexture = vi.spyOn(texture, "clone");
+            const material = new OpenPBRMaterial("mat", scene);
+            material.baseColorTexture = texture;
+
+            const clone = material.clone("clone");
+
+            expect(clone.baseColorTexture === texture).toBe(true);
             expect(cloneTexture).not.toHaveBeenCalled();
 
             const dispose = vi.spyOn(texture, "dispose");
