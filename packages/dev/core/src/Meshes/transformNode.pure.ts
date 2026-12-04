@@ -74,6 +74,8 @@ export class TransformNode extends Node {
     private _transformToBoneReferal: Nullable<TransformNode> = null;
     private _currentParentWhenAttachingToBone: Nullable<Node>;
     private _isAbsoluteSynced = false;
+    // Undefined for camera-independent matrices; null when a camera-dependent matrix was computed without a camera.
+    private _worldMatrixCamera: Nullable<Camera> | undefined;
 
     @serialize("billboardMode")
     private _billboardMode = TransformNode.BILLBOARDMODE_NONE;
@@ -1088,13 +1090,19 @@ export class TransformNode extends Node {
             return this._worldMatrix;
         }
 
-        const currentRenderId = this.getScene().getRenderId();
-        if (!this._isDirty && !force && (this._currentRenderId === currentRenderId || this.isSynchronized())) {
+        const scene = this.getScene();
+        const currentRenderId = scene.getRenderId();
+        if (
+            !this._isDirty &&
+            !force &&
+            (this._worldMatrixCamera === undefined || this._worldMatrixCamera === (camera || scene.activeCamera)) &&
+            (this._currentRenderId === currentRenderId || this.isSynchronized())
+        ) {
             this._currentRenderId = currentRenderId;
             return this._worldMatrix;
         }
 
-        camera = camera || this.getScene().activeCamera;
+        camera = camera || scene.activeCamera;
 
         this._updateCache();
         const cache = this._cache;
@@ -1116,14 +1124,14 @@ export class TransformNode extends Node {
         let translation: Vector3 = this._position;
 
         // Translation
-        if (this._infiniteDistance) {
-            if (!this.parent && camera) {
-                const cameraWorldMatrix = camera.getWorldMatrix();
-                const m = cameraWorldMatrix.m;
+        const hasCameraRelativePosition = this._infiniteDistance && !this.parent;
+        this._worldMatrixCamera = hasCameraRelativePosition || this._billboardMode !== TransformNode.BILLBOARDMODE_NONE ? camera : undefined;
+        if (hasCameraRelativePosition && camera) {
+            const cameraWorldMatrix = camera.getWorldMatrix();
+            const m = cameraWorldMatrix.m;
 
-                translation = TransformNode._TmpTranslation;
-                translation.copyFromFloats(this._position.x + m[12], this._position.y + m[13], this._position.z + m[14]);
-            }
+            translation = TransformNode._TmpTranslation;
+            translation.copyFromFloats(this._position.x + m[12], this._position.y + m[13], this._position.z + m[14]);
         }
 
         // Scaling
