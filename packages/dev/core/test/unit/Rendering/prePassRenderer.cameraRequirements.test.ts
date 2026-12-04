@@ -1178,4 +1178,40 @@ describe("PrePassRenderer camera requirements", () => {
         prePassRenderer.update();
         expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
     });
+
+    it("configures for the camera drawing it a render target that inherits the scene's camera and that a registration hook creates during the update for a new render target", () => {
+        // The viewport has no effect, and the drawing camera has an effect that needs depth.
+        const drawing = new FreeCamera("drawing", Vector3.Zero(), scene);
+        addEffect(drawing, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.enabled).toBe(false);
+
+        // A material's registration hook creates a render target that inherits the scene's camera, once armed.
+        const material = new StandardMaterial("material", scene);
+        let helper: Nullable<PrePassRenderTarget> = null;
+        let armed = false;
+        const setPrePassRenderer = material.setPrePassRenderer.bind(material);
+        material.setPrePassRenderer = (renderer: PrePassRenderer) => {
+            if (armed && !helper) {
+                const helperTexture = new RenderTargetTexture("helper", 16, scene);
+                helperTexture.useCameraPostProcesses = true;
+                helper = renderer._createRenderTarget("helper_prePassRTT", helperTexture);
+            }
+            return setPrePassRenderer(renderer);
+        };
+
+        // A new render target that inherits the scene's camera is drawn with the drawing camera, and its update runs the hook.
+        armed = true;
+        scene.activeCamera = drawing;
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        // The hook's render target is drawn with the drawing camera too, and configured for it.
+        expect(helper).not.toBeNull();
+        expect(target._prePassRenderTarget.enabled).toBe(true);
+        expect(helper!.enabled).toBe(true);
+    });
 });
