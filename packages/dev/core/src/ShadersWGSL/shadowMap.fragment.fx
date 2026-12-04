@@ -6,6 +6,10 @@ var diffuseSamplerSampler: sampler;
 var diffuseSampler: texture_2d<f32>;
 #endif
 
+#ifdef ALPHATESTFACTOR
+uniform alphaTestFactor: f32;
+#endif
+
 #include<clipPlaneFragmentDeclaration>
 
 
@@ -18,7 +22,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
 #ifdef ALPHATEXTURE
     var opacityMap: vec4f = textureSample(diffuseSampler, diffuseSamplerSampler, fragmentInputs.vUV);
     
-    var alphaFromAlphaTexture: f32 = opacityMap.a;
+    #ifdef ALPHAFROMRED
+        var alphaFromAlphaTexture: f32 = opacityMap.r;
+    #else
+        var alphaFromAlphaTexture: f32 = opacityMap.a;
+    #endif
 
     #if SM_SOFTTRANSPARENTSHADOW == 1
         if (uniforms.softTransparentShadowSM.y == 1.0) {
@@ -28,9 +36,15 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     #endif
 
     #ifdef ALPHATESTVALUE
-        if (alphaFromAlphaTexture < ALPHATESTVALUE) {
-            discard;
-        }
+        #ifdef ALPHATESTFACTOR
+            if (alphaFromAlphaTexture * uniforms.alphaTestFactor < ALPHATESTVALUE) {
+                discard;
+            }
+        #else
+            if (alphaFromAlphaTexture < ALPHATESTVALUE) {
+                discard;
+            }
+        #endif
     #endif
 #endif
 
