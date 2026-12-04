@@ -1077,12 +1077,12 @@ export class Texture extends BaseTexture {
 
         // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
         // so an observer that disposes this texture while the clone is created cannot release the image.
-        if (internalTexture) {
-            internalTexture.incrementReferences();
-            // Give the image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first cannot set its own.
-            if (internalTexture._gammaSpace === null) {
-                internalTexture._gammaSpace = this._gammaSpace;
-            }
+        internalTexture?.incrementReferences();
+        // Give a shared image this texture's gamma space if no wrapper has read it yet, so another wrapper reading it first,
+        // during the clone's construction or after it, cannot set its own. A clone that fails takes this back.
+        const setsGammaSpace = !!internalTexture && internalTexture._gammaSpace === null;
+        if (setsGammaSpace) {
+            internalTexture._gammaSpace = this._gammaSpace;
         }
         let texture: Nullable<Texture> = null;
         try {
@@ -1109,6 +1109,9 @@ export class Texture extends BaseTexture {
             // Release the clone's reference to its image exactly once, even if disposing the clone throws.
             const clone = texture as Nullable<Texture>;
             const image = clone ? clone._texture : internalTexture;
+            if (setsGammaSpace && internalTexture._gammaSpace === this._gammaSpace) {
+                internalTexture._gammaSpace = null;
+            }
             if (clone) {
                 clone._texture = null;
             }

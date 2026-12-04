@@ -214,6 +214,7 @@ describe("Texture.clone of a shared image", () => {
         image.isReady = true;
         const source = new Texture(null, scene, { internalTexture: image, gammaSpace: false });
         const clone = source.clone();
+        image.incrementReferences();
         const other = new Texture(null, scene, { internalTexture: image });
 
         expect(other.gammaSpace).toBe(false);
@@ -221,8 +222,28 @@ describe("Texture.clone of a shared image", () => {
         expect(source.gammaSpace).toBe(false);
     });
 
-    it("releases the clone's reference to the image when constructing the clone fails", () => {
-        const { image, source } = wrapImage();
+    it("keeps the source's gamma space on a shared image when another wrapper of the image is read while the clone is constructed", () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        const source = new Texture(null, scene, { internalTexture: image, gammaSpace: false });
+        image.incrementReferences();
+        const other = new Texture(null, scene, { internalTexture: image });
+        let otherGammaSpace: boolean | undefined;
+        engine.onBeforeTextureInitObservable.addOnce(() => {
+            otherGammaSpace = other.gammaSpace;
+        });
+
+        const clone = source.clone();
+
+        expect(otherGammaSpace).toBe(false);
+        expect(clone.gammaSpace).toBe(false);
+        expect(source.gammaSpace).toBe(false);
+    });
+
+    it("releases the clone's reference to the image, and leaves its gamma space unread, when constructing the clone fails", () => {
+        const image = new InternalTexture(engine, InternalTextureSource.External);
+        image.isReady = true;
+        const source = new Texture(null, scene, { internalTexture: image, gammaSpace: false });
         const release = vi.spyOn(engine, "_releaseTexture");
         engine.onBeforeTextureInitObservable.addOnce(() => {
             throw new Error("init failed");
@@ -230,6 +251,12 @@ describe("Texture.clone of a shared image", () => {
 
         expect(() => source.clone()).toThrow("init failed");
 
+        expect(release).not.toHaveBeenCalled();
+        // Another wrapper that reads the image first still gives it its own gamma space.
+        image.incrementReferences();
+        const other = new Texture(null, scene, { internalTexture: image });
+        expect(other.gammaSpace).toBe(true);
+        other.dispose();
         expect(release).not.toHaveBeenCalled();
         source.dispose();
         expect(release).toHaveBeenCalledExactlyOnceWith(image);
