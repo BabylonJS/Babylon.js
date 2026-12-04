@@ -594,6 +594,9 @@ export class EffectWrapper {
             extraInitializationsAsync = waitImportsLoaded;
         }
 
+        // The wrapper holds one reference to its current effect (createEffect counts every caller that gets a cached effect)
+        const previousEffect = this._drawWrapper.effect;
+
         if (this.options.useShaderStore) {
             this._drawWrapper.effect = this.options.engine.createEffect(
                 { vertex: vertexUrl ?? this._shaderPath.vertex, fragment: fragmentUrl ?? this._shaderPath.fragment },
@@ -635,6 +638,10 @@ export class EffectWrapper {
                 extraInitializationsAsync
             );
         }
+
+        // Release the replaced effect, else it stays in the engine's compiled effects for good. When the defines did not change,
+        // createEffect returned the same effect with one more reference, so this only balances the count.
+        previousEffect?.dispose();
 
         this.onEffectCreatedObservable.notifyObservers(this._drawWrapper.effect);
     }
