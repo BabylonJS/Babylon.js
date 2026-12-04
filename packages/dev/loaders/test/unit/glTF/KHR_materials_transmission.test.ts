@@ -767,7 +767,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         isTranslucent.mockRestore();
     });
 
-    it("should find the translucent submeshes of an LOD level again after a selection callback, which may change its materials", async () => {
+    it("should find the translucent submeshes of an LOD level again after a selection callback, which may change its materials, and draw it only with the instances that draw some", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
 
@@ -782,6 +782,8 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         source.addLODLevel(50, lowDetail);
         const distant = source.createInstance("distant");
         distant.position.z = 200;
+        const near = source.createInstance("near");
+        near.position.z = 120;
         // The application turns the refraction of the level on for the meshes drawn as it farther than a distance.
         let refractionDistance = 250;
         source.onLODLevelSelection = (distance) => {
@@ -789,16 +791,33 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         };
         await scene.whenReadyAsync();
         const target = helper.getOpaqueTarget();
-        const drawCaptureMeshes = () => drawCapture(target, [source, lowDetail, distant]).map((subMesh) => subMesh.getMesh());
+        // The level is drawn once for all the instances drawn as it: the instances of each of its draws.
+        const getInstancesRenderList = Mesh.prototype._getInstancesRenderList;
+        const batches: string[][] = [];
+        const getBatch = vi.spyOn(Mesh.prototype, "_getInstancesRenderList").mockImplementation(function (this: Mesh, subMeshId: number, isReplacementMode?: boolean) {
+            const batch = getInstancesRenderList.call(this, subMeshId, isReplacementMode);
+            if (this === lowDetail) {
+                batches.push((batch.visibleInstances[subMeshId] ?? []).map((instance) => instance.name));
+            }
+            return batch;
+        });
+        const drawCaptureBatches = () => {
+            batches.length = 0;
+            drawCapture(target, [source, lowDetail, distant, near]);
+            return batches.slice();
+        };
 
-        expect(drawCaptureMeshes()).toContain(lowDetail);
-        // In the next frame, the hidden source, first in the render list, selects the level with its refraction off, but only the
-        // distant instance draws it, with its refraction on.
+        expect(drawCaptureBatches()).toEqual([["distant", "near"]]);
+        // In the next frame, the hidden source, first in the render list, selects the level with its refraction off, the distant instance
+        // with its refraction on, and the near one with its refraction off again: the distant one, which draws nothing, doesn't keep the
+        // near one from drawing the level, and isn't drawn with it.
         refractionDistance = 150;
         (scene as any)._frameId++;
-        const drawnMeshes = drawCaptureMeshes();
-        expect(lowDetailMaterial.subSurface.isRefractionEnabled).toBe(true);
-        expect(drawnMeshes).not.toContain(lowDetail);
+        expect(drawCaptureBatches()).toEqual([["near"]]);
+        getBatch.mockRestore();
+        expect(lowDetailMaterial.subSurface.isRefractionEnabled).toBe(false);
+        // The scene and the other targets reuse the selection made for the distant instance in the frame.
+        expect(distant._internalAbstractMeshDataInfo._currentLOD.get(scene.activeCamera!)?.[0]).toBe(lowDetail);
     });
 
     it("should draw all the submeshes of a mirrored instance into the capture again once the mixed material of its source is replaced", async () => {

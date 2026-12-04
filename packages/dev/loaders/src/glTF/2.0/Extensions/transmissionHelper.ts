@@ -2,6 +2,7 @@ import { type Nullable } from "core/types";
 import { type Material } from "core/Materials/material";
 import { MultiMaterial } from "core/Materials/multiMaterial";
 import { type Scene } from "core/scene";
+import { type Camera } from "core/Cameras/camera";
 import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { type InstancedMesh } from "core/Meshes/instancedMesh";
 import { type Mesh } from "core/Meshes/mesh";
@@ -136,7 +137,8 @@ export class TransmissionHelper {
      * (the target renders a pass per eye in multiview): it is left out of all of them when the material it is now drawn with is
      * translucent, since it would sample the capture it draws into. A mesh drawn through LOD levels is drawn as the mesh selected
      * for its distance to the camera, so the submeshes of that one drawn with a translucent material are left out of a pass (see
-     * _leaveOutTranslucentSubMeshes), without failing the check, which would reset the target's refresh counter.
+     * _leaveOutTranslucentSubMeshes), and the mesh is skipped if none is left (see _skipMeshInPass), without failing the check, which
+     * would reset the target's refresh counter.
      * @param mesh - The mesh
      * @param refreshRate - The target's refresh rate
      * @param preWarm - Whether the target checks its readiness rather than prepares a pass
@@ -163,6 +165,7 @@ export class TransmissionHelper {
             const drawnMesh = this._getMeshDrawnInCapture(mesh);
             // The target draws nothing for the mesh if it draws no submesh of the mesh drawn.
             if (drawnMesh && this._leaveOutTranslucentSubMeshes(drawnMesh)) {
+                this._skipMeshInPass(mesh);
                 return true;
             }
         }
@@ -196,9 +199,11 @@ export class TransmissionHelper {
     // _leaveOutTranslucentSubMeshes). Weak, as the mesh may be one the helper doesn't track.
     private readonly _lodOpaqueSubMeshes = new WeakMap<AbstractMesh, SubMesh[]>();
     // The meshes drawn through LOD levels the pass the opaque RT dispatches has resolved, mapped to whether it draws none of their
-    // submeshes, and the submesh arrays it swapped out of them: they get them back once it is dispatched.
+    // submeshes, and the submesh arrays it swapped out of them, as well as the selections of the frame it unset for the meshes it
+    // skips, mapped to the mesh selected: they get them back once it is dispatched.
     private readonly _lodMeshesResolvedInPass = new Map<AbstractMesh, boolean>();
     private readonly _lodSubMeshesSwappedInPass = new Map<AbstractMesh, SubMesh[]>();
+    private readonly _lodSelectionsUnsetInPass = new Map<[Nullable<AbstractMesh>, number], AbstractMesh>();
 
     /**
      * constructor
@@ -417,14 +422,15 @@ export class TransmissionHelper {
      * mesh's distance to the camera. It is selected as the target selects it next, and recorded for the frame like the target and
      * the scene record it, so that the target doesn't select it again. A selection that runs application code (the scene's custom
      * selector, or the callback of the mesh that has the levels) may change the materials meshes are drawn with in the pass, or their
-     * submeshes: the meshes drawn through LOD levels get their own submeshes back before it, and are resolved again after it (see
-     * _leaveOutTranslucentSubMeshes). The meshes the target dispatched before are dispatched already.
+     * submeshes: the meshes drawn through LOD levels get their own submeshes back before it, and the meshes skipped their selection
+     * for the frame, and they are resolved again after it (see _leaveOutTranslucentSubMeshes). The meshes the target dispatched before
+     * are dispatched already.
      * @param mesh - The mesh
      * @returns The mesh drawn, or null if none is
      */
     private _getMeshDrawnInCapture(mesh: AbstractMesh): Nullable<AbstractMesh> {
         const scene = this._scene;
-        const camera = this._opaqueRenderTarget?.cameraForLOD ?? scene.activeCamera;
+        const camera = this._getCameraForLOD();
         if (!camera) {
             return mesh;
         }
@@ -435,7 +441,7 @@ export class TransmissionHelper {
             const source = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : (mesh as Mesh);
             // Unset unless the application sets them, though typed as always set.
             if (!!scene.customLODSelector || !!source.onLODLevelSelection) {
-                this._restoreLODSubMeshes();
+                this._restoreLODSubMeshesAndSelections();
             }
             const lod = scene.customLODSelector ? scene.customLODSelector(mesh, camera) : mesh.getLOD(camera);
             if (selected) {
@@ -457,11 +463,11 @@ export class TransmissionHelper {
     /**
      * Leave the submeshes of the mesh drawn for a mesh with LOD levels that are drawn with a translucent material out of a pass of the
      * capture: the others are swapped in until the target has dispatched the pass, so that the mesh has its own submeshes again for
-     * whatever runs after (see _restoreLODSubMeshes). They are found by the materials the target draws them with in the pass, rather
-     * than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still drawn for
-     * its source, and a material's transmission can be turned on or off without a notification. They are found once per pass for all
-     * the meshes drawn as the mesh, as the instances of a source that select the same level, unless a selection that may change the
-     * materials comes in between (see _getMeshDrawnInCapture).
+     * whatever runs after (see _restoreLODSubMeshesAndSelections). They are found by the materials the target draws them with in the
+     * pass, rather than by the classification: the mesh may be one the helper doesn't track, as a level removed from the scene is still
+     * drawn for its source, and a material's transmission can be turned on or off without a notification. They are found once per
+     * pass for all the meshes drawn as the mesh, as the instances of a source that select the same level, unless a selection that may
+     * change the materials comes in between (see _getMeshDrawnInCapture).
      * @param drawnMesh - The mesh drawn
      * @returns Whether the target draws none of its submeshes
      */
@@ -503,17 +509,48 @@ export class TransmissionHelper {
     }
 
     /**
-     * Give the meshes drawn through LOD levels the submeshes the pass the opaque target dispatched swapped out of them (see
-     * _leaveOutTranslucentSubMeshes): the rendering manager draws the submeshes dispatched to it, so none is drawn differently, and a
-     * submesh the application adds to such a mesh as the target renders is added to the mesh's own submeshes. The meshes are resolved
-     * again in the next pass, or after a selection that may change their materials (see _getMeshDrawnInCapture).
+     * Get the camera the opaque target selects LOD levels for, as it prepares a pass.
+     * @returns The camera, or null if there is none
      */
-    private _restoreLODSubMeshes(): void {
+    private _getCameraForLOD(): Nullable<Camera> {
+        return this._opaqueRenderTarget?.cameraForLOD ?? this._scene.activeCamera;
+    }
+
+    /**
+     * Have the opaque target skip a mesh of its render list it draws nothing for in a pass before it activates it, as it skips a mesh
+     * no LOD level is selected for. The first instance activated in a pass for a mesh drawn as instances claims its dispatch, and the
+     * others join its batch (see InstancedMesh._activate): one the target draws nothing for would keep a later instance that draws
+     * some submeshes of the mesh from dispatching them, or be drawn with them. The mesh's selection for the frame is unset until the
+     * target has dispatched the pass (see _restoreLODSubMeshesAndSelections), as the scene and the other targets reuse it.
+     * @param mesh - The mesh
+     */
+    private _skipMeshInPass(mesh: AbstractMesh): void {
+        const camera = this._getCameraForLOD();
+        const selected = camera && mesh._internalAbstractMeshDataInfo._currentLOD.get(camera);
+        if (selected && selected[0]) {
+            this._lodSelectionsUnsetInPass.set(selected, selected[0]);
+            selected[0] = null;
+        }
+    }
+
+    /**
+     * Give the meshes drawn through LOD levels the submeshes the pass the opaque target dispatched swapped out of them (see
+     * _leaveOutTranslucentSubMeshes), and the meshes it skipped their selection for the frame (see _skipMeshInPass): the rendering
+     * manager draws the submeshes dispatched to it, so none is drawn differently, and a submesh the application adds to such a mesh
+     * as the target renders is added to the mesh's own submeshes. The meshes are resolved again in the next pass, or after a selection
+     * that may change their materials (see _getMeshDrawnInCapture).
+     */
+    private _restoreLODSubMeshesAndSelections(): void {
         const swappedEntries = this._lodSubMeshesSwappedInPass.entries();
         for (let swappedEntry = swappedEntries.next(); !swappedEntry.done; swappedEntry = swappedEntries.next()) {
             swappedEntry.value[0].subMeshes = swappedEntry.value[1];
         }
+        const unsetEntries = this._lodSelectionsUnsetInPass.entries();
+        for (let unsetEntry = unsetEntries.next(); !unsetEntry.done; unsetEntry = unsetEntries.next()) {
+            unsetEntry.value[0][0] = unsetEntry.value[1];
+        }
         this._lodSubMeshesSwappedInPass.clear();
+        this._lodSelectionsUnsetInPass.clear();
         this._lodMeshesResolvedInPass.clear();
     }
 
@@ -783,8 +820,9 @@ export class TransmissionHelper {
         this._createdTargets.add(this._opaqueRenderTarget);
         this._opaqueRenderTarget.onDisposeObservable.addOnce(() => objectRenderer.dispose());
         objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
-        // The submeshes of the meshes drawn through LOD levels are swapped only for the target's dispatch (see _isMeshReadyForCapture).
-        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshes());
+        // The submeshes of the meshes drawn through LOD levels are swapped, and the selections of those skipped unset, only for the
+        // target's dispatch (see _isMeshReadyForCapture).
+        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
         this._opaqueRenderTarget.ignoreCameraViewport = true;
         this._opaqueRenderTarget.renderList = this._opaqueMeshesCache;
         // The opaque cache holds every opaque mesh of the scene, regardless of the camera currently rendering.
@@ -836,8 +874,9 @@ export class TransmissionHelper {
         this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
             this._scene.environmentIntensity = saveSceneEnvIntensity;
 
-            // A pass the target prepared without dispatching it, if any, swapped submeshes out of meshes drawn through LOD levels.
-            this._restoreLODSubMeshes();
+            // A pass the target prepared without dispatching it, if any, swapped submeshes out of meshes drawn through LOD levels, and
+            // unset the selections of the meshes it skipped.
+            this._restoreLODSubMeshesAndSelections();
             // Restore the full submesh list after the opaque RT render
             const savedEntries = this._savedSubMeshes.entries();
             for (let savedEntry = savedEntries.next(); !savedEntry.done; savedEntry = savedEntries.next()) {
