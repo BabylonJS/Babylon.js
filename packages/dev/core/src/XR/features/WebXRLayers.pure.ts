@@ -1526,11 +1526,11 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const accepted = this._additionsNotInEffect.get(wrappedLayer);
         const sessionManager = this._xrSessionManager;
         // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
-        if (
-            accepted &&
-            (accepted.frame !== sessionManager.currentFrame || accepted.timestamp !== sessionManager.currentTimestamp) &&
-            sessionManager._isLayerInEffect(wrappedLayer.layer)
-        ) {
+        if (accepted && (accepted.frame !== sessionManager.currentFrame || accepted.timestamp !== sessionManager.currentTimestamp)) {
+            // _isLayerInEffect already checks the layers the runtime reports, if it reports any.
+            if (!sessionManager._isLayerInEffect(wrappedLayer.layer)) {
+                return false;
+            }
             this._additionsNotInEffect.delete(wrappedLayer);
             return true;
         }

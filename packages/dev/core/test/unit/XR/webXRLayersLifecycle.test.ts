@@ -2313,14 +2313,16 @@ describe("WebXRLayers lifecycle", () => {
         async ({ backend, reportsLayers }) => {
             const { harness, featuresManager, feature } = await startSession(backend, "promise", reportsLayers);
             let editRuns = 0;
-            const editRenderStateLayers = sessionManager._editRenderStateLayers.bind(sessionManager);
-            vi.spyOn(sessionManager, "_editRenderStateLayers").mockImplementation((edit, ...rest: any[]) =>
-                (editRenderStateLayers as (...args: any[]) => void)(
-                    (layers: readonly XRLayer[]) => {
+            vi.spyOn(sessionManager, "_editRenderStateLayers").mockImplementation((edit, onSettled, adds, stillAdds) =>
+                WebXRSessionManager.prototype._editRenderStateLayers.call(
+                    sessionManager,
+                    (layers) => {
                         editRuns++;
                         return edit(layers);
                     },
-                    ...rest
+                    onSettled,
+                    adds,
+                    stillAdds
                 )
             );
             const projected = vi.spyOn(sessionManager, "_projectedRenderStateLayers", "get");
@@ -2384,6 +2386,40 @@ describe("WebXRLayers lifecycle", () => {
             expect((sessionManager as any)._removeRetirementObservers).toBeNull();
         }
     );
+
+    // An addition the session accepted in an earlier frame and an app request superseded before it took effect: each XR frame
+    // checks the reported layers once for the waiting quad (WebXRSessionManager._isLayerInEffect), not a second time.
+    it.each(backends)("%s, promise host: a quad whose accepted addition an app request superseded is checked against the reported layers once per XR frame", async (backend) => {
+        const { harness, feature } = await startSession(backend, "promise");
+        const held = harness.holdEveryRequest();
+        const quad = feature.createQuadLayer()!;
+        const quadLayer = quad.layer as unknown as MockLayer;
+        sessionManager.updateRenderStateAsync({ layers: [...harness.renderState.layers, harness.createLayer("app")] } as unknown as XRRenderState).catch(() => {});
+        expect(held).toHaveLength(2);
+        while (held.length) {
+            held.shift()!.resolve();
+            await flush();
+        }
+        harness.frame();
+        expect(harness.renderState.layers).not.toContain(quadLayer);
+        expect(((feature as any)._additionsNotInEffect as Map<unknown, unknown>).has(quad)).toBe(true);
+
+        const reported = [...harness.renderState.layers];
+        harness.renderState.layers = reported;
+        const includes = vi.spyOn(reported, "includes");
+        const frames = 5;
+        for (let frame = 0; frame < frames; frame++) {
+            harness.frame();
+            await flush();
+        }
+        expect(includes.mock.calls.filter((call) => call[0] === quadLayer)).toHaveLength(frames);
+        expect(harness.binding.getSubImage.mock.calls.filter((call) => call[0] === quadLayer)).toHaveLength(0);
+        expect(harness.rejectedSubImages).toEqual([]);
+
+        harness.markEnded();
+        await sessionManager.exitXRAsync();
+        await flush();
+    });
 
     // A runtime that does not report `renderState.layers` gives no way to see a layer the app put in the render state on the
     // XRSession directly: a layer that no request accepted through the session manager held must not be destroyed before
@@ -2561,11 +2597,11 @@ describe("WebXRLayers lifecycle", () => {
                 quad.transformNode.onDisposeObservable.add(disposeAgain);
             }
             const failure = new Error("render target disposal failed");
-            const disposeProviderOriginal = provider.dispose.bind(provider);
+            const disposeProviderOriginal = provider.dispose;
             const disposeProvider = vi.spyOn(provider, "dispose");
             if (failsOnce) {
                 disposeProvider.mockImplementationOnce(() => {
-                    disposeProviderOriginal();
+                    disposeProviderOriginal.call(provider);
                     throw failure;
                 });
             }
