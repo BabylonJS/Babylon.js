@@ -477,15 +477,21 @@ export class PrePassRenderer {
 
         this.renderTargets.push(rt);
 
+        // Render targets that inherit the scene's camera are configured for the scene's active camera at this point when the new one inherits it,
+        // as that camera draws it: a direct render() outside the frame can draw it with a camera other than the one of the last check. Otherwise
+        // the cameras of the current configuration are kept: the scene's active camera at this point can be the new render target's own camera.
+        const inheritedCamera =
+            renderTargetTexture?.useCameraPostProcesses && !renderTargetTexture.activeCamera && !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate)
+                ? this._scene.activeCamera
+                : this._inheritedCameraForUpdate;
         if (this._enabled) {
-            // Configure the new render target for the cameras of the current configuration rather than the camera drawing at this point.
-            this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+            this._update(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate);
         } else if (!this._isDirty) {
             // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the other
             // render targets and the materials need what they needed at the last update.
             this._cameraRequirements.push(null);
-            if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+            if (!this._meetsRequirements(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate)) {
+                this._update(this._cameraForUpdate, inheritedCamera, this._camerasForUpdate);
             }
         }
 

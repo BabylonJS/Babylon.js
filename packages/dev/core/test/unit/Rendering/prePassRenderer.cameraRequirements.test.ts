@@ -775,4 +775,31 @@ describe("PrePassRenderer camera requirements", () => {
         scene.render();
         expect(scene.activeCamera).toBe(other);
     });
+
+    it("configures a new render target that inherits the scene's camera for the camera drawing it when it is rendered directly after a camera switch", () => {
+        // The viewport's effect needs velocity, as object motion blur does, and the other camera's effect needs the normal and depth attachments,
+        // as SSAO2 does.
+        const viewport = scene.activeCamera!;
+        addEffect(viewport, "velocity", [Constants.PREPASS_VELOCITY_TEXTURE_TYPE]);
+        const other = new FreeCamera("other", Vector3.Zero(), scene);
+        addEffect(other, "effect", [Constants.PREPASS_NORMAL_TEXTURE_TYPE, Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.getIndex(Constants.PREPASS_NORMAL_TEXTURE_TYPE)).toBe(-1);
+
+        // The scene switches to the other camera, and a new render target using the scene camera's post-processes is rendered directly, before the
+        // next frame: its first draw creates its prepass target.
+        scene.activeCamera = other;
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        target.useCameraPostProcesses = true;
+        let atDraw: (ReturnType<typeof readPrePass> & { target: boolean }) | undefined;
+        target.onAfterRenderObservable.addOnce(() => {
+            atDraw = { ...readPrePass(scene.activeCamera!), target: !!target._prePassRenderTarget?.enabled };
+        });
+        target.render();
+
+        expect(atDraw).toEqual({ camera: "other", enabled: true, normal: true, depth: true, target: true });
+    });
 });
