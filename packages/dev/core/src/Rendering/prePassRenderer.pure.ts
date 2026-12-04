@@ -333,6 +333,8 @@ export class PrePassRenderer {
     private _isUpdating = false;
     /** The render targets created while an update configures the prepass, whose camera it uses until it has recorded the requirements */
     private readonly _renderTargetsCreatedDuringUpdate: PrePassRenderTarget[] = [];
+    /** Whether the update configuring the prepass, if any, is that of a new render target, drawn by the scene's active camera */
+    private _isUpdatingForCreatedRenderTarget = false;
     /**
      * Whether the observers of the image processing configuration are notified of whether image processing is applied by post-process: null if
      * not, otherwise whether the notification is that of an update
@@ -504,31 +506,36 @@ export class PrePassRenderer {
         // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
         // requirement may then not match the cameras of the last check, so the next check compares the requirements again.
         const activeCamera = this._scene.activeCamera;
-        if (
-            renderTargetTexture?.useCameraPostProcesses &&
+        const drawnByActiveCamera =
+            !!renderTargetTexture?.useCameraPostProcesses &&
             !renderTargetTexture.activeCamera &&
             !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate) &&
-            activeCamera !== this._inheritedCameraForUpdate
-        ) {
-            this._createdRenderTargetCameras.set(rt, activeCamera);
-        }
+            activeCamera !== this._inheritedCameraForUpdate;
 
         // A render target created while an update configures the prepass (by a registration hook or an effect creating its post-process) is
-        // configured by that update, or by the next check if the update recorded the requirements already.
+        // configured by that update, or by the next check if the update recorded the requirements already. It is drawn by the scene's active camera
+        // if that update is the one of a new render target drawn by it, and otherwise with the cameras of the update, such as a screenshot camera
+        // that is not active yet.
         if (this._isUpdating) {
+            if (drawnByActiveCamera && this._isUpdatingForCreatedRenderTarget) {
+                this._createdRenderTargetCameras.set(rt, activeCamera);
+            }
             this._renderTargetsCreatedDuringUpdate.push(rt);
             return rt;
         }
 
+        if (drawnByActiveCamera) {
+            this._createdRenderTargetCameras.set(rt, activeCamera);
+        }
         try {
             if (this._enabled) {
-                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+                this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true);
             } else if (!this._isDirty) {
                 // A clean disabled prepass stays as it is, without updating the materials, if the new render target needs nothing from it and the
                 // other render targets and the materials need what they needed at the last update.
                 this._cameraRequirements.push(null);
                 if (!this._meetsRequirements(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate)) {
-                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate);
+                    this._update(this._cameraForUpdate, this._inheritedCameraForUpdate, this._camerasForUpdate, true);
                 }
             }
         } finally {
@@ -1374,7 +1381,14 @@ export class PrePassRenderer {
         return true;
     }
 
-    private _update(camera = this._getCameraForUpdate(), inheritedCamera = this._scene.activeCamera, cameras = this._scene.activeCameras) {
+    /**
+     * Updates the prepass for some cameras, and notifies the observers of the image processing configuration.
+     * @param camera The camera used for the scene prepass
+     * @param inheritedCamera The camera used by render targets that inherit the active camera
+     * @param cameras The active cameras that draw the render targets in their custom render targets
+     * @param forCreatedRenderTarget Whether the update is that of a new render target, drawn by the scene's active camera
+     */
+    private _update(camera = this._getCameraForUpdate(), inheritedCamera = this._scene.activeCamera, cameras = this._scene.activeCameras, forCreatedRenderTarget = false) {
         // A render target that a registration hook or an effect creates and draws during the update, which can clear a dirty prepass, does not
         // start the update again: the update in progress, or the next check, configures it.
         if (this._isUpdating) {
@@ -1383,10 +1397,12 @@ export class PrePassRenderer {
 
         let applyByPostProcess: boolean;
         this._isUpdating = true;
+        this._isUpdatingForCreatedRenderTarget = forCreatedRenderTarget;
         try {
             applyByPostProcess = this._updateRenderTargets(camera, inheritedCamera, cameras);
         } finally {
             this._isUpdating = false;
+            this._isUpdatingForCreatedRenderTarget = false;
             // The render targets created meanwhile were configured for the camera drawing them, until the requirements were recorded.
             for (let i = 0; i < this._renderTargetsCreatedDuringUpdate.length; i++) {
                 if (this._createdRenderTargetCameras.delete(this._renderTargetsCreatedDuringUpdate[i])) {
