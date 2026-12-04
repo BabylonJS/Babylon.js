@@ -153,12 +153,12 @@ describe("Babylon Scene", () => {
             }
         });
         const clears: boolean[] = [];
-        const clear = subject.clear.bind(subject);
+        const clear = subject.clear;
         subject.clear = (color, backBuffer, depth, stencil) => {
             if (color === output.clearColor) {
                 clears.push(backBuffer);
             }
-            clear(color, backBuffer, depth, stencil);
+            clear.call(subject, color, backBuffer, depth, stencil);
         };
         scene.render();
 
