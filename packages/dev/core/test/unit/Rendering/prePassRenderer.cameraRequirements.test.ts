@@ -890,4 +890,35 @@ describe("PrePassRenderer camera requirements", () => {
         expect(prePassRenderer.enabled).toBe(true);
         expect(target._prePassRenderTarget.enabled).toBe(true);
     });
+
+    it("configures a new render target for the camera drawing it when an observer of its update creates another render target", () => {
+        // The viewport has image processing, so the update for a new render target notifies the observers of the image processing configuration,
+        // and the camera drawing the new render target has an effect that needs depth.
+        const viewport = scene.activeCamera!;
+        new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        const drawing = new FreeCamera("drawing", Vector3.Zero(), scene);
+        addEffect(drawing, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        prePassRenderer.update();
+        expect(scene.imageProcessingConfiguration.applyByPostProcess).toBe(true);
+
+        // An observer of that notification marks the prepass as dirty and creates another render target, which has no camera post-processes:
+        // as the prepass is dirty, that render target is created without updating it.
+        let inner: Nullable<PrePassRenderTarget> = null;
+        scene.imageProcessingConfiguration.onUpdateParameters.addOnce(() => {
+            prePassRenderer.markAsDirty();
+            inner = prePassRenderer._createRenderTarget("inner_prePassRTT", new RenderTargetTexture("inner", 16, scene));
+        });
+        scene.activeCamera = drawing;
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.useCameraPostProcesses = true;
+        target._prePassRenderTarget = prePassRenderer._createRenderTarget("target_prePassRTT", target);
+
+        // The rest of the update still configures the new render target for the drawing camera.
+        expect(inner).not.toBeNull();
+        expect(target._prePassRenderTarget.enabled).toBe(true);
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+    });
 });

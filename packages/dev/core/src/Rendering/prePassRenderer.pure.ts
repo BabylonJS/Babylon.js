@@ -486,13 +486,16 @@ export class PrePassRenderer {
         // The render targets are configured for the cameras of the current configuration, except a new one that inherits the scene's camera: the
         // scene's active camera at this point draws it, and a direct render() outside the frame can have changed it since the last check. Its
         // requirement then does not match the cameras of the last check, so the next check updates the prepass.
+        // An observer notified during the update can create another render target: the configuration of this one is restored after it.
+        const enclosingRenderTarget = this._createdRenderTarget;
+        const enclosingRenderTargetCamera = this._createdRenderTargetCamera;
         const activeCamera = this._scene.activeCamera;
-        if (
-            renderTargetTexture?.useCameraPostProcesses &&
+        const configuredForActiveCamera =
+            !!renderTargetTexture?.useCameraPostProcesses &&
             !renderTargetTexture.activeCamera &&
             !this._getOwnerCamera(renderTargetTexture, this._camerasForUpdate) &&
-            activeCamera !== this._inheritedCameraForUpdate
-        ) {
+            activeCamera !== this._inheritedCameraForUpdate;
+        if (configuredForActiveCamera) {
             this._createdRenderTarget = rt;
             this._createdRenderTargetCamera = activeCamera;
         }
@@ -508,9 +511,9 @@ export class PrePassRenderer {
                 }
             }
         } finally {
-            if (this._createdRenderTarget) {
-                this._createdRenderTarget = null;
-                this._createdRenderTargetCamera = null;
+            if (configuredForActiveCamera) {
+                this._createdRenderTarget = enclosingRenderTarget;
+                this._createdRenderTargetCamera = enclosingRenderTargetCamera;
                 this._hasStaleRequirements = true;
             }
         }
