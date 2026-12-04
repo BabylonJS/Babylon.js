@@ -1071,6 +1071,8 @@ export class Texture extends BaseTexture {
             useSRGBBuffer: this._useSRGBBuffer,
             forcedExtension: this._forcedExtension,
             internalTexture,
+            // An image has no gamma space until a wrapper first reads it, and then takes that wrapper's.
+            gammaSpace: this._gammaSpace,
         };
 
         // When no URL can recreate the image, the clone shares it. Take the clone's reference first,
