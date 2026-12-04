@@ -135,7 +135,8 @@ export class TransmissionHelper {
      * check after a readiness check, which renders nothing. Until then it stays in the render list, and each pass visits it again
      * (the target renders a pass per eye in multiview): it is left out of all of them when the material it is now drawn with is
      * translucent, since it would sample the capture it draws into. A mesh drawn through LOD levels is drawn as the mesh selected
-     * for its distance to the camera, so is left out of a pass when that one's materials are translucent.
+     * for its distance to the camera, so is left out of a pass when that one's materials are translucent: the target draws no
+     * submesh of that one, without failing the check, which would reset its refresh counter.
      * @param mesh - The mesh
      * @param refreshRate - The target's refresh rate
      * @param preWarm - Whether the target checks its readiness rather than prepares a pass
@@ -161,7 +162,14 @@ export class TransmissionHelper {
         if (drawnThroughLODLevels && !preWarm) {
             const drawnMesh = this._getMeshDrawnInCapture(mesh);
             if (drawnMesh && this._translucentMeshes.has(drawnMesh)) {
-                return false;
+                // The target draws the submeshes of the mesh drawn, so it draws nothing of it until it is unbound, when they are
+                // restored. Failing the check instead would reset the target's refresh counter, so a target refreshed every few
+                // frames would render every frame for as long as the mesh is left out.
+                if (!this._savedSubMeshes.has(drawnMesh)) {
+                    this._savedSubMeshes.set(drawnMesh, drawnMesh.subMeshes);
+                }
+                drawnMesh.subMeshes = TransmissionHelper._NoSubMeshes;
+                return true;
             }
         }
         // What the target checks without this function.
@@ -188,7 +196,10 @@ export class TransmissionHelper {
     // Precomputed opaque-only submesh arrays for mixed meshes, swapped in
     // during the opaque RT render to avoid per-frame allocations.
     private _opaqueOnlySubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
+    // The submesh arrays of the meshes the opaque RT draws only part of, or nothing of, swapped out until it is unbound.
     private _savedSubMeshes: Map<AbstractMesh, SubMesh[]> = new Map();
+    // Swapped in for the meshes the opaque RT draws nothing of (see _isMeshReadyForCapture).
+    private static readonly _NoSubMeshes: SubMesh[] = [];
 
     /**
      * constructor

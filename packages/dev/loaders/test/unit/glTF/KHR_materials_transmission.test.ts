@@ -608,7 +608,7 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         }
     });
 
-    it("should draw an instance into the capture as the LOD level selected for its distance, whatever its source's material", async () => {
+    it("should draw an instance into the capture as the LOD level selected for its distance, whatever its source's material, without resetting the refresh counter", async () => {
         await ImportMeshAsync(`data:${buildTransmissionGltf()}`, scene);
         await scene.whenReadyAsync();
 
@@ -624,14 +624,23 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         const distant = source.createInstance("distant");
         distant.position.z = 100;
         await scene.whenReadyAsync();
+        const target = helper.getOpaqueTarget();
+        const sourceSubMeshes = source.subMeshes;
+        const lowDetailSubMeshes = lowDetail.subMeshes;
         const drawCapture = () => {
             for (const mesh of [source, near, distant]) {
                 mesh.computeWorldMatrix(true);
             }
+            // Refreshed every other frame, the target renders in this frame and not in the next one, as long as it captures without a reset.
+            target.refreshRate = 2;
+            expect(target._shouldRender()).toBe(true);
             const render = vi.spyOn(Mesh.prototype, "render");
-            helper.getOpaqueTarget().render();
+            target.render();
             const drawnMeshes = new Set(render.mock.calls.map(([subMesh]) => subMesh.getMesh()));
             render.mockRestore();
+            expect(target._shouldRender()).toBe(false);
+            expect(source.subMeshes).toBe(sourceSubMeshes);
+            expect(lowDetail.subMeshes).toBe(lowDetailSubMeshes);
             return drawnMeshes;
         };
 
