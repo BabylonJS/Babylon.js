@@ -767,13 +767,19 @@ describe("PrePassRenderer camera requirements", () => {
         scene.render();
         expect(scene.activeCamera).toBe(third);
 
-        // The same switches from the viewport, which is disposed after the draw.
+        // The same switches from the viewport, which is disposed after the draw. The other camera, which drew, stays active, and the observers of
+        // the camera change are notified of it rather than last hearing of the viewport.
         scene.activeCamera = viewport;
         scene.onAfterRenderObservable.addOnce(() => {
             viewport.dispose();
         });
+        const notified: Nullable<Camera>[] = [];
+        scene.onActiveCameraChanged.add(() => {
+            notified.push(scene.activeCamera);
+        });
         scene.render();
         expect(scene.activeCamera).toBe(other);
+        expect(notified[notified.length - 1]).toBe(other);
     });
 
     it("keeps active cameras changed in place during the frame rather than the cameras that an observer of the fourth check after the render targets selected", () => {
