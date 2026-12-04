@@ -293,9 +293,9 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         const material = createMaterial("specular", texture);
         expect(texture.getInternalTexture()).toBeNull();
         // The engine allocates the internal texture once the texture starts loading.
-        const createTexture = engine.createTexture.bind(engine);
+        const createTexture = engine.createTexture;
         vi.spyOn(engine, "createTexture").mockImplementation((...args: Parameters<NullEngine["createTexture"]>) => {
-            const internal = createTexture(...args);
+            const internal = createTexture.call(engine, ...args);
             vi.spyOn(internal, "getEngine").mockReturnValue({} as ReturnType<InternalTexture["getEngine"]>);
             return internal;
         });
