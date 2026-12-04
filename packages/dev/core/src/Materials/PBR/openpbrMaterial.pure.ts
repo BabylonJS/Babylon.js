@@ -94,6 +94,22 @@ function _GetComponentCount(value: PropertyType): number {
     throw new Error("Unsupported OpenPBR property type.");
 }
 
+/**
+ * Whether a texture is a DynamicTexture or a subclass of one, such as the GUI's AdvancedDynamicTexture.
+ * Subclasses can return their own class name, so this checks the class name each class in the chain declares.
+ * Comparing names avoids importing DynamicTexture, which this module does not otherwise depend on.
+ * @param texture defines the texture to check
+ * @returns true if the texture is a DynamicTexture
+ */
+function _IsDynamicTexture(texture: BaseTexture): boolean {
+    for (let proto = Object.getPrototypeOf(texture); proto; proto = Object.getPrototypeOf(proto)) {
+        if (Object.prototype.hasOwnProperty.call(proto, "getClassName") && proto.getClassName.call(texture) === "DynamicTexture") {
+            return true;
+        }
+    }
+    return false;
+}
+
 class Uniform {
     public name: string;
     public numComponents: number;
@@ -2263,10 +2279,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             if (!copy) {
                 const source = texture.getInternalTexture()?.source;
                 // Babylon Native creates a dynamic texture's image as a raw texture, so check the wrapper as well.
-                // The class name avoids importing DynamicTexture, which this module does not otherwise depend on.
                 const isLiveTexture =
                     texture.isRenderTarget ||
-                    texture.getClassName() === "DynamicTexture" ||
+                    _IsDynamicTexture(texture) ||
                     source === InternalTextureSource.RenderTarget ||
                     source === InternalTextureSource.MultiRenderTarget ||
                     source === InternalTextureSource.Depth ||

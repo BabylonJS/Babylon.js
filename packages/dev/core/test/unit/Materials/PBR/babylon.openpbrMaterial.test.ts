@@ -357,13 +357,23 @@ describe("OpenPBRMaterial", () => {
             expect(dispose).not.toHaveBeenCalled();
         });
 
-        it("keeps a dynamic texture bound to the clone when its image is a raw texture, as on Babylon Native", () => {
+        // A subclass with its own class name, as AdvancedDynamicTexture is in the GUI package.
+        class SubclassedDynamicTexture extends DynamicTexture {
+            public override getClassName(): string {
+                return "SubclassedDynamicTexture";
+            }
+        }
+
+        it.each([
+            ["a dynamic texture", DynamicTexture],
+            ["a dynamic texture subclass", SubclassedDynamicTexture],
+        ])("keeps %s bound to the clone when its image is a raw texture, as on Babylon Native", (_, DynamicTextureClass) => {
             // Babylon Native creates the image of a dynamic texture as a raw texture.
             vi.spyOn(engine, "createDynamicTexture").mockImplementation((width, height, generateMipMaps, samplingMode) =>
                 engine.createRawTexture(new Uint8Array(width * height * 4), width, height, Constants.TEXTUREFORMAT_RGBA, generateMipMaps, false, samplingMode)
             );
             vi.spyOn(engine, "createCanvas").mockReturnValue({ width: 0, height: 0, getContext: () => ({}) } as unknown as ICanvas);
-            const texture = new DynamicTexture("dynamic", 16, scene);
+            const texture = new DynamicTextureClass("dynamic", 16, scene);
             expect(texture.getInternalTexture()?.source).toBe(InternalTextureSource.Raw);
             const cloneTexture = vi.spyOn(texture, "clone");
             const material = new OpenPBRMaterial("mat", scene);
