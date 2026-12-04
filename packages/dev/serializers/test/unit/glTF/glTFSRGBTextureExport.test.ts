@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, type Mock, type MockInstance, vi } from "vitest";
 import { Constants } from "core/Engines/constants";
+import { Engine } from "core/Engines/engine";
 import { NullEngine } from "core/Engines/nullEngine";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type InternalTexture } from "core/Materials/Textures/internalTexture";
@@ -9,6 +10,7 @@ import { Texture } from "core/Materials/Textures/texture";
 import { type Material } from "core/Materials/material";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { TransformNode } from "core/Meshes/transformNode";
+import { DDSTools } from "core/Misc/dds";
 import { Logger } from "core/Misc/logger";
 import { Tools } from "core/Misc/tools";
 import { Scene } from "core/scene";
@@ -18,7 +20,8 @@ import { GLTF2Export } from "serializers/glTF/2.0";
 import { GLTFExporter } from "serializers/glTF/2.0/glTFExporter";
 import { RegisterKHR_interactivity } from "serializers/glTF/2.0/Extensions/KHR_interactivity.pure";
 import { EncodeImageAsync } from "core/Misc/dumpTools";
-import { EncodeLinearRGBAsSRGB, ReadTexelsAsSRGBAsync, StoresSRGB } from "serializers/exportImageUtils";
+import { EncodeLinearRGBAsSRGB, GetUnreadableTexelsReason, ReadTexelsAsSRGBAsync, StoresSRGB } from "serializers/exportImageUtils";
+import { CreateMockWebGL2Canvas } from "../../../../core/test/unit/Engines/mockWebGL2Canvas";
 
 // Without a GPU, images cannot be encoded, so they are written as their raw RGBA texels.
 vi.mock("core/Misc/dumpTools", async (importOriginal) => {
@@ -71,7 +74,62 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
     afterEach(() => {
         scene.dispose();
         engine.dispose();
+        for (const webGLEngine of webGLEngines.splice(0)) {
+            webGLEngine.dispose();
+        }
+        vi.unstubAllGlobals();
+        loadFile?.mockRestore();
+        loadFile = undefined;
     });
+
+    // Tools.LoadFileAsync, as GetCachedImageAsync calls it for an image file
+    type LoadFile = { LoadFileAsync: (url: string) => Promise<ArrayBuffer> };
+    let loadFile: MockInstance<LoadFile["LoadFileAsync"]> | undefined;
+
+    // Fetches image files with the given implementation, until the test ends
+    function mockLoadFile(implementation: (url: string) => Promise<ArrayBuffer>) {
+        loadFile = vi.spyOn(Tools as unknown as LoadFile, "LoadFileAsync").mockImplementation(implementation);
+        return loadFile;
+    }
+
+    // WebGL 2 engines on a mocked context with S3TC support, whose texture uploads run as on a GPU
+    const webGLEngines: Engine[] = [];
+
+    function createWebGLEngine(): Engine {
+        vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
+        const { canvas, context, getExtension } = CreateMockWebGL2Canvas();
+        (getExtension as unknown as Mock<(name: string) => unknown>).mockImplementation((name: string) =>
+            name === "WEBGL_compressed_texture_s3tc" ? { COMPRESSED_RGBA_S3TC_DXT5_EXT: Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5 } : null
+        );
+        Object.assign(context, { createTexture: () => ({}) });
+        // Without context loss handling, WebGL keeps no record of a raw texture's compression to restore it
+        const webGLEngine = new Engine(canvas, false, { doNotHandleContextLost: true });
+        webGLEngines.push(webGLEngine);
+        return webGLEngine;
+    }
+
+    // Gives a texture a WebGL internal texture, keeping its cached image file, and uploads its texels to it.
+    function uploadOnWebGL(texture: Texture, upload: (webGLEngine: Engine, internal: InternalTexture) => void): void {
+        const webGLEngine = createWebGLEngine();
+        const previous = texture.getInternalTexture()!;
+        const internal = webGLEngine.createRawTexture(null, 4, 4, Constants.TEXTUREFORMAT_RGBA, false, false, Constants.TEXTURE_NEAREST_SAMPLINGMODE);
+        internal._source = previous._source;
+        internal.url = previous.url;
+        internal._buffer = previous._buffer;
+        upload(webGLEngine, internal);
+        texture._texture = internal;
+    }
+
+    // A 4x4 DXT5 DDS file with one level
+    function createDXT5DDS(): Uint8Array {
+        const header = new Int32Array(32);
+        header.set([0x20534444, 124, 0x1 | 0x2 | 0x4 | 0x1000, 4, 4]);
+        header.set([32, 0x4, 0x35545844], 19);
+        header[27] = 0x1000;
+        const file = new Uint8Array(128 + 16);
+        file.set(new Uint8Array(header.buffer));
+        return file;
+    }
 
     // Reports a texture's engine as not being a NullEngine, so that the exporter treats its texels as readable.
     function makeReadable(texture: Texture): void {
@@ -313,7 +371,10 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
     });
 
     // A 2x2 linear float texture with nonzero RGB and alpha, whose engine can or cannot render to (and so read back) float textures.
-    function createFloatTexture(name: string, format: number, renderable: boolean, engine: { isWebGPU?: boolean; version?: number } = { version: 2 }): RawTexture {
+    // WebGL 2, which reads float texels back from a framebuffer
+    const WebGL2 = { version: 2, _gl: {} };
+
+    function createFloatTexture(name: string, format: number, renderable: boolean, engine: { isWebGPU?: boolean; version?: number; _gl?: object } = WebGL2): RawTexture {
         const texels = Float32Array.from({ length: 16 }, (_, i) => (i + 1) / 16);
         const texture = new RawTexture(texels, 2, 2, format, scene, false, false, Texture.NEAREST_SAMPLINGMODE, Constants.TEXTURETYPE_FLOAT);
         texture.name = name;
@@ -323,7 +384,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         return texture;
     }
 
-    function mockFloatRender(texture: Texture, renderable: boolean, engine: { isWebGPU?: boolean; version?: number } = { version: 2 }): void {
+    function mockFloatRender(texture: Texture, renderable: boolean, engine: { isWebGPU?: boolean; version?: number; _gl?: object } = WebGL2): void {
         vi.spyOn(texture.getInternalTexture()!, "getEngine").mockReturnValue({
             ...engine,
             getCaps: () => ({ textureFloatRender: renderable, textureHalfFloatRender: renderable }),
@@ -348,9 +409,29 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         ["linear RGB float texture on WebGL 2", "float", (texture) => makeFloat(texture, Constants.TEXTUREFORMAT_RGB, true)],
         ["linear compressed texture", "compressed", (texture) => (texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5)],
         [
-            "linear raw texture uploaded compressed with an RGBA format",
+            "linear raw texture updated with compressed texels on WebGL without context loss handling",
             "compressed",
-            (texture) => engine.updateRawTexture(texture.getInternalTexture(), new Uint8Array(16), Constants.TEXTUREFORMAT_RGBA, false, "COMPRESSED_RGBA_S3TC_DXT5_EXT"),
+            (texture) =>
+                uploadOnWebGL(texture, (webGLEngine, internal) =>
+                    webGLEngine.updateRawTexture(
+                        internal,
+                        new Uint8Array(16),
+                        Constants.TEXTUREFORMAT_RGBA,
+                        false,
+                        "COMPRESSED_RGBA_S3TC_DXT5_EXT",
+                        Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                        false
+                    )
+                ),
+        ],
+        [
+            "linear DDS texture with compressed texels on WebGL",
+            "compressed",
+            (texture) =>
+                uploadOnWebGL(texture, (webGLEngine, internal) => {
+                    const file = createDXT5DDS();
+                    DDSTools.UploadDDSLevels(webGLEngine, internal, file, DDSTools.GetDDSInfo(file), false, 1);
+                }),
         ],
         ["compressed texture that stores sRGB", "compressed", (texture) => (texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT)],
         ["linear 3D texture", "3D", (texture) => (texture.getInternalTexture()!.is3D = true)],
@@ -481,9 +562,6 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         }
     );
 
-    // Tools.LoadFileAsync, as GetCachedImageAsync calls it for an image file
-    type LoadFile = { LoadFileAsync: (url: string) => Promise<ArrayBuffer> };
-
     // A texture whose cached image file is fetched from its URL, which a NullEngine loads without reading texels back
     function createUrlTexture(name: string, slot: (material: PBRMaterial, texture: Texture) => void, materials = 1): Texture {
         const texture = new Texture(`${name}.png`, scene, { invertY: false });
@@ -500,13 +578,16 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         makeReadable(texture);
         unreadableCauses[2][2](texture);
         // Only the first fetch succeeds.
-        const loadFile = vi
-            .spyOn(Tools as unknown as LoadFile, "LoadFileAsync")
-            .mockResolvedValueOnce(OnePixelRedPng.slice().buffer)
-            .mockRejectedValue(new Error("offline"));
+        let fetches = 0;
+        const fetch = mockLoadFile(async () => {
+            if (fetches++ > 0) {
+                throw new Error("offline");
+            }
+            return OnePixelRedPng.slice().buffer;
+        });
         const { gltf, specular, imageTexelsAsync } = await exportAsync();
 
-        expect(loadFile).toHaveBeenCalledTimes(1);
+        expect(fetch).toHaveBeenCalledTimes(1);
         const materials = scene.materials.filter((material) => material.name.startsWith("specular"));
         expect(materials.map((material) => specular(material).weight)).toEqual([0, 0]);
         expect(gltf.images).toHaveLength(1);
@@ -518,7 +599,7 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
         const replacementPng = OnePixelRedPng.slice();
         // Other bytes, which the export copies without decoding them
         replacementPng[replacementPng.length - 1] ^= 0xff;
-        vi.spyOn(Tools as unknown as LoadFile, "LoadFileAsync").mockImplementation(async (url: string) => {
+        mockLoadFile(async (url: string) => {
             if (url === "original.png") {
                 // The texture's image is replaced while its original file is fetched.
                 texture.updateURL("replacement.png");
@@ -555,6 +636,106 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
             }
         }
     );
+
+    it("does not read back the image that replaces a readable texture's image while its cached image file is fetched", async () => {
+        const texture = createUrlTexture("original", specularSlots[1][1]);
+        makeReadable(texture);
+        const readPixels = vi.spyOn(texture, "readPixels");
+        const checkEngineState = watchEngineState();
+        mockLoadFile(async (url: string) => {
+            if (url === "original.png") {
+                // The texture's image is replaced with a compressed one while its original file is fetched, which fails.
+                texture.updateURL("replacement.png");
+                makeReadable(texture);
+                texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+            }
+            throw new Error("offline");
+        });
+        const warn = vi.spyOn(Logger, "Warn");
+        try {
+            const { specular } = await exportAsync();
+
+            expect(readPixels).not.toHaveBeenCalled();
+            checkEngineState();
+            expect(specular(scene.materials.find((material) => material.name === "specular0")!).weight).toBeUndefined();
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Texture "original.png" is not exported, since its compressed texels cannot be read back without drawing`));
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("omits a texture whose image is replaced each time it is checked, after a few checks", async () => {
+        const texture = createUrlTexture("replaced0", specularSlots[1][1]);
+        let replacements = 0;
+        mockLoadFile(async () => {
+            // Each fetch takes a while, during which the texture's image is replaced
+            await new Promise((resolve) => setTimeout(resolve));
+            texture.updateURL(`replaced${++replacements}.png`);
+            return OnePixelRedPng.slice().buffer;
+        });
+        const warn = vi.spyOn(Logger, "Warn");
+        try {
+            const { gltf, specular } = await Promise.race([
+                exportAsync(),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the export did not finish")), 1000)),
+            ]);
+
+            // The first check, and three more
+            expect(replacements).toBe(4);
+            expect(gltf.images ?? []).toHaveLength(0);
+            expect(specular(scene.materials.find((material) => material.name === "specular0")!).weight).toBeUndefined();
+            expect(warn).toHaveBeenCalledWith(`Texture "replaced0.png" is not exported, since its image was replaced while it was exported.`);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("exports a KTX2 image file that materials share once, as one texture", async () => {
+        const texture = new Texture("basis.ktx2", scene, { invertY: false });
+        texture.gammaSpace = false;
+        // The file's bytes, which the export copies without decoding them
+        texture.getInternalTexture()!._buffer = OnePixelRedPng;
+        (texture as any)._mimeType = "image/ktx2";
+        makeReadable(texture);
+        texture.getInternalTexture()!.format = Constants.TEXTUREFORMAT_COMPRESSED_RGBA_S3TC_DXT5;
+        for (const name of ["first", "second"]) {
+            const material = createMaterial(name, texture);
+            specularSlots[1][1](material, texture);
+        }
+        const { gltf, specular } = await exportAsync();
+
+        // KHR_texture_basisu moves the image of the texture into the extension.
+        expect(gltf.textures).toEqual([{ sampler: 0, extensions: { KHR_texture_basisu: { source: 0 } } }]);
+        expect(scene.materials.filter((material) => material instanceof PBRMaterial).map((material) => specular(material).weight)).toEqual([0, 0]);
+    });
+
+    it("reads back an RGB float texture on Babylon Native, which has no WebGL context", async () => {
+        const texture = createFloatTexture("nativeRgb", Constants.TEXTUREFORMAT_RGB, true, { version: 2 });
+        // Native stores an RGB float texture as RGBA, and reads it back so.
+        const readPixels = vi.spyOn(texture, "readPixels").mockImplementation(async () => new Float32Array(16).fill(0.5));
+
+        expect(GetUnreadableTexelsReason(texture)).toBeNull();
+        expect(Array.from(await ReadTexelsAsSRGBAsync(texture))).toEqual([188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128, 188, 188, 188, 128]);
+        expect(readPixels).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads back a raw texture whose compressed texels WebGL replaced with uncompressed ones", () => {
+        const texture = createTexture("decompressed", linearTexels, true);
+        uploadOnWebGL(texture, (webGLEngine, internal) => {
+            webGLEngine.updateRawTexture(
+                internal,
+                new Uint8Array(16),
+                Constants.TEXTUREFORMAT_RGBA,
+                false,
+                "COMPRESSED_RGBA_S3TC_DXT5_EXT",
+                Constants.TEXTURETYPE_UNSIGNED_BYTE,
+                false
+            );
+            webGLEngine.updateRawTexture(internal, new Uint8Array(64), Constants.TEXTUREFORMAT_RGBA, false);
+        });
+
+        expect(GetUnreadableTexelsReason(texture)).toBeNull();
+    });
 
     it("expands a single-channel float readback to RGBA before encoding it", async () => {
         // WebGPU reads an R32Float texture back as one float per texel.

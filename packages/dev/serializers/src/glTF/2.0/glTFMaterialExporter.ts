@@ -22,6 +22,7 @@ import { Scalar } from "core/Maths/math.scalar";
 import { Tools } from "core/Misc/tools";
 import { GetTextureDataAsync, TextureTools, WhenTextureReadyAsync } from "core/Misc/textureTools";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
+import { type InternalTexture } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
 import { RawTexture } from "core/Materials/Textures/rawTexture";
 
@@ -38,13 +39,23 @@ import { PBRBaseMaterial } from "core/Materials/PBR/pbrBaseMaterial";
 import { SpecularPowerToRoughness } from "core/Helpers/materialConversionHelper";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { MergeTexturesAsync, CreateRGBAConfiguration, CreateTextureInput, CreateConstantInput } from "core/Materials/Textures/textureMerger";
-import { GetCachedImageAsync, GetFileExtensionFromMimeType, GetUnreadableTexelsReason, ReadTexelsAsSRGBAsync, StoresSRGB } from "../../exportImageUtils";
+import {
+    GetCachedImageAsync,
+    GetFileExtensionFromMimeType,
+    GetUnreadableTexelsReason,
+    ReadTexelsAsSRGBAsync,
+    ReadTexelsAsStoredAsync,
+    StoresSRGB,
+    TextureSourceChangedError,
+} from "../../exportImageUtils";
 import { CopyTextureSampling, GetSampledTextureKey } from "./glTFUtilities";
 import { type ProceduralTexture } from "core/Materials/Textures/Procedurals/proceduralTexture";
 
 const Epsilon = 1e-6;
 const DielectricSpecular = new Color3(0.04, 0.04, 0.04) as DeepImmutable<Color3>;
 const MaxSpecularPower = 1024;
+// How many times a texture's image can be replaced while its verified export reads it, before the texture is not exported
+const MaxSourceChanges = 3;
 const White = Color3.White() as DeepImmutable<Color3>;
 const Black = Color3.BlackReadOnly;
 
@@ -226,7 +237,8 @@ export class GLTFMaterialExporter {
     // Images encoded as sRGB, keyed by internal texture uniqueId and requested mime type, or null for a texture that could not be encoded
     private _srgbImages = new Map<string, Promise<Nullable<number>>>();
 
-    // Cached image files of textures, which the export as stored can write, keyed alike, or null for a texture that has none
+    // Cached image files of textures, which the export as stored can write, keyed alike, or null for a texture that has none.
+    // A file is kept only until it is exported.
     private _cachedImageFiles = new Map<string, Promise<Nullable<Blob>>>();
 
     // Images exported from cached image files, keyed alike
@@ -1109,16 +1121,7 @@ export class GLTFMaterialExporter {
         if (image === "omitted") {
             return null;
         }
-        if (image === "asStored") {
-            textureInfo = await this.exportTextureAsync(babylonTexture);
-        } else {
-            textureInfo = this._exportTextureInfo(image.index, this._exportTextureSampler(babylonTexture), babylonTexture.coordinatesIndex);
-            this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
-            // The cached image file is what the export as stored writes, so other slots and lookups share this export
-            if (image.asStored && !this._textureMap.has(babylonTexture.uniqueId)) {
-                this._textureMap.set(babylonTexture.uniqueId, textureInfo);
-            }
-        }
+        textureInfo = image === "asStored" ? await this.exportTextureAsync(babylonTexture) : this._getVerifiedTextureInfo(babylonTexture, image.index, image.asStored);
         // The sRGB export is recorded once, so later lookups find it even if the texture changes
         if (key && textureInfo) {
             this._textureMap.set(key, textureInfo);
@@ -1127,60 +1130,181 @@ export class GLTFMaterialExporter {
     }
 
     /**
+     * Gets the texture info of a verified image of a texture.
+     * @param babylonTexture the texture
+     * @param imageIndex the image
+     * @param asStored whether the image is the texture's image as stored, whose export as stored other slots and lookups share
+     * @returns the texture info
+     */
+    private _getVerifiedTextureInfo(babylonTexture: BaseTexture, imageIndex: number, asStored: boolean): ITextureInfo {
+        const samplerIndex = this._exportTextureSampler(babylonTexture);
+        const exportedAsStored = asStored ? this._textureMap.get(babylonTexture.uniqueId) : undefined;
+        if (exportedAsStored) {
+            if (this._exporter._textures[exportedAsStored.index].sampler === samplerIndex && this._getTextureSource(exportedAsStored.index) === imageIndex) {
+                return exportedAsStored;
+            }
+        }
+        const textureInfo = this._exportTextureInfo(imageIndex, samplerIndex, babylonTexture.coordinatesIndex);
+        this._exporter._extensionsPostExportTextures("exporter", textureInfo, babylonTexture);
+        if (asStored && !exportedAsStored) {
+            this._textureMap.set(babylonTexture.uniqueId, textureInfo);
+        }
+        return textureInfo;
+    }
+
+    /**
+     * Gets the image of an exported glTF texture, which an image extension, such as KHR_texture_basisu, moves into itself.
+     * @param textureIndex the glTF texture
+     * @returns the image index
+     */
+    private _getTextureSource(textureIndex: number): number | undefined {
+        const texture = this._exporter._textures[textureIndex];
+        if (texture.source !== undefined) {
+            return texture.source;
+        }
+        for (const extension of Object.values(texture.extensions ?? {})) {
+            if (typeof extension?.source === "number") {
+                return extension.source;
+            }
+        }
+        return undefined;
+    }
+
+    /**
      * Exports the image of a texture without drawing it or writing texels the engine cannot read back.
      * @param babylonTexture the texture
      * @param asSRGB whether glTF reads the texture as sRGB color data
+     * @param sourceChanges how many times the texture's image was replaced while it was exported
      * @returns the image and whether it is the texture's image as stored, "asStored" if the texture is exported as stored, or
      * "omitted" if it is not exported
      */
-    private async _exportVerifiedImageAsync(babylonTexture: BaseTexture, asSRGB: boolean): Promise<{ index: number; asStored: boolean } | "asStored" | "omitted"> {
+    private async _exportVerifiedImageAsync(
+        babylonTexture: BaseTexture,
+        asSRGB: boolean,
+        sourceChanges = 0
+    ): Promise<{ index: number; asStored: boolean } | "asStored" | "omitted"> {
         // A delayed texture has no internal texture, whose engine is checked below, until it starts loading
         babylonTexture.delayLoad();
         const internalTexture = babylonTexture.getInternalTexture();
         const engine = internalTexture?.getEngine() ?? babylonTexture.getScene()?.getEngine();
-        // A NullEngine cannot read texels back, and may never finish loading a texture, so only its cached image file is exported
+        let image: { index: number; asStored: boolean } | "omitted" | "changed";
         if (engine instanceof NullEngine) {
-            const image = await this._exportVerifiedFileImageAsync(babylonTexture, asSRGB, undefined);
-            return image === "changed" ? await this._exportVerifiedImageAsync(babylonTexture, asSRGB) : image;
+            // A NullEngine cannot read texels back, and may never finish loading a texture, so only its cached image file is exported
+            image = await this._exportVerifiedFileImageAsync(babylonTexture, asSRGB, undefined);
+        } else {
+            try {
+                // A texture that has no internal texture once its delayed load has started is not waited for, since it may never load,
+                // such as an empty CubeTexture. The export as stored then fails for it, as it does in any slot.
+                if (!internalTexture) {
+                    throw new Error("it has no internal texture");
+                }
+                // A loader can set the color space of a texture once it has loaded
+                await WhenTextureReadyAsync(babylonTexture);
+            } catch (error) {
+                if (asSRGB && !StoresSRGB(babylonTexture)) {
+                    this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
+                }
+                return "asStored";
+            }
+            image = await this._exportReadImageAsync(babylonTexture, asSRGB);
         }
-        try {
-            // A texture that has no internal texture once its delayed load has started is not waited for, since it may never load,
-            // such as an empty CubeTexture. The export as stored then fails for it, as it does in any slot.
-            if (!internalTexture) {
-                throw new Error("it has no internal texture");
-            }
-            // A loader can set the color space of a texture once it has loaded
-            await WhenTextureReadyAsync(babylonTexture);
-        } catch (error) {
-            if (asSRGB && !StoresSRGB(babylonTexture)) {
-                this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
-            }
-            return "asStored";
+        if (image !== "changed") {
+            return image;
         }
 
+        // Texture.replaceImage gave the texture another source meanwhile, which is checked in turn, up to a few times
+        if (sourceChanges < MaxSourceChanges) {
+            return await this._exportVerifiedImageAsync(babylonTexture, asSRGB, sourceChanges + 1);
+        }
+        Tools.Warn(`Texture "${babylonTexture.name}" is not exported, since its image was replaced while it was exported.`);
+        return "omitted";
+    }
+
+    /**
+     * Exports the image of a loaded texture on an engine that can read texels back, without drawing it or writing texels the engine
+     * cannot read back.
+     * @param babylonTexture the texture
+     * @param asSRGB whether glTF reads the texture as sRGB color data
+     * @returns the image and whether it is the texture's image as stored, "omitted" if the texture is not exported, or "changed" if
+     * its image was replaced meanwhile
+     */
+    private async _exportReadImageAsync(babylonTexture: BaseTexture, asSRGB: boolean): Promise<{ index: number; asStored: boolean } | "omitted" | "changed"> {
         // The export as stored would read such texels back by drawing them, which changes the engine's state, or into a
         // zero-filled buffer, so only a cached image file is exported as stored instead.
         const unreadable = GetUnreadableTexelsReason(babylonTexture);
         if (unreadable) {
-            const image = await this._exportVerifiedFileImageAsync(babylonTexture, asSRGB, new Error(unreadable));
-            return image === "changed" ? await this._exportVerifiedImageAsync(babylonTexture, asSRGB) : image;
-        }
-        if (!asSRGB || StoresSRGB(babylonTexture)) {
-            return "asStored";
+            return await this._exportVerifiedFileImageAsync(babylonTexture, asSRGB, new Error(unreadable));
         }
 
-        // Once loaded, the texture has an internal texture to key its image by
+        const internalTexture = babylonTexture.getInternalTexture()!;
         const key = this._getImageKey(babylonTexture)!;
-        let imageIndexPromise = this._srgbImages.get(key);
-        if (imageIndexPromise === undefined) {
-            imageIndexPromise = (async () => {
-                const imageData = await this._encodeImageAsSRGBAsync(babylonTexture);
-                return imageData ? await this._exportImageAsync(babylonTexture.name, imageData) : null;
-            })();
-            this._srgbImages.set(key, imageIndexPromise);
+        if (asSRGB && !StoresSRGB(babylonTexture)) {
+            let imageIndexPromise = this._srgbImages.get(key);
+            if (imageIndexPromise === undefined) {
+                let promise: Promise<Nullable<number>> | undefined = undefined;
+                promise = (async () => {
+                    try {
+                        const imageData = await this._encodeImageAsSRGBAsync(babylonTexture, internalTexture);
+                        return imageData ? await this._exportImageAsync(babylonTexture.name, imageData) : null;
+                    } catch (error) {
+                        // The image of the replaced source cannot be read back, so it is not recorded
+                        if (error instanceof TextureSourceChangedError && this._srgbImages.get(key) === promise) {
+                            this._srgbImages.delete(key);
+                        }
+                        throw error;
+                    }
+                })();
+                imageIndexPromise = promise;
+                this._srgbImages.set(key, promise);
+            }
+            try {
+                const imageIndex = await imageIndexPromise;
+                if (imageIndex !== null) {
+                    return { index: imageIndex, asStored: false };
+                }
+            } catch (error) {
+                if (error instanceof TextureSourceChangedError) {
+                    return "changed";
+                }
+                throw error;
+            }
         }
-        const imageIndex = await imageIndexPromise;
-        return imageIndex === null ? "asStored" : { index: imageIndex, asStored: false };
+
+        // The export as stored, from the cached image file or else read back directly
+        const imageFile = await this._exportCachedImageFileAsync(babylonTexture, true);
+        if (imageFile !== null) {
+            return imageFile === "changed" ? "changed" : { index: imageFile, asStored: true };
+        }
+        const images = (this._internalTextureToImage[internalTexture.uniqueId] ||= {});
+        const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+        let imageIndexPromise = images[requestedMimeType];
+        if (imageIndexPromise === undefined) {
+            let promise: Promise<number> | undefined = undefined;
+            promise = (async () => {
+                try {
+                    const pixels = await ReadTexelsAsStoredAsync(babylonTexture, internalTexture);
+                    const size = babylonTexture.getSize();
+                    return await this._exportImageAsync(babylonTexture.name, await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture)));
+                } catch (error) {
+                    // The image of the replaced source cannot be read back, so it is not recorded, and the export as stored of
+                    // another slot that waits for it reads the texture again
+                    if (error instanceof TextureSourceChangedError && images[requestedMimeType] === promise) {
+                        delete images[requestedMimeType];
+                    }
+                    throw error;
+                }
+            })();
+            imageIndexPromise = promise;
+            images[requestedMimeType] = promise;
+        }
+        try {
+            return { index: await imageIndexPromise, asStored: true };
+        } catch (error) {
+            if (error instanceof TextureSourceChangedError) {
+                return "changed";
+            }
+            throw error;
+        }
     }
 
     /**
@@ -1188,21 +1312,18 @@ export class GLTFMaterialExporter {
      * @param babylonTexture the texture
      * @param asSRGB whether glTF reads the texture as sRGB color data
      * @param error why its texels cannot be read back, or undefined on a NullEngine
-     * @returns the image, "omitted" if the texture has no cached image file, or "changed" if its source changed meanwhile, so that
-     * it is checked again
+     * @returns the image, "omitted" if the texture has no cached image file, or "changed" if its image was replaced meanwhile
      */
     private async _exportVerifiedFileImageAsync(
         babylonTexture: BaseTexture,
         asSRGB: boolean,
         error: Error | undefined
     ): Promise<{ index: number; asStored: true } | "omitted" | "changed"> {
-        const key = this._getImageKey(babylonTexture);
-        const imageFile = key === null ? null : await this._getCachedImageFileAsync(babylonTexture);
-        // Texture.replaceImage can give the texture another source meanwhile, whose file this is not
-        if (key !== this._getImageKey(babylonTexture)) {
+        const imageFile = this._getImageKey(babylonTexture) === null ? null : await this._exportCachedImageFileAsync(babylonTexture, true);
+        if (imageFile === "changed") {
             return "changed";
         }
-        if (key === null || imageFile === null) {
+        if (imageFile === null) {
             const reason = error?.message ?? "a NullEngine cannot read it back";
             Tools.Warn(`Texture "${babylonTexture.name}" is not exported, since ${reason}, and it has no cached image file to export as stored.`);
             return "omitted";
@@ -1210,20 +1331,24 @@ export class GLTFMaterialExporter {
         if (asSRGB && !StoresSRGB(babylonTexture)) {
             this._warnExportedAsStored(babylonTexture, error);
         }
-        return { index: await this._exportCachedImageFileAsync(babylonTexture, key, imageFile), asStored: true };
+        return { index: imageFile, asStored: true };
     }
 
     /**
      * Encodes the image of a loaded texture that stores linear RGB, with the RGB encoded as sRGB.
      * @param babylonTexture the texture
+     * @param internalTexture the source to encode
      * @returns the image, or null if its texels cannot be read back or encoded
      */
-    private async _encodeImageAsSRGBAsync(babylonTexture: BaseTexture): Promise<Nullable<Blob>> {
+    private async _encodeImageAsSRGBAsync(babylonTexture: BaseTexture, internalTexture: InternalTexture): Promise<Nullable<Blob>> {
         try {
-            const pixels = await ReadTexelsAsSRGBAsync(babylonTexture);
+            const pixels = await ReadTexelsAsSRGBAsync(babylonTexture, internalTexture);
             const size = babylonTexture.getSize();
             return await EncodeImageAsync(pixels, size.width, size.height, this._getImageMimeType(babylonTexture));
         } catch (error) {
+            if (error instanceof TextureSourceChangedError) {
+                throw error;
+            }
             this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
             return null;
         }
@@ -1263,41 +1388,47 @@ export class GLTFMaterialExporter {
     }
 
     /**
-     * Gets the cached image file of a texture's current source, once per source, if the export as stored can write it.
+     * Exports the cached image file of a texture's current source, once per source, if the export as stored can write it.
      * @param babylonTexture the texture, which has an internal texture
-     * @returns the image file, or null if there is none
+     * @param verifySource whether to not export the file if the texture's image is replaced while the file is fetched
+     * @returns the image index, null if the texture has no cached image file, or "changed" if its image was replaced meanwhile
      */
-    private async _getCachedImageFileAsync(babylonTexture: BaseTexture): Promise<Nullable<Blob>> {
+    private async _exportCachedImageFileAsync(babylonTexture: BaseTexture, verifySource: boolean): Promise<Nullable<number> | "changed"> {
         const key = this._getImageKey(babylonTexture)!;
-        let imageFile = this._cachedImageFiles.get(key);
-        if (imageFile === undefined) {
-            const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
-            // GetCachedImageAsync reads the texture's source before it waits, so the file is the one of this key
-            const cachePromise = GetCachedImageAsync(babylonTexture);
-            imageFile = (async () => {
-                const cache = await cachePromise;
-                if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
-                    return new Blob([cache.data], { type: cache.mimeType });
-                }
-                return null;
-            })();
-            this._cachedImageFiles.set(key, imageFile);
-        }
-        return await imageFile;
-    }
-
-    /**
-     * Exports the cached image file of a texture's source, once per source.
-     * @param babylonTexture the texture
-     * @param key the key of the source
-     * @param imageFile its cached image file
-     * @returns the image index
-     */
-    private async _exportCachedImageFileAsync(babylonTexture: BaseTexture, key: string, imageFile: Blob): Promise<number> {
         let imageIndex = this._cachedFileImages.get(key);
         if (imageIndex === undefined) {
-            imageIndex = this._exportImageAsync(babylonTexture.name, imageFile);
-            this._cachedFileImages.set(key, imageIndex);
+            let imageFile = this._cachedImageFiles.get(key);
+            if (imageFile === undefined) {
+                const requestedMimeType = (babylonTexture as Texture).mimeType ?? "none";
+                // GetCachedImageAsync reads the texture's source before it waits, so the file is the one of this key
+                const cachePromise = GetCachedImageAsync(babylonTexture);
+                imageFile = (async () => {
+                    const cache = await cachePromise;
+                    if (cache && IsSupportedMimeType(cache.mimeType) && (requestedMimeType === "none" || cache.mimeType === requestedMimeType)) {
+                        return new Blob([cache.data], { type: cache.mimeType });
+                    }
+                    return null;
+                })();
+                this._cachedImageFiles.set(key, imageFile);
+            }
+            const image = await imageFile;
+            // Texture.replaceImage can give the texture another source meanwhile, whose file this is not
+            if (verifySource && this._getImageKey(babylonTexture) !== key) {
+                if (image !== null && !this._cachedFileImages.has(key)) {
+                    this._cachedImageFiles.delete(key);
+                }
+                return "changed";
+            }
+            if (image === null) {
+                return null;
+            }
+            imageIndex = this._cachedFileImages.get(key);
+            if (imageIndex === undefined) {
+                imageIndex = this._exportImageAsync(babylonTexture.name, image);
+                this._cachedFileImages.set(key, imageIndex);
+            }
+            // Once exported, the file is found from its image
+            this._cachedImageFiles.delete(key);
         }
         return await imageIndex;
     }
@@ -1315,10 +1446,9 @@ export class GLTFMaterialExporter {
         if (imageIndexPromise === undefined) {
             imageIndexPromise = (async () => {
                 // Try to get the image from memory first, if applicable
-                const key = this._getImageKey(babylonTexture)!;
-                const imageFile = await this._getCachedImageFileAsync(babylonTexture);
-                if (imageFile) {
-                    return await this._exportCachedImageFileAsync(babylonTexture, key, imageFile);
+                const imageFile = await this._exportCachedImageFileAsync(babylonTexture, false);
+                if (typeof imageFile === "number") {
+                    return imageFile;
                 }
 
                 const mimeType = this._getImageMimeType(babylonTexture);
@@ -1332,7 +1462,15 @@ export class GLTFMaterialExporter {
             internalTextureToImage[internalTextureUniqueId][requestedMimeType] = imageIndexPromise;
         }
 
-        return await imageIndexPromise;
+        try {
+            return await imageIndexPromise;
+        } catch (error) {
+            // The verified export of a texture whose image was replaced while it was read back drops its image, which is exported again
+            if (error instanceof TextureSourceChangedError) {
+                return await this._exportTextureImageAsync(babylonTexture);
+            }
+            throw error;
+        }
     }
 
     private async _exportImageAsync(name: string, imageData: Blob): Promise<number> {

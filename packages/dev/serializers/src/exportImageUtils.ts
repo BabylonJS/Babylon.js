@@ -2,7 +2,7 @@ import { ImageMimeType } from "babylonjs-gltf2interface";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
-import { InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type Texture } from "core/Materials/Textures/texture";
 import { Clamp } from "core/Maths/math.scalar.functions";
 import { GetMimeType } from "core/Misc/fileTools";
@@ -107,14 +107,15 @@ function IsCompressedSRGBFormat(format: number): boolean | undefined {
 }
 
 /**
- * Whether a texture is stored compressed, and if so whether it stores sRGB. A raw texture can be uploaded compressed with
- * an uncompressed format, which it then keeps along with the name of its compressed format.
+ * Whether a texture is stored compressed, and if so whether it stores sRGB.
  * @param texture the texture
  * @returns undefined for a texture that is not stored compressed, otherwise whether it stores sRGB
  */
 function IsCompressedSRGBTexture(texture: BaseTexture): boolean | undefined {
-    const compression = texture.getInternalTexture()?._compression;
-    return compression ? compression.includes("SRGB") : IsCompressedSRGBFormat(texture.textureFormat);
+    // The engine records the format of compressed texels when it uploads them, which a DDS file or a raw texture uploaded
+    // with a separate compression does not record as the texture's format
+    const uploadedCompressedFormat = texture.getInternalTexture()?._uploadedCompressedFormat;
+    return uploadedCompressedFormat != null ? !!IsCompressedSRGBFormat(uploadedCompressedFormat) : IsCompressedSRGBFormat(texture.textureFormat);
 }
 
 /**
@@ -180,14 +181,17 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
     }
     // WebGL reads float texels back from a framebuffer, and leaves the buffer zero-filled if it cannot render to them. Its float
     // render capabilities only cover RGBA textures, and on WebGL 2 also R and RG ones: RGB, luminance and alpha float formats are
-    // not color-renderable.
+    // not color-renderable. WebGPU and Babylon Native, which has no WebGL context, read every float format back.
     const textureType = texture.textureType;
     const renderable = textureType === Constants.TEXTURETYPE_FLOAT ? "textureFloatRender" : textureType === Constants.TEXTURETYPE_HALF_FLOAT ? "textureHalfFloatRender" : null;
     if (renderable) {
         const engine = internalTexture.getEngine();
         const format = texture.textureFormat;
+        const readsWebGLFramebuffer = !engine.isWebGPU && !!(engine as { _gl?: unknown })._gl;
         const renderableFormat =
-            engine.isWebGPU || format === Constants.TEXTUREFORMAT_RGBA || ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
+            !readsWebGLFramebuffer ||
+            format === Constants.TEXTUREFORMAT_RGBA ||
+            ((format === Constants.TEXTUREFORMAT_R || format === Constants.TEXTUREFORMAT_RG) && engine.version > 1);
         if (!renderableFormat || !engine.getCaps()[renderable]) {
             return "its float texels cannot be read back on this engine";
         }
@@ -196,33 +200,61 @@ export function GetUnreadableTexelsReason(texture: BaseTexture): Nullable<string
 }
 
 /**
- * Reads the texels of a texture that stores linear RGB, with the RGB encoded as sRGB and the alpha unchanged.
- * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
- * @param texture the texture to read
- * @returns RGBA bytes of the texture's first level
+ * The error with which a readback rejects if the texture's image is replaced before its texels are read
  */
-export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8Array> {
+export class TextureSourceChangedError extends Error {
+    /**
+     * Creates the error
+     */
+    constructor() {
+        super("its image was replaced while it was read back");
+    }
+}
+
+/**
+ * Reads back the texels of a texture's first level directly, never by drawing, once the texture is ready.
+ * @param texture the texture to read
+ * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
+ * @returns the texels, as bytes or floats, and their number of channels
+ */
+async function ReadTexelsAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<{ pixels: Uint8Array | Float32Array; channels: number }> {
     await WhenTextureReadyAsync(texture);
+    if (internalTexture && texture.getInternalTexture() !== internalTexture) {
+        throw new TextureSourceChangedError();
+    }
     const unreadable = GetUnreadableTexelsReason(texture);
     if (unreadable) {
         throw new Error(unreadable);
     }
-    const engine = texture.getInternalTexture()!.getEngine();
 
+    // readPixels reads the texture's current source before it waits
     const { width, height } = texture.getSize();
     const data = await texture.readPixels(0, 0, null, true, false, 0, 0, width, height);
     if (!(data instanceof Uint8Array || data instanceof Float32Array)) {
         throw new Error("its texels could not be read back");
     }
-    let pixels: Uint8Array | Float32Array = data;
+    const channels = data.length / (width * height);
+    if (channels !== 1 && channels !== 2 && channels !== 3 && channels !== 4) {
+        throw new Error(`its texels were read back with ${channels} channels`);
+    }
+    return { pixels: data, channels };
+}
+
+/**
+ * Reads the texels of a texture that stores linear RGB, with the RGB encoded as sRGB and the alpha unchanged.
+ * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
+ * @param texture the texture to read
+ * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
+ * @returns RGBA bytes of the texture's first level
+ */
+export async function ReadTexelsAsSRGBAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<Uint8Array> {
+    const read = await ReadTexelsAsync(texture, internalTexture);
+    let pixels = read.pixels;
+    const channels = read.channels;
     // WebGPU reads R and RG textures back with fewer channels, which sample as 0 for green and blue and 1 for alpha. They are
     // expanded before float texels are quantized to bytes.
-    const pixelCount = width * height;
-    const channels = pixels.length / pixelCount;
     if (channels !== 4) {
-        if (channels !== 1 && channels !== 2 && channels !== 3) {
-            throw new Error(`its texels were read back with ${channels} channels`);
-        }
+        const pixelCount = pixels.length / channels;
         const rgba = pixels instanceof Float32Array ? new Float32Array(pixelCount * 4) : new Uint8Array(pixelCount * 4);
         const one = pixels instanceof Float32Array ? 1 : 255;
         for (let i = 0; i < rgba.length; i++) {
@@ -234,7 +266,7 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8
 
     const texels = EncodeLinearRGBAsSRGB(pixels);
     // WebGPU reads BGRA textures back in storage order, as the KTX2 encoder also handles
-    if (texture.textureFormat === Constants.TEXTUREFORMAT_BGRA && engine.isWebGPU) {
+    if (texture.textureFormat === Constants.TEXTUREFORMAT_BGRA && texture.getInternalTexture()!.getEngine().isWebGPU) {
         for (let i = 0; i < texels.length; i += 4) {
             const blue = texels[i];
             texels[i] = texels[i + 2];
@@ -242,4 +274,30 @@ export async function ReadTexelsAsSRGBAsync(texture: BaseTexture): Promise<Uint8
         }
     }
     return texels;
+}
+
+/**
+ * Reads the texels of a texture as stored, as RGBA bytes, the way GetTextureDataAsync reads a texture it can read directly.
+ * The texels are read back directly, never by drawing, so a texture that cannot be read back that way is rejected.
+ * @param texture the texture to read
+ * @param internalTexture the source to read: if the texture has another one once it is ready, the readback rejects with a TextureSourceChangedError
+ * @returns RGBA bytes of the texture's first level
+ */
+export async function ReadTexelsAsStoredAsync(texture: BaseTexture, internalTexture?: InternalTexture): Promise<Uint8Array> {
+    const { pixels, channels } = await ReadTexelsAsync(texture, internalTexture);
+    const bytes = pixels instanceof Float32Array ? Uint8Array.from(pixels, (value) => Math.round(Clamp(value) * 255)) : pixels;
+    if (channels === 4) {
+        return bytes;
+    }
+    // As GetTextureDataAsync previews them: one channel as gray, and missing channels as 0 with an opaque alpha
+    const pixelCount = bytes.length / channels;
+    const rgba = new Uint8Array(pixelCount * 4);
+    for (let pixel = 0; pixel < pixelCount; pixel++) {
+        const source = pixel * channels;
+        rgba[pixel * 4] = bytes[source];
+        rgba[pixel * 4 + 1] = channels === 1 ? bytes[source] : bytes[source + 1];
+        rgba[pixel * 4 + 2] = channels === 1 ? bytes[source] : channels === 3 ? bytes[source + 2] : 0;
+        rgba[pixel * 4 + 3] = 255;
+    }
+    return rgba;
 }
