@@ -165,8 +165,12 @@ class ExporterState {
     }
 
     public setRemappedBufferView(buffer: Buffer, vertexBuffer: VertexBuffer, bufferView: IBufferView) {
-        this._remappedBufferView.set(buffer, new Map<VertexBuffer, IBufferView>());
-        this._remappedBufferView.get(buffer)!.set(vertexBuffer, bufferView);
+        let map = this._remappedBufferView.get(buffer);
+        if (!map) {
+            map = new Map<VertexBuffer, IBufferView>();
+            this._remappedBufferView.set(buffer, map);
+        }
+        map.set(vertexBuffer, bufferView);
     }
 
     public getRemappedBufferView(buffer: Buffer, vertexBuffer: VertexBuffer): IBufferView | undefined {
@@ -1526,11 +1530,12 @@ export class GLTFExporter {
             const isFloatMatricesIndices =
                 (kind === VertexBuffer.MatricesIndicesKind || kind === VertexBuffer.MatricesIndicesExtraKind) && vertexBuffer.type === VertexBuffer.FLOAT;
 
-            const vertexBufferType = isFloatMatricesIndices ? VertexBuffer.UNSIGNED_BYTE : vertexBuffer.type;
-            const vertexBufferNormalized = isFloatMatricesIndices ? undefined : vertexBuffer.normalized;
             const bufferView = isFloatMatricesIndices ? state.getRemappedBufferView(vertexBuffer._buffer, vertexBuffer)! : state.getVertexBufferView(vertexBuffer._buffer)!;
+            const remappedByteStride = bufferView.byteStride ?? 4;
+            const vertexBufferType = isFloatMatricesIndices ? (remappedByteStride === 8 ? VertexBuffer.UNSIGNED_SHORT : VertexBuffer.UNSIGNED_BYTE) : vertexBuffer.type;
+            const vertexBufferNormalized = isFloatMatricesIndices ? undefined : vertexBuffer.normalized;
 
-            const byteOffset = vertexBuffer.byteOffset + start * vertexBuffer.byteStride;
+            const byteOffset = isFloatMatricesIndices ? start * remappedByteStride : vertexBuffer.byteOffset + start * vertexBuffer.byteStride;
             this._accessors.push(
                 this._bufferManager.createAccessor(
                     bufferView,
