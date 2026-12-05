@@ -1,16 +1,8 @@
 // ts/tsPipeline.ts
 import { typescript } from "monaco-editor/esm/vs/languages/features/register.all";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
-
-let CachedTsCompilerPromise: Promise<typeof import("typescript")> | null = null;
-
-async function LoadTsCompilerAsync(): Promise<typeof import("typescript")> {
-    if (!CachedTsCompilerPromise) {
-        // eslint-disable-next-line github/no-then
-        CachedTsCompilerPromise = import("monaco-editor/languages/features/typescript/lib/typescriptServices").then((m) => m.typescript);
-    }
-    return await CachedTsCompilerPromise;
-}
+import { CreateTsCompilerClient, type ITsCompilerClient } from "./tsCompilerClient";
+import { type ITsEmitOutput } from "./tsEmit";
 
 /**
  *
@@ -70,6 +62,7 @@ export class TsPipeline {
     private _extraLibUris = new Set<string>();
     private _extraLibDisposables: monaco.IDisposable[] = [];
     private _setupDone = false;
+    private _compiler: ITsCompilerClient | null = null;
 
     setup(libContent: string) {
         if (!this._setupDone) {
@@ -166,13 +159,18 @@ declare module "blob:*";`;
         return monaco.editor.createModel(code, "typescript", uri);
     }
 
-    async emitOneAsync(
-        path: string,
-        source?: string
-    ): Promise<{
-        js: string;
-        map?: string;
-    }> {
+    private _getCompiler(): ITsCompilerClient {
+        if (!this._compiler) {
+            this._compiler = CreateTsCompilerClient();
+        }
+        return this._compiler;
+    }
+
+    async emitFilesAsync(files: Readonly<Record<string, string>>): Promise<Record<string, ITsEmitOutput>> {
+        return await this._getCompiler().emitFilesAsync(files);
+    }
+
+    async emitOneAsync(path: string, source?: string): Promise<ITsEmitOutput> {
         const clean = path.replace(/^\//, "");
         const uri = monaco.Uri.parse(`file:///pg/${clean}`);
         const code = source ?? monaco.editor.getModel(uri)?.getValue();
@@ -180,30 +178,12 @@ declare module "blob:*";`;
             throw new Error(`No source available for ${clean}`);
         }
 
-        // Single-file transpilation under isolatedModules avoids blocking runnable creation
-        // on Monaco's TS worker building a full Program over all global .d.ts declarations.
-        const ts = await LoadTsCompilerAsync();
-        const result = ts.transpileModule(code, {
-            fileName: uri.toString(),
-            reportDiagnostics: false,
-            compilerOptions: {
-                allowJs: true,
-                allowSyntheticDefaultImports: true,
-                esModuleInterop: true,
-                module: ts.ModuleKind.ESNext,
-                target: ts.ScriptTarget.ESNext,
-                isolatedModules: true,
-                allowUmdGlobalAccess: true,
-                inlineSourceMap: true,
-                inlineSources: true,
-                sourceRoot: "file:///pg/",
-                jsx: clean.endsWith(".tsx") ? ts.JsxEmit.ReactJSX : undefined,
-                jsxFactory: "JSXAlone.createElement",
-                strict: false,
-            },
-        });
-
-        return { js: result.outputText, map: result.sourceMapText };
+        const outputs = await this.emitFilesAsync({ [clean]: code });
+        const emitted = outputs[clean];
+        if (!emitted) {
+            throw new Error(`No JS output for ${clean}`);
+        }
+        return emitted;
     }
 
     /**
@@ -261,6 +241,8 @@ export {};
     }
 
     dispose() {
+        this._compiler?.dispose();
+        this._compiler = null;
         // Dispose all extra lib disposables
         for (const disposable of this._extraLibDisposables) {
             try {
