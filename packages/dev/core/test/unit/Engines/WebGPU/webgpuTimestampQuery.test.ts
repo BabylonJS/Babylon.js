@@ -78,6 +78,31 @@ function frameEngine(order: string[] = []): WebGPUEngine {
 }
 
 describe("WebGPU frame timestamps", () => {
+    it("measures the whole frame without stamping or resolving intermediate passes in frame-only mode", async () => {
+        const t = setup();
+        const query = new WebGPUTimestampQuery(t.engine as any, t.device as any, t.bufferManager as any, false);
+        const e = encoder();
+        query.enable = true;
+        expect(t.device.createQuerySet).toHaveBeenCalledWith(expect.objectContaining({ count: 2 }));
+        query.startFrame(e as any);
+        for (const pass of [{ colorAttachments: [] }, {}]) {
+            const descriptor = { ...pass, timestampWrites: {} as GPUComputePassTimestampWrites };
+            query.startPass(descriptor, 40);
+            query.endPass(40, {
+                _addDuration: () => {
+                    throw new Error("unexpected pass sample");
+                },
+            } as any);
+            expect(descriptor.timestampWrites).toBeUndefined();
+        }
+        expect(e.resolveQuerySet).not.toHaveBeenCalled();
+        query.endFrame(e as any);
+        t.submitEncoders();
+        await tick();
+        expect(e.resolveQuerySet).toHaveBeenCalledOnce();
+        expect(query.gpuFrameTimeCounter.current).toBe(2500);
+    });
+
     it("timestamps the first upload encoder before begin-frame observers even when they flush", () => {
         const engine = frameEngine();
         const start = vi.fn();
