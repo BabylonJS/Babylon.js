@@ -334,7 +334,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
     };
 
     const program = ts.createProgram(rootNames, compilerOptions, host);
-    const results: Record<string, ITsEmitOutput> = {};
+    const results = new Map<string, ITsEmitOutput>();
 
     for (const [uri, origPath] of origPathByUri.entries()) {
         const sf = program.getSourceFile(uri);
@@ -351,11 +351,11 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         if (js === undefined) {
             throw new Error(`No JS output for ${origPath}`);
         }
-        results[origPath] = {
+        results.set(origPath, {
             js,
             map: emittedByUri.get(`${jsUri}.map`),
-        };
+        });
     }
 
-    return results;
+    return Object.fromEntries(results);
 }
