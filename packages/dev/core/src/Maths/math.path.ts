@@ -584,6 +584,7 @@ export class Path3D {
     private _tangents = new Array<Vector3>();
     private _normals = new Array<Vector3>();
     private _binormals = new Array<Vector3>();
+    private readonly _interpolationTangentIndices: number[] = [];
     private _raw: boolean;
     private _alignTangentsWithPath: boolean;
 
@@ -846,6 +847,8 @@ export class Path3D {
         if (!this._raw) {
             this._tangents[0].normalize();
         }
+        let lastTangentIndex = this._tangents[0].lengthSquared() > 0 ? 0 : -1;
+        this._interpolationTangentIndices[0] = lastTangentIndex;
         this._tangents[l - 1] = this._curve[l - 1].subtract(this._curve[l - 2]);
         if (!this._raw) {
             this._tangents[l - 1].normalize();
@@ -885,6 +888,10 @@ export class Path3D {
             // normals and binormals
             // http://www.cs.cmu.edu/afs/andrew/scs/cs/15-462/web/old/asst2camera.html
             curTang = this._tangents[i];
+            if (curTang.lengthSquared() > 0) {
+                lastTangentIndex = i;
+            }
+            this._interpolationTangentIndices[i] = lastTangentIndex;
             prevBinor = this._binormals[i - 1];
             this._normals[i] = Vector3.Cross(prevBinor, curTang);
             if (!this._raw) {
@@ -1048,17 +1055,27 @@ export class Path3D {
     }
 
     private _getFrameRotationToRef(index: number, result: Quaternion): void {
-        // A zero-length segment can leave a vertex without a usable frame.
-        for (let i = Math.min(index, this._tangents.length - 1); i >= 0; i--) {
-            const tangent = this._tangents[i];
-            const normal = this._normals[i];
-            const binormal = this._binormals[i];
-            if (tangent.lengthSquared() > 0 && normal.lengthSquared() > 0 && binormal.lengthSquared() > 0) {
-                Quaternion.RotationQuaternionFromAxisToRef(normal, binormal, tangent, result);
-                return;
-            }
+        const tangentIndex = this._interpolationTangentIndices[index] ?? -1;
+        if (tangentIndex === -1) {
+            result.set(0, 0, 0, 1);
+            return;
         }
-        result.set(0, 0, 0, 1);
+
+        const tangent = this._tangents[tangentIndex];
+        let normal = this._normals[tangentIndex];
+        let binormal = this._binormals[tangentIndex];
+        if (normal.lengthSquared() === 0 || binormal.lengthSquared() === 0) {
+            // A raw reversal can lose both transverse axes while retaining its direction.
+            binormal = TmpVectors.Vector3[0];
+            Vector3.CrossToRef(tangent, this._normals[0], binormal);
+            if (binormal.lengthSquared() === 0) {
+                const reference = Math.abs(tangent.y) < 0.9 * tangent.length() ? Vector3.UpReadOnly : Vector3.RightReadOnly;
+                Vector3.CrossToRef(tangent, reference, binormal);
+            }
+            normal = TmpVectors.Vector3[1];
+            Vector3.CrossToRef(binormal, tangent, normal);
+        }
+        Quaternion.RotationQuaternionFromAxisToRef(normal, binormal, tangent, result);
     }
 }
 
