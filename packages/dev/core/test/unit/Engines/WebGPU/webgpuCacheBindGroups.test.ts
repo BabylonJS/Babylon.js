@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WebGPUCacheBindGroups } from "core/Engines/WebGPU/webgpuCacheBindGroups";
+import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
+import { WebGPUMaterialContext } from "core/Engines/WebGPU/webgpuMaterialContext";
+import { ExternalTexture } from "core/Materials/Textures/externalTexture";
 
 function createFixture() {
     const createBindGroup = vi.fn((_descriptor: GPUBindGroupDescriptor) => ({}) as GPUBindGroup);
-    const cache = new WebGPUCacheBindGroups({ createBindGroup } as unknown as GPUDevice, {} as never, {} as never);
+    const importExternalTexture = vi.fn((_descriptor: GPUExternalTextureDescriptor) => ({}) as GPUExternalTexture);
+    const cache = new WebGPUCacheBindGroups({ createBindGroup, importExternalTexture } as unknown as GPUDevice, {} as never, {} as never);
     const view = { uniqueId: 1, underlyingResource: {} as GPUBuffer, capacity: 64 };
     const viewEntry = { binding: 0, resource: { buffer: view.underlyingResource, offset: 0, size: 64 } };
     const layouts = [{} as GPUBindGroupLayout, {} as GPUBindGroupLayout];
@@ -27,7 +31,7 @@ function createFixture() {
     }
     // Number of groups created for the view layout, counted from the descriptors rather than from the returned groups.
     const viewGroupsCreated = () => createBindGroup.mock.calls.filter(([descriptor]) => descriptor.layout === layouts[0]).length;
-    return { cache, createBindGroup, view, viewEntry, layouts, shader, draw, viewGroupsCreated };
+    return { cache, createBindGroup, importExternalTexture, view, viewEntry, layouts, shader, draw, viewGroupsCreated };
 }
 
 describe("WebGPUCacheBindGroups", () => {
@@ -131,15 +135,42 @@ describe("WebGPUCacheBindGroups", () => {
     });
 
     it("keeps reusing the view group of a material that binds an external texture", () => {
-        const { draw, cache, viewGroupsCreated, createBindGroup } = createFixture();
-        // An external texture forces every group to be created on each draw; a one-buffer group cannot hold one.
-        const first = draw(true);
+        const { cache, createBindGroup, importExternalTexture, view, viewEntry, layouts, viewGroupsCreated } = createFixture();
+        const source = {} as HTMLVideoElement;
+        const material = new WebGPUMaterialContext();
+        material.setTexture("video", new ExternalTexture(source));
+        const context = new WebGPUDrawContext({} as never);
+        context.setBuffer("view", view as never);
+        const shader = {
+            bufferNames: ["view"],
+            samplerNames: [],
+            textureNames: ["video"],
+            bindGroupLayoutEntries: [[{ binding: 0, buffer: {} }], [{ binding: 0, externalTexture: {} }]],
+            bindGroupLayoutEntryInfo: [[{ name: "view" }], [{ name: "video" }]],
+            bindGroupEntries: [[viewEntry], [{ binding: 0, resource: undefined }]],
+        };
+        const pipeline = { shaderProcessingContext: shader, bindGroupLayouts: [layouts] } as never;
+        const videoResources: GPUBindingResource[] = [];
+        createBindGroup.mockImplementation((descriptor) => {
+            if (descriptor.layout === layouts[1]) {
+                videoResources.push(Array.from(descriptor.entries)[0].resource);
+            }
+            return {} as GPUBindGroup;
+        });
+        const first = cache.getBindGroups(pipeline, context, material);
+        let previousVideoGroup = first[1];
         for (let frame = 0; frame < 3; frame++) {
-            const groups = draw(true);
+            expect(context.isDirty(material.updateId)).toBe(false);
+            expect(material.isDirty).toBe(false);
+            const groups = cache.getBindGroups(pipeline, context, material);
             expect(groups[0]).toBe(first[0]);
-            expect(groups[1]).not.toBe(first[1]);
+            expect(groups[1]).not.toBe(previousVideoGroup);
+            previousVideoGroup = groups[1];
             cache.endFrame();
         }
+        expect(importExternalTexture.mock.calls).toEqual(Array.from({ length: 4 }, () => [{ source }]));
+        expect(videoResources).toHaveLength(4);
+        importExternalTexture.mock.results.forEach((result, index) => expect(videoResources[index]).toBe(result.value));
         expect(viewGroupsCreated()).toBe(1);
         expect(createBindGroup).toHaveBeenCalledTimes(5);
     });
