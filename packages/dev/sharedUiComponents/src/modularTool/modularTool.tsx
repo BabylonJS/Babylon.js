@@ -56,8 +56,6 @@ const useStyles = makeStyles({
         flexGrow: 1,
         display: "flex",
         flexDirection: "column",
-        minWidth: 0,
-        minHeight: 0,
         backgroundColor: tokens.colorTransparentBackground,
     },
     spinner: {

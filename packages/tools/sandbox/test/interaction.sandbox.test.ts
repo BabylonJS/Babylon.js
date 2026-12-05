@@ -614,7 +614,26 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
     await page.waitForLoadState("networkidle");
 
     await page.getByTitle("Display inspector").click();
-    await expect(page.locator("#babylon-inspector-container")).toBeVisible();
+    const inspectorHost = page.locator("#babylon-inspector-container");
+    await expect(inspectorHost).toBeVisible();
+    // Wait for both side panes to mount inside the shell before measuring DOM geometry.
+    await expect(inspectorHost.getByText("Scene Explorer")).toBeVisible();
+    await expect(inspectorHost.getByText("Properties")).toBeVisible();
+
+    // Dismiss the first-run Extensions teaching popover if visible so tab controls are unobstructed.
+    const dismissPopoverButton = page.locator(".fui-TeachingPopoverHeader__dismissButton");
+    if (await dismissPopoverButton.isVisible().catch(() => false)) {
+        await dismissPopoverButton.click();
+    }
+
+    // Dock a second right-hand pane to the bottom so the vertical split slider divider is rendered.
+    const statsTab = inspectorHost.locator('[role="radio"][value="Statistics"]');
+    await expect(statsTab).toBeVisible();
+    await statsTab.click();
+    await expect(inspectorHost.getByText("Statistics")).toBeVisible();
+    await inspectorHost.getByText("Statistics").locator("..").locator("button").click();
+    await page.getByRole("menuitem", { name: "Bottom Right" }).click();
+    await expect(inspectorHost.locator('.fui-Divider[role="slider"][aria-orientation="vertical"]')).toBeVisible();
 
     const result = await page.evaluate(() => {
         const root = document.getElementById("babylon-inspector-container")!;
@@ -622,6 +641,7 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
         const vcc = mainView.children[0] as HTMLElement;
         const [left, center, right] = Array.from(vcc.children) as HTMLElement[];
         const leftResizer = left.querySelector("[style*='pointer-events']") as HTMLElement;
+        const rightDivider = right.querySelector('.fui-Divider[role="slider"][aria-orientation="vertical"]') as HTMLElement;
 
         const desktop = {
             rootContainerType: getComputedStyle(root).containerType,
@@ -631,6 +651,8 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
             centerW: Math.round(center.getBoundingClientRect().width),
             rightW: Math.round(right.getBoundingClientRect().width),
             resizerDisplay: getComputedStyle(leftResizer).display,
+            dividerCursor: getComputedStyle(rightDivider).cursor,
+            dividerPointerEvents: getComputedStyle(rightDivider).pointerEvents,
         };
 
         // Measure fractional and responsive container dimensions directly on the sized Inspector host.
@@ -648,12 +670,16 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
                 centerH: Math.round(center.getBoundingClientRect().height),
                 rightW: Math.round(right.getBoundingClientRect().width),
                 resizerDisplay: getComputedStyle(leftResizer).display,
+                dividerCursor: getComputedStyle(rightDivider).cursor,
+                dividerPointerEvents: getComputedStyle(rightDivider).pointerEvents,
             };
         };
 
         const fracWidth = measureBox(560.5, 600);
         const fracHeight = measureBox(400, 419.5);
         const portrait = measureBox(560, 600);
+        const compactShortClamp = measureBox(720, 450);
+        const compactTall = measureBox(720, 650);
         const shortNarrow = measureBox(390, 252);
 
         const leftInner = left.querySelector("[style*='--shell-pane-width']") as HTMLElement;
@@ -665,6 +691,17 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
             collapseVisible: leftCollapseRect.width > 0 && leftCollapseRect.right <= left.getBoundingClientRect().right + 1,
             barScrollable: leftBar ? leftBar.scrollWidth > leftBar.clientWidth : false,
         };
+
+        // At an even narrower short embed (240x252 -> ~79px side panes), the action strip must yield
+        // space instead of pushing the right collapse/undock control out of the clipped row.
+        measureBox(240, 252);
+        const rightInner = right.querySelector("[style*='--shell-pane-width']") as HTMLElement;
+        const rightTopBarDiv = rightInner.children[0] as HTMLElement;
+        const rightSplitBtn = rightTopBarDiv.querySelector(".fui-SplitButton") as HTMLElement;
+        const rightCollapseRect = rightSplitBtn.getBoundingClientRect();
+        const rightPaneRect = right.getBoundingClientRect();
+        const ultraNarrowRightCollapseVisible =
+            rightCollapseRect.width > 0 && rightCollapseRect.left >= rightPaneRect.left - 1 && rightCollapseRect.right <= rightPaneRect.right + 1;
 
         // Verify a content-sized auto-height host (no size containment on the host) preserves intrinsic height.
         root.style.position = "static";
@@ -680,7 +717,7 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
         root.style.height = orig.height;
         root.style.containerType = orig.containerType;
 
-        return { desktop, fracWidth, fracHeight, portrait, shortNarrow, shortToolbar, autoHeight };
+        return { desktop, fracWidth, fracHeight, portrait, compactShortClamp, compactTall, shortNarrow, shortToolbar, ultraNarrowRightCollapseVisible, autoHeight };
     });
 
     expect(result.desktop.rootContainerType).toBe("size");
@@ -689,6 +726,7 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
     expect(result.desktop.leftW).toBe(350);
     expect(result.desktop.rightW).toBe(350);
     expect(result.desktop.resizerDisplay).not.toBe("none");
+    expect(result.desktop.dividerCursor).toBe("ns-resize");
 
     // Fractional sizes must not fall into any breakpoint gap.
     expect(result.fracWidth.vccDir).toBe("row");
@@ -704,11 +742,21 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
     expect(result.portrait.centerH).toBeGreaterThanOrEqual(250);
     expect(result.portrait.leftW).toBe(560);
     expect(result.portrait.resizerDisplay).toBe("none");
+    expect(result.portrait.dividerPointerEvents).toBe("none");
 
-    // Short narrow embed keeps collapse reachable and toolbar actions scrollable.
+    // Compact-tall (720x450) disables vertical divider when the clamp has no usable range,
+    // while taller compact layouts (720x650) keep vertical resizing active.
+    expect(result.compactShortClamp.dividerPointerEvents).toBe("none");
+    expect(result.compactShortClamp.dividerCursor).toBe("default");
+    expect(result.compactTall.dividerPointerEvents).not.toBe("none");
+    expect(result.compactTall.dividerCursor).toBe("ns-resize");
+
+    // Short narrow embed keeps collapse reachable and toolbar actions scrollable,
+    // and an ultra-narrow embed (240x252) still keeps the right collapse/undock control inside the row.
     expect(result.shortNarrow.centerW).toBeGreaterThan(100);
     expect(result.shortToolbar.collapseVisible).toBe(true);
     expect(result.shortToolbar.barScrollable).toBe(true);
+    expect(result.ultraNarrowRightCollapseVisible).toBe(true);
 
     // Content-sized host must keep non-zero intrinsic height.
     expect(result.autoHeight).toBeGreaterThan(50);

@@ -380,6 +380,9 @@ const StackedLayoutQuery = `@container ${ShellContainerName} (width <= 560px) an
 const CompactHorizontalQuery = `@container ${ShellContainerName} (width > 560px) and (width <= 960px) and (height >= 420px)`;
 // 3. Short landscape (e.g. phone landscape): keep side-by-side with clamped pane widths rather than stacking into thin strips.
 const ShortLandscapeQuery = `@container ${ShellContainerName} (width <= 960px) and (height < 420px)`;
+// 4. Short vertical clamp range: when container height <= 520px, the bottom pane's `clamp(200px, ..., 100% - 300px)` has
+// little or no usable drag range, so disable the vertical divider without mutating the saved desktop height preference.
+const VerticalClampCollapsedQuery = `@container ${ShellContainerName} (height <= 520px)`;
 
 const useStyles = makeStyles({
     mainView: {
@@ -387,17 +390,21 @@ const useStyles = makeStyles({
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
-        minWidth: 0,
-        minHeight: 0,
         backgroundColor: tokens.colorTransparentBackground,
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+        },
     },
     verticallyCentralContent: {
         flexGrow: 1,
         display: "flex",
         overflow: "hidden",
-        minWidth: 0,
-        minHeight: 0,
         backgroundColor: tokens.colorTransparentBackground,
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+        },
         [StackedLayoutQuery]: {
             flexDirection: "column",
         },
@@ -438,7 +445,10 @@ const useStyles = makeStyles({
     },
     barWithItems: {
         [ResponsiveLayoutQuery]: {
-            minWidth: "40px",
+            // Give populated action strips proportional flex basis alongside the tab strip while
+            // keeping minWidth: 0 so they yield space and never push the collapse/undock control off-row.
+            flex: "1 1 64px",
+            minWidth: 0,
         },
     },
     barTop: {
@@ -509,8 +519,10 @@ const useStyles = makeStyles({
         flex: 1,
         alignItems: "stretch",
         overflow: "hidden",
-        minWidth: 0,
-        minHeight: 0,
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+        },
         [StackedLayoutQuery]: {
             flexDirection: "column",
             width: "100%",
@@ -538,10 +550,12 @@ const useStyles = makeStyles({
         flexShrink: 0,
         overflowX: "hidden",
         overflowY: "hidden",
-        minWidth: 0,
-        minHeight: 0,
         zIndex: 1,
         pointerEvents: "auto",
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+        },
         [CompactHorizontalQuery]: {
             maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
         },
@@ -567,10 +581,14 @@ const useStyles = makeStyles({
         flexShrink: 0,
         overflowX: "hidden",
         overflowY: "hidden",
-        minWidth: 0,
-        minHeight: 0,
+        zIndex: 1,
+        pointerEvents: "auto",
         width: `var(${PaneWidthCssVar})`,
-        height: "100%",
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+            height: "100%",
+        },
         [CompactHorizontalQuery]: {
             width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
         },
@@ -590,8 +608,10 @@ const useStyles = makeStyles({
         flexGrow: 1,
         flexDirection: "column",
         overflow: "hidden",
-        minWidth: 0,
-        minHeight: 0,
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
+        },
     },
     splitPaneSection: {
         [StackedLayoutQuery]: {
@@ -611,7 +631,9 @@ const useStyles = makeStyles({
     },
     bottomPaneResizable: {
         height: `var(${BottomPaneHeightCssVar})`,
-        flex: "0 0 auto",
+        flexGrow: 0,
+        flexShrink: 0,
+        flexBasis: "auto",
     },
     unselectedPane: {
         display: "none",
@@ -620,10 +642,12 @@ const useStyles = makeStyles({
         display: "flex",
         flexDirection: "row",
         alignItems: "center",
-        flexShrink: 0,
         height: "36px",
         backgroundColor: tokens.colorNeutralBackground1,
         color: tokens.colorNeutralForeground1,
+        [ResponsiveLayoutQuery]: {
+            flexShrink: 0,
+        },
         [StackedLayoutQuery]: {
             height: "32px",
         },
@@ -633,10 +657,12 @@ const useStyles = makeStyles({
     },
     paneHeaderText: {
         flex: 1,
-        minWidth: 0,
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+        },
     },
     paneHeaderTextNoIcon: {
         marginLeft: tokens.spacingHorizontalM,
@@ -663,7 +689,7 @@ const useStyles = makeStyles({
             cursor: "default",
             pointerEvents: "none",
         },
-        [ShortLandscapeQuery]: {
+        [VerticalClampCollapsedQuery]: {
             cursor: "default",
             pointerEvents: "none",
         },
@@ -722,13 +748,15 @@ const useStyles = makeStyles({
     centralContent: {
         position: "relative",
         flexGrow: 1,
-        minWidth: 0,
-        minHeight: 0,
         display: "flex",
         overflow: "hidden",
         backgroundColor: tokens.colorTransparentBackground,
         "> *": {
             pointerEvents: "auto",
+        },
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            minHeight: 0,
         },
         [StackedLayoutQuery]: {
             order: -1,
