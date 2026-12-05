@@ -22,6 +22,21 @@ import {
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
+// Notifies every observer of an observable, in order, even if an earlier one throws; returns the first error thrown, if any
+function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T): Nullable<{ error: unknown }> {
+    let failure: Nullable<{ error: unknown }> = null;
+    if (observable.hasObservers()) {
+        for (const observer of observable.observers.slice()) {
+            try {
+                observable.notifyObserver(observer, eventData);
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+    }
+    return failure;
+}
+
 /**
  * Manages an XRSession to work with Babylon's engine
  * @see https://doc.babylonjs.com/features/featuresDeepDive/webXR/webXRSessionManagers
@@ -67,6 +82,21 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Fires when the xr session is ended either by the device or manually done
      */
     public onXRSessionEnded: Observable<any> = new Observable<any>();
+    /**
+     * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
+     * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session; every
+     * observer is notified even if an earlier one throws.
+     * @internal
+     */
+    public readonly _onSessionCleanupObservable = new Observable<void>();
+    // The pointer ids given to the controllers of the XR features (see _allocatePointerId)
+    private static _NextPointerId = 200;
+    // The frame observers of the runInXRFrame callbacks the current session queued (see runInXRFrame), in their places among
+    // the other frame observers: the session's end removes those that have not run, so that none reaches a frame of a later
+    // session. Weak: an observer that has run is removed from the frame observable, and from here with it.
+    private readonly _sessionFrameCallbacks = new WeakSet<Observer<XRFrame>>();
+    private _hasSessionFrameCallbacks = false;
     /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
@@ -418,8 +448,32 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
-                // Notify frame observers
-                this.onXRSessionEnded.notifyObservers(null);
+                // Every end observer, then every cleanup observer, runs even after one throws: each releases what it holds
+                // for the session (the features manager detaches the features, the input removes its sources), and the ones
+                // after it would otherwise hold theirs. The first error surfaces once all have run.
+                const endFailure = NotifyEveryObserver(this.onXRSessionEnded, null);
+                const cleanupFailure = NotifyEveryObserver(this._onSessionCleanupObservable, undefined);
+                let failure = endFailure || cleanupFailure;
+                // No frame follows the end of the session: what waited for its next frame does not wait for a later
+                // session's, and a press the session's inputs dispatched whose pointer up was left for that frame (e.g. by a
+                // feature detached at the end) is canceled now, once every observer has released its own. Only those presses:
+                // an application's own simulated presses go on, whatever their pointer ids, and so do another manager's.
+                if (this._hasSessionFrameCallbacks) {
+                    this._hasSessionFrameCallbacks = false;
+                    for (const observer of this.onXRFrameObservable.observers) {
+                        if (this._sessionFrameCallbacks.has(observer)) {
+                            this.onXRFrameObservable.remove(observer);
+                        }
+                    }
+                }
+                try {
+                    this.scene._inputManager._cancelSimulatedPresses(this);
+                } catch (error) {
+                    failure ||= { error };
+                }
+                if (failure) {
+                    throw failure.error;
+                }
             } finally {
                 try {
                     if (engine && !engine.isDisposed) {
@@ -717,14 +771,33 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     /**
      * Run a callback in the xr render loop
      * @param callback the callback to call when in XR Frame
-     * @param ignoreIfNotInSession if no session is currently running, run it first thing on the next session
+     * @param ignoreIfNotInSession if true (the default), the callback runs in the current session only: it is ignored if no
+     * session is running, and dropped if the session ends before its next frame. If false and no session is running, it runs
+     * first thing on the next session.
      */
     public runInXRFrame(callback: () => void, ignoreIfNotInSession = true): void {
         if (this.inXRFrameLoop) {
             callback();
         } else if (this.inXRSession || !ignoreIfNotInSession) {
-            this.onXRFrameObservable.addOnce(callback);
+            // In its place among the frame observers, whichever way it is queued
+            const observer = this.onXRFrameObservable.addOnce(callback);
+            if (this.inXRSession && ignoreIfNotInSession) {
+                this._sessionFrameCallbacks.add(observer);
+                this._hasSessionFrameCallbacks = true;
+            }
         }
+    }
+
+    /**
+     * Gives a controller of an XR feature the pointer id its simulated pointer events carry. Every controller of every feature
+     * gets its own, so that two inputs never share a pointer (Pointer Events: a pointerId identifies one pointer). The presses
+     * the features dispatch belong to this manager (see InputManager._simulatePointerDown): when the session ends, those
+     * still held are canceled, and no other press is.
+     * @returns the pointer id
+     * @internal
+     */
+    public _allocatePointerId(): number {
+        return WebXRSessionManager._NextPointerId++;
     }
 
     /**

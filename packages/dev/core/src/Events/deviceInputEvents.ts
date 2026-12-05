@@ -250,6 +250,15 @@ export interface IPointerEvent extends IMouseEvent {
      * Type of pointer
      */
     pointerType: string;
+
+    /**
+     * Set on the event of a pointer up that ends a press without completing it on a target: the press was canceled, e.g.
+     * because its XR input went away while it was still held, or released with no target (an XR controller that selection
+     * switched away from points at nothing). Whoever handles that pointer up releases what the pointer held, but does not
+     * treat it as a click, and picks nothing for it.
+     * @internal
+     */
+    _pressCanceled?: boolean;
 }
 
 /**
