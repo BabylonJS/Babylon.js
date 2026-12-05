@@ -816,6 +816,7 @@ export class Engine extends ThinEngine {
         }
 
         internalTexture._hardwareTexture = new WebGLHardwareTexture(texture, this._gl);
+        internalTexture._uploadedCompressedFormat = null;
         internalTexture.isReady = true;
 
         // The new GL texture has default sampler state; clear the per-InternalTexture cached sampler params so the
@@ -899,6 +900,9 @@ export class Engine extends ThinEngine {
             target = gl.TEXTURE_CUBE_MAP_POSITIVE_X + faceIndex;
         }
 
+        if (lod === 0) {
+            texture._uploadedCompressedFormat = null;
+        }
         gl.texImage2D(target, lod, internalFormat, format, textureType, image);
         this._bindTextureDirectly(bindTarget, null, true);
     }

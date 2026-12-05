@@ -53,9 +53,11 @@ export interface IKHRInteractivityExportContext {
     getMaterialIndex(material: Material): number | undefined;
     /**
      * Gets the final glTF index for an imported Babylon entity in a root collection.
+     * A texture exported both as stored and as sRGB color data, such as a linear KHR_materials_specular color texture,
+     * resolves to its export as stored.
      * @param collection target glTF root collection
      * @param entity imported Babylon entity associated with the source entry
-     * @returns final glTF index, or undefined when the entity was not exported uniquely
+     * @returns final glTF index, or undefined when the entity was not exported uniquely, apart from such a texture
      */
     getRootIndex?(collection: KhrInteractivityRootCollection, entity: object): number | undefined;
     /**

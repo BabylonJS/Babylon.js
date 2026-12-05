@@ -165,6 +165,7 @@ export function RegisterEnginesExtensionsEngineRawTexture(): void {
                 this._gl.pixelStorei(this._gl.UNPACK_ALIGNMENT, 1);
             }
 
+            texture._uploadedCompressedFormat = compression && data ? (<any>this.getCaps().s3tc)[compression] : null;
             if (compression && data) {
                 this._gl.compressedTexImage3D(target, 0, (<any>this.getCaps().s3tc)[compression], texture.width, texture.height, texture.depth, 0, data);
             } else {
@@ -213,6 +214,7 @@ export function RegisterEnginesExtensionsEngineRawTexture(): void {
             this._gl.pixelStorei(this._gl.UNPACK_ALIGNMENT, 1);
         }
 
+        texture._uploadedCompressedFormat = compression && data ? (<any>this.getCaps().s3tc)[compression] : null;
         if (compression && data) {
             this._gl.compressedTexImage2D(this._gl.TEXTURE_2D, 0, (<any>this.getCaps().s3tc)[compression], texture.width, texture.height, 0, <DataView>data);
         } else {
@@ -343,6 +345,7 @@ export function RegisterEnginesExtensionsEngineRawTexture(): void {
             const level = 0;
 
             this._bindTextureDirectly(gl.TEXTURE_CUBE_MAP, texture, true);
+            texture._uploadedCompressedFormat = compression ? (<any>this.getCaps().s3tc)[compression] : null;
 
             for (let faceIndex = 0; faceIndex < 6; faceIndex++) {
                 if (compression) {
@@ -418,6 +421,7 @@ export function RegisterEnginesExtensionsEngineRawTexture(): void {
             gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         }
 
+        texture._uploadedCompressedFormat = compression ? (<any>this.getCaps().s3tc)[compression] : null;
         // Data are known to be in +X +Y +Z -X -Y -Z
         for (let faceIndex = 0; faceIndex < 6; faceIndex++) {
             let faceData = data[faceIndex];

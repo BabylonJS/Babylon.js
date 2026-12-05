@@ -1,12 +1,20 @@
-import { type IMaterial, type IKHRMaterialsSpecular, type IEXTMaterialsSpecularEdgeColor } from "babylonjs-gltf2interface";
+import { type IMaterial, type IKHRMaterialsSpecular, type IEXTMaterialsSpecularEdgeColor, type ITextureInfo } from "babylonjs-gltf2interface";
 import { type IGLTFExporterExtensionV2 } from "../glTFExporterExtension";
 import { GLTFExporter } from "../glTFExporter";
 import { type Material } from "core/Materials/material";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial.pure";
 import { type BaseTexture } from "core/Materials/Textures/baseTexture";
 import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial.pure";
+import { Logger } from "core/Misc/logger";
+import { type Nullable } from "core/types";
 
 const NAME = "KHR_materials_specular";
+
+// The exports of a PBR material's specular textures. A slot whose texture is not exported has none.
+type ExportedSpecularTextures = {
+    specularColorTexture: Nullable<ITextureInfo>;
+    specularTexture: Nullable<ITextureInfo>;
+};
 
 /**
  * [Specification](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_specular/README.md)
@@ -25,6 +33,9 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     private _exporter: GLTFExporter;
 
     private _wasUsed = false;
+
+    // The specular textures each PBR material was exported with, which the material refers to even if it changes meanwhile
+    private _exportedTextures = new Map<Material, ExportedSpecularTextures>();
 
     constructor(exporter: GLTFExporter) {
         this._exporter = exporter;
@@ -50,11 +61,31 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
 
         if (babylonMaterial instanceof PBRMaterial) {
             if (this._isExtensionEnabled(babylonMaterial)) {
-                if (babylonMaterial.metallicReflectanceTexture) {
-                    additionalTextures.push(babylonMaterial.metallicReflectanceTexture);
+                const { metallicReflectanceTexture, reflectanceTexture } = babylonMaterial;
+                const exported: ExportedSpecularTextures = { specularColorTexture: null, specularTexture: null };
+                this._exportedTextures.set(babylonMaterial, exported);
+                // The textures are exported here rather than returned, so that neither is drawn or written from texels the engine
+                // cannot read back
+                const materialExporter = this._exporter._materialExporter;
+                if (reflectanceTexture) {
+                    // glTF reads the specular color texture as sRGB, so a reflectance texture that stores linear RGB is encoded as sRGB
+                    exported.specularColorTexture = await materialExporter._exportVerifiedTextureAsync(reflectanceTexture, true);
                 }
-                if (babylonMaterial.reflectanceTexture) {
-                    additionalTextures.push(babylonMaterial.reflectanceTexture);
+                // glTF reads the specular texture from alpha, which the encoding keeps, so a metallic reflectance texture
+                // that is also the reflectance texture is exported once, as the color texture
+                if (metallicReflectanceTexture) {
+                    exported.specularTexture =
+                        metallicReflectanceTexture === reflectanceTexture
+                            ? exported.specularColorTexture
+                            : await materialExporter._exportVerifiedTextureAsync(metallicReflectanceTexture);
+                }
+                for (const [slot, texture, textureInfo] of [
+                    ["specularColorTexture", reflectanceTexture, exported.specularColorTexture],
+                    ["specularTexture", metallicReflectanceTexture, exported.specularTexture],
+                ] as const) {
+                    if (texture && !textureInfo) {
+                        Logger.Warn(`Material "${babylonMaterial.name}" is exported without its ${NAME} ${slot}, since texture "${texture.name}" is not exported.`);
+                    }
                 }
                 return additionalTextures;
             }
@@ -68,15 +99,40 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
         if (mat.unlit) {
             return false;
         }
+        return this._hasFactors(mat) || this._hasTexturesExtension(mat);
+    }
+
+    private _hasFactors(mat: PBRMaterial): boolean {
         return (
             (mat.metallicF0Factor != undefined && mat.metallicF0Factor != 1.0) ||
-            (mat.metallicReflectanceColor != undefined && !mat.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0)) ||
-            this._hasTexturesExtension(mat)
+            (mat.metallicReflectanceColor != undefined && !mat.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0))
         );
     }
 
     private _hasTexturesExtension(mat: PBRMaterial): boolean {
         return mat.metallicReflectanceTexture != null || mat.reflectanceTexture != null;
+    }
+
+    /**
+     * Gets the specular textures a PBR material was exported with. A slot whose texture is not exported is empty.
+     * @param mat the material
+     * @returns the textures, or null if the material does not use this extension: it has no exported texture and default factors
+     */
+    private _getExportedTextures(mat: PBRMaterial): Nullable<Pick<IKHRMaterialsSpecular, "specularColorTexture" | "specularTexture">> {
+        if (mat.unlit) {
+            return null;
+        }
+        const materialExporter = this._exporter._materialExporter;
+        // The exports recorded before, which the material refers to even if it changes meanwhile, if the textures were exported
+        const exported = this._exportedTextures.get(mat);
+        const specularColorTexture = (exported ? exported.specularColorTexture : materialExporter.getTextureInfo(mat.reflectanceTexture, true)) ?? undefined;
+        const specularTexture =
+            (exported
+                ? exported.specularTexture
+                : mat.metallicReflectanceTexture === mat.reflectanceTexture
+                  ? specularColorTexture
+                  : materialExporter.getTextureInfo(mat.metallicReflectanceTexture)) ?? undefined;
+        return specularColorTexture || specularTexture || this._hasFactors(mat) ? { specularColorTexture, specularTexture } : null;
     }
 
     /**
@@ -89,13 +145,13 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
     // eslint-disable-next-line no-restricted-syntax
     public postExportMaterialAsync?(context: string, node: IMaterial, babylonMaterial: Material): Promise<IMaterial> {
         return new Promise((resolve) => {
-            if (babylonMaterial instanceof PBRMaterial && this._isExtensionEnabled(babylonMaterial)) {
+            const exportedTextures = babylonMaterial instanceof PBRMaterial ? this._getExportedTextures(babylonMaterial) : null;
+            if (babylonMaterial instanceof PBRMaterial && exportedTextures) {
                 this._wasUsed = true;
 
                 node.extensions = node.extensions || {};
 
-                const metallicReflectanceTexture = this._exporter._materialExporter.getTextureInfo(babylonMaterial.metallicReflectanceTexture) ?? undefined;
-                const reflectanceTexture = this._exporter._materialExporter.getTextureInfo(babylonMaterial.reflectanceTexture) ?? undefined;
+                const { specularColorTexture: reflectanceTexture, specularTexture: metallicReflectanceTexture } = exportedTextures;
                 const metallicF0Factor = babylonMaterial.metallicF0Factor == 1.0 ? undefined : babylonMaterial.metallicF0Factor;
                 const metallicReflectanceColor = babylonMaterial.metallicReflectanceColor.equalsFloats(1.0, 1.0, 1.0)
                     ? undefined
@@ -108,7 +164,7 @@ export class KHR_materials_specular implements IGLTFExporterExtensionV2 {
                     specularColorTexture: reflectanceTexture,
                 };
 
-                if (this._hasTexturesExtension(babylonMaterial)) {
+                if (reflectanceTexture || metallicReflectanceTexture) {
                     this._exporter._materialNeedsUVsSet.add(babylonMaterial);
                 }
 

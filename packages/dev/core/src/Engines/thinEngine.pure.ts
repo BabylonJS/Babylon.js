@@ -3612,6 +3612,8 @@ export class ThinEngine extends AbstractEngine {
             }
         }
 
+        texture._uploadedCompressedFormat = internalFormat;
+
         if (texture.generateMipMaps) {
             const webGLHardwareTexture = texture._hardwareTexture as WebGLHardwareTexture;
             if (!webGLHardwareTexture.memoryAllocated) {
@@ -3662,6 +3664,9 @@ export class ThinEngine extends AbstractEngine {
         const width = useTextureWidthAndHeight ? texture.width : Math.pow(2, Math.max(lodMaxWidth - lod, 0));
         const height = useTextureWidthAndHeight ? texture.height : Math.pow(2, Math.max(lodMaxHeight - lod, 0));
 
+        if (lod === 0) {
+            texture._uploadedCompressedFormat = null;
+        }
         gl.texImage2D(target, lod, internalFormat, width, height, 0, format, textureType, imageData);
     }
 
