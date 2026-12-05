@@ -252,9 +252,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             generation++;
             loadRequest++;
             const wasSnippet = origin.kind === "snippet";
-            if (isDirty()) {
-                withStorage((storage) => storage.removeItem(currentDraftKey()));
-            }
+            withStorage((storage) => storage.removeItem(currentDraftKey()));
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
             origin = { kind: "new" };

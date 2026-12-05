@@ -207,6 +207,21 @@ describe("Playground preview document service", () => {
         expect(service.isDirty).toBe(true);
     });
 
+    it("does not resurrect the previous draft if New follows an undo before the draft timer fires", () => {
+        const storage = CreateStorage();
+        const service = CreateDocumentService({ getStorage: () => storage });
+        const original = service.document.files["index.js"];
+        service.setFileContent("index.js", "local draft");
+        expect(service.flushDraft()).toBe(true);
+        service.setFileContent("index.js", original);
+        expect(service.isDirty).toBe(false);
+        service.newDocument("babylon-esm");
+
+        const restored = CreateDocumentService({ getStorage: () => storage });
+        expect(restored.document.files["index.js"]).toBe(original);
+        expect(restored.origin.kind).toBe("new");
+    });
+
     it("blocks Open when the latest edit could not be stored unless the user discards it", async () => {
         const storage = CreateStorage();
         const reportError = vi.fn();
