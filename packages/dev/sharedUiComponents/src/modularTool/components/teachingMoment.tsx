@@ -5,7 +5,7 @@ import { makeStyles, TeachingPopover, TeachingPopoverBody, TeachingPopoverHeader
 
 const useStyles = makeStyles({
     extensionTeachingPopover: {
-        maxWidth: "320px",
+        maxWidth: "min(320px, calc(100vw - 24px))",
     },
 });
 

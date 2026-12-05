@@ -18,7 +18,7 @@ import {
     tokens,
     ToolbarRadioButton,
 } from "@fluentui/react-components";
-import { type ComponentType, type FunctionComponent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, type CSSProperties, type FunctionComponent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { type IDisposable, type Nullable } from "core/index";
 import { type IService, type ServiceDefinition } from "../modularity/serviceDefinition";
@@ -359,31 +359,57 @@ export type ShellServiceOptions = {
     sidePaneRemapper?: (sidePane: Readonly<SidePaneDefinition>) => Nullable<{ horizontalLocation: HorizontalLocation; verticalLocation: VerticalLocation }>;
 };
 
+const PaneWidthCssVar = "--shell-pane-width";
+const CompactPaneMaxWidthCssVar = "--shell-compact-pane-max-width";
+const BottomPaneHeightCssVar = "--shell-bottom-pane-height";
+
+// Disjoint container query breakpoints partitioning all container sizes without overlap:
+// 1. Narrow & tall (e.g. phone portrait): stack panes below the central canvas at full width.
+const StackedLayoutQuery = "@container (max-width: 560px) and (min-height: 420px)";
+// 2. Medium width & tall (e.g. tablet / split editor): keep side-by-side with clamped pane widths.
+const CompactHorizontalQuery = "@container (min-width: 561px) and (max-width: 960px) and (min-height: 420px)";
+// 3. Short landscape (e.g. phone landscape): keep side-by-side with clamped pane widths rather than stacking into thin strips.
+const ShortLandscapeQuery = "@container (max-width: 960px) and (max-height: 419px)";
+
 const useStyles = makeStyles({
     mainView: {
         flex: 1,
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
+        minWidth: 0,
+        minHeight: 0,
+        containerType: "size",
         backgroundColor: tokens.colorTransparentBackground,
     },
     verticallyCentralContent: {
         flexGrow: 1,
         display: "flex",
         overflow: "hidden",
+        minWidth: 0,
+        minHeight: 0,
         backgroundColor: tokens.colorTransparentBackground,
+        [StackedLayoutQuery]: {
+            flexDirection: "column",
+        },
     },
     barDiv: {
         display: "flex",
         flexDirection: "row",
         flex: "0 0 auto",
+        minWidth: 0,
+        overflow: "hidden",
         height: "36px",
         backgroundColor: tokens.colorNeutralBackground2,
         pointerEvents: "auto",
+        [ShortLandscapeQuery]: {
+            height: "28px",
+        },
     },
     bar: {
         display: "flex",
-        flex: "1",
+        flex: "1 1 0",
+        minWidth: 0,
         overflow: "hidden",
         padding: `${tokens.spacingVerticalXXS} ${tokens.spacingHorizontalXXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
@@ -414,7 +440,9 @@ const useStyles = makeStyles({
     },
     paneTabListDiv: {
         backgroundColor: tokens.colorNeutralBackground1,
-        flex: "0 0 auto",
+        flex: "0 1 auto",
+        minWidth: 0,
+        overflow: "hidden",
         display: "flex",
     },
     paneTabListDivLeft: {
@@ -424,6 +452,7 @@ const useStyles = makeStyles({
         flexDirection: "row",
     },
     paneCollapseButton: {
+        flexShrink: 0,
         padding: `0 0 0 ${tokens.spacingHorizontalXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
         backgroundColor: tokens.colorNeutralBackground2,
@@ -443,6 +472,18 @@ const useStyles = makeStyles({
         flex: 1,
         alignItems: "stretch",
         overflow: "hidden",
+        minWidth: 0,
+        minHeight: 0,
+        [StackedLayoutQuery]: {
+            flexDirection: "column",
+            width: "100%",
+            "> *": {
+                flex: 1,
+                width: "100%",
+                minWidth: 0,
+                minHeight: 0,
+            },
+        },
     },
     paneLeft: {
         flexDirection: "row",
@@ -450,7 +491,7 @@ const useStyles = makeStyles({
     paneRight: {
         flexDirection: "row-reverse",
     },
-    paneContainer: {
+    paneOuterContainer: {
         display: "flex",
         flexDirection: "column",
         // Side panes hold the width requested by their `style.width` (or saved/dragged value)
@@ -460,14 +501,82 @@ const useStyles = makeStyles({
         flexShrink: 0,
         overflowX: "hidden",
         overflowY: "hidden",
+        minWidth: 0,
+        minHeight: 0,
         zIndex: 1,
         pointerEvents: "auto",
+        [CompactHorizontalQuery]: {
+            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+        },
+        [ShortLandscapeQuery]: {
+            maxWidth: `var(${CompactPaneMaxWidthCssVar})`,
+        },
+        [StackedLayoutQuery]: {
+            width: "100%",
+            maxWidth: "100%",
+        },
+    },
+    paneOuterContainerExpanded: {
+        [StackedLayoutQuery]: {
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: "48%",
+            maxHeight: "48%",
+        },
+    },
+    paneInnerContainer: {
+        display: "flex",
+        flexDirection: "column",
+        flexShrink: 0,
+        overflowX: "hidden",
+        overflowY: "hidden",
+        minWidth: 0,
+        minHeight: 0,
+        width: `var(${PaneWidthCssVar})`,
+        height: "100%",
+        [CompactHorizontalQuery]: {
+            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+        },
+        [ShortLandscapeQuery]: {
+            width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+        },
+        [StackedLayoutQuery]: {
+            flex: 1,
+            width: "100%",
+            maxWidth: "100%",
+        },
     },
     paneContent: {
         display: "flex",
         flexGrow: 1,
         flexDirection: "column",
         overflow: "hidden",
+        minWidth: 0,
+        minHeight: 0,
+        [ShortLandscapeQuery]: {
+            flexBasis: 0,
+        },
+        [StackedLayoutQuery]: {
+            flexBasis: 0,
+        },
+    },
+    bottomPaneResizable: {
+        height: `var(${BottomPaneHeightCssVar})`,
+        flex: "0 0 auto",
+        [ShortLandscapeQuery]: {
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: 0,
+            height: "auto",
+            minHeight: 0,
+        },
+        [StackedLayoutQuery]: {
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: 0,
+            height: "auto",
+            minHeight: 0,
+        },
     },
     unselectedPane: {
         display: "none",
@@ -476,12 +585,20 @@ const useStyles = makeStyles({
         display: "flex",
         flexDirection: "row",
         alignItems: "center",
+        flexShrink: 0,
         height: "36px",
         backgroundColor: tokens.colorNeutralBackground1,
         color: tokens.colorNeutralForeground1,
+        [ShortLandscapeQuery]: {
+            height: "28px",
+        },
     },
     paneHeaderText: {
         flex: 1,
+        minWidth: 0,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
     },
     paneHeaderTextNoIcon: {
         marginLeft: tokens.spacingHorizontalM,
@@ -507,6 +624,9 @@ const useStyles = makeStyles({
     },
     tabToolbar: {
         padding: 0,
+        minWidth: 0,
+        overflowX: "auto",
+        scrollbarWidth: "none",
         borderLeft: `1px solid ${tokens.colorNeutralStroke2}`,
         borderRight: `1px solid ${tokens.colorNeutralStroke2}`,
     },
@@ -539,6 +659,9 @@ const useStyles = makeStyles({
         width: "8px",
         cursor: "ew-resize",
         zIndex: 1000,
+        [StackedLayoutQuery]: {
+            display: "none",
+        },
     },
     resizerLeft: {
         marginRight: "-8px",
@@ -551,11 +674,18 @@ const useStyles = makeStyles({
     centralContent: {
         position: "relative",
         flexGrow: 1,
+        minWidth: 0,
+        minHeight: 0,
         display: "flex",
         overflow: "hidden",
         backgroundColor: tokens.colorTransparentBackground,
         "> *": {
             pointerEvents: "auto",
+        },
+        [StackedLayoutQuery]: {
+            order: -1,
+            flexBasis: "52%",
+            minHeight: "46%",
         },
     },
     expandButtonContainer: {
@@ -1165,8 +1295,8 @@ function usePane(
                 {bottomPanes.length > 0 && (
                     <div
                         ref={composedVerticalElementRef}
-                        className={classes.paneContent}
-                        style={{ height: `clamp(200px, calc(45% + var(${paneHeightAdjustCSSVar}, 0px)), 100% - 300px)`, flex: "0 0 auto" }}
+                        className={mergeClasses(classes.paneContent, classes.bottomPaneResizable)}
+                        style={{ [BottomPaneHeightCssVar]: `clamp(200px, calc(45% + var(${paneHeightAdjustCSSVar}, 0px)), 100% - 300px)` } as CSSProperties}
                     >
                         {bottomSelectedTab && (
                             <>
@@ -1215,20 +1345,26 @@ function usePane(
         isChildWindowOpen,
     ]);
 
+    const hasPanes = topPanes.length > 0 || bottomPanes.length > 0;
+
     // This deals with docked vs undocked state, where undocked is rendered into a separate window via a portal.
     const pane = useMemo(() => {
         return (
             <>
                 {/* If there is no window state, then we are docked, so render the resizable div and the collapse container. */}
                 {!isChildWindowOpen && (
-                    <div ref={paneContainerRef} className={classes.paneContainer}>
-                        {(topPanes.length > 0 || bottomPanes.length > 0) && (
-                            <div className={`${classes.pane} ${location === "left" ? classes.paneLeft : classes.paneRight}`}>
+                    <div ref={paneContainerRef} className={mergeClasses(classes.paneOuterContainer, hasPanes && !collapsed && classes.paneOuterContainerExpanded)}>
+                        {hasPanes && (
+                            <div className={mergeClasses(classes.pane, location === "left" ? classes.paneLeft : classes.paneRight)}>
                                 <Collapse orientation="horizontal" visible={!collapsed}>
                                     <div
                                         ref={composedHorizontalElementRef}
-                                        className={classes.paneContainer}
-                                        style={{ width: `clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px)` }}
+                                        className={classes.paneInnerContainer}
+                                        style={
+                                            {
+                                                [PaneWidthCssVar]: `clamp(${minWidth}px, calc(${defaultWidth}px + var(${paneWidthAdjustCSSVar}, 0px)), 1000px)`,
+                                            } as CSSProperties
+                                        }
                                     >
                                         {corePane}
                                     </div>
@@ -1248,9 +1384,7 @@ function usePane(
                 </ChildWindow>
             </>
         );
-    }, [collapsed, corePane]);
-
-    const hasPanes = topPanes.length > 0 || bottomPanes.length > 0;
+    }, [collapsed, corePane, hasPanes, isChildWindowOpen]);
 
     return [topPaneTabList, pane, collapsed, setCollapsed, isChildWindowOpen, setUndocked, hasPanes] as const;
 }
@@ -1544,6 +1678,9 @@ export function MakeShellServiceDefinition({
                     };
                 }, [setLeftPaneCollapsed, setRightPaneCollapsed]);
 
+                const openHorizontalPaneCount =
+                    (leftPaneHasPanes && !leftPaneCollapsed && !leftPaneUndocked ? 1 : 0) + (rightPaneHasPanes && !rightPaneCollapsed && !rightPaneUndocked ? 1 : 0);
+
                 return (
                     <div className={classes.mainView}>
                         {/* Only render the top toolbar if the toolbar mode is "full". Otherwise it will be embedded at the top of the side panes. */}
@@ -1558,7 +1695,7 @@ export function MakeShellServiceDefinition({
                         )}
 
                         {/* This renders the side panes and the main/central content. */}
-                        <div className={classes.verticallyCentralContent}>
+                        <div className={classes.verticallyCentralContent} style={{ [CompactPaneMaxWidthCssVar]: openHorizontalPaneCount > 1 ? "33cqw" : "44cqw" } as CSSProperties}>
                             {/* Render the left pane container. */}
                             {leftPane}
 

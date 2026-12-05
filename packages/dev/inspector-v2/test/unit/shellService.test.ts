@@ -53,4 +53,34 @@ describe("ShellService", () => {
 
         expect(markup).toContain("fui-SplitButton");
     });
+
+    it("drives pane width via CSS custom properties so container queries can clamp and stack panes", () => {
+        const shellService = MakeShellServiceDefinition({ toolbarMode: "compact" }).factory();
+        shellService.addSidePane({
+            key: "Explorer",
+            title: "Explorer",
+            icon: () => null,
+            content: () => null,
+            horizontalLocation: "left",
+            verticalLocation: "top",
+        });
+
+        const singlePaneMarkup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
+
+        expect(singlePaneMarkup).toContain("--shell-pane-width:clamp(");
+        expect(singlePaneMarkup).toContain("--shell-compact-pane-max-width:44cqw");
+
+        shellService.addSidePane({
+            key: "Properties",
+            title: "Properties",
+            icon: () => null,
+            content: () => null,
+            horizontalLocation: "right",
+            verticalLocation: "top",
+        });
+
+        const dualPaneMarkup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
+
+        expect(dualPaneMarkup).toContain("--shell-compact-pane-max-width:33cqw");
+    });
 });
