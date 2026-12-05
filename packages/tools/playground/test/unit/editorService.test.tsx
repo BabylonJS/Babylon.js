@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 
 import { FluentProvider, webLightTheme } from "@fluentui/react-components";
+import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -235,6 +236,43 @@ describe("PlaygroundEditorService", () => {
         documentService.updateDocument({ ...documentService.document, runtime: "esm-module" });
 
         expect(esmDisposables.every((disposable) => disposable.dispose.mock.calls.length === 1)).toBe(true);
+        service.dispose();
+    });
+
+    test("retries failed core declarations only when the document is reopened", async () => {
+        const documentService = createDocumentService();
+        let coreRequests = 0;
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async (input: RequestInfo | URL) => {
+                const url = String(input);
+                if (url.endsWith("/babylon.d.ts") && ++coreRequests === 1) {
+                    return new Response("", { status: 503 });
+                }
+                return new Response("declare namespace BABYLON { class Scene {} }");
+            })
+        );
+        const service = new PlaygroundEditorService(documentService);
+        await vi.waitFor(() => expect(coreRequests).toBe(1));
+        expect(typeLibDisposables).toHaveLength(0);
+
+        documentService.updateDocument({ ...documentService.document, files: { "index.ts": "export const changed = true;" } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(coreRequests).toBe(1);
+
+        documentService.replaceDocument(documentService.document);
+        await vi.waitFor(() => expect(coreRequests).toBe(2));
+        await vi.waitFor(() => expect(typeLibDisposables.length).toBeGreaterThan(0));
+        service.dispose();
+    });
+
+    test("labels local framework typings as unsupported", () => {
+        const documentService = createDocumentService();
+        const warn = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        documentService.updateDocument({ ...documentService.document, framework: { channel: "local" } });
+        const service = new PlaygroundEditorService(documentService);
+
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("does not provide paired declarations"));
         service.dispose();
     });
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { GetBabylonTypingSet } from "../../src/next/editor/babylonTypingSet";
+import { GetBabylonTypingSet, LocalTypingsWarning } from "../../src/next/editor/babylonTypingSet";
 
 describe("GetBabylonTypingSet", () => {
     test("selects the legacy global declarations for a pinned classic document", () => {
@@ -14,19 +14,32 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain("declare var canvas: HTMLCanvasElement;");
     });
 
-    test("adds Babylon package and deep-import adapters only for the Babylon ESM profile", () => {
+    test("maps Babylon packages and deep imports to their published UMD namespaces", () => {
         const typingSet = GetBabylonTypingSet("babylon-esm", { channel: "snapshot", snapshot: "refs/pull/123/merge" })!;
 
         expect(typingSet.declarationUrls[0]).toBe("https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/123/merge/babylon.d.ts");
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core"');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*"');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/*"');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/gui/*"');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { import Package = require("@babylonjs/core"); export = Package; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/gui" { export = BABYLON.GUI; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/node-editor" { export = BABYLON.NodeEditor; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/accessibility" { export = BABYLON.Accessibility; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/addons" { export = ADDONS; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "babylonjs-gltf2interface" { export = BABYLON.GLTF2; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }');
         expect(typingSet.runtimeDeclarations).not.toContain("declare var engine:");
     });
 
-    test("does not load Babylon declarations for generic ESM or an incomplete framework pin", () => {
+    test("adds supported Babylon imports to the classic type surface", () => {
+        const typingSet = GetBabylonTypingSet("classic", { channel: "stable", version: "9.1.2" })!;
+
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/gui" { export = BABYLON.GUI; }');
+    });
+
+    test("does not load Babylon declarations for generic ESM, local builds, or an incomplete framework pin", () => {
         expect(GetBabylonTypingSet("esm-module", { channel: "stable", version: "9.1.2" })).toBeUndefined();
+        expect(GetBabylonTypingSet("babylon-esm", { channel: "local" })).toBeUndefined();
+        expect(LocalTypingsWarning).toContain("does not provide paired declarations");
         expect(GetBabylonTypingSet("classic", { channel: "stable" })).toBeUndefined();
         expect(GetBabylonTypingSet("classic", { channel: "snapshot" })).toBeUndefined();
     });

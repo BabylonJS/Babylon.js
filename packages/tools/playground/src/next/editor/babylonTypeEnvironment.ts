@@ -4,7 +4,7 @@ import type * as monaco from "monaco-editor/esm/vs/editor/editor.api";
 import { Logger } from "core/Misc/logger";
 
 import { type IFrameworkPin, type RuntimeProfile } from "../contracts/document";
-import { type IBabylonTypingSet, GetBabylonTypingSet } from "./babylonTypingSet";
+import { type IBabylonTypingSet, GetBabylonTypingSet, LocalTypingsWarning } from "./babylonTypingSet";
 
 const CompilerOptions = {
     allowJs: true,
@@ -32,7 +32,10 @@ export class BabylonTypeEnvironment {
     private _abortController: AbortController | undefined;
     private _disposables: monaco.IDisposable[] = [];
     private _generation = 0;
-    private _key: string | undefined;
+    private _failedRequestKey: string | undefined;
+    private _loadedKey: string | undefined;
+    private _pendingRequestKey: string | undefined;
+    private _selectionKey: string | undefined;
 
     /** Configures the Monaco language workers for Playground snippets. */
     public constructor() {
@@ -48,36 +51,53 @@ export class BabylonTypeEnvironment {
      * Replaces the active libraries when a document's runtime or framework changes.
      * @param runtime - The active runtime profile.
      * @param framework - The framework pin used by the document.
+     * @param documentGeneration - Changes only when a document is reopened or replaced.
      */
-    public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>): void {
+    public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, documentGeneration: number): void {
         const typingSet = GetBabylonTypingSet(runtime, framework);
-        if (typingSet?.key === this._key) {
+        const selectionKey = typingSet?.key ?? `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}`;
+        if (selectionKey !== this._selectionKey) {
+            this._selectionKey = selectionKey;
+            this._loadedKey = undefined;
+            this._pendingRequestKey = undefined;
+            this._failedRequestKey = undefined;
+            this._abortController?.abort();
+            this._disposeLibraries();
+        }
+        if (!typingSet) {
+            if (runtime !== "esm-module" && framework.channel === "local" && this._failedRequestKey !== selectionKey) {
+                Logger.Warn(LocalTypingsWarning);
+                this._failedRequestKey = selectionKey;
+            }
             return;
         }
 
-        this._key = typingSet?.key;
+        const requestKey = `${typingSet.key}:${documentGeneration}`;
+        if (this._loadedKey === typingSet.key || this._pendingRequestKey === requestKey || this._failedRequestKey === requestKey) {
+            return;
+        }
+
         const generation = ++this._generation;
         this._abortController?.abort();
-        this._disposeLibraries();
-        if (!typingSet) {
-            return;
-        }
-
         const abortController = new AbortController();
         this._abortController = abortController;
-        void this._loadAsync(typingSet, generation, abortController.signal);
+        this._pendingRequestKey = requestKey;
+        void this._loadAsync(typingSet, generation, requestKey, abortController.signal);
     }
 
     /** Cancels pending fetches and removes the registered declarations. */
     public dispose(): void {
-        this._key = undefined;
+        this._selectionKey = undefined;
+        this._loadedKey = undefined;
+        this._pendingRequestKey = undefined;
+        this._failedRequestKey = undefined;
         this._generation++;
         this._abortController?.abort();
         this._abortController = undefined;
         this._disposeLibraries();
     }
 
-    private async _loadAsync(typingSet: Readonly<IBabylonTypingSet>, generation: number, signal: AbortSignal): Promise<void> {
+    private async _loadAsync(typingSet: Readonly<IBabylonTypingSet>, generation: number, requestKey: string, signal: AbortSignal): Promise<void> {
         try {
             const results = await Promise.all(
                 typingSet.declarationUrls.map(async (url) => {
@@ -100,6 +120,11 @@ export class BabylonTypeEnvironment {
             }
 
             const failures = results.flatMap((result) => (result.error === undefined ? [] : [result.error]));
+            if (results[0].content === undefined) {
+                this._failedRequestKey = requestKey;
+                Logger.Warn(`Babylon.js IntelliSense core declarations could not be loaded: ${results[0].error}`);
+                return;
+            }
             if (failures.length) {
                 Logger.Warn(`Some Babylon.js IntelliSense declarations could not be loaded: ${failures.join(", ")}`);
             }
@@ -120,9 +145,16 @@ export class BabylonTypeEnvironment {
             for (const { content, uri } of libraries) {
                 this._disposables.push(typescript.typescriptDefaults.addExtraLib(content, uri), typescript.javascriptDefaults.addExtraLib(content, uri));
             }
+            this._loadedKey = typingSet.key;
+            this._failedRequestKey = undefined;
         } catch (error) {
             if (!signal.aborted) {
+                this._failedRequestKey = requestKey;
                 Logger.Warn(`Babylon.js IntelliSense declarations could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        } finally {
+            if (this._pendingRequestKey === requestKey) {
+                this._pendingRequestKey = undefined;
             }
         }
     }

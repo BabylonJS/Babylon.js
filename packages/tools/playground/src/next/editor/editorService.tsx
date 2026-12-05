@@ -347,7 +347,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     private _synchronizeModels(): void {
         const { document, documentGeneration } = this.documentService;
-        this._typeEnvironment.update(document.runtime, document.framework);
+        this._typeEnvironment.update(document.runtime, document.framework, documentGeneration);
         const replaced = documentGeneration !== this._documentGeneration;
         if (replaced) {
             this._editor?.setModel(null);

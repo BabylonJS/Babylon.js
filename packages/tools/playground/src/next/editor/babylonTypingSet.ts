@@ -16,22 +16,23 @@ const DeclarationPaths = [
     "glTF2Interface/babylon.glTF2Interface.d.ts",
 ] as const;
 
-const BabylonPackages = [
-    "@babylonjs/core",
-    "@babylonjs/gui",
-    "@babylonjs/loaders",
-    "@babylonjs/materials",
-    "@babylonjs/node-editor",
-    "@babylonjs/post-processes",
-    "@babylonjs/procedural-textures",
-    "@babylonjs/serializers",
-    "@babylonjs/inspector",
-    "@babylonjs/accessibility",
-    "@babylonjs/addons",
-    "babylonjs-gltf2interface",
+const BabylonPackageNamespaces = [
+    ["@babylonjs/core", "BABYLON"],
+    ["@babylonjs/gui", "BABYLON.GUI"],
+    ["@babylonjs/loaders", "BABYLON"],
+    ["@babylonjs/materials", "BABYLON"],
+    ["@babylonjs/node-editor", "BABYLON.NodeEditor"],
+    ["@babylonjs/post-processes", "BABYLON"],
+    ["@babylonjs/procedural-textures", "BABYLON"],
+    ["@babylonjs/serializers", "BABYLON"],
+    ["@babylonjs/inspector", "INSPECTOR"],
+    ["@babylonjs/accessibility", "BABYLON.Accessibility"],
+    ["@babylonjs/addons", "ADDONS"],
+    ["babylonjs-gltf2interface", "BABYLON.GLTF2"],
 ] as const;
 
 const ClassicGlobals = "declare var engine: BABYLON.Engine;\ndeclare var canvas: HTMLCanvasElement;";
+export const LocalTypingsWarning = "Babylon.js IntelliSense is unavailable for local framework builds because the ESM server does not provide paired declarations.";
 
 /** Browser assets and ambient declarations for one runtime and framework pin. */
 export interface IBabylonTypingSet {
@@ -51,16 +52,23 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>): string | undef
             return "https://preview.babylonjs.com";
         case "snapshot":
             return framework.snapshot ? `https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/${framework.snapshot.split("/").map(encodeURIComponent).join("/")}` : undefined;
-        case "local": {
-            const configuredPort = Reflect.get(globalThis, "__CDN_PORT__");
-            const cdnPort = typeof configuredPort === "number" ? configuredPort : 1337;
-            return `${globalThis.location?.protocol ?? "http:"}//${globalThis.location?.hostname ?? "localhost"}:${cdnPort}`;
-        }
+        case "local":
+            return undefined;
     }
 }
 
 function CreateModuleDeclarations(): string {
-    return BabylonPackages.map((packageName) => `declare module "${packageName}" { export = BABYLON; }\ndeclare module "${packageName}/*" { export = BABYLON; }`).join("\n");
+    const declarations = BabylonPackageNamespaces.map(
+        ([packageName, namespace]) =>
+            `declare module "${packageName}" { export = ${namespace}; }\ndeclare module "${packageName}/*" { import Package = require("${packageName}"); export = Package; }`
+    );
+    declarations.push(
+        'declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }',
+        'declare module "@babylonjs/loaders/glTF/1.0/*" { export = BABYLON.GLTF1; }',
+        'declare module "@babylonjs/loaders/glTF/2.0/*" { export = BABYLON.GLTF2; }',
+        'declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }'
+    );
+    return declarations.join("\n");
 }
 
 /**
@@ -84,6 +92,6 @@ export function GetBabylonTypingSet(runtime: RuntimeProfile, framework: Readonly
     return {
         key: `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}`,
         declarationUrls,
-        runtimeDeclarations: runtime === "babylon-esm" ? CreateModuleDeclarations() : ClassicGlobals,
+        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations()}`,
     };
 }

@@ -21,6 +21,11 @@ const BabylonDeclarations = `declare namespace BABYLON {
         static CreateSphere(name: string, options: object, scene: Scene): object;
     }
 }`;
+const GuiDeclarations = `declare namespace BABYLON.GUI {
+    class AdvancedDynamicTexture {
+        static CreateFullscreenUI(name: string): AdvancedDynamicTexture;
+    }
+}`;
 
 test.describe("Playground next editor", () => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
@@ -30,7 +35,17 @@ test.describe("Playground next editor", () => {
         ["babylon-esm", "9.38.1"],
     ] as const) {
         test(`type-checks the default ${runtime} document against its exact framework pin`, async ({ page }) => {
-            const document = { ...CreateDefaultDocument(runtime), framework: { channel: "stable" as const, version } };
+            const defaultDocument = CreateDefaultDocument(runtime);
+            const document = {
+                ...defaultDocument,
+                framework: { channel: "stable" as const, version },
+                files:
+                    runtime === "classic"
+                        ? {
+                              [defaultDocument.entry]: `import { Vector3 as ImportedVector3 } from "@babylonjs/core";\n${defaultDocument.files[defaultDocument.entry]}\nconst importedVector = new ImportedVector3(0, 0, 0);`,
+                          }
+                        : defaultDocument.files,
+            };
             const declarationRequests: string[] = [];
             await page.route("https://snippet.babylonjs.com/TYPINGS/0", (route) => route.fulfill({ json: BuildPlaygroundDocumentEnvelope(document) }));
             await page.route("**/*.d.ts", async (route) => {
@@ -38,7 +53,10 @@ test.describe("Playground next editor", () => {
                 if (url.pathname.endsWith("/babylon.d.ts")) {
                     declarationRequests.push(url.href);
                 }
-                await route.fulfill({ contentType: "text/plain", body: url.pathname === `/v${version}/babylon.d.ts` ? BabylonDeclarations : "" });
+                await route.fulfill({
+                    contentType: "text/plain",
+                    body: url.pathname === `/v${version}/babylon.d.ts` ? BabylonDeclarations : url.pathname === `/v${version}/gui/babylon.gui.d.ts` ? GuiDeclarations : "",
+                });
             });
             const url = new URL(nextUrl!);
             url.hash = "TYPINGS";
@@ -66,7 +84,8 @@ test.describe("Playground next editor", () => {
         const workers: string[] = [];
         const fallbackWarnings: string[] = [];
         await page.route("**/*.d.ts", async (route) => {
-            await route.fulfill({ contentType: "text/plain", body: new URL(route.request().url()).pathname === "/babylon.d.ts" ? BabylonDeclarations : "" });
+            const path = new URL(route.request().url()).pathname;
+            await route.fulfill({ contentType: "text/plain", body: path === "/babylon.d.ts" ? BabylonDeclarations : path === "/gui/babylon.gui.d.ts" ? GuiDeclarations : "" });
         });
         page.on("worker", (worker) => workers.push(worker.url()));
         page.on("console", (message) => {
@@ -79,17 +98,31 @@ test.describe("Playground next editor", () => {
         await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
         const editor = page.getByTestId("playground-next-monaco");
         const input = editor.getByRole("textbox");
+        const resetDocumentAsync = async () => {
+            await page.getByRole("button", { name: "New" }).click();
+            await page.getByRole("button", { name: "Discard and start new" }).click();
+            await expect(editor.locator(".view-lines")).toContainText("new ArcRotateCamera");
+        };
         await input.press("Control+End");
-        await page.keyboard.insertText('\nimport { MeshBuilder as DeepMeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";\nDeepMeshBuilder');
+        await page.keyboard.insertText('\nimport { AdvancedDynamicTexture } from "@babylonjs/gui";\nAdvancedDynamicTexture');
         await page.keyboard.type(".");
-        await expect(editor.getByRole("listitem", { name: /CreateBox/ })).toBeVisible({ timeout: 15000 });
+        await expect(editor.getByRole("listitem", { name: /CreateFullscreenUI/ })).toBeVisible({ timeout: 15000 });
         if (process.env.PLAYGROUND_CAPTURE_INTELLISENSE) {
             await page.screenshot({ path: testInfo.outputPath("babylon-completion.png"), fullPage: true });
         }
+        await resetDocumentAsync();
+        await input.press("Control+End");
+        await page.keyboard.insertText('\nimport { MeshBuilder as DeepMeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";\nDeepMeshBuilder.CreateBox(123);');
+        await expect(editor.locator(".squiggly-error")).toHaveCount(1, { timeout: 15000 });
 
-        await page.keyboard.press("Escape");
-        await input.press("ControlOrMeta+a");
-        await page.keyboard.insertText('const box = BABYLON.MeshBuilder.CreateBox("box"); box.position.x = "wrong";');
+        await resetDocumentAsync();
+        await input.press("Control+End");
+        await page.keyboard.insertText('\nimport { MeshBuilder as DeepMeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";\nDeepMeshBuilder.CreateBox("box");');
+        await expect(editor.locator(".squiggly-error")).toHaveCount(0, { timeout: 15000 });
+
+        await resetDocumentAsync();
+        await input.press("Control+End");
+        await page.keyboard.insertText('\nconst box = MeshBuilder.CreateBox("box"); box.position.x = "wrong";');
         await expect(editor.locator(".squiggly-error").first()).toBeVisible({ timeout: 15000 });
 
         const hasWorker = (name: string) => workers.some((url) => /^https?:/.test(url) && new URL(url).pathname.includes(name));
