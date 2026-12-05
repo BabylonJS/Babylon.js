@@ -417,7 +417,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             return buf;
         };
 
-        const spyOnBlob = (bytes: Uint8Array) => {
+        const spyOnBlob = (bytes: Uint8Array<ArrayBuffer>) => {
             const blob = new Blob([bytes], { type: "image/png" });
             const arrayBufferSpy = vi.spyOn(blob, "arrayBuffer");
             let totalSlicedBytes = 0;
@@ -1164,5 +1164,228 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect((rebuildThrowEngine as any)._device).toBe(rebuildDev3);
         expect((rebuildThrowEngine as any)._contextLostRecovery).toBeNull();
         rebuildThrowEngine.dispose();
+
+        // 8. A->B->C where B is lost during a deferred bitmap probe: recovery wakes immediately and restores onto C BEFORE B's probe settles.
+        let resolveBDeferredLost!: (info: GPUDeviceLostInfo) => void;
+        let resolveBDeferredProbe!: (bmp: ImageBitmap) => void;
+        const bDeferredProbePromise = new Promise<ImageBitmap>((resolve) => {
+            resolveBDeferredProbe = resolve;
+        });
+        const defA = makeMockDevice("defA", Promise.resolve({ reason: "destroyed", message: "lost A" } as GPUDeviceLostInfo), 0);
+        const defB = makeMockDevice(
+            "defB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveBDeferredLost = resolve;
+            }),
+            0
+        );
+        const defC = makeMockDevice("defC", new Promise(() => {}), 200);
+        const defDevices = [defA, defB, defC];
+        let defIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: defA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => defDevices[defIdx++]),
+                })),
+            },
+        });
+        const defEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const defRebuildSpy = stubEngineHooks(defEngine);
+        let defProbeCalls = 0;
+        vi.spyOn(defEngine, "createImageBitmap").mockImplementation(() => {
+            defProbeCalls++;
+            if (defProbeCalls === 1) {
+                return bDeferredProbePromise;
+            }
+            return Promise.resolve(createFakeBitmap("probeC"));
+        });
+        const defRestoredDevices: unknown[] = [];
+        defEngine.onContextRestoredObservable.add(() => {
+            defRestoredDevices.push((defEngine as any)._device);
+        });
+
+        const defInitPromise = defEngine.initAsync();
+        await vi.waitFor(() => expect(defProbeCalls).toBe(1));
+
+        // Lose B while its bitmap probe is still unresolved; C must restore before B's probe settles.
+        resolveBDeferredLost({ reason: "destroyed", message: "lost B during probe" } as GPUDeviceLostInfo);
+        await defInitPromise;
+        expect((defEngine as any)._device).toBe(defC);
+        expect(defRestoredDevices).toEqual([defC]);
+        expect(defRebuildSpy).toHaveBeenCalledTimes(1);
+        expect((defEngine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+
+        // Now settle B's stale probe after C already restored: stale bitmap is closed without mutating C or re-notifying.
+        const staleBmpB = createFakeBitmap("staleProbeB");
+        resolveBDeferredProbe(staleBmpB);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(staleBmpB.close).toHaveBeenCalledTimes(1);
+        expect((defEngine as any)._device).toBe(defC);
+        expect(defRestoredDevices).toEqual([defC]);
+        expect(defRebuildSpy).toHaveBeenCalledTimes(1);
+        expect((defEngine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+        defEngine.dispose();
+
+        // 9a. Clear-quad readiness rejecting after B's loss retries onto C instead of stopping recovery.
+        let resolveClearQuadBLost!: (info: GPUDeviceLostInfo) => void;
+        let rejectClearQuadB!: (err: Error) => void;
+        const clearQuadBPromise = new Promise<void>((_resolve, reject) => {
+            rejectClearQuadB = reject;
+        });
+        const cqA = makeMockDevice("cqA", Promise.resolve({ reason: "destroyed", message: "lost A" } as GPUDeviceLostInfo), 0);
+        const cqB = makeMockDevice(
+            "cqB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveClearQuadBLost = resolve;
+            }),
+            0
+        );
+        const cqC = makeMockDevice("cqC", new Promise(() => {}), 200);
+        const cqDevices = [cqA, cqB, cqC];
+        let cqIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: cqA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => cqDevices[cqIdx++]),
+                })),
+            },
+        });
+        let cqWhenReadyCalls = 0;
+        const cqSpy = vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockImplementation(() => {
+            cqWhenReadyCalls++;
+            if (cqWhenReadyCalls === 1) {
+                return clearQuadBPromise;
+            }
+            return Promise.resolve();
+        });
+        const cqEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const cqRebuildSpy = stubEngineHooks(cqEngine);
+        const cqRestoredDevices: unknown[] = [];
+        cqEngine.onContextRestoredObservable.add(() => {
+            cqRestoredDevices.push((cqEngine as any)._device);
+        });
+
+        const cqInitPromise = cqEngine.initAsync();
+        await vi.waitFor(() => expect(cqWhenReadyCalls).toBe(1));
+        resolveClearQuadBLost({ reason: "destroyed", message: "lost B before clearQuad reject" } as GPUDeviceLostInfo);
+        rejectClearQuadB(new Error("device lost pipeline failure"));
+        await cqInitPromise;
+        expect((cqEngine as any)._device).toBe(cqC);
+        expect(cqRestoredDevices).toEqual([cqC]);
+        expect(cqRebuildSpy).toHaveBeenCalledTimes(1);
+        cqEngine.dispose();
+
+        // 9b. Clear-quad readiness rejecting on a still-active replacement device B preserves the genuine error without requesting C.
+        const genA = makeMockDevice("genA", Promise.resolve({ reason: "destroyed", message: "lost A" } as GPUDeviceLostInfo), 0);
+        const genB = makeMockDevice("genB", new Promise(() => {}), 200);
+        const genC = makeMockDevice("genC", new Promise(() => {}), 200);
+        const genDevices = [genA, genB, genC];
+        let genIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: genA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => genDevices[genIdx++]),
+                })),
+            },
+        });
+        cqSpy.mockRejectedValueOnce(new Error("genuine clearQuad failure"));
+        const genEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const genRebuildSpy = stubEngineHooks(genEngine);
+        await expect(genEngine.initAsync()).rejects.toThrow("genuine clearQuad failure");
+        expect(genIdx).toBe(2);
+        expect(genRebuildSpy).not.toHaveBeenCalled();
+        expect((genEngine as any)._contextLostRecovery).toBeNull();
+        genEngine.dispose();
+        cqSpy.mockResolvedValue(undefined);
+
+        // 10. Subclass overriding initAsync runs its device-bound initialization on startup and on the restored replacement device (skipping lost intermediate devices).
+        class SubclassWebGPUEngine extends WebGPUEngine {
+            public readonly initializedDevices: unknown[] = [];
+
+            public override async initAsync(glslangOptions?: any, twgslOptions?: any): Promise<void> {
+                await super.initAsync(glslangOptions, twgslOptions);
+                this.initializedDevices.push((this as any)._device);
+            }
+        }
+        let resolveSubALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveSubBLost!: (info: GPUDeviceLostInfo) => void;
+        let resolveSubBProbe!: (bmp: ImageBitmap) => void;
+        const subBProbePromise = new Promise<ImageBitmap>((resolve) => {
+            resolveSubBProbe = resolve;
+        });
+        const subA = makeMockDevice(
+            "subA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSubALost = resolve;
+            }),
+            200
+        );
+        const subB = makeMockDevice(
+            "subB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSubBLost = resolve;
+            }),
+            0
+        );
+        const subC = makeMockDevice("subC", new Promise(() => {}), 200);
+        const subDevices = [subA, subB, subC];
+        let subIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: subA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => subDevices[subIdx++]),
+                })),
+            },
+        });
+        const subEngine = new SubclassWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const subRebuildSpy = stubEngineHooks(subEngine);
+        let subProbeCalls = 0;
+        vi.spyOn(subEngine, "createImageBitmap").mockImplementation(() => {
+            subProbeCalls++;
+            if (subProbeCalls === 2) {
+                return subBProbePromise;
+            }
+            return Promise.resolve(createFakeBitmap(`subProbe${subProbeCalls}`));
+        });
+        const subRestoredDevices: unknown[] = [];
+        subEngine.onContextRestoredObservable.add(() => {
+            subRestoredDevices.push((subEngine as any)._device);
+        });
+
+        await subEngine.initAsync();
+        expect(subEngine.initializedDevices).toEqual([subA]);
+
+        // Lose A -> B suspends on probe -> lose B -> C restores and runs subclass initAsync once on C.
+        resolveSubALost({ reason: "destroyed", message: "lost subA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(subProbeCalls).toBe(2));
+        resolveSubBLost({ reason: "destroyed", message: "lost subB" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(subRestoredDevices).toEqual([subC]));
+        expect(subEngine.initializedDevices).toEqual([subA, subC]);
+        expect(subRebuildSpy).toHaveBeenCalledTimes(1);
+
+        // Settling B's stale probe late must not re-run subclass initAsync on lost device B.
+        const staleSubBmpB = createFakeBitmap("staleSubProbeB");
+        resolveSubBProbe(staleSubBmpB);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(staleSubBmpB.close).toHaveBeenCalledTimes(1);
+        expect(subEngine.initializedDevices).toEqual([subA, subC]);
+        expect(subRebuildSpy).toHaveBeenCalledTimes(1);
+        subEngine.dispose();
     });
 });
