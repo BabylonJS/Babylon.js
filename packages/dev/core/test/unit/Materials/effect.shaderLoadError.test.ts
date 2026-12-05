@@ -129,6 +129,67 @@ describe("Effect shader file loading", () => {
         effect.dispose();
     });
 
+    it("is rebuilt on context restore after a failed reprocessing followed by a successful one", async () => {
+        const files = {
+            "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
+            "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }",
+        };
+        useLoader(files);
+        const onError = vi.fn();
+        const effect = engine.createEffect({ vertex: "./missing", fragment: "./present" }, { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any, engine);
+        effect.onErrorObservable.add(onError);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        // Reprocessing the same effect (as WebGPU does when vertex formats change) while the vertex file is unavailable
+        useLoader({ "./present.fragment.fx": files["./present.fragment.fx"] });
+        void effect._processShaderCodeAsync(null, true);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        expect(effect._shaderSourceLoadFailed).toBe(true);
+
+        // The file is back: a successful reprocessing ends the failed state
+        useLoader(files);
+        void effect._processShaderCodeAsync(null, true);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect._shaderSourceLoadFailed).toBe(false));
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        const prepareEffect = vi.spyOn(effect, "_prepareEffect");
+        (engine as any)._rebuildEffects();
+        expect(prepareEffect).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        expect(onError).toHaveBeenCalledOnce();
+        effect.dispose();
+    });
+
+    it("is rebuilt from the sources it was compiled from when only a reprocessing failed", async () => {
+        const files = {
+            "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
+            "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }",
+        };
+        useLoader(files);
+        const effect = engine.createEffect({ vertex: "./missing", fragment: "./present" }, { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any, engine);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+
+        useLoader({ "./present.fragment.fx": files["./present.fragment.fx"] });
+        void effect._processShaderCodeAsync(null, true);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect._shaderSourceLoadFailed).toBe(true));
+
+        const prepareEffect = vi.spyOn(effect, "_prepareEffect");
+        (engine as any)._rebuildEffects();
+        expect(prepareEffect).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        effect.dispose();
+    });
+
     it("still compiles shaders that load", async () => {
         useLoader({
             "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",

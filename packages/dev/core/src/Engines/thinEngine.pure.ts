@@ -50,7 +50,7 @@ import { WebGLHardwareTexture } from "./WebGL/webGLHardwareTexture";
 import { ShaderLanguage } from "../Materials/shaderLanguage";
 import { InternalTexture, InternalTextureSource } from "../Materials/Textures/internalTexture";
 import { _ConcatenateShader, _GetGlobalDefines } from "./abstractEngine.functions";
-import { resetCachedPipeline } from "core/Materials/effect.functions";
+import { _ReleaseSharedPipeline, resetCachedPipeline } from "core/Materials/effect.functions";
 import { HasStencilAspect, IsDepthTexture, IsIntegerTextureFormat, IsUnsignedIntegerTextureType } from "core/Materials/Textures/textureHelper.functions";
 import { AlphaState } from "../States/alphaCullingState";
 
@@ -2090,7 +2090,8 @@ export class ThinEngine extends AbstractEngine {
             delete this._compiledEffects[effect._key];
         }
         const pipelineContext = effect.getPipelineContext();
-        if (pipelineContext) {
+        // A pipeline context shared through the WebGL2 pipeline cache stays alive while another effect uses it
+        if (pipelineContext && !_ReleaseSharedPipeline(pipelineContext)) {
             this._deletePipelineContext(pipelineContext);
         }
     }
