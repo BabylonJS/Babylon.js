@@ -1901,6 +1901,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _renderId = 0;
     private _frameId = 0;
+    /** @internal */
+    public _standaloneFrameGraphFrameId = 0;
     private _renderingMeshEvaluationDepth = 0;
     private _executeWhenReadyTimeoutId: Nullable<ReturnType<typeof setTimeout>> = null;
     /** @internal */
@@ -2505,6 +2507,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public getFrameId(): number {
         return this._frameId;
+    }
+
+    /**
+     * @internal
+     * Gets a frame token for automatic previous-world-matrix updates that advances across `Scene.render()`,
+     * engine frames, and standalone `FrameGraph.execute()` calls while staying constant across all eyes of a frame.
+     */
+    public _getPreviousWorldMatricesFrameId(): number {
+        return this._engine.frameId + this.getFrameId() + this._standaloneFrameGraphFrameId;
     }
 
     /** Call this function if you want to manually increment the render Id*/

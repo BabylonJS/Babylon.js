@@ -192,6 +192,30 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
         return effect as unknown as Effect;
     };
 
+    // What the buffers of the instances hold on the GPU, as created and uploaded: what a draw reads
+    function TrackBuffers(onUpdate?: (buffer: DataBuffer) => void): Map<DataBuffer, Float32Array> {
+        const held = new Map<DataBuffer, Float32Array>();
+        const create = engine.createDynamicVertexBuffer;
+        vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: FloatArray | number) => {
+            const buffer = create.call(engine, data as FloatArray);
+            // (a buffer recreated by its size after a context loss holds no defined data: zeros)
+            held.set(buffer, typeof data === "number" ? new Float32Array(4096) : Float32Array.from(data));
+            return buffer;
+        });
+        const update = engine.updateDynamicVertexBuffer;
+        // (the null engine types the buffer as a WebGL buffer: it is the data buffer the engine created)
+        vi.spyOn(engine, "updateDynamicVertexBuffer").mockImplementation((buffer: WebGLBuffer, data: FloatArray, byteOffset?: number, byteLength?: number) => {
+            onUpdate?.(buffer as DataBuffer);
+            const target = held.get(buffer as DataBuffer);
+            const source = data as Float32Array;
+            if (target) {
+                target.set(source.subarray(0, byteLength === undefined ? source.length : byteLength / 4), (byteOffset ?? 0) / 4);
+            }
+            return update.call(engine, buffer, data, byteOffset, byteLength);
+        });
+        return held;
+    }
+
     // the holders of previous matrices, each drawing the mesh for the view being rendered
     type Holder = { name: string; create: () => Promise<() => void> };
     const Holders: Holder[] = [
@@ -313,30 +337,6 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
                 }
             }
         });
-
-        // What the buffers of the instances hold on the GPU, as created and uploaded: what a draw reads
-        function TrackBuffers(onUpdate?: (buffer: DataBuffer) => void): Map<DataBuffer, Float32Array> {
-            const held = new Map<DataBuffer, Float32Array>();
-            const create = engine.createDynamicVertexBuffer.bind(engine);
-            vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: FloatArray | number) => {
-                const buffer = create(data as FloatArray);
-                // (a buffer recreated by its size after a context loss holds no defined data: zeros)
-                held.set(buffer, typeof data === "number" ? new Float32Array(4096) : Float32Array.from(data));
-                return buffer;
-            });
-            const update = engine.updateDynamicVertexBuffer.bind(engine);
-            // (the null engine types the buffer as a WebGL buffer: it is the data buffer the engine created)
-            vi.spyOn(engine, "updateDynamicVertexBuffer").mockImplementation((buffer: WebGLBuffer, data: FloatArray, byteOffset?: number, byteLength?: number) => {
-                onUpdate?.(buffer as DataBuffer);
-                const target = held.get(buffer as DataBuffer);
-                const source = data as Float32Array;
-                if (target) {
-                    target.set(source.subarray(0, byteLength === undefined ? source.length : byteLength / 4), (byteOffset ?? 0) / 4);
-                }
-                return update(buffer, data, byteOffset, byteLength);
-            });
-            return held;
-        }
 
         // The views drawing the mesh in each frame: the two eyes, or one eye only (the other eye culls the mesh), or a single view
         type Views = { name: string; views: (left: Camera, right: Camera, alone: Camera) => Camera[] };
@@ -521,6 +521,137 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             }
             expect(lateUploads).toEqual([]);
         });
+
+        // 2 -> 1 -> 2 shrink/regrow without a matrix edit must refresh the newly re-exposed previous matrix slot
+        it("refreshes newly active thin instance previous matrices when thinInstanceCount shrinks and regrows without a matrix edit", () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            let uploadCount = 0;
+            const held = TrackBuffers((buffer) => {
+                if (buffer === mesh._thinInstanceDataStorage.previousMatrixBuffer?.getBuffer()) {
+                    uploadCount++;
+                }
+            });
+            mesh.thinInstanceAdd([Matrix.Translation(0, 0, 0), Matrix.Translation(10, 0, 0)]);
+            const storage = mesh._thinInstanceDataStorage;
+            const subMesh = mesh.subMeshes[0];
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            let lastPrevious: number[] = [];
+            let lastCurrent: number[] = [];
+            vi.spyOn(mesh, "_draw").mockImplementation(() => {
+                const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                lastPrevious = [previous[12], previous[28]];
+                lastCurrent = [current[12], current[28]];
+                return mesh;
+            });
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const effect = recordingEffect();
+            const drawStereoFrame = () => {
+                engine.beginFrame();
+                for (const eye of [left, right]) {
+                    scene.activeCamera = eye;
+                    mesh._renderWithThinInstances(subMesh, 0, effect, engine);
+                }
+                engine.endFrame();
+            };
+
+            // Frame 0: both instances active at [0, 10]
+            drawStereoFrame();
+            expect(lastCurrent).toEqual([0, 10]);
+            expect(lastPrevious).toEqual([0, 10]);
+
+            // Frame 1: move instance B to 20 while both are active
+            mesh.thinInstanceSetMatrixAt(1, Matrix.Translation(20, 0, 0));
+            drawStereoFrame();
+            expect(lastCurrent).toEqual([0, 20]);
+            expect(lastPrevious).toEqual([0, 10]);
+
+            // Frame 2: shrink to 1 without editing any matrix (only slot 0 is uploaded)
+            mesh.thinInstanceCount = 1;
+            drawStereoFrame();
+            expect(lastCurrent[0]).toBe(0);
+            expect(lastPrevious[0]).toBe(0);
+
+            // Frame 3: regrow to 2 without editing any matrix — slot 1 must catch up to 20 (zero motion)
+            mesh.thinInstanceCount = 2;
+            drawStereoFrame();
+            expect(lastCurrent).toEqual([0, 20]);
+            expect(lastPrevious).toEqual([0, 20]);
+
+            // Frame 4: steady — no further uploads
+            const uploadsBeforeSteady = uploadCount;
+            drawStereoFrame();
+            expect(lastCurrent).toEqual([0, 20]);
+            expect(lastPrevious).toEqual([0, 20]);
+            expect(uploadCount).toBe(uploadsBeforeSteady);
+
+            camera.dispose();
+        });
+
+        // Automatic -> explicit previousMatrix (with movement) -> automatic, and matrix removal -> new matrix list
+        it("invalidates stale automatic thin instance snapshots across explicit previousMatrix and matrix removal transitions", () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+            const matrices = new Float32Array(16);
+            Matrix.Translation(0, 0, 0).copyToArray(matrices, 0);
+            mesh.thinInstanceSetBuffer("matrix", matrices, 16, false);
+            const storage = mesh._thinInstanceDataStorage;
+            const subMesh = mesh.subMeshes[0];
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            let lastPrevious = Number.NaN;
+            let lastCurrent = Number.NaN;
+            vi.spyOn(mesh, "_draw").mockImplementation(() => {
+                const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                lastPrevious = previous[12];
+                lastCurrent = current[12];
+                return mesh;
+            });
+            const effect = recordingEffect();
+            const drawFrame = () => {
+                engine.beginFrame();
+                mesh._renderWithThinInstances(subMesh, 0, effect, engine);
+                engine.endFrame();
+            };
+
+            // Automatic frames 0 and 1: move 0 -> 1 (snapshot captures 1)
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([0, 0]);
+            Matrix.Translation(1, 0, 0).copyToArray(matrices, 0);
+            mesh.thinInstanceBufferUpdated("matrix");
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([0, 1]);
+
+            // App takes over explicit previousMatrix and moves the instance to 5 while explicit history is active
+            const explicitPrevious = new Float32Array(16);
+            Matrix.Translation(4, 0, 0).copyToArray(explicitPrevious, 0);
+            mesh.thinInstanceSetBuffer("previousMatrix", explicitPrevious, 16, false);
+            Matrix.Translation(5, 0, 0).copyToArray(matrices, 0);
+            mesh.thinInstanceBufferUpdated("matrix");
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([4, 5]);
+
+            // App clears explicit previousMatrix back to automatic: must seed from current (5), not pre-explicit snapshot (1)
+            mesh.thinInstanceSetBuffer("previousMatrix", null);
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([5, 5]);
+
+            // Subsequent automatic motion advances from 5 -> 6
+            Matrix.Translation(6, 0, 0).copyToArray(matrices, 0);
+            mesh.thinInstanceBufferUpdated("matrix");
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([5, 6]);
+
+            // Removing the matrix list invalidates the automatic snapshot before a fresh matrix list is installed
+            mesh.thinInstanceSetBuffer("matrix", null);
+            const replacement = new Float32Array(16);
+            Matrix.Translation(20, 0, 0).copyToArray(replacement, 0);
+            mesh.thinInstanceSetBuffer("matrix", replacement, 16, false);
+            drawFrame();
+            expect([lastPrevious, lastCurrent]).toEqual([20, 20]);
+        });
     });
 
     describe("rendered by the scene", () => {
@@ -670,6 +801,251 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             expect(left.rigParent).toBe(camera);
             expect(right.rigParent).toBe(camera);
             frameGraph.dispose();
+        });
+
+        // Standalone FrameGraph.execute() runs outside Scene.render() (so Scene.getFrameId() stays unchanged):
+        // automatic previous instance buffers must still advance per frame and stay shared across both eyes
+        it.each([["stereo", true] as const, ["mono", false] as const])(
+            "advances automatic thin and manual instance previous buffers through standalone FrameGraph.execute() (%s)",
+            async (_label, stereo) => {
+                engine.getCaps().instancedArrays = true;
+                vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+                vi.spyOn(FrameGraphRenderContext.prototype, "bindRenderTarget").mockImplementation(() => {});
+                const held = TrackBuffers();
+
+                // Thin-instanced mesh
+                const thinMesh = CreateBox("thinBox", {}, scene);
+                thinMesh.material = new StandardMaterial("thinMat", scene);
+                thinMesh.thinInstanceAdd([Matrix.Translation(0, 0, 0), Matrix.Translation(10, 0, 0)]);
+
+                // Manually updated instanced mesh
+                const manualMesh = CreateBox("manualBox", {}, scene);
+                manualMesh.material = new StandardMaterial("manualMat", scene);
+                manualMesh.manualUpdateOfWorldMatrixInstancedBuffer = true;
+                const manualInstance = manualMesh.createInstance("manualInst");
+                manualInstance.alwaysSelectAsActiveMesh = true;
+
+                const camera = stereo ? CreateOffAxisStereoCamera(scene).camera : new FreeCamera("mono", Vector3.Zero(), scene);
+                scene.activeCamera = camera;
+
+                const frameGraph = new FrameGraph(scene);
+                vi.spyOn(frameGraph.textureManager, "_allocateTextures").mockImplementation(() => {});
+                vi.spyOn(FrameGraphRenderContext.prototype, "createRenderTarget").mockImplementation(() => ({ renderTargetWrapper: undefined, dispose: () => {} }) as never);
+                const task = new FrameGraphGeometryRendererTask("geometry", frameGraph, scene);
+                task.camera = camera;
+                task.objectList = { meshes: [thinMesh, manualMesh, manualInstance], particleSystems: [] };
+                task.textureDescriptions = [
+                    { type: Constants.PREPASS_VELOCITY_TEXTURE_TYPE, textureType: Constants.TEXTURETYPE_HALF_FLOAT, textureFormat: Constants.TEXTUREFORMAT_RGBA },
+                ];
+                frameGraph.addTask(task);
+                await frameGraph.buildAsync(false);
+
+                const thinDraws: { frame: number; eye: string; previous: number; current: number }[] = [];
+                const manualDraws: { frame: number; eye: string; previous: number; current: number }[] = [];
+                let currentFrame = -1;
+
+                vi.spyOn(thinMesh, "_draw").mockImplementation(() => {
+                    const storage = thinMesh._thinInstanceDataStorage;
+                    const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                    const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                    thinDraws.push({ frame: currentFrame, eye: scene.activeCamera!.name, previous: previous[12], current: current[12] });
+                    return thinMesh;
+                });
+                vi.spyOn(manualMesh, "_draw").mockImplementation(() => {
+                    const instanceStorage = (manualMesh as any)._instanceDataStorage.dataStorageRenderPass;
+                    const previous = held.get(instanceStorage.instancesPreviousBuffer.getBuffer())!;
+                    const current = held.get(instanceStorage.instancesBuffer.getBuffer())!;
+                    manualDraws.push({ frame: currentFrame, eye: scene.activeCamera!.name, previous: previous[12], current: current[12] });
+                    return manualMesh;
+                });
+
+                const renderStandaloneFrame = () => {
+                    camera.update();
+                    engine.beginFrame();
+                    frameGraph.execute();
+                    engine.endFrame();
+                };
+
+                // Warm up geometry effects
+                await vi.waitFor(() => {
+                    renderStandaloneFrame();
+                    expect(thinDraws.length).toBeGreaterThan(0);
+                    expect(manualDraws.length).toBeGreaterThan(0);
+                });
+                expect(scene.getFrameId()).toBe(0);
+
+                thinDraws.length = 0;
+                manualDraws.length = 0;
+                const positions = [0, 1, 2, 2];
+                for (let frame = 0; frame < positions.length; frame++) {
+                    currentFrame = frame;
+                    thinMesh.thinInstanceSetMatrixAt(0, Matrix.Translation(positions[frame], 0, 0));
+                    Matrix.Translation(positions[frame], 0, 0).copyToArray(manualMesh.worldMatrixInstancedBuffer, 0);
+                    renderStandaloneFrame();
+                }
+
+                // Scene.getFrameId() never moved because Scene.render() was never called
+                expect(scene.getFrameId()).toBe(0);
+
+                const expectedDrawsPerFrame = stereo ? 2 : 1;
+                expect(thinDraws.length).toBe(positions.length * expectedDrawsPerFrame);
+                expect(manualDraws.length).toBe(positions.length * expectedDrawsPerFrame);
+                for (let frame = 1; frame < positions.length; frame++) {
+                    const thinOfFrame = thinDraws.filter((draw) => draw.frame === frame);
+                    const manualOfFrame = manualDraws.filter((draw) => draw.frame === frame);
+                    expect(thinOfFrame.length).toBe(expectedDrawsPerFrame);
+                    expect(manualOfFrame.length).toBe(expectedDrawsPerFrame);
+                    for (const draw of thinOfFrame) {
+                        expect(draw.current).toBe(positions[frame]);
+                        expect(draw.previous).toBe(positions[frame - 1]);
+                    }
+                    for (const draw of manualOfFrame) {
+                        expect(draw.current).toBe(positions[frame]);
+                        expect(draw.previous).toBe(positions[frame - 1]);
+                    }
+                }
+
+                frameGraph.dispose();
+                camera.dispose();
+                manualInstance.dispose();
+                manualMesh.dispose();
+                thinMesh.dispose();
+            }
+        );
+    });
+
+    describe("first draw seeding and prepass bone gating", () => {
+        // A stationary translated mesh seen for the first time by an eye must seed its previous world matrix
+        // with its current world matrix (not identity), whether eye 0 or eye 1 draws it first
+        it("seeds newly seen eyes with the mesh current world matrix on the first geometry buffer draw", async () => {
+            const renderer = new GeometryBufferRenderer(scene);
+            renderer.enableVelocity = true;
+            mesh.position.set(3, 2, 1);
+            mesh.computeWorldMatrix(true);
+            const subMesh = mesh.subMeshes[0];
+            await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+            vi.spyOn(mesh, "_processRendering").mockImplementation(() => mesh);
+            const opaque = new SmartArray<SubMesh>(1);
+            const empty = new SmartArray<SubMesh>(0);
+            opaque.push(subMesh);
+
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            camera.update();
+
+            const drawEye = (eye: Camera) => {
+                scene.activeCamera = eye;
+                scene.setTransformMatrix(eye.getViewMatrix(true), eye.getProjectionMatrix());
+                bound = {};
+                renderer.getGBuffer().customRenderFunction(opaque, empty, empty, empty);
+                return {
+                    ...(bound as Bound),
+                    world: Array.from(mesh.getWorldMatrix().asArray()),
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    bones: Array.from(bones),
+                };
+            };
+
+            // Left eye draws first (frame 0), right eye does not see the mesh yet
+            const leftFirst = drawEye(left);
+            expect(leftFirst.previousWorld).toEqual(leftFirst.world);
+            expect(Velocity(leftFirst)).toEqual([0, 0]);
+
+            // Right eye sees the stationary translated mesh for the first time (frame 1): no false motion from origin
+            const rightFirst = drawEye(right);
+            expect(rightFirst.previousWorld).toEqual(rightFirst.world);
+            expect(Velocity(rightFirst)).toEqual([0, 0]);
+
+            // Also verify reverse order on a second mesh: right eye sees it first, camera moves, then left eye sees it first
+            const mesh2 = CreateBox("box2", {}, scene);
+            mesh2.material = new StandardMaterial("mat2", scene);
+            mesh2.position.set(-4, 1, 2);
+            mesh2.computeWorldMatrix(true);
+            const subMesh2 = mesh2.subMeshes[0];
+            await vi.waitFor(() => expect(renderer.isReady(subMesh2, false)).toBe(true));
+            vi.spyOn(mesh2, "_processRendering").mockImplementation(() => mesh2);
+            const opaque2 = new SmartArray<SubMesh>(1);
+            opaque2.push(subMesh2);
+
+            const drawMesh2Eye = (eye: Camera) => {
+                scene.activeCamera = eye;
+                scene.setTransformMatrix(eye.getViewMatrix(true), eye.getProjectionMatrix());
+                bound = {};
+                renderer.getGBuffer().customRenderFunction(opaque2, empty, empty, empty);
+                return {
+                    ...(bound as Bound),
+                    world: Array.from(mesh2.getWorldMatrix().asArray()),
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    bones: Array.from(bones),
+                };
+            };
+
+            const rightFirst2 = drawMesh2Eye(right);
+            expect(rightFirst2.previousWorld).toEqual(rightFirst2.world);
+            expect(Velocity(rightFirst2)).toEqual([0, 0]);
+
+            camera.position.x = 1.5;
+            camera.update();
+            const leftFirst2 = drawMesh2Eye(left);
+            expect(leftFirst2.previousWorld).toEqual(leftFirst2.world);
+            expect(Velocity(leftFirst2)).toEqual([0, 0]);
+
+            mesh2.dispose();
+            camera.dispose();
+        });
+
+        // Depth-only prepass returns -1 for velocity attachments: must not bind or allocate per-eye bone history,
+        // while index 0 velocity and linear velocity must bind per-eye bone history
+        it("skips per-eye bone history allocation when prepass has no velocity output and supports index 0 and linear velocity", () => {
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const effect = recordingEffect();
+
+            // 1. Depth-only prepass: getIndex returns -1 for both velocity attachments
+            Object.defineProperty(scene, "prePassRenderer", {
+                value: { enabled: true, currentRTisSceneRT: true, getIndex: () => -1 },
+                configurable: true,
+            });
+            const depthOnlyConfig = new PrePassConfiguration();
+            for (const eye of [left, right]) {
+                scene.activeCamera = eye;
+                bound = {};
+                BindBonesParameters(mesh, effect, depthOnlyConfig);
+                expect(bound.previousBones).toBeUndefined();
+            }
+            expect(Object.keys(depthOnlyConfig.previousBones)).toHaveLength(0);
+            expect((depthOnlyConfig as any)._eyeConfigurations).toBeNull();
+
+            // 2. Velocity at attachment index 0 (falsy index, must still be active) and linear velocity
+            for (const velocityType of [Constants.PREPASS_VELOCITY_TEXTURE_TYPE, Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE]) {
+                Object.defineProperty(scene, "prePassRenderer", {
+                    value: { enabled: true, currentRTisSceneRT: true, getIndex: (type: number) => (type === velocityType ? 0 : -1) },
+                    configurable: true,
+                });
+                const config = new PrePassConfiguration();
+                Matrix.Translation(1, 0, 0).copyToArray(bones);
+                scene.activeCamera = left;
+                bound = {};
+                BindBonesParameters(mesh, effect, config);
+                expect(bound.previousBones).toEqual(Array.from(bones));
+
+                scene.activeCamera = right;
+                bound = {};
+                BindBonesParameters(mesh, effect, config);
+                expect(bound.previousBones).toEqual(Array.from(bones));
+
+                // Next frame: move bones and confirm each eye gets its own previous bones
+                Matrix.Translation(2, 0, 0).copyToArray(bones);
+                scene.activeCamera = left;
+                bound = {};
+                BindBonesParameters(mesh, effect, config);
+                expect(bound.previousBones![12]).toBe(1);
+
+                scene.activeCamera = right;
+                bound = {};
+                BindBonesParameters(mesh, effect, config);
+                expect(bound.previousBones![12]).toBe(1);
+            }
+
+            camera.dispose();
         });
     });
 

@@ -196,10 +196,22 @@ class _ThinInstanceDataStorage {
     public previousMatrixSnapshotVersion = -1;
     /** @internal the version of the matrices the previous matrix buffer holds (-1: not known) */
     public previousMatrixBufferVersion = -1;
+    /** @internal how many leading matrices in the previous matrix buffer hold previousMatrixBufferVersion */
+    public previousMatrixBufferUploadedCount = 0;
     /** @internal the frame the previous matrix buffer was given its matrices for, and that buffer */
     public previousMatrixFrameId = -1;
     /** @internal */
     public previousMatrixHistoryBuffer: Nullable<Buffer> = null;
+
+    /** @internal resets automatic previous-matrix snapshot and upload bookkeeping */
+    public resetPreviousMatrixHistory(): void {
+        this.previousMatrixSnapshot = null;
+        this.previousMatrixSnapshotVersion = -1;
+        this.previousMatrixBufferVersion = -1;
+        this.previousMatrixBufferUploadedCount = 0;
+        this.previousMatrixFrameId = -1;
+        this.previousMatrixHistoryBuffer = null;
+    }
 }
 
 // Gives the previous matrix buffer of thin instances the matrices drawn in the previous frame (automatic previous matrices). The first draw of
@@ -209,6 +221,7 @@ class _ThinInstanceDataStorage {
 function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, frameId: number): void {
     const buffer = storage.previousMatrixBuffer!;
     const matrixData = storage.matrixData!;
+    const instancesCount = Math.min(storage.instancesCount, Math.floor(matrixData.length / 16));
     let snapshot = storage.previousMatrixSnapshot;
     if (storage.previousMatrixHistoryBuffer !== buffer) {
         // a new buffer, created with the matrices of its time: it gets the matrices of the previous frame, or the current ones when no frame
@@ -216,17 +229,40 @@ function AdvanceThinInstancePreviousMatrices(storage: _ThinInstanceDataStorage, 
         storage.previousMatrixHistoryBuffer = buffer;
         storage.previousMatrixFrameId = frameId;
         if (snapshot) {
-            buffer.updateDirectly(snapshot, 0, Math.min(storage.instancesCount, snapshot.length / 16));
+            const snapshotCount = Math.min(instancesCount, Math.floor(snapshot.length / 16));
+            if (snapshotCount > 0) {
+                buffer.updateDirectly(snapshot, 0, snapshotCount);
+            }
+            if (instancesCount > snapshotCount) {
+                buffer.updateDirectly(matrixData.subarray(snapshotCount * 16, instancesCount * 16), snapshotCount * 16, instancesCount - snapshotCount);
+            }
             storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion;
+            storage.previousMatrixBufferUploadedCount = snapshotCount;
         } else {
-            buffer.updateDirectly(matrixData, 0, storage.instancesCount);
+            if (instancesCount > 0) {
+                buffer.updateDirectly(matrixData, 0, instancesCount);
+            }
             storage.previousMatrixBufferVersion = storage.matrixDataVersion;
+            storage.previousMatrixBufferUploadedCount = instancesCount;
         }
     } else if (storage.previousMatrixFrameId !== frameId) {
         storage.previousMatrixFrameId = frameId;
-        if (snapshot && storage.previousMatrixBufferVersion !== storage.previousMatrixSnapshotVersion) {
-            buffer.updateDirectly(snapshot, 0, Math.min(storage.instancesCount, snapshot.length / 16));
-            storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion;
+        if (snapshot) {
+            const snapshotCount = Math.min(instancesCount, Math.floor(snapshot.length / 16));
+            if (storage.previousMatrixBufferVersion !== storage.previousMatrixSnapshotVersion) {
+                if (snapshotCount > 0) {
+                    buffer.updateDirectly(snapshot, 0, snapshotCount);
+                }
+                if (instancesCount > snapshotCount) {
+                    buffer.updateDirectly(matrixData.subarray(snapshotCount * 16, instancesCount * 16), snapshotCount * 16, instancesCount - snapshotCount);
+                }
+                storage.previousMatrixBufferVersion = storage.previousMatrixSnapshotVersion;
+                storage.previousMatrixBufferUploadedCount = snapshotCount;
+            } else if (storage.previousMatrixBufferUploadedCount < snapshotCount) {
+                const uploaded = storage.previousMatrixBufferUploadedCount;
+                buffer.updateDirectly(snapshot.subarray(uploaded * 16, snapshotCount * 16), uploaded * 16, snapshotCount - uploaded);
+                storage.previousMatrixBufferUploadedCount = snapshotCount;
+            }
         }
     }
     if (storage.previousMatrixSnapshotVersion !== storage.matrixDataVersion) {
@@ -249,6 +285,7 @@ function RestoreThinInstanceMatrices(storage: _ThinInstanceDataStorage): void {
         storage.previousMatrixBuffer?.updateDirectly(storage.previousMatrixData, 0, instancesCount);
     }
     storage.previousMatrixHistoryBuffer = null;
+    storage.previousMatrixBufferUploadedCount = 0;
 }
 
 // Writes the previous world matrix of an instance kept by an eye of a rig after the first (see GetEyeIndex) into the instance data (the world
@@ -2497,7 +2534,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                 if (this._scene.needsPreviousWorldMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                     instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
-                } else if (this._scene.needsPreviousWorldMatrices && instanceStorage.previousMatricesFrameId !== this._scene.getFrameId()) {
+                } else if (this._scene.needsPreviousWorldMatrices && instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()) {
                     // manual update: the first draw of a frame gives the previous matrices the matrices of the previous frame (kept below)
                     instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                 }
@@ -2528,9 +2565,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._instanceDataStorage.manualUpdate &&
             (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) &&
             !this._instanceDataStorage.previousManualUpdate &&
-            instanceStorage.previousMatricesFrameId !== this._scene.getFrameId()
+            instanceStorage.previousMatricesFrameId !== this._scene._getPreviousWorldMatricesFrameId()
         ) {
-            instanceStorage.previousMatricesFrameId = this._scene.getFrameId();
+            instanceStorage.previousMatricesFrameId = this._scene._getPreviousWorldMatricesFrameId();
             instanceStorage.instancesPreviousData.set(instanceStorage.instancesData);
         }
     }
@@ -2587,7 +2624,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (!this._thinInstanceDataStorage.previousMatrixBuffer) {
                 this._thinInstanceDataStorage.previousMatrixBuffer = this._thinInstanceCreateMatrixBuffer("previousWorld", this._thinInstanceDataStorage.matrixData, false);
             }
-            AdvanceThinInstancePreviousMatrices(this._thinInstanceDataStorage, this._scene.getFrameId());
+            AdvanceThinInstancePreviousMatrices(this._thinInstanceDataStorage, this._scene._getPreviousWorldMatricesFrameId());
         }
 
         this._bind(subMesh, effect, fillMode);
