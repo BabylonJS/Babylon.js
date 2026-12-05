@@ -452,6 +452,51 @@ describe("PrePassRenderer camera requirements", () => {
         expect(names(frame.cleared)).toEqual(["other"]);
     });
 
+    it("draws the camera when an image processing observer of the check after the render targets draws and disposes a helper that needs the camera's prepass effect and image processing", () => {
+        // The viewport has image processing and an effect that needs depth.
+        const viewport = scene.activeCamera!;
+        new ImageProcessingPostProcess("viewportImageProcessing", 1, viewport);
+        addEffect(viewport, "effect", [Constants.PREPASS_DEPTH_TEXTURE_TYPE]);
+        // The null engine has no draw buffers to bind the prepass attachments to.
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        scene.render();
+        expect(prePassRenderer.enabled).toBe(true);
+
+        // A scene render target makes the check after the render targets update the prepass for the viewport. From then on, an observer of each
+        // update applying image processing by post-process draws and disposes a helper with the viewport's post-processes, which leaves the
+        // prepass as the viewport needs it.
+        const target = new RenderTargetTexture("target", 16, scene);
+        target.renderList = [];
+        scene.customRenderTargets.push(target);
+        let checking = false;
+        target.onAfterRenderObservable.addOnce(() => {
+            prePassRenderer.markAsDirty();
+            checking = true;
+        });
+        let notifications = 0;
+        scene.imageProcessingConfiguration.onUpdateParameters.add(() => {
+            if (!checking || !scene.imageProcessingConfiguration.applyByPostProcess) {
+                return;
+            }
+            notifications++;
+            const helper = new RenderTargetTexture("helper", 16, scene);
+            helper.renderList = [];
+            helper.useCameraPostProcesses = true;
+            helper.activeCamera = viewport;
+            helper.render();
+            helper.dispose();
+        });
+        const frame = recordFrameCameras();
+
+        scene.render();
+
+        // The helper's disposal does not make the scene check the viewport again, which would notify the observer again.
+        expect(notifications).toBe(1);
+        expect(names(frame.drawn)).toEqual(["viewport"]);
+        expect(prePassRenderer.enabled).toBe(true);
+        expect(prePassRenderer.getIndex(Constants.PREPASS_DEPTH_TEXTURE_TYPE)).not.toBe(-1);
+    });
+
     it("draws the last camera checked after four camera switches by an observer of the check after the render targets, and selects the observer's camera after the frame", () => {
         const viewport = scene.activeCamera!;
         // The viewport draws to an output render target, whose render pass is the one its materials are read with.
