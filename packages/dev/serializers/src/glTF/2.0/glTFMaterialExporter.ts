@@ -20,7 +20,8 @@ import { type DeepImmutable, type Nullable } from "core/types";
 import { Color3 } from "core/Maths/math.color";
 import { Scalar } from "core/Maths/math.scalar";
 import { Tools } from "core/Misc/tools";
-import { GetTextureDataAsync, TextureTools } from "core/Misc/textureTools";
+import { GetTextureDataAsync, TextureTools, WhenTextureReadyAsync, _IsCompressedTextureFormat } from "core/Misc/textureTools";
+import { NullEngine } from "core/Engines/nullEngine";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { type InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { Texture } from "core/Materials/Textures/texture";
@@ -1098,6 +1099,19 @@ export class GLTFMaterialExporter {
                             this._exporter._extensionsPostExportTextures("exporter", textureInfo, ambientTexture);
                             return textureInfo;
                         } else {
+                            // An OpenPBR occlusion map that a metallic-roughness texture exported as it is does not hold
+                            // is left out on a NullEngine, which cannot read it back, when its image cannot be written as it is.
+                            if (
+                                babylonPBRMaterial instanceof OpenPBRMaterial &&
+                                metallicRoughnessTexture &&
+                                babylonPBRMaterial.getScene().getEngine() instanceof NullEngine &&
+                                !(await this._canWriteImageWithoutReadbackAsync(ambientTexture, new AbortController().signal))
+                            ) {
+                                Tools.Warn(
+                                    `${babylonPBRMaterial.name}: the occlusion texture ${ambientTexture.name} has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported.`
+                                );
+                                return null;
+                            }
                             return await this.exportTextureAsync(ambientTexture);
                         }
                     })().then(async (glTFTexture) => {
@@ -1388,15 +1402,15 @@ export class GLTFMaterialExporter {
     /**
      * Reads the texels of a texture back. A texture that must be rendered to be read, such as a compressed one, is
      * rendered in its scene, so a texture without one, as a texture created with an engine has, is read through a
-     * texture of the given scene that shares its internal texture.
+     * texture of the given scene that shares its internal texture. Any other texture is read directly, as it is.
      * @param babylonTexture The texture
      * @param applyGammaCorrection Whether to read the texels as previewed rather than with their channels as stored
-     * @param scene The scene to read a texture without one in
+     * @param scene The scene to render a texture without one in
      * @returns The texels, as RGBA bytes
      */
     private async _readTextureAsync(babylonTexture: BaseTexture, applyGammaCorrection: boolean, scene?: Scene): Promise<Uint8Array> {
         const internalTexture = babylonTexture.getInternalTexture();
-        if (babylonTexture.getScene() || !scene || !internalTexture) {
+        if (babylonTexture.getScene() || !scene || !internalTexture || !(await this._mustRenderToReadAsync(babylonTexture))) {
             return await GetTextureDataAsync(babylonTexture, undefined, undefined, 0, 0, false, 0, applyGammaCorrection);
         }
         // The texture reading it holds a reference of its own, so that disposing it, here or with the scene while it
@@ -1409,6 +1423,18 @@ export class GLTFMaterialExporter {
         } finally {
             readable.dispose();
         }
+    }
+
+    /**
+     * Gets whether a texture is read back by rendering it, which needs a scene, rather than read directly: whether it
+     * is compressed or 3D, as GetTextureDataAsync decides for a read of the whole texture.
+     * @param babylonTexture The texture
+     * @returns Whether the texture is read back by rendering it
+     */
+    private async _mustRenderToReadAsync(babylonTexture: BaseTexture): Promise<boolean> {
+        // Its format is known once it is loaded.
+        await WhenTextureReadyAsync(babylonTexture);
+        return babylonTexture.is3D || !!babylonTexture.getInternalTexture()?.is3D || _IsCompressedTextureFormat(babylonTexture.textureFormat);
     }
 
     /**

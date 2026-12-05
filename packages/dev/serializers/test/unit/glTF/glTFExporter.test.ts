@@ -1305,18 +1305,53 @@ describe("glTF exporter", () => {
             material.specularRoughnessTexture = metallicRoughness;
             material._useMetallicFromMetallicTextureBlue = true;
             material._useRoughnessFromMetallicTextureGreen = true;
-            // An image type glTF cannot store, so the exporter reads the map back, which fails.
-            const occlusion = createMap("occlusion", "image/gif");
-            occlusion.readPixels = () => null;
+            const occlusion = createMap("occlusion");
             material.ambientOcclusionTexture = occlusion;
+            GLTFExporter.RegisterExtension("test_failing_texture_hook", () => ({
+                name: "test_failing_texture_hook",
+                enabled: true,
+                required: false,
+                wasUsed: false,
+                dispose: () => {},
+                postExportTexture: (_context, _info, texture) => {
+                    if (texture === occlusion) {
+                        throw new Error("Forced occlusion failure");
+                    }
+                },
+            }));
 
-            const exported = GLTF2Export.GLTFAsync(testScene.scene, "test", { exportWithoutWaitingForScene: true }).then(
-                () => "resolved",
-                (e: unknown) => String(e)
+            try {
+                const exported = GLTF2Export.GLTFAsync(testScene.scene, "test", { exportWithoutWaitingForScene: true }).then(
+                    () => "resolved",
+                    (e: unknown) => String(e)
+                );
+                const pending = new Promise((resolve) => setTimeout(() => resolve("pending"), 2000));
+
+                expect(await Promise.race([exported, pending])).toContain("Forced occlusion failure");
+            } finally {
+                GLTFExporter.UnregisterExtension("test_failing_texture_hook");
+            }
+        });
+
+        it("leaves out with a warning an occlusion map that needs a readback, and still exports the material, when its metallic-roughness map is exported as it is", async () => {
+            const metallicRoughness = createMap("metallicRoughness");
+            material.baseMetalnessTexture = metallicRoughness;
+            material.specularRoughnessTexture = metallicRoughness;
+            material._useMetallicFromMetallicTextureBlue = true;
+            material._useRoughnessFromMetallicTextureGreen = true;
+            // An image type glTF cannot store, so the exporter would read the map back, which a NullEngine cannot do.
+            material.ambientOcclusionTexture = createMap("occlusion", "image/gif");
+
+            const { gltf, imageBytes } = await exportGltfAsync();
+
+            const exported = (gltf.materials as IMaterial[])[0];
+            expect(exported.occlusionTexture).toBeUndefined();
+            expect(imageBytes[gltfTextures(gltf)[exported.pbrMetallicRoughness!.metallicRoughnessTexture!.index].source]).toEqual(twoPixelRgbaPng);
+            expect(imageBytes).toHaveLength(1);
+            expect(specular(gltf)).toEqual({ specularFactor: 0.5, extensions: edgeColor });
+            expect(warnings).toContain(
+                "material: the occlusion texture occlusion has no image data the export can write as it is, and a NullEngine cannot read a texture back, so it is not exported."
             );
-            const pending = new Promise((resolve) => setTimeout(() => resolve("pending"), 2000));
-
-            expect(await Promise.race([exported, pending])).toContain("Failed to read pixels from texture occlusion");
         });
 
         it("exports one glTF texture for a WEBP metallic-roughness map that holds occlusion", async () => {
@@ -1484,6 +1519,8 @@ describe("glTF exporter", () => {
         it("keeps the internal texture of a map created with an engine when the scene it is read back in is disposed meanwhile", async () => {
             const map = createEngineMap("map");
             const internalTexture = map.getInternalTexture()!;
+            // Read as a texture read back by rendering it, as a compressed one, which needs the given scene.
+            vi.spyOn(GLTFMaterialExporter.prototype as unknown as Record<string, () => Promise<boolean>>, "_mustRenderToReadAsync").mockResolvedValue(true);
             const references = internalTexture._references;
             const readbackScene = new Scene(testScene.scene.getEngine());
             vi.spyOn(BaseTexture.prototype, "readPixels").mockImplementation(function (this: BaseTexture, ...args: unknown[]) {
@@ -1501,6 +1538,25 @@ describe("glTF exporter", () => {
 
             expect(internalTexture._references).toBe(references);
             expect(map.getInternalTexture()).toBe(internalTexture);
+        });
+
+        it("reads a map created with an engine that is not compressed back for a graph through the map itself", async () => {
+            // An image type glTF cannot store, so the exporter reads the map back.
+            const weight = new Texture("weight.gif", testScene.scene.getEngine(), { buffer: twoPixelRgbaPng, mimeType: "image/gif", invertY: false });
+            weight.getInternalTexture()!._buffer = twoPixelRgbaPng;
+            weight.name = "weight";
+            material.specularWeightTexture = weight;
+            // Past the check that leaves out a map a NullEngine would have to read back.
+            vi.spyOn(GLTFMaterialExporter.prototype, "_canWriteImageWithoutReadbackAsync").mockResolvedValue(true);
+            const readers: BaseTexture[] = [];
+            vi.spyOn(BaseTexture.prototype, "readPixels").mockImplementation(function (this: BaseTexture) {
+                readers.push(this);
+                return Promise.reject(new Error("Forced readback failure"));
+            });
+
+            await exportWithGraphAsync(graphResolving(weight, [weight], []));
+
+            expect(readers).toEqual([weight]);
         });
 
         it("writes the image it checked when the map is given an image of another type while the check loads it", async () => {
