@@ -686,12 +686,26 @@ const useStyles = makeStyles({
         cursor: "ns-resize",
         alignItems: "end",
         [StackedLayoutQuery]: {
-            cursor: "default",
-            pointerEvents: "none",
+            display: "none",
         },
         [VerticalClampCollapsedQuery]: {
-            cursor: "default",
-            pointerEvents: "none",
+            display: "none",
+        },
+    },
+    paneStaticDivider: {
+        display: "none",
+        flex: "0 0 auto",
+        marginTop: tokens.spacingVerticalM,
+        margin: "0",
+        minHeight: tokens.spacingVerticalM,
+        cursor: "default",
+        pointerEvents: "none",
+        alignItems: "end",
+        [StackedLayoutQuery]: {
+            display: "flex",
+        },
+        [VerticalClampCollapsedQuery]: {
+            display: "flex",
         },
     },
     tabToolbar: {
@@ -1117,12 +1131,14 @@ function usePane(
     const expandCollapseButton = useMemo(() => {
         const expandCollapseIcon =
             location === "left" ? collapsed ? <PanelLeftExpandRegular /> : <PanelLeftContractRegular /> : collapsed ? <PanelRightExpandRegular /> : <PanelRightContractRegular />;
+        const expandCollapseLabel = collapsed ? "Show Side Pane" : "Hide Side Pane";
+        const paneOptionsLabel = location === "left" ? "Left side pane options" : "Right side pane options";
 
         return (
             <Menu positioning="below-end">
                 <MenuTrigger disableButtonEnhancement={true}>
                     {(triggerProps) => (
-                        <Tooltip content={collapsed ? "Show Side Pane" : "Hide Side Pane"}>
+                        <Tooltip content={expandCollapseLabel}>
                             <SplitButton
                                 className={mergeClasses(
                                     classes.paneCollapseButton,
@@ -1132,8 +1148,10 @@ function usePane(
                                             : classes.paneCollapseButtonWithLeftBorder
                                         : undefined
                                 )}
-                                menuButton={triggerProps}
-                                primaryActionButton={{ onClick: onExpandCollapseClick }}
+                                // eslint-disable-next-line @typescript-eslint/naming-convention
+                                menuButton={{ ...triggerProps, "aria-label": paneOptionsLabel }}
+                                // eslint-disable-next-line @typescript-eslint/naming-convention
+                                primaryActionButton={{ onClick: onExpandCollapseClick, "aria-label": expandCollapseLabel }}
                                 size="small"
                                 appearance="transparent"
                                 icon={expandCollapseIcon}
@@ -1358,7 +1376,12 @@ function usePane(
                 )}
 
                 {/* If we have both top and bottom panes, show a divider. This divider is also the resizer for the bottom pane. */}
-                {topPanes.length > 0 && bottomPanes.length > 0 && <Divider ref={paneVerticalResizeHandleRef} className={classes.paneDivider} />}
+                {topPanes.length > 0 && bottomPanes.length > 0 && (
+                    <>
+                        <Divider ref={paneVerticalResizeHandleRef} tabIndex={0} aria-label="Resize side pane height" className={classes.paneDivider} />
+                        <Divider aria-hidden="true" className={classes.paneStaticDivider} />
+                    </>
+                )}
 
                 {/* Render the bottom pane tablist. */}
                 {bottomPanes.length > 1 && (

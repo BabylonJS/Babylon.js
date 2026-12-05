@@ -52,6 +52,8 @@ describe("ShellService", () => {
         const markup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
 
         expect(markup).toContain("fui-SplitButton");
+        expect(markup).toContain('aria-label="Hide Side Pane"');
+        expect(markup).toContain('aria-label="Left side pane options"');
     });
 
     it("drives pane width via CSS custom properties so container queries can clamp and stack panes", () => {
@@ -108,5 +110,9 @@ describe("ShellService", () => {
 
         expect(markup).toContain("--shell-bottom-pane-height:clamp(");
         expect(markup).toContain("fui-Divider");
+        expect(markup).toContain('aria-label="Resize side pane height"');
+        expect(markup).toContain('tabindex="0"');
+        expect(markup).toContain('aria-hidden="true"');
+        expect(markup).toContain('aria-label="Right side pane options"');
     });
 });
