@@ -1961,31 +1961,36 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
+            const effectiveFormat = texture.format !== -1 ? texture.format : format;
+            const effectiveType = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+
             if (this._isUploadableDecodedPixels(buffer)) {
                 onload(<ImageBitmap>buffer);
             } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
-                    AbstractEngine._FileToolsLoadImage(
+                    this._loadTextureImage(
                         url || "",
                         onload,
                         onInternalError,
                         scene ? scene.offlineProvider : null,
                         mimeType,
                         texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                        this
+                        effectiveFormat,
+                        effectiveType
                     );
                 }
             } else if (typeof buffer === "string" || buffer instanceof ArrayBuffer || ArrayBuffer.isView(buffer) || buffer instanceof Blob) {
-                AbstractEngine._FileToolsLoadImage(
+                this._loadTextureImage(
                     buffer,
                     onload,
                     onInternalError,
                     scene ? scene.offlineProvider : null,
                     mimeType,
                     texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                    this
+                    effectiveFormat,
+                    effectiveType
                 );
             } else if (buffer) {
                 onload(buffer);
@@ -2008,6 +2013,32 @@ export abstract class AbstractEngine {
      * @returns inlined code
      */
     public abstract inlineShaderCode(code: string): string;
+
+    /**
+     * Loads an image source for texture creation. Subclasses may override this to decode
+     * into uploadable pixel buffers when needed, falling back to the default FileTools loader.
+     * @param input URL, ArrayBuffer, ArrayBufferView, or Blob to load
+     * @param onLoad Callback invoked with the loaded image
+     * @param onError Callback invoked on load failure
+     * @param offlineProvider Optional offline provider
+     * @param mimeType Optional MIME type
+     * @param imageBitmapOptions Optional ImageBitmap decoding options
+     * @param _format Optional destination texture format
+     * @param _type Optional destination texture type
+     * @internal
+     */
+    protected _loadTextureImage(
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType: string = "",
+        imageBitmapOptions?: ImageBitmapOptions,
+        _format?: number,
+        _type?: number
+    ): void {
+        AbstractEngine._FileToolsLoadImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, this);
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
