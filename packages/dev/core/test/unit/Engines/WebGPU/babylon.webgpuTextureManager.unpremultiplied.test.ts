@@ -1387,5 +1387,152 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(subEngine.initializedDevices).toEqual([subA, subC]);
         expect(subRebuildSpy).toHaveBeenCalledTimes(1);
         subEngine.dispose();
+
+        // 11. Startup loss on a subclass overriding initAsync gives the in-flight startup call sole ownership (exactly one post-init on B).
+        const startSubA = makeMockDevice("startSubA", Promise.resolve({ reason: "destroyed", message: "lost startup A" } as GPUDeviceLostInfo), 0);
+        const startSubB = makeMockDevice("startSubB", new Promise(() => {}), 200);
+        let startSubIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: startSubA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => (++startSubIdx === 1 ? startSubA : startSubB)),
+                })),
+            },
+        });
+        const startSubEngine = new SubclassWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const startSubRebuildSpy = stubEngineHooks(startSubEngine);
+        await startSubEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect((startSubEngine as any)._device).toBe(startSubB);
+        expect(startSubEngine.initializedDevices).toEqual([startSubB]);
+        expect(startSubRebuildSpy).toHaveBeenCalledTimes(1);
+        startSubEngine.dispose();
+
+        // 12. Device B lost during async subclass post-init after super.initAsync(): recovery serializes B's completion before starting C.
+        let resolveSerALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveSerBLost!: (info: GPUDeviceLostInfo) => void;
+        let resolveSerBPostInit!: () => void;
+        const serBPostInitPromise = new Promise<void>((resolve) => {
+            resolveSerBPostInit = resolve;
+        });
+        const serA = makeMockDevice(
+            "serA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSerALost = resolve;
+            }),
+            200
+        );
+        const serB = makeMockDevice(
+            "serB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSerBLost = resolve;
+            }),
+            200
+        );
+        const serC = makeMockDevice("serC", new Promise(() => {}), 200);
+        const serDevices = [serA, serB, serC];
+        let serIdx = 0;
+        const serOrder: string[] = [];
+        let serPublishedDevice: unknown = null;
+        class SerializedSubclassWebGPUEngine extends WebGPUEngine {
+            public override async initAsync(glslangOptions?: any, twgslOptions?: any): Promise<void> {
+                await super.initAsync(glslangOptions, twgslOptions);
+                const dev = (this as any)._device;
+                serOrder.push(`${dev.label}:start`);
+                if (dev === serB) {
+                    await serBPostInitPromise;
+                }
+                serPublishedDevice = dev;
+                serOrder.push(`${dev.label}:end`);
+            }
+        }
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: serA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => serDevices[serIdx++]),
+                })),
+            },
+        });
+        const serEngine = new SerializedSubclassWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const serRebuildSpy = stubEngineHooks(serEngine);
+        const serRestoredDevices: unknown[] = [];
+        serEngine.onContextRestoredObservable.add(() => {
+            serRestoredDevices.push((serEngine as any)._device);
+        });
+
+        await serEngine.initAsync();
+        expect(serOrder).toEqual(["serA:start", "serA:end"]);
+
+        resolveSerALost({ reason: "destroyed", message: "lost serA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(serOrder).toContain("serB:start"));
+
+        // Lose B while its subclass post-init is suspended: C must not be requested until B's post-init finishes.
+        resolveSerBLost({ reason: "destroyed", message: "lost serB during subclass post-init" } as GPUDeviceLostInfo);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(serIdx).toBe(2);
+        expect(serRestoredDevices).toEqual([]);
+
+        resolveSerBPostInit();
+        await vi.waitFor(() => expect(serRestoredDevices).toEqual([serC]));
+        expect(serOrder).toEqual(["serA:start", "serA:end", "serB:start", "serB:end", "serC:start", "serC:end"]);
+        expect(serPublishedDevice).toBe(serC);
+        expect(serRebuildSpy).toHaveBeenCalledTimes(1);
+        serEngine.dispose();
+
+        // 13. A Promise-returning override throwing synchronously during recovery clears _recoveryAttempt so a later startup works cleanly.
+        let resolveSyncThrowALost!: (info: GPUDeviceLostInfo) => void;
+        const syncThrowA = makeMockDevice(
+            "syncThrowA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSyncThrowALost = resolve;
+            }),
+            200
+        );
+        const syncThrowB = makeMockDevice("syncThrowB", new Promise(() => {}), 200);
+        let syncThrowIdx = 0;
+        let shouldThrowSync = false;
+        let syncThrowObserved = false;
+        class SyncThrowSubclassWebGPUEngine extends WebGPUEngine {
+            public override initAsync(glslangOptions?: any, twgslOptions?: any): Promise<void> {
+                if (shouldThrowSync) {
+                    shouldThrowSync = false;
+                    syncThrowObserved = true;
+                    throw new Error("sync initAsync override failure");
+                }
+                return super.initAsync(glslangOptions, twgslOptions);
+            }
+        }
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: syncThrowA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => (++syncThrowIdx === 1 ? syncThrowA : syncThrowB)),
+                })),
+            },
+        });
+        const syncThrowEngine = new SyncThrowSubclassWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        stubEngineHooks(syncThrowEngine);
+        await syncThrowEngine.initAsync();
+        shouldThrowSync = true;
+        resolveSyncThrowALost({ reason: "destroyed", message: "lost syncThrowA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(syncThrowObserved).toBe(true));
+        await vi.waitFor(() => expect((syncThrowEngine as any)._contextLostRecovery).toBeNull());
+        expect((syncThrowEngine as any)._recoveryAttempt).toBeNull();
+
+        // Subsequent public initAsync() must not inherit a stale recovery attempt slot.
+        await syncThrowEngine.initAsync();
+        expect((syncThrowEngine as any)._device).toBe(syncThrowB);
+        syncThrowEngine.dispose();
     });
 });

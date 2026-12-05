@@ -905,6 +905,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private static readonly _RecoveryAttemptLost = /*#__PURE__*/ Symbol("WebGPURecoveryAttemptLost");
 
+    private _inFlightStartupInitCount = 0;
+
     private _recoveryAttempt: Nullable<{
         lost: boolean;
         lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
@@ -997,7 +999,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         await this._initOnceAsync(glslangOptions, twgslOptions);
     }
 
-    private async _initWithRecoveryRetryAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+    private async _initWithRecoveryRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined, ownedByStartup: boolean): Promise<void> {
         const maxAttempts = 5;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let notifyLost!: () => void;
@@ -1007,19 +1009,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const recoveryAttempt = { lost: false, lostPromise, notifyLost };
             this._recoveryAttempt = recoveryAttempt;
 
-            // Invoke `this.initAsync(...)` so subclasses overriding `initAsync` run on both startup and recovery.
-            const initPromise = this.initAsync(glslangOptions, twgslOptions);
-            // Absorb late rejections from a superseded attempt (e.g. a deferred step settling after device loss).
-            // eslint-disable-next-line github/no-then
-            initPromise.catch(() => {});
-
             try {
+                // When an outer startup `initAsync()` is still awaiting `super.initAsync()`, keep sole
+                // ownership of subclass post-init on that startup invocation by calling `_initOnceAsync`.
+                // Otherwise invoke `this.initAsync(...)` so subclass overrides run on recovery, and await
+                // its completion without racing past subclass post-init work.
                 // eslint-disable-next-line no-await-in-loop
-                const winner = await Promise.race([initPromise, lostPromise]);
+                await (ownedByStartup ? this._initOnceAsync(glslangOptions, twgslOptions) : this.initAsync(glslangOptions, twgslOptions));
                 if (this._isDisposed) {
                     return;
                 }
-                if (winner === WebGPUEngine._RecoveryAttemptLost || recoveryAttempt.lost) {
+                if (recoveryAttempt.lost) {
                     continue;
                 }
                 return;
@@ -1046,6 +1046,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._twgslOptions = twgslOptions;
         const initGen = ++this._initGeneration;
         const attemptForThisInit = this._recoveryAttempt;
+        const isStartupInit = !attemptForThisInit;
+        if (isStartupInit) {
+            this._inFlightStartupInitCount++;
+        }
         let acquiredDevice: Nullable<GPUDevice> = null;
         let isAcquiredDeviceLost = false;
         let deviceRecovery: Nullable<{
@@ -1056,6 +1060,19 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }> = null;
         const isCurrentInitActive = () =>
             !this._isDisposed && !isAcquiredDeviceLost && !attemptForThisInit?.lost && this._initGeneration === initGen && this._device === acquiredDevice;
+        const awaitCancellableAsync = async <T>(promise: Promise<T>): Promise<T> => {
+            if (!attemptForThisInit) {
+                return await promise;
+            }
+            // Absorb late rejections from an abandoned base-owned wait if device loss wins the race.
+            // eslint-disable-next-line github/no-then
+            promise.catch(() => {});
+            const winner = await Promise.race([promise, attemptForThisInit.lostPromise]);
+            if (winner === WebGPUEngine._RecoveryAttemptLost) {
+                throw WebGPUEngine._RecoveryAttemptLost;
+            }
+            return winner;
+        };
         const finishInactiveAsync = async (): Promise<void> => {
             if (this._isDisposed) {
                 return;
@@ -1076,7 +1093,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         };
         try {
             // The pure import path does not register the clear shaders until they are explicitly loaded.
-            const [adapter] = await Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()]);
+            const [adapter] = await awaitCancellableAsync(Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()]));
             if (this._isDisposed) {
                 return;
             }
@@ -1128,7 +1145,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
 
-            const device = await this._adapter.requestDevice(deviceDescriptor);
+            const device = await awaitCancellableAsync(this._adapter.requestDevice(deviceDescriptor));
             if (this._isDisposed) {
                 device.destroy?.();
                 return;
@@ -1187,6 +1204,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     return;
                 }
                 const recovery = this._createContextLostRecovery();
+                const ownedByStartup = this._inFlightStartupInitCount > 0;
                 this._contextLostRecovery = recovery;
                 deviceRecovery = recovery;
                 try {
@@ -1209,7 +1227,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             const disableCacheBindGroups = this.disableCacheBindGroups;
                             const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
 
-                            await this._initWithRecoveryRetryAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
+                            await this._initWithRecoveryRetryAsync(
+                                this._glslangOptions ?? this._options?.glslangOptions,
+                                this._twgslOptions ?? this._options?.twgslOptions,
+                                ownedByStartup
+                            );
 
                             if (this._isDisposed) {
                                 this._settleContextLostRecovery(recovery);
@@ -1295,7 +1317,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._textureHelper.setCommandEncoder(this._uploadEncoder);
 
             this._clearQuad = new WebGPUClearQuad(acquiredDevice, this, this._emptyVertexBuffer);
-            await this._clearQuad.whenReadyAsync();
+            await awaitCancellableAsync(this._clearQuad.whenReadyAsync());
             if (!isCurrentInitActive()) {
                 await finishInactiveAsync();
                 return;
@@ -1309,7 +1331,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._initializeMainAttachments();
             this.resize();
 
-            const hasUnpremultipliedBug = await this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive);
+            const hasUnpremultipliedBug = await awaitCancellableAsync(this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive));
             if (!isCurrentInitActive()) {
                 await finishInactiveAsync();
                 return;
@@ -1339,6 +1361,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
             Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
             throw e;
+        } finally {
+            if (isStartupInit) {
+                this._inFlightStartupInitCount--;
+            }
         }
     }
 
