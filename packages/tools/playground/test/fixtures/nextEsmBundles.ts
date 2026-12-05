@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { type Page } from "@playwright/test";
 
-const LocalEsmDirectory = path.resolve(__dirname, "../../../..", ".snapshot/esm");
+const LocalEsmDirectory = path.resolve(__dirname, "../../../../..", ".snapshot/esm");
 
 async function HasLocalBundlesAsync(): Promise<boolean> {
     try {
