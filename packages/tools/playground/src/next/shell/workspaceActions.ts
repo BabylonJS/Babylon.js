@@ -203,7 +203,7 @@ export function MakeWorkspaceActions(
                 onChanged.notifyObservers();
             }
         },
-        openSnippetAsync: async (reference: string) => {
+        openSnippetAsync: async (reference: string, discardUnpersisted = false) => {
             if (!actions.canChangeDocument) {
                 return;
             }
@@ -214,7 +214,7 @@ export function MakeWorkspaceActions(
                     return;
                 }
                 const generation = documentService.documentGeneration;
-                await documentService.loadSnippetAsync(reference);
+                await documentService.loadSnippetAsync(reference, { discardUnsavedChanges: discardUnpersisted });
                 if (disposed) {
                     return;
                 }
@@ -259,6 +259,9 @@ export function MakeWorkspaceActions(
                     return;
                 }
                 documentService.newDocument(documentService.document.runtime);
+                if (documentService.origin.kind === "local") {
+                    toastService.showToast("Resumed your local workspace draft.", { intent: "success" });
+                }
                 updateHash();
                 runStateOverride = undefined;
                 frameworkVersion = undefined;
@@ -277,9 +280,9 @@ export function MakeWorkspaceActions(
         },
     };
 
-    const openFromHashAsync = async (hash: string) => {
+    const openFromHashAsync = async (hash: string, initial = false) => {
         await actions.openSnippetAsync(hash);
-        if (!disposed && ownerWindow?.location.hash === hash) {
+        if (!initial && !disposed && ownerWindow?.location.hash === hash) {
             updateHash();
         }
     };
@@ -320,7 +323,7 @@ export function MakeWorkspaceActions(
     if (ownerWindow) {
         ownerWindow.addEventListener("hashchange", onHashChange);
         if (ownerWindow.location.hash) {
-            void openFromHashAsync(ownerWindow.location.hash);
+            void openFromHashAsync(ownerWindow.location.hash, true);
         }
     }
 

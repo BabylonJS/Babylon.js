@@ -28,20 +28,37 @@ export function GetDraftKey(origin: DocumentOrigin): string {
  * @param key - The namespaced storage key.
  * @returns The saved draft, if present.
  */
-export function ReadDraft(storage: DraftStorage, key: string): { document: IPlaygroundDocument; metadata: IDocumentMetadata } | undefined {
+export function ReadDraft(storage: DraftStorage, key: string): { document: IPlaygroundDocument; metadata: IDocumentMetadata; legacyFormat: boolean } | undefined {
     const value = storage.getItem(key);
     if (value === null) {
         return undefined;
     }
 
-    const draft: { code?: unknown; metadata?: Partial<IDocumentMetadata> } | null = JSON.parse(value);
-    const document = ParsePlaygroundDocumentPayload({ version: DocumentFormatVersion, code: draft?.code });
+    const draft: { document?: IPlaygroundDocument; legacyFormat?: boolean; code?: string; metadata?: Partial<IDocumentMetadata> } | null = JSON.parse(value);
+    const source: IPlaygroundDocument | undefined = draft?.document ?? (draft?.code === undefined ? undefined : JSON.parse(draft.code));
+    const legacyFormat = draft?.legacyFormat === true || (draft?.legacyFormat === undefined && draft?.code !== undefined && source?.runtime === "classic");
+    let document: IPlaygroundDocument | null;
+    if (legacyFormat && source?.runtime === "classic") {
+        // Legacy manifests can use paths the V3 wire format disallows. Validate everything
+        // against opaque file slots, then restore the exact paths used by the authored code.
+        const paths = source.files && typeof source.files === "object" && !Array.isArray(source.files) ? Object.keys(source.files) : [];
+        const entry = paths.indexOf(source.entry);
+        document = ParsePlaygroundDocumentPayload({
+            version: DocumentFormatVersion,
+            code: JSON.stringify({ ...source, entry: `${entry}.js`, files: Object.fromEntries(paths.map((path, index) => [`${index}.js`, source.files[path]])) }),
+        });
+        if (document) {
+            document = { ...document, entry: source.entry, files: source.files };
+        }
+    } else {
+        document = ParsePlaygroundDocumentPayload({ version: DocumentFormatVersion, code: JSON.stringify(source) });
+    }
     const metadata = draft?.metadata;
     if (!document || !metadata || typeof metadata.name !== "string" || typeof metadata.description !== "string" || typeof metadata.tags !== "string") {
         throw new Error("Invalid Playground preview draft.");
     }
 
-    return { document, metadata: { name: metadata.name, description: metadata.description, tags: metadata.tags } };
+    return { document, legacyFormat, metadata: { name: metadata.name, description: metadata.description, tags: metadata.tags } };
 }
 
 /**
@@ -50,7 +67,8 @@ export function ReadDraft(storage: DraftStorage, key: string): { document: IPlay
  * @param key - The namespaced storage key.
  * @param document - The edited document.
  * @param metadata - The edited metadata.
+ * @param legacyFormat - Whether the original snippet used legacy file paths.
  */
-export function WriteDraft(storage: DraftStorage, key: string, document: IPlaygroundDocument, metadata: IDocumentMetadata): void {
-    storage.setItem(key, JSON.stringify({ code: JSON.stringify(document), metadata }));
+export function WriteDraft(storage: DraftStorage, key: string, document: IPlaygroundDocument, metadata: IDocumentMetadata, legacyFormat: boolean): void {
+    storage.setItem(key, JSON.stringify({ document, metadata, legacyFormat }));
 }

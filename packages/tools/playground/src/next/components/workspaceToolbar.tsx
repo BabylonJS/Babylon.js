@@ -189,12 +189,12 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
     const canShare = useObservableState(() => actions.canShare, actions.onChanged, documentService.onChanged);
     const isDirty = useObservableState(() => documentService.isDirty, documentService.onChanged);
     const [confirmNew, setConfirmNew] = useState(false);
-    const [opening, setOpening] = useState(false);
+    const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
     const [reference, setReference] = useState("");
 
     const requestOpen = () => {
         setReference("");
-        setOpening(true);
+        setOpening(!documentService.isDirty ? "clean" : documentService.flushDraft?.() ? "kept" : "unpersisted");
     };
 
     const requestNewAsync = async () => {
@@ -280,21 +280,22 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
             </Dialog>
             <Dialog
                 title="Open a snippet"
-                open={opening}
-                onDismiss={() => setOpening(false)}
+                open={opening !== undefined}
+                onDismiss={() => setOpening(undefined)}
                 actions={[
-                    { label: "Cancel", onClick: () => setOpening(false) },
+                    { label: "Cancel", onClick: () => setOpening(undefined) },
                     {
-                        label: "Open snippet",
+                        label: opening === "unpersisted" ? "Discard edits and open" : "Open snippet",
                         appearance: "primary",
                         onClick: () => {
-                            setOpening(false);
-                            void actions.openSnippetAsync(reference);
+                            setOpening(undefined);
+                            void actions.openSnippetAsync(reference, opening === "unpersisted");
                         },
                     },
                 ]}
             >
-                {isDirty ? <Body1>Opening a snippet replaces the current editor contents. Your draft is kept in this browser.</Body1> : null}
+                {isDirty && opening === "kept" && <Body1>Opening a snippet replaces the current editor contents. Your draft is kept in this browser.</Body1>}
+                {isDirty && opening === "unpersisted" && <Body1>Your latest edits could not be kept in this browser. Opening a snippet will discard them.</Body1>}
                 {/* The shared text input does not associate a plain label or a hint with its input. */}
                 <Field label="Snippet ID" hint="Enter an ID or ID#revision.">
                     <Input value={reference} onChange={(_, data) => setReference(data.value)} />

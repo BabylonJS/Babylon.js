@@ -5,7 +5,9 @@ import { fixtures } from "./compatibilityCorpus.json";
 import fixtureEnvelopes from "./fixtures/classicV2.json";
 
 const snapshot = process.env.SNAPSHOT ? "?snapshot=" + process.env.SNAPSHOT : "";
-const legacyUrl = new URL("frame.html", process.env.PLAYGROUND_BASE_URL || getGlobalConfig().baseUrl.replace(/\/?$/, "/"));
+const cdnPort = ":" + (process.env.CDN_PORT || 1337);
+const legacyBaseUrl = process.env.PLAYGROUND_BASE_URL || getGlobalConfig().baseUrl.replace(cdnPort, process.env.PLAYGROUND_PORT || ":1338");
+const legacyUrl = new URL(`frame.html${snapshot}`, legacyBaseUrl.replace(/\/?$/, "/"));
 const nextUrl =
     process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" + snapshot : undefined);
 
@@ -31,13 +33,14 @@ test("Preview edits survive a reload without touching legacy revision storage", 
 test("Preview opens classic snippet links, protects edits and copies the loaded revision", async ({ page }) => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
     const requests: string[] = [];
+    let offline = false;
     await page.route("https://snippet.babylonjs.com/**", async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
         requests.push(`${request.method()} ${path}`);
         const envelope = path === "/FIRST/0" ? fixtureEnvelopes.bareEsm : path === "/SECOND/7" ? fixtureEnvelopes.hybrid : undefined;
-        if (!envelope) {
-            await route.fulfill({ status: 404 });
+        if (offline || !envelope) {
+            await route.fulfill({ status: offline ? 503 : 404 });
             return;
         }
         const { payload, ...metadata } = envelope;
@@ -88,6 +91,46 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     await expect(page).toHaveURL(url.href);
     await expect(source).toContainText("bare-esm");
     expect(requests).toEqual(["GET /FIRST/0", "GET /SECOND/7", "GET /FIRST/0", "GET /MISSING/0"]);
+
+    offline = true;
+    url.hash = "SECOND#7";
+    await page.goto(url.href);
+    await expect(source).toContainText("keepMyDraft");
+    await expect(page).toHaveURL(url.href);
+    await expect(share).toBeDisabled();
+});
+
+test("Preview asks before discarding edits when local draft storage fails", async ({ page }) => {
+    test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+    await page.addInitScript(() => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+            if (key.startsWith("babylonjs:playground-next:v3:draft:")) {
+                throw new DOMException("Draft quota exceeded", "QuotaExceededError");
+            }
+            setItem.call(this, key, value);
+        };
+    });
+    await page.route("https://snippet.babylonjs.com/FIRST/0", async (route) => {
+        const { payload, ...metadata } = fixtureEnvelopes.bareEsm;
+        await route.fulfill({ json: { ...metadata, jsonPayload: payload } });
+    });
+    await page.goto(nextUrl!);
+    await expect(page.locator("#root[data-playground-next-ready='true']")).toBeAttached({ timeout: 30000 });
+    const editor = page.getByTestId("playground-next-monaco");
+    await editor.getByRole("textbox").press("ControlOrMeta+a");
+    await page.keyboard.insertText("const latestUnstoredEdit = true;");
+
+    const open = page.getByRole("button", { name: "Open", exact: true });
+    const dialog = page.getByRole("dialog", { name: "Open a snippet" });
+    await open.click();
+    await expect(dialog.getByText("Your latest edits could not be kept", { exact: false })).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(editor.locator(".view-lines")).toContainText("latestUnstoredEdit");
+    await open.click();
+    await dialog.getByRole("textbox", { name: "Snippet ID" }).fill("FIRST");
+    await dialog.getByRole("button", { name: "Discard edits and open" }).click();
+    await expect(editor.locator(".view-lines")).toContainText("bare-esm");
 });
 
 for (const { key, engine, sceneMarker, features } of fixtures) {

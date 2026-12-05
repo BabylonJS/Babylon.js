@@ -124,6 +124,7 @@ describe("Playground preview document service", () => {
         service.setMetadata({ name: "Unsaved" });
         await expect(service.saveAsync()).rejects.toThrow("not enabled");
         await expect(service.forkAsync()).rejects.toThrow("not enabled");
+        expect(service.flushDraft()).toBe(true);
 
         const restored = CreateDocumentService(options);
         expect(restored.document.files["index.js"]).toBe("edited");
@@ -135,6 +136,97 @@ describe("Playground preview document service", () => {
         expect(restored.document.runtime).toBe("classic");
         expect(restored.isDirty).toBe(false);
         expect([...storage.items]).toEqual([["snippetRevisions", "legacy revision data"]]);
+    });
+
+    it("coalesces edits and removes the draft when both source and metadata return to the loaded baseline", async () => {
+        vi.useFakeTimers();
+        try {
+            const storage = CreateStorage();
+            const write = vi.spyOn(storage, "setItem");
+            const options = { getStorage: () => storage, fetchSnippet: async () => Snippet("original") };
+            const service = CreateDocumentService(options);
+            await service.loadSnippetAsync("ABC123");
+            service.setFileContent("index.js", "edit");
+            service.setFileContent("index.js", "final edit");
+            service.setMetadata({ name: "Edited title" });
+            expect(write).not.toHaveBeenCalled();
+            await vi.runOnlyPendingTimersAsync();
+            expect(write).toHaveBeenCalledTimes(1);
+
+            service.setFileContent("index.js", "original");
+            expect(service.isDirty).toBe(true);
+            service.setMetadata({ name: "Example" });
+            expect(service.isDirty).toBe(false);
+            expect(service.flushDraft()).toBe(false);
+            expect(storage.items.size).toBe(1);
+            const restored = CreateDocumentService(options);
+            await restored.loadSnippetAsync("ABC123");
+            expect(restored.isDirty).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("round-trips legacy file spellings and recovers only the requested revision when offline", async () => {
+        const storage = CreateStorage();
+        const entry = "./index.js";
+        const files = { [entry]: "original", "lib.js": "export const n = 0;", "./lib.js": "export const n = 1;" };
+        const response = Snippet(JSON.stringify({ v: 2, language: "JS", entry, files, imports: {} }), { version: 2 });
+        const service = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => response });
+        await service.loadSnippetAsync("ABC123#2");
+        service.setFileContent(entry, "edited");
+        expect(service.flushDraft()).toBe(true);
+
+        const offline = CreateDocumentService({
+            getStorage: () => storage,
+            fetchSnippet: vi.fn().mockRejectedValue(new Error("offline")),
+            reportError: vi.fn(),
+        });
+        await expect(offline.loadSnippetAsync("ABC123#3")).rejects.toThrow("offline");
+        await offline.loadSnippetAsync("ABC123#2");
+        expect(offline.document).toMatchObject({ entry, files: { ...files, [entry]: "edited" } });
+        expect(offline.origin).toEqual({ kind: "snippet", id: "ABC123", revision: "2", legacyFormat: true });
+        expect(offline.isDirty).toBe(true);
+
+        const online = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => response });
+        await online.loadSnippetAsync("ABC123#2");
+        online.setFileContent(entry, files[entry]);
+        expect(online.isDirty).toBe(false);
+    });
+
+    it("resumes the separate workspace draft on New from a clean snippet", async () => {
+        const storage = CreateStorage();
+        const service = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => Snippet("remote") });
+        service.setFileContent("index.js", "local draft");
+        await service.loadSnippetAsync("ABC123");
+        expect(service.isDirty).toBe(false);
+
+        service.newDocument("classic");
+        expect(service.origin.kind).toBe("local");
+        expect(service.document).toMatchObject({ runtime: "babylon-esm", files: { "index.js": "local draft" } });
+        expect(service.isDirty).toBe(true);
+    });
+
+    it("blocks Open when the latest edit could not be stored unless the user discards it", async () => {
+        const storage = CreateStorage();
+        const reportError = vi.fn();
+        const fetchSnippet = vi.fn(async () => Snippet("remote"));
+        const service = CreateDocumentService({ getStorage: () => storage, fetchSnippet, reportError });
+        service.setFileContent("index.js", "older draft");
+        expect(service.flushDraft()).toBe(true);
+        vi.spyOn(storage, "setItem").mockImplementation(() => {
+            throw new Error("quota exceeded");
+        });
+        service.setFileContent("index.js", "latest draft");
+        await expect(service.loadSnippetAsync("ABC123")).rejects.toThrow("Confirm before discarding");
+        expect(reportError).toHaveBeenCalledWith(expect.objectContaining({ cause: expect.objectContaining({ message: "quota exceeded" }) }));
+        expect(fetchSnippet).not.toHaveBeenCalled();
+        expect(service.document.files["index.js"]).toBe("latest draft");
+        expect(service.isDirty).toBe(true);
+
+        await service.loadSnippetAsync("ABC123", { discardUnsavedChanges: true });
+        expect(service.document.files["index.js"]).toBe("remote");
+        expect(storage.items.size).toBe(1);
     });
 
     it("leaves later edits dirty and restores them on the new revision after a save", async () => {
@@ -186,5 +278,19 @@ describe("Playground preview document service", () => {
         expect(service.origin).toEqual({ kind: "new" });
         expect(service.document.runtime).toBe("esm-module");
         expect(service.documentGeneration).toBe(generationAfterNew);
+    });
+
+    it("does not discard edits made after the user confirmed Open", async () => {
+        const response = Promise.withResolvers<ISnippetServerResponse>();
+        const service = CreateDocumentService({ fetchSnippet: () => response.promise });
+        service.setFileContent("index.js", "before confirming");
+        const loading = service.loadSnippetAsync("ABC123", { discardUnsavedChanges: true });
+        service.setFileContent("index.js", "after confirming");
+        response.resolve(Snippet("remote"));
+        await loading;
+
+        expect(service.document.files["index.js"]).toBe("after confirming");
+        expect(service.documentGeneration).toBe(0);
+        service.dispose();
     });
 });

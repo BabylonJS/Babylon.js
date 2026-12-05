@@ -48,6 +48,16 @@ describe("Playground next mock services", () => {
         expect(observed).toEqual([initialGeneration, initialGeneration, initialGeneration, initialGeneration, initialGeneration + 1, initialGeneration + 2, initialGeneration + 3]);
     });
 
+    it("requires discard confirmation before opening a snippet over edits in the mock editor", async () => {
+        const { documentService } = CreateDocumentAndEditor();
+        documentService.setFileContent("index.js", "edited");
+
+        await expect(documentService.loadSnippetAsync("mock#2")).rejects.toThrow("Confirm before discarding");
+        expect(documentService.document.files["index.js"]).toBe("edited");
+        await documentService.loadSnippetAsync("#mock#2", { discardUnsavedChanges: true });
+        expect(documentService.origin).toMatchObject({ kind: "snippet", id: "mock", revision: "2" });
+    });
+
     it("keeps console history for the latest run only and reports the effective backend", async () => {
         const runService = MockRunServiceDefinition.factory() as IRunService;
         const snapshot = { framework: { channel: "stable" }, importMap: {}, resolution: { policyVersion: 0, dependencies: {} } } as const;

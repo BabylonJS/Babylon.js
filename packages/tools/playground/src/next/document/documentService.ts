@@ -20,6 +20,7 @@ import { CreateDefaultDocument } from "./templates";
 
 interface IDocumentServiceOptions {
     getStorage?: () => DraftStorage;
+    ownerWindow?: Window;
     reportError?: (error: unknown) => void;
     fetchSnippet?: (id: string) => Promise<ISnippetServerResponse>;
     // No writer is installed in production until V3 readers have shipped.
@@ -93,13 +94,17 @@ function ReadSnippet(response: ISnippetServerResponse, id: string, revision: str
  * @param options - Storage and transport dependencies; remote saves require an explicit writer.
  * @returns A disposable document service.
  */
-export function CreateDocumentService(options: IDocumentServiceOptions = {}): IDocumentService & IDisposable {
-    const { getStorage, fetchSnippet = FetchSnippet, writeV3, reportError = (error) => Logger.Warn(String(error)) } = options;
+export function CreateDocumentService(options: IDocumentServiceOptions = {}): IDocumentService & IDisposable & { flushDraft(): boolean } {
+    const { getStorage, ownerWindow, fetchSnippet = FetchSnippet, writeV3, reportError = (error) => Logger.Warn(String(error)) } = options;
     const onChanged = new Observable<void>();
     let document = CreateDefaultDocument("babylon-esm");
     let metadata = NewMetadata();
     let origin: DocumentOrigin = { kind: "new" };
-    let dirty = false;
+    let baselineFiles: IPlaygroundDocument["files"] | undefined = document.files;
+    let baselineMetadata = metadata;
+    const changedFiles = new Set<string>();
+    let draftTimer: ReturnType<typeof setTimeout> | undefined;
+    let persistedEditVersion: number | undefined;
     let generation = 0;
     let editVersion = 0;
     let loadRequest = 0;
@@ -116,23 +121,74 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     };
 
     const currentDraftKey = () => GetDraftKey(origin);
-    const restoreDraft = (key: string) => {
-        const draft = withStorage((storage) => ReadDraft(storage, key));
-        if (draft) {
-            ({ document, metadata } = draft);
-            dirty = true;
+    const sameMetadata = (left: IDocumentMetadata, right: IDocumentMetadata) => left.name === right.name && left.description === right.description && left.tags === right.tags;
+    const isDirty = () => !baselineFiles || changedFiles.size !== 0 || !sameMetadata(metadata, baselineMetadata);
+    const trackFile = (path: string) => {
+        if (
+            baselineFiles &&
+            Object.prototype.hasOwnProperty.call(baselineFiles, path) === Object.prototype.hasOwnProperty.call(document.files, path) &&
+            baselineFiles[path] === document.files[path]
+        ) {
+            changedFiles.delete(path);
+        } else {
+            changedFiles.add(path);
         }
     };
-
-    restoreDraft(GetDraftKey(origin));
-    if (dirty) {
-        origin = { kind: "local", draftKey: GetDraftKey(origin) };
-    }
+    const setBaseline = (files: IPlaygroundDocument["files"] | undefined, savedMetadata: IDocumentMetadata) => {
+        baselineFiles = files;
+        baselineMetadata = savedMetadata;
+        changedFiles.clear();
+        if (files !== document.files) {
+            for (const path of new Set([...Object.keys(files ?? {}), ...Object.keys(document.files)])) {
+                trackFile(path);
+            }
+        }
+    };
+    const cancelDraftWrite = () => {
+        clearTimeout(draftTimer);
+        draftTimer = undefined;
+    };
+    const flushDraft = () => {
+        cancelDraftWrite();
+        if (persistedEditVersion === editVersion) {
+            return isDirty();
+        }
+        const dirty = isDirty();
+        const success = withStorage((storage) => {
+            const key = currentDraftKey();
+            if (dirty) {
+                WriteDraft(storage, key, document, metadata, origin.kind === "snippet" && origin.legacyFormat);
+            } else {
+                storage.removeItem(key);
+            }
+            return true;
+        });
+        if (success) {
+            persistedEditVersion = editVersion;
+        }
+        return dirty && success === true;
+    };
+    const readDraft = (key: string) => withStorage((storage) => ReadDraft(storage, key));
+    const restoreNewDraft = () => {
+        const key = currentDraftKey();
+        const draft = readDraft(key);
+        if (draft) {
+            ({ document, metadata } = draft);
+            origin = { kind: "local", draftKey: key };
+            setBaseline(CreateDefaultDocument(document.runtime).files, NewMetadata());
+            if (!isDirty()) {
+                flushDraft();
+            }
+        }
+        persistedEditVersion = editVersion;
+    };
+    restoreNewDraft();
+    ownerWindow?.addEventListener("pagehide", flushDraft);
 
     const markEdited = () => {
         editVersion++;
-        dirty = true;
-        withStorage((storage) => WriteDraft(storage, currentDraftKey(), document, metadata));
+        cancelDraftWrite();
+        draftTimer = setTimeout(flushDraft, 250);
         onChanged.notifyObservers();
     };
 
@@ -149,23 +205,21 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             throw new Error("Fork this classic Playground snippet to save it in the new format.");
         }
         const savedGeneration = generation;
-        const savedEditVersion = editVersion;
         const savedKey = currentDraftKey();
+        const savedDocument = document;
+        const savedMetadata = metadata;
         saving = true;
         try {
-            const result = await writeV3(document, metadata, fork ? undefined : snippet?.id);
+            const result = await writeV3(savedDocument, savedMetadata, fork ? undefined : snippet?.id);
             if (!disposed && generation === savedGeneration) {
                 // eslint-disable-next-line require-atomic-updates -- The generation guard excludes document replacements.
                 origin = { kind: "snippet", id: result.id, revision: result.revision, legacyFormat: false };
-                dirty = editVersion !== savedEditVersion;
-                withStorage((storage) => {
-                    if (dirty) {
-                        WriteDraft(storage, currentDraftKey(), document, metadata);
-                    }
-                    if (!dirty || savedKey !== currentDraftKey()) {
-                        storage.removeItem(savedKey);
-                    }
-                });
+                setBaseline(savedDocument.files, savedMetadata);
+                persistedEditVersion = undefined;
+                const keptEdits = flushDraft();
+                if ((!isDirty() || keptEdits) && savedKey !== currentDraftKey()) {
+                    withStorage((storage) => storage.removeItem(savedKey));
+                }
                 onChanged.notifyObservers();
             }
             return result;
@@ -189,58 +243,93 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             return origin;
         },
         get isDirty() {
-            return dirty;
+            return isDirty();
         },
         onChanged,
+        flushDraft,
         newDocument(runtime) {
+            cancelDraftWrite();
             generation++;
             loadRequest++;
+            const wasSnippet = origin.kind === "snippet";
+            if (isDirty()) {
+                withStorage((storage) => storage.removeItem(currentDraftKey()));
+            }
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
             origin = { kind: "new" };
-            dirty = false;
-            withStorage((storage) => storage.removeItem(currentDraftKey()));
+            setBaseline(document.files, metadata);
+            persistedEditVersion = undefined;
+            if (wasSnippet) {
+                restoreNewDraft();
+            } else {
+                persistedEditVersion = editVersion;
+            }
             onChanged.notifyObservers();
         },
-        async loadSnippetAsync(reference) {
+        async loadSnippetAsync(reference, options) {
             const request = ++loadRequest;
             const match = /^#?([A-Za-z0-9]+)(?:#(\d+))?$/.exec(reference.trim());
             if (!match) {
                 throw new Error("Invalid Playground snippet ID. Use ID or ID#revision.");
             }
             const [, id, revision = "0"] = match;
+            const keptEdits = flushDraft();
+            const wouldDiscardEdits = isDirty() && !keptEdits;
+            if (wouldDiscardEdits && !options?.discardUnsavedChanges) {
+                throw new Error("The current edits could not be kept in this browser. Confirm before discarding them.");
+            }
+            const discardedKey = wouldDiscardEdits ? currentDraftKey() : undefined;
             const requestedEditVersion = editVersion;
             const obsolete = () => request !== loadRequest || requestedEditVersion !== editVersion;
-            let response: ISnippetServerResponse;
+            const targetKey = GetDraftKey({ kind: "snippet", id, revision, legacyFormat: false });
+            const draft = targetKey === discardedKey ? undefined : readDraft(targetKey);
+            let response: ISnippetServerResponse | undefined;
             try {
                 response = await fetchSnippet(`${id}#${revision}`);
             } catch (error) {
-                if (!obsolete()) {
+                if (obsolete()) {
+                    return;
+                }
+                if (!draft) {
                     throw error;
                 }
-                return;
             }
             if (obsolete()) {
                 return;
             }
-            const snippet = ReadSnippet(response, id, revision);
+            const snippet = response && ReadSnippet(response, id, revision);
+            const loaded = draft ?? snippet;
+            if (!loaded) {
+                throw new Error("No source or local draft is available for this revision.");
+            }
+            if (discardedKey !== undefined) {
+                withStorage((storage) => storage.removeItem(discardedKey));
+            }
             generation++;
-            ({ document, metadata } = snippet);
-            origin = { kind: "snippet", id, revision, legacyFormat: snippet.legacyFormat };
-            dirty = false;
-            restoreDraft(currentDraftKey());
+            ({ document, metadata } = loaded);
+            origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
+            setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
+            persistedEditVersion = draft && !isDirty() ? undefined : editVersion;
+            if (draft && !isDirty()) {
+                flushDraft();
+            }
             onChanged.notifyObservers();
+            if (!snippet) {
+                reportError(new Error("Could not fetch the snippet. Restored the local draft for this revision."));
+            }
         },
         setFileContent(path, content) {
             if (Object.prototype.hasOwnProperty.call(document.files, path) && document.files[path] === content) {
                 return;
             }
             document = { ...document, files: { ...document.files, [path]: content } };
+            trackFile(path);
             markEdited();
         },
         setMetadata(partial) {
             const next = { ...metadata, ...partial };
-            if (next.name === metadata.name && next.description === metadata.description && next.tags === metadata.tags) {
+            if (sameMetadata(next, metadata)) {
                 return;
             }
             metadata = next;
@@ -249,6 +338,10 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         saveAsync: async () => await persistAsync(false),
         forkAsync: async () => await persistAsync(true),
         dispose() {
+            ownerWindow?.removeEventListener("pagehide", flushDraft);
+            if (persistedEditVersion !== editVersion) {
+                flushDraft();
+            }
             disposed = true;
             loadRequest++;
             onChanged.clear();
@@ -268,6 +361,6 @@ export const DocumentServiceDefinition: ServiceDefinition<[IDocumentService], [I
      */
     factory: (toastService) => {
         const reportError = (error: unknown) => toastService.showToast(error instanceof Error ? error.message : String(error), { intent: "error" });
-        return CreateDocumentService({ getStorage: () => window.localStorage, reportError });
+        return CreateDocumentService({ getStorage: () => window.localStorage, ownerWindow: window, reportError });
     },
 };
