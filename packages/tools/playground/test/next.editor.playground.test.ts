@@ -20,6 +20,18 @@ const BabylonDeclarations = `declare namespace BABYLON {
         static CreateBox(name: string): { position: { x: number } };
         static CreateSphere(name: string, options: object, scene: Scene): object;
     }
+    class RayHelper {}
+    class DebugLayer {}
+    class DirectionalLightFrustumViewer {}
+    namespace Debug {
+        class AxesViewer {}
+    }
+    namespace GLTF2 {
+        interface IArrayItem { schema: true; }
+        namespace Loader {
+            interface IArrayItem { loader: true; }
+        }
+    }
 }`;
 const GuiDeclarations = `declare namespace BABYLON.GUI {
     class AdvancedDynamicTexture {
@@ -118,6 +130,19 @@ test.describe("Playground next editor", () => {
         await resetDocumentAsync();
         await input.press("Control+End");
         await page.keyboard.insertText('\nimport { MeshBuilder as DeepMeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";\nDeepMeshBuilder.CreateBox("box");');
+        await expect(editor.locator(".squiggly-error")).toHaveCount(0, { timeout: 15000 });
+
+        await resetDocumentAsync();
+        await input.press("Control+End");
+        await page.keyboard.insertText(
+            '\nimport { RayHelper } from "@babylonjs/core/Debug/rayHelper";\n' +
+                'import { DebugLayer } from "@babylonjs/core/Debug/debugLayer";\n' +
+                'import { DirectionalLightFrustumViewer } from "@babylonjs/core/Debug/directionalLightFrustumViewer";\n' +
+                'import { AxesViewer } from "@babylonjs/core/Debug/axesViewer";\n' +
+                'import { IArrayItem } from "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces";\n' +
+                "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewer();\n" +
+                "/** @type {IArrayItem} */ const loaderItem = { loader: true };"
+        );
         await expect(editor.locator(".squiggly-error")).toHaveCount(0, { timeout: 15000 });
 
         await resetDocumentAsync();

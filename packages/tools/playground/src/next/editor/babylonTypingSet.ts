@@ -1,3 +1,5 @@
+import { GetPackageNamespace, GetPackageNamespaceOverrides } from "@dev/build-tools/dist/packageNamespaceMapping";
+
 import { type IFrameworkPin, type RuntimeProfile } from "../contracts/document";
 
 const DeclarationPaths = [
@@ -16,19 +18,19 @@ const DeclarationPaths = [
     "glTF2Interface/babylon.glTF2Interface.d.ts",
 ] as const;
 
-const BabylonPackageNamespaces = [
-    ["@babylonjs/core", "BABYLON"],
-    ["@babylonjs/gui", "BABYLON.GUI"],
-    ["@babylonjs/loaders", "BABYLON"],
-    ["@babylonjs/materials", "BABYLON"],
-    ["@babylonjs/node-editor", "BABYLON.NodeEditor"],
-    ["@babylonjs/post-processes", "BABYLON"],
-    ["@babylonjs/procedural-textures", "BABYLON"],
-    ["@babylonjs/serializers", "BABYLON"],
-    ["@babylonjs/inspector", "INSPECTOR"],
-    ["@babylonjs/accessibility", "BABYLON.Accessibility"],
-    ["@babylonjs/addons", "ADDONS"],
-    ["babylonjs-gltf2interface", "BABYLON.GLTF2"],
+const BabylonPackages = [
+    ["@babylonjs/core", "core"],
+    ["@babylonjs/gui", "gui"],
+    ["@babylonjs/loaders", "loaders"],
+    ["@babylonjs/materials", "materials"],
+    ["@babylonjs/node-editor", "node-editor"],
+    ["@babylonjs/post-processes", "post-processes"],
+    ["@babylonjs/procedural-textures", "procedural-textures"],
+    ["@babylonjs/serializers", "serializers"],
+    ["@babylonjs/inspector", "inspector"],
+    ["@babylonjs/accessibility", "accessibility"],
+    ["@babylonjs/addons", "addons"],
+    ["babylonjs-gltf2interface", "babylonjs-gltf2interface"],
 ] as const;
 
 const ClassicGlobals = "declare var engine: BABYLON.Engine;\ndeclare var canvas: HTMLCanvasElement;";
@@ -74,16 +76,18 @@ export function GetBabylonTypingSetKey(runtime: RuntimeProfile, framework: Reado
 }
 
 function CreateModuleDeclarations(): string {
-    const declarations = BabylonPackageNamespaces.map(
-        ([packageName, namespace]) =>
-            `declare module "${packageName}" { export = ${namespace}; }\ndeclare module "${packageName}/*" { import Package = require("${packageName}"); export = Package; }`
-    );
-    declarations.push(
-        'declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }',
-        'declare module "@babylonjs/loaders/glTF/1.0/*" { export = BABYLON.GLTF1; }',
-        'declare module "@babylonjs/loaders/glTF/2.0/*" { export = BABYLON.GLTF2; }',
-        'declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }'
-    );
+    const declarations = BabylonPackages.flatMap(([packageName, devPackageName]) => {
+        const namespace = GetPackageNamespace(devPackageName);
+        const packageDeclarations = [
+            `declare module "${packageName}" { export = ${namespace}; }`,
+            `declare module "${packageName}/*" { import Package = require("${packageName}"); export = Package; }`,
+        ];
+        for (const override of GetPackageNamespaceOverrides(devPackageName)) {
+            const wildcard = override.prefix ? (override.path.endsWith("/") ? "*" : "/*") : "";
+            packageDeclarations.push(`declare module "${packageName}/${override.path}${wildcard}" { export = ${override.namespace}; }`);
+        }
+        return packageDeclarations;
+    });
     return declarations.join("\n");
 }
 

@@ -26,6 +26,9 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/addons" { export = ADDONS; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "babylonjs-gltf2interface" { export = BABYLON.GLTF2; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces" { export = BABYLON.GLTF2.Loader; }');
         expect(typingSet.runtimeDeclarations).not.toContain("declare var engine:");
     });
 
