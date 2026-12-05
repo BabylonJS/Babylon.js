@@ -1231,6 +1231,14 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         ubo.update();
     }
 
+    /** @internal */
+    public _transferToEffectIfAllocated(world: Matrix): void {
+        if (this.transferToEffect === AbstractMesh.prototype.transferToEffect && this._uniformBuffer.useUbo && !this._uniformBuffer.getBuffer()) {
+            return;
+        }
+        this.transferToEffect(world);
+    }
+
     /**
      * Gets the mesh uniform buffer.
      * @returns the uniform buffer of the mesh.

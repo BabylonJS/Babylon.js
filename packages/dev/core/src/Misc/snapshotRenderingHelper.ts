@@ -352,10 +352,7 @@ export class SnapshotRenderingHelper {
     }
 
     private _transferMeshToEffectIfAllocated(mesh: AbstractMesh, forceComputeWorldMatrix = false): void {
-        const world = mesh.computeWorldMatrix(forceComputeWorldMatrix);
-        if (!mesh._uniformBuffer.useUbo || mesh._uniformBuffer.getBuffer()) {
-            mesh.transferToEffect(world);
-        }
+        mesh._transferToEffectIfAllocated(mesh.computeWorldMatrix(forceComputeWorldMatrix));
     }
 
     private _updateInstancedMesh(mesh: AbstractMesh) {
