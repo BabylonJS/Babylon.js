@@ -1115,5 +1115,54 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         await expect(engineFailRecover.initAsync()).rejects.toContain("Could not retrieve a WebGPU adapter");
         expect(failRebuildSpy).not.toHaveBeenCalled();
         engineFailRecover.dispose();
+
+        // 7. A throwing _rebuildGraphicsResources() settles and clears the recovery owner so a subsequent device loss can still recover.
+        let resolveRebuildDev2Lost!: (info: GPUDeviceLostInfo) => void;
+        const rebuildDev1 = makeMockDevice("rebuildDev1", Promise.resolve({ reason: "destroyed", message: "lost 1" } as GPUDeviceLostInfo), 0);
+        const rebuildDev2 = makeMockDevice(
+            "rebuildDev2",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveRebuildDev2Lost = resolve;
+            }),
+            200
+        );
+        const rebuildDev3 = makeMockDevice("rebuildDev3", new Promise(() => {}), 200);
+        const rebuildDevices = [rebuildDev1, rebuildDev2, rebuildDev3];
+        let rebuildDevIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: rebuildDev1.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => rebuildDevices[rebuildDevIdx++]),
+                })),
+            },
+        });
+        const rebuildThrowEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const throwOnceRebuildSpy = stubEngineHooks(rebuildThrowEngine);
+        let rebuildAttempts = 0;
+        throwOnceRebuildSpy.mockImplementation(() => {
+            if (++rebuildAttempts === 1) {
+                throw new Error("rebuild callback boom");
+            }
+        });
+        const rebuildRestoredDevices: unknown[] = [];
+        rebuildThrowEngine.onContextRestoredObservable.add(() => {
+            rebuildRestoredDevices.push((rebuildThrowEngine as any)._device);
+        });
+
+        await expect(rebuildThrowEngine.initAsync()).rejects.toThrow("rebuild callback boom");
+        expect((rebuildThrowEngine as any)._contextLostRecovery).toBeNull();
+        expect(rebuildRestoredDevices).toEqual([]);
+
+        // Trigger a subsequent device loss on rebuildDev2: recovery must not be stuck behind the failed owner.
+        resolveRebuildDev2Lost({ reason: "destroyed", message: "lost 2" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(rebuildRestoredDevices).toEqual([rebuildDev3]));
+        expect(rebuildAttempts).toBe(2);
+        expect((rebuildThrowEngine as any)._device).toBe(rebuildDev3);
+        expect((rebuildThrowEngine as any)._contextLostRecovery).toBeNull();
+        rebuildThrowEngine.dispose();
     });
 });

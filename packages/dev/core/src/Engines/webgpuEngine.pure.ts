@@ -951,6 +951,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
+    protected override _onContextRestoreFailed(error: unknown): void {
+        this._settleContextLostRecovery(this._contextLostRecovery, error);
+    }
+
     /**
      * Load the glslang and tintWASM libraries and prepare them for use.
      * @returns a promise that resolves when the engine is ready to use the glslang and tintWASM

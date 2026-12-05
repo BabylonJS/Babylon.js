@@ -763,6 +763,10 @@ export abstract class AbstractEngine {
         this._contextWasLost = false;
     }
 
+    protected _onContextRestoreFailed(_error: unknown): void {
+        // Hook for subclasses to clean up/settle recovery tracking when restoration throws.
+    }
+
     protected _restoreEngineAfterContextLost(initEngine: () => void | Promise<void>): void {
         // Adding a timeout to avoid race condition at browser level
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
@@ -770,31 +774,31 @@ export abstract class AbstractEngine {
             if (this._isDisposed) {
                 return;
             }
-            this._clearEmptyResources();
-
-            const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
-            const depthFunc = this._depthCullingState.depthFunc;
-            const depthMask = this._depthCullingState.depthMask;
-            const stencilTest = this._stencilState.stencilTest;
-
-            // Rebuild context
             try {
+                this._clearEmptyResources();
+
+                const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
+                const depthFunc = this._depthCullingState.depthFunc;
+                const depthMask = this._depthCullingState.depthMask;
+                const stencilTest = this._stencilState.stencilTest;
+
+                // Rebuild context
                 await initEngine();
+                if (this._isDisposed) {
+                    return;
+                }
+                this._rebuildGraphicsResources();
+
+                this._depthCullingState.depthTest = depthTest;
+                this._depthCullingState.depthFunc = depthFunc;
+                this._depthCullingState.depthMask = depthMask;
+                this._stencilState.stencilTest = stencilTest;
+
+                this._flagContextRestored();
             } catch (error) {
                 Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
-                return;
+                this._onContextRestoreFailed(error);
             }
-            if (this._isDisposed) {
-                return;
-            }
-            this._rebuildGraphicsResources();
-
-            this._depthCullingState.depthTest = depthTest;
-            this._depthCullingState.depthFunc = depthFunc;
-            this._depthCullingState.depthMask = depthMask;
-            this._stencilState.stencilTest = stencilTest;
-
-            this._flagContextRestored();
         }, 0);
     }
 
