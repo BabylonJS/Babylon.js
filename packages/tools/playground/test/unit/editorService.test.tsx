@@ -1,7 +1,6 @@
 /** @vitest-environment happy-dom */
 
 import { FluentProvider, webLightTheme } from "@fluentui/react-components";
-import { Logger } from "core/Misc/logger";
 import { Observable } from "core/Misc/observable";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
