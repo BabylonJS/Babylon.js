@@ -174,4 +174,40 @@ for (const { key, engine, sceneMarker, features } of fixtures) {
         expect(requests).toEqual(["GET"]);
         expect(moduleLoads).toBe(features.includes("BareImports") ? 1 : 0);
     });
+
+    if (features.includes("BareImports")) {
+        test(`Preview type-checks the ${sceneMarker} Classic V2 fixture`, async ({ page }) => {
+            test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
+            const { payload, ...metadata } = fixtureEnvelopes[key as keyof typeof fixtureEnvelopes];
+            await page.route("https://snippet.babylonjs.com/CORPUS/0", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
+            await page.route("**/*.d.ts", (route) =>
+                route.fulfill({
+                    contentType: "text/plain",
+                    body: new URL(route.request().url()).pathname.endsWith("/babylon.d.ts")
+                        ? `declare namespace BABYLON {
+                            class Engine {}
+                            class Scene { constructor(engine: Engine); metadata: unknown; }
+                            class Vector3 { constructor(x: number, y: number, z: number); }
+                            class FreeCamera { constructor(name: string, position: Vector3, scene: Scene); }
+                        }`
+                        : "",
+                })
+            );
+            const url = new URL(nextUrl!);
+            url.hash = "CORPUS";
+            await page.goto(url.href);
+
+            const editor = page.getByTestId("playground-next-monaco");
+            await expect(editor.locator(".view-lines")).toContainText(sceneMarker);
+            const input = editor.getByRole("textbox");
+            const errors = editor.locator(".squiggly-error");
+            await input.press("Control+End");
+            await page.keyboard.insertText('\nnew BABYLON.Vector3("wrong", 0, 0);');
+            await expect(errors).toHaveCount(1, { timeout: 15000 });
+            await input.press("Control+End");
+            await input.press("Shift+Home");
+            await input.press("Backspace");
+            await expect(errors).toHaveCount(0, { timeout: 15000 });
+        });
+    }
 }
