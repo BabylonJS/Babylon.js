@@ -11,11 +11,12 @@
 
         #if defined(PBR) && defined(CLUSTLIGHT{X}) && defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
         {
-            int sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, vViewDepth), CLUSTLIGHT_SLICES - 1);
+            int sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, vViewDepth), CLUSTLIGHT_SLICES - 1);
             info = computeClusteredLighting(
                 lightDataTexture{X},
                 tileMaskTexture{X},
                 light{X}.vLightData,
+                light{X}.vSliceData.zw,
                 ivec2(light{X}.vSliceRanges[sliceIndex]),
                 viewDirectionW,
                 normalW,
@@ -259,8 +260,8 @@
                 );
             #elif defined(CLUSTLIGHT{X}) && CLUSTLIGHT_BATCH > 0
             {
-                int sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData, vViewDepth), CLUSTLIGHT_SLICES - 1);
-                info = computeClusteredLighting(lightDataTexture{X}, tileMaskTexture{X}, viewDirectionW, normalW, light{X}.vLightData, ivec2(light{X}.vSliceRanges[sliceIndex]), glossiness);
+                int sliceIndex = min(getClusteredSliceIndex(light{X}.vSliceData.xy, vViewDepth), CLUSTLIGHT_SLICES - 1);
+                info = computeClusteredLighting(lightDataTexture{X}, tileMaskTexture{X}, viewDirectionW, normalW, light{X}.vLightData, light{X}.vSliceData.zw, ivec2(light{X}.vSliceRanges[sliceIndex]), glossiness);
             }
             #endif
         #endif

@@ -1,0 +1,715 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Bone } from "core/Bones/bone";
+import { Skeleton } from "core/Bones/skeleton";
+import { VertexBuffer } from "core/Buffers/buffer";
+import { type DataBuffer } from "core/Buffers/dataBuffer";
+import { type Camera } from "core/Cameras/camera";
+import { GetEyeIndex } from "core/Cameras/cameraEyes.functions";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import "core/Engines/Extensions/engine.multiRender";
+import { Constants } from "core/Engines/constants";
+import { NullEngine } from "core/Engines/nullEngine";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
+import { FrameGraph } from "core/FrameGraph/frameGraph";
+import { FrameGraphRenderContext } from "core/FrameGraph/frameGraphRenderContext";
+import { FrameGraphGeometryRendererTask } from "core/FrameGraph/Tasks/Rendering/geometryRendererTask";
+import { Effect } from "core/Materials/effect";
+import { MaterialHelperGeometryRendering } from "core/Materials/materialHelper.geometryrendering";
+import { BindBonesParameters } from "core/Materials/materialHelper.functions";
+import { PrePassConfiguration } from "core/Materials/prePassConfiguration";
+import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { type IMatrixLike } from "core/Maths/math.like";
+import { Matrix, Vector3 } from "core/Maths/math.vector";
+import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type InstancedMesh } from "core/Meshes/instancedMesh";
+import { type Mesh } from "core/Meshes/mesh";
+import { type SubMesh } from "core/Meshes/subMesh";
+import "core/Meshes/instancedMesh";
+import "core/Meshes/thinInstanceMesh";
+import { SmartArray } from "core/Misc/smartArray";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import { MotionBlurPostProcess } from "core/PostProcesses/motionBlurPostProcess";
+import "core/Rendering/geometryBufferRendererSceneComponent";
+import { Scene } from "core/scene";
+import { type FloatArray } from "core/types";
+import "core/Shaders/default.fragment";
+import "core/Shaders/default.vertex";
+import "core/Shaders/geometry.fragment";
+import "core/Shaders/geometry.vertex";
+import { CreateOffAxisStereoCamera } from "../PostProcesses/helpers/stereoCameras";
+
+// The velocity of a fragment is the difference of its position in the current frame (the current world matrix and view-projection) and in
+// the previous frame (the previous ones). The eyes of a stereo or XR camera render one after the other in a frame, each with its own
+// view-projection: what keeps the previous matrices of a mesh must keep them per eye. Kept per mesh only, the right eye reads the left
+// eye's matrices of the same frame as its previous ones (and the next frame's left eye reads the right eye's): static geometry then moves
+// by the offset between the eyes, and the motion of a moving mesh is lost, which breaks object based motion blur and the reprojection of
+// IBL shadows in stereo and XR. Each holder of previous matrices is driven here as the scene drives it: each eye in turn, with its matrices,
+// and compared with the view of the same eye rendered alone by a camera that is not an eye (a single view, which the holders handled before).
+
+// a point of the mesh, and its position on the screen of an eye for a world matrix and a view-projection
+const Point = new Vector3(0.3, 0.2, 0.1);
+function ScreenPosition(world: number[], viewProjection: number[]): number[] {
+    const transform = Matrix.FromArray(world).multiply(Matrix.FromArray(viewProjection));
+    const position = Vector3.TransformCoordinates(Point, transform);
+    return [position.x, position.y];
+}
+
+// what a draw bound: the previous matrices given to the shader, and the current ones
+type Bound = { previousWorld: number[]; previousViewProjection: number[]; previousBones?: number[]; world: number[]; viewProjection: number[]; bones: number[] };
+
+function Velocity(bound: Bound): number[] {
+    const current = ScreenPosition(bound.world, bound.viewProjection);
+    const previous = ScreenPosition(bound.previousWorld, bound.previousViewProjection);
+    return [current[0] - previous[0], current[1] - previous[1]];
+}
+
+type Motion = "static" | "the mesh moves" | "the camera moves";
+const Motions: Motion[] = ["static", "the mesh moves", "the camera moves"];
+const Frames = 4;
+const EyeNames = ["stereo_L", "stereo_R"];
+
+describe("Velocity history of the eyes of a stereo or XR camera", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+    let mesh: Mesh;
+    let bones: Float32Array;
+    // what the current draw binds
+    let bound: Partial<Bound> = {};
+
+    const record = (name: string, value: Matrix | Float32Array) => {
+        if (name === "previousWorld" || name === "previousViewProjection") {
+            bound[name] = Array.from((value as Matrix).asArray());
+        } else if (name === "mPreviousBones") {
+            bound.previousBones = Array.from(value as Float32Array);
+        }
+    };
+
+    beforeEach(() => {
+        engine = new NullEngine({ renderWidth: 256, renderHeight: 128, textureSize: 256, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+        const setMatrix = Effect.prototype.setMatrix;
+        vi.spyOn(Effect.prototype, "setMatrix").mockImplementation(function (this: Effect, name: string, matrix: IMatrixLike) {
+            record(name, matrix as Matrix);
+            return setMatrix.call(this, name, matrix);
+        });
+        const setMatrices = Effect.prototype.setMatrices;
+        vi.spyOn(Effect.prototype, "setMatrices").mockImplementation(function (this: Effect, name: string, matrices: number[] | Float32Array) {
+            record(name, matrices as Float32Array);
+            return setMatrices.call(this, name, matrices);
+        });
+
+        scene = new Scene(engine);
+        mesh = CreateBox("box", {}, scene);
+        mesh.material = new StandardMaterial("material", scene);
+        // a skinned mesh whose bones move with it, read by the shaders from uniforms
+        mesh.skeleton = new Skeleton("skeleton", "skeleton", scene);
+        mesh.skeleton.useTextureToStoreBoneMatrices = false;
+        new Bone("root", mesh.skeleton);
+        mesh.numBoneInfluencers = 1;
+        const indices = new Float32Array(mesh.getTotalVertices() * 4);
+        const weights = new Float32Array(indices.length);
+        for (let i = 0; i < weights.length; i += 4) {
+            weights[i] = 1;
+        }
+        mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, indices);
+        mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+        bones = new Float32Array(16);
+        Matrix.Identity().copyToArray(bones);
+        vi.spyOn(mesh.skeleton, "getTransformMatrices").mockImplementation(() => bones);
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        scene.dispose();
+        engine.dispose();
+    });
+
+    // Renders the frames: the eyes of a stereo camera in turn, or the view of one eye rendered by a camera that is not an eye (the
+    // reference: what the eye gets alone). The head (and its eyes) moves, or the mesh (and its bones) moves, or nothing moves.
+    function drive(motion: Motion, views: "eyes" | number, draw: () => void): Map<string, Bound[]> {
+        const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+        const eyes = [left, right];
+        const alone = new FreeCamera("alone", Vector3.Zero(), scene);
+        const draws = new Map<string, Bound[]>(EyeNames.map((name) => [name, []]));
+        for (let frame = 0; frame < Frames; frame++) {
+            if (motion === "the camera moves") {
+                camera.position.x = frame * 0.1;
+            }
+            if (motion === "the mesh moves") {
+                mesh.position.x = frame * 0.1;
+                Matrix.Translation(frame * 0.05, 0, 0).copyToArray(bones);
+            }
+            // the eyes follow the head
+            camera.update();
+            mesh.computeWorldMatrix(true);
+            engine.beginFrame();
+            for (let index = 0; index < eyes.length; index++) {
+                if (views !== "eyes" && views !== index) {
+                    continue;
+                }
+                const eye = eyes[index];
+                scene.activeCamera = views === "eyes" ? eye : alone;
+                scene.setTransformMatrix(eye.getViewMatrix(true), eye.getProjectionMatrix());
+                bound = {};
+                draw();
+                draws.get(eye.name)!.push({
+                    ...(bound as Bound),
+                    world: Array.from(mesh.getWorldMatrix().asArray()),
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    bones: Array.from(bones),
+                });
+            }
+            engine.endFrame();
+        }
+        camera.dispose();
+        alone.dispose();
+        return draws;
+    }
+
+    // an effect recording what a holder binds
+    const recordingEffect = () => {
+        const effect = {
+            shaderLanguage: ShaderLanguage.GLSL,
+            _bonesComputationForcedToCPU: false,
+            getUniformIndex: () => -1,
+            setMatrix: (name: string, matrix: Matrix) => (record(name, matrix), effect),
+            setMatrices: (name: string, matrices: Float32Array) => (record(name, matrices), effect),
+        };
+        return effect as unknown as Effect;
+    };
+
+    // the holders of previous matrices, each drawing the mesh for the view being rendered
+    type Holder = { name: string; create: () => Promise<() => void> };
+    const Holders: Holder[] = [
+        {
+            name: "the geometry buffer renderer",
+            create: async () => {
+                const renderer = new GeometryBufferRenderer(scene);
+                renderer.enableVelocity = true;
+                const subMesh = mesh.subMeshes[0];
+                await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+                vi.spyOn(mesh, "_processRendering").mockImplementation(() => mesh);
+                const opaque = new SmartArray<SubMesh>(1);
+                const empty = new SmartArray<SubMesh>(0);
+                opaque.push(subMesh);
+                return () => renderer.getGBuffer().customRenderFunction(opaque, empty, empty, empty);
+            },
+        },
+        {
+            name: "the prepass configuration of a material",
+            create: async () => {
+                Object.defineProperty(scene, "prePassRenderer", {
+                    value: { enabled: true, currentRTisSceneRT: true, getIndex: (type: number) => (type === Constants.PREPASS_VELOCITY_TEXTURE_TYPE ? 1 : -1) },
+                    configurable: true,
+                });
+                const configuration = new PrePassConfiguration();
+                const effect = recordingEffect();
+                return () => {
+                    configuration.bindForSubMesh(effect, scene, mesh, mesh.getWorldMatrix(), false);
+                    BindBonesParameters(mesh, effect, configuration);
+                };
+            },
+        },
+        {
+            name: "the geometry rendering of a frame graph",
+            create: async () => {
+                const renderPassId = 1000 + Math.floor(Math.random() * 1000);
+                const configuration = MaterialHelperGeometryRendering.CreateConfiguration(renderPassId);
+                configuration.defines["PREPASS_VELOCITY_INDEX"] = 1;
+                const effect = recordingEffect();
+                return () => MaterialHelperGeometryRendering.Bind(renderPassId, effect, mesh, mesh.getWorldMatrix(), mesh.material!);
+            },
+        },
+    ];
+
+    describe.each(Holders)("$name", (holder) => {
+        it.each(Motions)("gives each eye the velocity it gets alone, from its own previous frame (%s)", async (motion) => {
+            const eyes = drive(motion, "eyes", await holder.create());
+            for (const [index, name] of EyeNames.entries()) {
+                const reference = drive(motion, index, await holder.create()).get(name)!;
+                const ofEye = eyes.get(name)!;
+                expect(ofEye.length).toBe(Frames);
+                for (let frame = 1; frame < Frames; frame++) {
+                    const velocity = Velocity(ofEye[frame]);
+                    const alone = Velocity(reference[frame]);
+                    expect(velocity[0]).toBeCloseTo(alone[0], 6);
+                    expect(velocity[1]).toBeCloseTo(alone[1], 6);
+                    if (motion === "static") {
+                        expect(Math.hypot(velocity[0], velocity[1])).toBeCloseTo(0, 6);
+                    } else {
+                        expect(Math.hypot(velocity[0], velocity[1])).toBeGreaterThan(1e-3);
+                    }
+                    // the previous frame of the eye, not the other eye's
+                    for (let i = 0; i < 16; i++) {
+                        expect(ofEye[frame].previousViewProjection[i]).toBeCloseTo(ofEye[frame - 1].viewProjection[i], 6);
+                        expect(ofEye[frame].previousWorld[i]).toBeCloseTo(ofEye[frame - 1].world[i], 6);
+                    }
+                    expect(ofEye[frame].previousBones).toEqual(ofEye[frame - 1].bones);
+                }
+            }
+        });
+    });
+
+    describe("instances", () => {
+        // the previous world matrices of the instances a draw writes for the shader, after those of the mesh itself
+        function driveInstances(motion: Motion, views: "eyes" | number): Map<string, { previous: number[]; current: number[] }[]> {
+            scene.needsPreviousWorldMatrices = true;
+            const instance = mesh.createInstance("instance") as InstancedMesh;
+            instance.position.y = 1;
+            const subMesh = mesh.subMeshes[0];
+            const draws = new Map<string, { previous: number[]; current: number[] }[]>(EyeNames.map((name) => [name, []]));
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const alone = new FreeCamera("alone", Vector3.Zero(), scene);
+            const eyes = [left, right];
+            for (let frame = 0; frame < Frames; frame++) {
+                if (motion === "the mesh moves") {
+                    instance.position.x = frame * 0.1;
+                }
+                instance.computeWorldMatrix(true);
+                engine.beginFrame();
+                for (let index = 0; index < eyes.length; index++) {
+                    if (views !== "eyes" && views !== index) {
+                        continue;
+                    }
+                    scene.activeCamera = views === "eyes" ? eyes[index] : alone;
+                    const batch = { mustReturn: false, renderSelf: { [subMesh._id]: false }, visibleInstances: { [subMesh._id]: [instance] }, hardwareInstancedRendering: {} };
+                    (batch as any).parent = (mesh as any)._instanceDataStorage.dataStorageRenderPass;
+                    mesh._renderWithInstances(subMesh, 0, batch as any, undefined as unknown as Effect, engine);
+                    draws.get(eyes[index].name)!.push({
+                        previous: Array.from(mesh.previousWorldMatrixInstancedBuffer.subarray(0, 16)),
+                        current: Array.from(instance.getWorldMatrix().asArray()),
+                    });
+                }
+                engine.endFrame();
+            }
+            camera.dispose();
+            alone.dispose();
+            instance.dispose();
+            return draws;
+        }
+
+        it.each(Motions)("give each eye the previous world matrices of its own previous frame (%s)", (motion) => {
+            const eyes = driveInstances(motion, "eyes");
+            for (const [index, name] of EyeNames.entries()) {
+                const alone = driveInstances(motion, index).get(name)!;
+                const ofEye = eyes.get(name)!;
+                for (let frame = 1; frame < Frames; frame++) {
+                    expect(ofEye[frame].previous).toEqual(ofEye[frame - 1].current);
+                    expect(ofEye[frame].previous).toEqual(alone[frame].previous);
+                }
+            }
+        });
+
+        // What the buffers of the instances hold on the GPU, as created and uploaded: what a draw reads
+        function TrackBuffers(onUpdate?: (buffer: DataBuffer) => void): Map<DataBuffer, Float32Array> {
+            const held = new Map<DataBuffer, Float32Array>();
+            const create = engine.createDynamicVertexBuffer.bind(engine);
+            vi.spyOn(engine, "createDynamicVertexBuffer").mockImplementation((data: FloatArray | number) => {
+                const buffer = create(data as FloatArray);
+                // (a buffer recreated by its size after a context loss holds no defined data: zeros)
+                held.set(buffer, typeof data === "number" ? new Float32Array(4096) : Float32Array.from(data));
+                return buffer;
+            });
+            const update = engine.updateDynamicVertexBuffer.bind(engine);
+            // (the null engine types the buffer as a WebGL buffer: it is the data buffer the engine created)
+            vi.spyOn(engine, "updateDynamicVertexBuffer").mockImplementation((buffer: WebGLBuffer, data: FloatArray, byteOffset?: number, byteLength?: number) => {
+                onUpdate?.(buffer as DataBuffer);
+                const target = held.get(buffer as DataBuffer);
+                const source = data as Float32Array;
+                if (target) {
+                    target.set(source.subarray(0, byteLength === undefined ? source.length : byteLength / 4), (byteOffset ?? 0) / 4);
+                }
+                return update(buffer, data, byteOffset, byteLength);
+            });
+            return held;
+        }
+
+        // The views drawing the mesh in each frame: the two eyes, or one eye only (the other eye culls the mesh), or a single view
+        type Views = { name: string; views: (left: Camera, right: Camera, alone: Camera) => Camera[] };
+        const ThinInstanceViews: Views[] = [
+            { name: "the two eyes", views: (left, right) => [left, right] },
+            { name: "the left eye only (out of the right eye's frustum)", views: (left) => [left] },
+            { name: "the right eye only (out of the left eye's frustum)", views: (_left, right) => [right] },
+            { name: "a single view", views: (_left, _right, alone) => [alone] },
+        ];
+        // the translation of a thin instance in each frame: it moves, then stops (a second instance never moves)
+        const Moves = [0, 1, 2, 2, 2, 2, 2, 2];
+        const Still = 10;
+
+        // Draws the frames of thin instances with automatic previous matrices, and records what each draw reads: the previous and current
+        // translations of the instances, and the uploads of the previous matrix buffer, in the order of the draws
+        function driveThinInstances(views: Views, restoreAtFrame = -1) {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const events: { frame: number; what: "draw" | "previous upload"; eye?: string; previous?: number[]; current?: number[] }[] = [];
+            const held = TrackBuffers((buffer) => {
+                if (buffer === mesh._thinInstanceDataStorage.previousMatrixBuffer?.getBuffer()) {
+                    events.push({ frame, what: "previous upload" });
+                }
+            });
+            let frame = 0;
+            vi.spyOn(scene, "getFrameId").mockImplementation(() => frame);
+            mesh.thinInstanceAdd([Matrix.Translation(Moves[0], 0, 0), Matrix.Translation(Still, 0, 0)]);
+            const storage = mesh._thinInstanceDataStorage;
+            const subMesh = mesh.subMeshes[0];
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            vi.spyOn(mesh, "_draw").mockImplementation(() => {
+                const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                events.push({ frame, what: "draw", eye: scene.activeCamera!.name, previous: [previous[12], previous[28]], current: [current[12], current[28]] });
+                return mesh;
+            });
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const alone = new FreeCamera("alone", Vector3.Zero(), scene);
+            const effect = recordingEffect();
+            const snapshots: unknown[] = [];
+            for (frame = 0; frame < Moves.length; frame++) {
+                if (frame > 0 && Moves[frame] !== Moves[frame - 1]) {
+                    mesh.thinInstanceSetMatrixAt(0, Matrix.Translation(Moves[frame], 0, 0));
+                }
+                if (frame === restoreAtFrame) {
+                    // the context is lost and restored between two frames: the buffers are created again
+                    engine["_rebuildGraphicsResources"]();
+                }
+                for (const view of views.views(left, right, alone)) {
+                    scene.activeCamera = view;
+                    mesh._renderWithThinInstances(subMesh, 0, effect, engine);
+                }
+                snapshots.push(storage.previousMatrixSnapshot);
+            }
+            camera.dispose();
+            alone.dispose();
+            return { events, snapshots };
+        }
+
+        describe.each(ThinInstanceViews)("thin instances drawn by $name", (views) => {
+            // A thin instance moves, then stops: each draw must read the matrices of the previous frame as the previous ones, whichever eyes
+            // draw the mesh (an eye that does not draw it must not hold the history back)
+            it("read the matrices of the previous frame as the previous ones, and catch up when an instance stops", () => {
+                const { events } = driveThinInstances(views);
+                const draws = events.filter((event) => event.what === "draw");
+                expect(draws.length).toBe(Moves.length * views.views({} as Camera, {} as Camera, {} as Camera).length);
+                for (const draw of draws) {
+                    // the first frame has no previous frame: it reads its own matrices
+                    expect(draw.previous).toEqual([Moves[Math.max(draw.frame - 1, 0)], Still]);
+                    expect(draw.current).toEqual([Moves[draw.frame], Still]);
+                }
+            });
+
+            // The previous matrix buffer is written before the first draw of a frame, never between two draws of a frame (WebGPU applies the
+            // writes of a frame before its draws), and only when what it must hold changed: no upload on a steady frame, no allocation
+            it("upload the previous matrices once per frame at most, and not at all on steady frames", () => {
+                const { events, snapshots } = driveThinInstances(views);
+                for (let frame = 0; frame < Moves.length; frame++) {
+                    const ofFrame = events.filter((event) => event.frame === frame);
+                    const firstDraw = ofFrame.findIndex((event) => event.what === "draw");
+                    expect(ofFrame.slice(firstDraw).some((event) => event.what === "previous upload")).toBe(false);
+                }
+                const uploads = Moves.map((_, frame) => events.filter((event) => event.frame === frame && event.what === "previous upload").length);
+                // the instance moves in frames 1 and 2: frames 2 and 3 give the buffer the matrices of frames 1 and 2, then nothing changes (the
+                // first frame starts the history)
+                expect(uploads.slice(1)).toEqual([0, 1, 1, 0, 0, 0, 0]);
+                // the matrices kept for the next frame are kept in place, and released with the mesh
+                expect(new Set(snapshots).size).toBe(1);
+                mesh.dispose();
+                expect(mesh._thinInstanceDataStorage.previousMatrixSnapshot).toBeNull();
+                expect(mesh._thinInstanceDataStorage.previousMatrixHistoryBuffer).toBeNull();
+            });
+
+            // After a context loss, the buffers are created again by their size only (their data was given by parts): the thin instances, still
+            // after their move, must be drawn with their matrices, and with the matrices of the previous frame as the previous ones
+            it.each([2, 4])("draw static thin instances with their matrices and previous matrices after a context loss (restored at frame %i)", (restoreAtFrame) => {
+                const { events } = driveThinInstances(views, restoreAtFrame);
+                const draws = events.filter((event) => event.what === "draw" && event.frame >= restoreAtFrame);
+                expect(draws.length).toBeGreaterThan(0);
+                for (const draw of draws) {
+                    expect(draw.current).toEqual([Moves[draw.frame], Still]);
+                    expect(draw.previous).toEqual([Moves[draw.frame - 1], Still]);
+                }
+                // and nothing is uploaded again on the steady frames after
+                const uploads = events.filter((event) => event.what === "previous upload" && event.frame > restoreAtFrame + 1 && event.frame > 3);
+                expect(uploads).toEqual([]);
+            });
+        });
+
+        // The previous matrices given by the app (thinInstanceSetBuffer("previousMatrix")) are given again to their buffer after a context loss too
+        it("give thin instance buffers set by the app their matrices again after a context loss", () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+            const matrices = new Float32Array(32);
+            const previousMatrices = new Float32Array(32);
+            Matrix.Translation(3, 0, 0).copyToArray(matrices, 0);
+            Matrix.Translation(Still, 0, 0).copyToArray(matrices, 16);
+            Matrix.Translation(2, 0, 0).copyToArray(previousMatrices, 0);
+            Matrix.Translation(Still, 0, 0).copyToArray(previousMatrices, 16);
+            mesh.thinInstanceSetBuffer("matrix", matrices, 16, false);
+            mesh.thinInstanceSetBuffer("previousMatrix", previousMatrices, 16, false);
+            // (updated by the app: the buffers do not keep their data)
+            mesh.thinInstanceBufferUpdated("matrix");
+            mesh.thinInstanceBufferUpdated("previousMatrix");
+            engine["_rebuildGraphicsResources"]();
+            const storage = mesh._thinInstanceDataStorage;
+            const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+            const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+            expect([current[12], current[28]]).toEqual([3, Still]);
+            expect([previous[12], previous[28]]).toEqual([2, Still]);
+        });
+
+        // Instance buffers written by the app (manual update of the world matrices) with automatic previous matrices: the previous matrices are
+        // the world matrices the app wrote for the previous frame, in each eye (the buffers are shared by the eyes on WebGL)
+        it.each(ThinInstanceViews)("give manually updated instance buffers the matrices of the previous frame, drawn by $name", (views) => {
+            scene.needsPreviousWorldMatrices = true;
+            mesh.manualUpdateOfWorldMatrixInstancedBuffer = true;
+            const instanceStorage = (mesh as any)._instanceDataStorage.dataStorageRenderPass;
+            // the uploads of the previous matrices after a draw of the same frame (none: the views of a frame all read the previous frame)
+            let drawnFrame = -1;
+            const lateUploads: number[] = [];
+            const held = TrackBuffers((buffer) => {
+                if (buffer === instanceStorage.instancesPreviousBuffer?.getBuffer() && drawnFrame === frame) {
+                    lateUploads.push(frame);
+                }
+            });
+            let frame = 0;
+            vi.spyOn(scene, "getFrameId").mockImplementation(() => frame);
+            const subMesh = mesh.subMeshes[0];
+            instanceStorage.instancesData = new Float32Array(instanceStorage.instancesBufferSize / 4);
+            instanceStorage.instancesPreviousData = new Float32Array(instanceStorage.instancesBufferSize / 4);
+            vi.spyOn(mesh, "_bind").mockImplementation(() => mesh);
+            const draws: { frame: number; previous: number; current: number }[] = [];
+            vi.spyOn(mesh, "_draw").mockImplementation(() => {
+                draws.push({
+                    frame,
+                    previous: held.get(instanceStorage.instancesPreviousBuffer.getBuffer())![12],
+                    current: held.get(instanceStorage.instancesBuffer.getBuffer())![12],
+                });
+                drawnFrame = frame;
+                return mesh;
+            });
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const alone = new FreeCamera("alone", Vector3.Zero(), scene);
+            const effect = recordingEffect();
+            for (frame = 0; frame < Moves.length; frame++) {
+                Matrix.Translation(Moves[frame], 0, 0).copyToArray(mesh.worldMatrixInstancedBuffer);
+                for (const view of views.views(left, right, alone)) {
+                    scene.activeCamera = view;
+                    const batch = { mustReturn: false, renderSelf: { [subMesh._id]: true }, visibleInstances: { [subMesh._id]: null }, hardwareInstancedRendering: {} };
+                    (batch as any).parent = instanceStorage;
+                    mesh._renderWithInstances(subMesh, 0, batch as any, effect, engine);
+                }
+            }
+            camera.dispose();
+            alone.dispose();
+            // (the first frame creates the buffers: its previous matrices are not defined)
+            for (const draw of draws.filter((draw) => draw.frame > 0)) {
+                expect(draw.previous).toBe(Moves[draw.frame - 1]);
+                expect(draw.current).toBe(Moves[draw.frame]);
+            }
+            expect(lateUploads).toEqual([]);
+        });
+    });
+
+    describe("rendered by the scene", () => {
+        // The object based motion blur of each eye (and the reprojection of IBL shadows) reads the velocity the geometry buffer rendered for
+        // that eye right before it: that render must read the eye's own previous frame
+        it("renders the velocity of each eye for its motion blur from the eye's previous frame", async () => {
+            // (the null engine has no attachments to clear)
+            vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation((target, isCube, onBeforeUnbind) =>
+                engine.unBindFramebuffer(target, isCube, onBeforeUnbind)
+            );
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            scene.activeCamera = camera;
+            // (with the geometry buffer: the prepass renders the velocity through the materials, see the prepass configuration above)
+            const motionBlur = new MotionBlurPostProcess("motionBlur", scene, 1, camera, undefined, undefined, undefined, undefined, undefined, true);
+            motionBlur.isObjectBased = true;
+            const geometryBuffer = scene.geometryBufferRenderer!;
+            expect(geometryBuffer.enableVelocity).toBe(true);
+            const subMesh = mesh.subMeshes[0];
+            await vi.waitFor(() => expect(geometryBuffer.isReady(subMesh, false)).toBe(true));
+            vi.spyOn(mesh, "_processRendering").mockImplementation(() => mesh);
+            const gBuffer = geometryBuffer.getGBuffer();
+            // what each eye renders: its view-projection, and the previous one its velocity was rendered with
+            const events: { eye: string; what: string; viewProjection: number[]; previousViewProjection?: number[] }[] = [];
+            const customRender = gBuffer.customRenderFunction;
+            gBuffer.customRenderFunction = (...args) => {
+                bound = {};
+                customRender(...args);
+                events.push({
+                    eye: scene.activeCamera!.name,
+                    what: "velocity",
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    previousViewProjection: bound.previousViewProjection,
+                });
+            };
+            motionBlur.onApplyObservable.add(() => {
+                events.push({ eye: scene.activeCamera!.name, what: "motion blur", viewProjection: Array.from(scene.getTransformMatrix().asArray()) });
+            });
+            vi.spyOn(motionBlur, "isReady").mockReturnValue(true);
+
+            for (let frame = 0; frame < Frames; frame++) {
+                camera.position.x = frame * 0.1;
+                scene.render();
+            }
+
+            const velocities = events.filter((event) => event.what === "velocity");
+            for (const eye of [left, right]) {
+                const ofEye = velocities.filter((event) => event.eye === eye.name);
+                expect(ofEye.length).toBeGreaterThanOrEqual(Frames);
+                for (let index = 1; index < ofEye.length; index++) {
+                    expect(ofEye[index].previousViewProjection).toEqual(ofEye[index - 1].viewProjection);
+                }
+            }
+            // the motion blur of an eye reads the velocity rendered for that eye
+            const blurred = events.filter((event) => event.what === "motion blur").map((event) => event.eye);
+            expect(blurred.filter((eye) => eye === left.name).length).toBeGreaterThanOrEqual(Frames - 1);
+            expect(blurred.filter((eye) => eye === right.name).length).toBeGreaterThanOrEqual(Frames - 1);
+            for (let index = 0; index < events.length; index++) {
+                if (events[index].what === "motion blur") {
+                    const velocity = events
+                        .slice(0, index)
+                        .reverse()
+                        .find((event) => event.what === "velocity")!;
+                    expect(velocity.eye).toBe(events[index].eye);
+                }
+            }
+            motionBlur.dispose(camera);
+        });
+    });
+
+    describe("rendered by a frame graph", () => {
+        // The object renderer task renders each eye with its rig parent cleared (for the viewport of the eye): the geometry rendering must
+        // still read and write the history of the eye being rendered, not the first eye's
+        it("renders the velocity of each eye from the eye's previous frame, through the geometry renderer task", async () => {
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(FrameGraphRenderContext.prototype, "bindRenderTarget").mockImplementation(() => {});
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            scene.activeCamera = camera;
+            const frameGraph = new FrameGraph(scene);
+            // the null engine does not create the textures of the frame graph
+            vi.spyOn(frameGraph.textureManager, "_allocateTextures").mockImplementation(() => {});
+            vi.spyOn(FrameGraphRenderContext.prototype, "createRenderTarget").mockImplementation(() => ({ renderTargetWrapper: undefined, dispose: () => {} }) as never);
+            const task = new FrameGraphGeometryRendererTask("geometry", frameGraph, scene);
+            task.camera = camera;
+            task.objectList = { meshes: [mesh], particleSystems: [] };
+            task.textureDescriptions = [
+                { type: Constants.PREPASS_VELOCITY_TEXTURE_TYPE, textureType: Constants.TEXTURETYPE_HALF_FLOAT, textureFormat: Constants.TEXTUREFORMAT_RGBA },
+            ];
+            frameGraph.addTask(task);
+            await frameGraph.buildAsync(false);
+            const renderFrame = () => {
+                camera.update();
+                engine.beginFrame();
+                frameGraph.execute();
+                engine.endFrame();
+            };
+
+            // what each eye draws: its view-projection, and the previous one its velocity is rendered with
+            const draws: { eye: string; eyeIndex: number; slot: number; viewProjection: number[]; previousViewProjection: number[] }[] = [];
+            const bind = MaterialHelperGeometryRendering.Bind;
+            vi.spyOn(MaterialHelperGeometryRendering, "Bind").mockImplementation((renderPassId, effect, drawn, world, material) => {
+                bound = {};
+                bind(renderPassId, effect, drawn, world, material);
+                draws.push({
+                    eye: scene.activeCamera!.name,
+                    eyeIndex: [left, right].indexOf(scene.activeCamera!),
+                    // the slot of everything kept per eye (the geometry rendering, the instances)
+                    slot: GetEyeIndex(scene.activeCamera),
+                    viewProjection: Array.from(scene.getTransformMatrix().asArray()),
+                    previousViewProjection: bound.previousViewProjection!,
+                });
+            });
+
+            // (the materials compile their geometry effects in the first frames)
+            await vi.waitFor(() => {
+                renderFrame();
+                expect(draws.length).toBeGreaterThan(0);
+            });
+            draws.length = 0;
+            for (let frame = 0; frame < Frames; frame++) {
+                // the head moves on the first frames, then stops
+                camera.position.x = Math.min(frame, 2) * 0.1;
+                renderFrame();
+            }
+
+            for (const [index, eye] of [left, right].entries()) {
+                const ofEye = draws.filter((draw) => draw.eye === eye.name);
+                // each eye draws the mesh once per frame, as itself (not as the head)
+                expect(ofEye.length).toBe(Frames);
+                expect(ofEye.every((draw) => draw.eyeIndex === index && draw.slot === index)).toBe(true);
+                for (let frame = 1; frame < Frames; frame++) {
+                    for (let i = 0; i < 16; i++) {
+                        expect(ofEye[frame].previousViewProjection[i]).toBeCloseTo(ofEye[frame - 1].viewProjection[i], 6);
+                    }
+                }
+                // a static frame: no velocity
+                expect(
+                    Velocity({
+                        ...(ofEye[Frames - 1] as unknown as Bound),
+                        world: Array.from(mesh.getWorldMatrix().asArray()),
+                        previousWorld: Array.from(mesh.getWorldMatrix().asArray()),
+                    })
+                ).toEqual([0, 0]);
+            }
+            // the eyes are rendered with their rig parent restored afterwards
+            expect(left.rigParent).toBe(camera);
+            expect(right.rigParent).toBe(camera);
+            frameGraph.dispose();
+        });
+    });
+
+    describe("allocation", () => {
+        // A frame of the eyes allocates nothing once each eye rendered the mesh: the histories are kept in place
+        it.each([["a single view", 1] as const, ["the two eyes", 2] as const])("allocates no matrix on steady frames, for %s", async (_name, eyeCount) => {
+            const draws = await Promise.all(Holders.map(async (holder) => await holder.create()));
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            const alone = new FreeCamera("alone", Vector3.Zero(), scene);
+            const views = eyeCount === 2 ? [left, right] : [alone];
+            const clone = vi.spyOn(Matrix.prototype, "clone");
+            const identity = vi.spyOn(Matrix, "Identity");
+            const zero = vi.spyOn(Matrix, "Zero");
+            const slice = vi.spyOn(Float32Array.prototype, "slice");
+            const counts: number[] = [];
+            for (let frame = 0; frame < 6; frame++) {
+                camera.position.x = frame * 0.1;
+                mesh.position.x = frame * 0.1;
+                camera.update();
+                mesh.computeWorldMatrix(true);
+                clone.mockClear();
+                identity.mockClear();
+                zero.mockClear();
+                slice.mockClear();
+                engine.beginFrame();
+                for (const view of views) {
+                    scene.activeCamera = view;
+                    scene.setTransformMatrix(left.getViewMatrix(), left.getProjectionMatrix());
+                    for (const draw of draws) {
+                        draw();
+                    }
+                }
+                engine.endFrame();
+                counts.push(clone.mock.calls.length + identity.mock.calls.length + zero.mock.calls.length + slice.mock.calls.length);
+            }
+            camera.dispose();
+            alone.dispose();
+            // the first frame creates the histories
+            expect(counts[0]).toBeGreaterThan(0);
+            expect(counts.slice(1)).toEqual([0, 0, 0, 0, 0]);
+        });
+    });
+});

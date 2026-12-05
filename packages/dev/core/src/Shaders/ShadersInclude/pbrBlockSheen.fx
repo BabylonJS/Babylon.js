@@ -56,6 +56,9 @@
         #ifdef REFLECTIONMAP_3D
             , in samplerCube reflectionSampler
             , in vec3 reflectionCoords
+        #elif defined(MULTIVIEW) && defined(REFLECTIONMAP_EYE_LAYERS)
+            , in reflectionSamplerType reflectionSampler
+            , in vec2 reflectionCoords
         #else
             , in sampler2D reflectionSampler
             , in vec2 reflectionCoords

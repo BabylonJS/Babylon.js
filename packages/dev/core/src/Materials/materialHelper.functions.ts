@@ -368,11 +368,26 @@ export function BindIBLParameters(
  * @param ubo The uniform buffer to update
  * @param reflectionTexture The IBL texture
  * @param realTimeFiltering Whether realtime filtering of IBL texture is being used
+ * @param effect The effect drawing (its defines select the sampler bound for a mirror's eye layers in multiview)
  */
-export function BindIBLSamplers(scene: Scene, defines: any, ubo: UniformBuffer, reflectionTexture: Nullable<BaseTexture> = null, realTimeFiltering: boolean = false): void {
+export function BindIBLSamplers(
+    scene: Scene,
+    defines: any,
+    ubo: UniformBuffer,
+    reflectionTexture: Nullable<BaseTexture> = null,
+    realTimeFiltering: boolean = false,
+    effect: Nullable<Effect> = null
+): void {
     if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
         if (defines.LODBASEDMICROSFURACE) {
-            ubo.setTexture("reflectionSampler", reflectionTexture);
+            // (bound for each draw: a single view checks no more than its defines)
+            ubo.setTexture(
+                "reflectionSampler",
+                defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS ? GetReflectionSamplerTexture(reflectionTexture, defines, effect) : reflectionTexture
+            );
+        } else if ((defines.MULTIVIEW || defines.REFLECTIONMAP_EYE_LAYERS) && EffectHasDefine(effect, "REFLECTIONMAP_EYE_LAYERS")) {
+            // sampled with texture LOD (the background material's TEXTURELODSUPPORT)
+            ubo.setTexture("reflectionSampler", GetReflectionSamplerTexture(reflectionTexture, defines, effect));
         } else {
             ubo.setTexture("reflectionSampler", reflectionTexture._lodTextureMid || reflectionTexture);
             ubo.setTexture("reflectionSamplerLow", reflectionTexture._lodTextureLow || reflectionTexture);
@@ -469,11 +484,13 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
             if (matrices) {
                 effect.setMatrices("mBones", matrices);
                 if (prePassConfiguration && mesh.getScene().prePassRenderer && mesh.getScene().prePassRenderer!.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE)) {
-                    if (!prePassConfiguration.previousBones[mesh.uniqueId]) {
-                        prePassConfiguration.previousBones[mesh.uniqueId] = matrices.slice();
+                    // the bones of the view being rendered (each eye of a rig has its own)
+                    const history = prePassConfiguration._getEyeConfiguration(mesh.getScene());
+                    if (!history.previousBones[mesh.uniqueId]) {
+                        history.previousBones[mesh.uniqueId] = matrices.slice();
                     }
-                    effect.setMatrices("mPreviousBones", prePassConfiguration.previousBones[mesh.uniqueId]);
-                    CopyBonesTransformationMatrices(matrices, prePassConfiguration.previousBones[mesh.uniqueId]);
+                    effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
+                    CopyBonesTransformationMatrices(matrices, history.previousBones[mesh.uniqueId]);
                 }
             }
         }
@@ -1432,6 +1449,79 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
         cache.set(effect, hasDefine);
     }
     return hasDefine;
+}
+
+/**
+ * Prepares the defines of a 2D reflection texture sampled in projection mode (a mirror) for multiview: when the texture rendered the view
+ * of each eye in a layer (see GetMultiviewEyeLayers), the material samples its eye's layer with its eye's view-projection.
+ * @param texture the reflection texture
+ * @param defines the defines of the material (REFLECTION, REFLECTIONMAP_3D, REFLECTIONMAP_PROJECTION and MULTIVIEW prepared)
+ * @param canSampleLayers whether the material's shader can sample the layers in its current configuration
+ */
+export function PrepareDefinesForReflectionEyeLayers(texture: Nullable<BaseTexture>, defines: any, canSampleLayers = true): void {
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines.REFLECTIONMAP_EYE_LAYERS) {
+        return;
+    }
+    const eyeLayers =
+        canSampleLayers && defines.REFLECTION && !defines.REFLECTIONMAP_3D && defines.REFLECTIONMAP_PROJECTION ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
+    const highp = EyeLayersNeedHighPrecision(eyeLayers);
+    if (defines.REFLECTIONMAP_EYE_LAYERS !== !!eyeLayers || defines.REFLECTIONMAP_EYE_LAYERS_HIGHP !== highp) {
+        defines.REFLECTIONMAP_EYE_LAYERS = !!eyeLayers;
+        defines.REFLECTIONMAP_EYE_LAYERS_HIGHP = highp;
+        defines.markAsUnprocessed();
+    }
+}
+
+/**
+ * Prepares the defines of a 2D texture sampled in projection mode (a refraction, a mirror reflection) for multiview: when the texture rendered
+ * the view of each eye in a layer (see GetMultiviewEyeLayers), the material samples its eye's layer with its eye's view-projection.
+ * @param texture the texture
+ * @param defines the defines of the material (MULTIVIEW prepared)
+ * @param define the define of the layers
+ * @param highpDefine the define selecting their precision (the define of the layers with "_HIGHP")
+ * @param sampledInProjection whether the material samples the texture in projection mode, in a configuration that can sample the layers
+ */
+export function PrepareDefinesForEyeLayers(texture: Nullable<BaseTexture>, defines: any, define: string, highpDefine: string, sampledInProjection: boolean): void {
+    // (prepared for each draw: a single view, its defines off, checks no more)
+    if (!defines.MULTIVIEW && !defines[define]) {
+        return;
+    }
+    const eyeLayers = sampledInProjection ? GetMultiviewEyeLayers(texture, defines.MULTIVIEW) : null;
+    const highp = EyeLayersNeedHighPrecision(eyeLayers);
+    if (defines[define] !== !!eyeLayers || defines[highpDefine] !== highp) {
+        defines[define] = !!eyeLayers;
+        defines[highpDefine] = highp;
+        defines.markAsUnprocessed();
+    }
+}
+
+/**
+ * Gets the texture to bind as the reflection sampler of an effect: the eye layers of the texture when the effect drawing was compiled to
+ * sample them (it can be the previous variant while the next one compiles), else the texture itself
+ * @param texture the reflection texture
+ * @param defines the defines of the material
+ * @param effect the effect drawing
+ * @returns the texture to bind
+ */
+export function GetReflectionSamplerTexture(texture: BaseTexture, defines: any, effect: Nullable<Effect>): Nullable<ThinTexture> {
+    return GetEyeLayersSamplerTexture(texture, defines, effect, "REFLECTIONMAP_EYE_LAYERS");
+}
+
+/**
+ * Gets the texture to bind as the sampler of a texture sampled in projection mode (see PrepareDefinesForEyeLayers): its eye layers when the
+ * effect drawing was compiled to sample them (it can be the previous variant while the next one compiles), else the texture itself
+ * @param texture the texture
+ * @param defines the defines of the material
+ * @param effect the effect drawing
+ * @param define the define of the layers
+ * @returns the texture to bind
+ */
+export function GetEyeLayersSamplerTexture(texture: BaseTexture, defines: any, effect: Nullable<Effect>, define: string): Nullable<ThinTexture> {
+    if ((defines.MULTIVIEW || defines[define]) && EffectHasDefine(effect, define)) {
+        return (texture as RenderTargetTexture)._eyeLayersTexture;
+    }
+    return texture;
 }
 
 /**

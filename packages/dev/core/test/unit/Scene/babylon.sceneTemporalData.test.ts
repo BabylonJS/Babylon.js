@@ -262,13 +262,13 @@ describe("Scene uniform buffer: temporal data of the view", () => {
         scene.activeCamera = camA;
         // what the render target's pass gets written, frame by frame
         const frames: ReturnType<typeof written>[] = [];
-        const finalize = scene.finalizeSceneUbo.bind(scene);
+        const finalize = scene.finalizeSceneUbo;
         vi.spyOn(scene, "finalizeSceneUbo").mockImplementation(() => {
             if (scene._viewPassId === texture.renderPassId) {
-                frames[engine.frameId] = writtenBy(scene.getSceneUniformBuffer(), finalize);
+                frames[engine.frameId] = writtenBy(scene.getSceneUniformBuffer(), () => finalize.call(scene));
                 return scene.getSceneUniformBuffer();
             }
-            return finalize();
+            return finalize.call(scene);
         });
         // the camera moves every frame
         const histories: unknown[][] = [];
@@ -479,14 +479,14 @@ describe("Scene uniform buffer: temporal data of the view", () => {
         // what the passes of these cameras get written, frame by frame
         const capture = (...names: string[]) => {
             const cameras: Record<string, ReturnType<typeof written>[]> = {};
-            const finalize = scene.finalizeSceneUbo.bind(scene);
+            const finalize = scene.finalizeSceneUbo;
             vi.spyOn(scene, "finalizeSceneUbo").mockImplementation(() => {
                 const name = scene.activeCamera?.name;
                 if (name !== undefined && names.includes(name)) {
-                    (cameras[name] ??= [])[engine.frameId] = writtenBy(scene.getSceneUniformBuffer(), finalize);
+                    (cameras[name] ??= [])[engine.frameId] = writtenBy(scene.getSceneUniformBuffer(), () => finalize.call(scene));
                     return scene.getSceneUniformBuffer();
                 }
-                return finalize();
+                return finalize.call(scene);
             });
             return cameras;
         };
@@ -494,6 +494,9 @@ describe("Scene uniform buffer: temporal data of the view", () => {
         it("gives the TAA jitter to each eye of a stereo rig, and keeps a history per eye", async () => {
             const rig = new FreeCamera("rig", new Vector3(0, 2, -10), scene);
             rig.setCameraRigMode(Camera.RIG_MODE_STEREOSCOPIC_SIDEBYSIDE_PARALLEL, { interaxialDistance: 0.0637 });
+            // (the TAA of each eye is resolved in its viewport: NullEngine has no scissor)
+            vi.spyOn(engine, "enableScissor").mockImplementation(() => {});
+            vi.spyOn(engine, "disableScissor").mockImplementation(() => {});
             const { frameGraph, manager } = await taaGraph(rig);
             const eyes = capture("rig_L", "rig_R");
 

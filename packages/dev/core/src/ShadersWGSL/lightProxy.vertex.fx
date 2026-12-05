@@ -7,13 +7,21 @@ flat varying vMask: u32;
 
 var lightDataTexture: texture_2d<f32>;
 uniform tileMaskResolution: vec3f;
+// (eyes, batches per eye): with a camera rendering both eyes at once (multiview), each light has an instance per eye
+uniform tileMaskEyes: vec2f;
+// the view of the second eye from the view space of the first eye (the view of the pass), and its projection
+uniform secondEyeView: mat4x4f;
+uniform secondEyeProjection: mat4x4f;
 uniform halfTileRes: vec2f;
 
 #include<clusteredLightingFunctions>
 
 @vertex
 fn main(input: VertexInputs) -> FragmentInputs {
-    let light = getClusteredLight(lightDataTexture, vertexInputs.instanceIndex);
+    let eyes = u32(uniforms.tileMaskEyes.x);
+    let lightIndex = vertexInputs.instanceIndex / eyes;
+    let eye = vertexInputs.instanceIndex - lightIndex * eyes;
+    let light = getClusteredLight(lightDataTexture, lightIndex);
     let range = light.vLightFalloff.x;
 
     // Disabled lights have a negative range: collapse the proxy so it does not add the light to any tile
@@ -23,7 +31,12 @@ fn main(input: VertexInputs) -> FragmentInputs {
         return vertexOutputs;
     }
 
-    let viewPosition = scene.view * vec4f(light.vLightData.xyz, 1);
+    var viewPosition = scene.view * vec4f(light.vLightData.xyz, 1);
+    var eyeProjection = scene.projection;
+    if (eye > 0u) {
+        viewPosition = uniforms.secondEyeView * viewPosition;
+        eyeProjection = uniforms.secondEyeProjection;
+    }
     let viewPositionSq = viewPosition * viewPosition;
 
     // Squared distance for both XZ and YZ
@@ -44,8 +57,8 @@ fn main(input: VertexInputs) -> FragmentInputs {
     let rotatedY = mat2x2f(cosSq.y, -sinCos.y, sinCos.y, cosSq.y) * viewPosition.yz;
 #endif
     // Apply projection
-    let projX = scene.projection * vec4f(rotatedX.x, 0, rotatedX.y, 1);
-    let projY = scene.projection * vec4f(0, rotatedY.x, rotatedY.y, 1);
+    let projX = eyeProjection * vec4f(rotatedX.x, 0, rotatedX.y, 1);
+    let projY = eyeProjection * vec4f(0, rotatedY.x, rotatedY.y, 1);
     // We really do be `max(..., 0.01)` all through this to get rid of them pesky zeros
     var projPosition = vec2f(projX.x / max(projX.w, 0.01), projY.y / max(projY.w, 0.01));
     // Override with screen extents if rotation invalid (occurs when inside the sphere)
@@ -59,6 +72,7 @@ fn main(input: VertexInputs) -> FragmentInputs {
 
     // We don't care about depth and don't want it to be clipped so set Z to 0
     vertexOutputs.position = vec4f(tilePosition / halfTileRes - 1.0, 0, 1);
-    vertexOutputs.vOffset = vertexInputs.instanceIndex / CLUSTLIGHT_BATCH;
-    vertexOutputs.vMask = 1u << (vertexInputs.instanceIndex % CLUSTLIGHT_BATCH);
+    // the masks of a tile: the batches of each eye
+    vertexOutputs.vOffset = eye * u32(uniforms.tileMaskEyes.y) + lightIndex / CLUSTLIGHT_BATCH;
+    vertexOutputs.vMask = 1u << (lightIndex % CLUSTLIGHT_BATCH);
 }

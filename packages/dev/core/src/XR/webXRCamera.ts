@@ -18,6 +18,7 @@ export class WebXRCamera extends FreeCamera {
 
     private _firstFrame = false;
     private _xrSessionInitObserver: Nullable<Observer<XRSession>> = null;
+    private _xrSessionEndedObserver: Nullable<Observer<any>> = null;
     private _xrFrameObserver: Nullable<Observer<XRFrame>> = null;
     private _referenceQuaternion: Quaternion = Quaternion.Identity();
     private _referencedPosition: Vector3 = new Vector3();
@@ -101,6 +102,9 @@ export class WebXRCamera extends FreeCamera {
             // first frame - camera's y position should be 0 for the correct offset
             this._firstFrame = this.compensateOnFirstFrame;
         });
+
+        // the targets in which the eyes rendered at once (multiview) run their post-processes are not kept after the session
+        this._xrSessionEndedObserver = this._xrSessionManager.onXRSessionEnded.add(() => this._multiviewPostProcessing?.dispose());
 
         this._xrSessionManager.onWorldScaleFactorChangedObservable.add(this._onWorldScaleFactorChanged);
 
@@ -218,6 +222,8 @@ export class WebXRCamera extends FreeCamera {
         this._xrSessionManager.onWorldScaleFactorChangedObservable.removeCallback(this._onWorldScaleFactorChanged);
         this._xrSessionManager.onXRSessionInit.remove(this._xrSessionInitObserver);
         this._xrSessionInitObserver = null;
+        this._xrSessionManager.onXRSessionEnded.remove(this._xrSessionEndedObserver);
+        this._xrSessionEndedObserver = null;
         this._xrSessionManager.onXRFrameObservable.remove(this._xrFrameObserver);
         this._xrFrameObserver = null;
         super.dispose();
@@ -392,6 +398,7 @@ export class WebXRCamera extends FreeCamera {
     }
 
     private _updateNumberOfRigCameras(viewCount = 1) {
+        const previousCount = this.rigCameras.length;
         while (this.rigCameras.length < viewCount) {
             const newCamera = new TargetCamera("XR-RigCamera: " + this.rigCameras.length, Vector3.Zero(), this.getScene());
             newCamera.minZ = 0.1;
@@ -406,8 +413,12 @@ export class WebXRCamera extends FreeCamera {
         while (this.rigCameras.length > viewCount) {
             const removedCamera = this.rigCameras.pop();
             if (removedCamera) {
-                removedCamera.dispose();
+                this._disposeRigCamera(removedCamera);
             }
+        }
+        if (this.rigCameras.length !== previousCount) {
+            // the post-processes attached to this camera (and the rendering pipelines attached to it) render each view: give them to the new rig cameras
+            this._cascadePostProcessesToRigCams();
         }
     }
 

@@ -29,6 +29,7 @@ export const enum FeatureName {
     TextureFormatsTier2 = "texture-formats-tier2",
     PrimitiveIndex = "primitive-index",
     TextureComponentSwizzle = "texture-component-swizzle",
+    ViewInstancing = "view-instancing",
 }
 
 /** @internal */

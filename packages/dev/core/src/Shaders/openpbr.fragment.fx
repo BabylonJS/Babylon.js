@@ -28,6 +28,7 @@ precision highp float;
 
 // Declaration
 #include<__decl__openpbrFragment>
+#include<multiviewEyeDeclaration>
 
 #include<pbrFragmentExtraDeclaration>
 #include<__decl__lightFragment>[0..maxSimultaneousLights]
@@ -287,11 +288,21 @@ void main(void) {
                 // transmission_roughness_alpha = transmission_roughness;
             #else
 
-                #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
+                // With multiview, each eye convolves the irradiance of its own view, which the geometry buffer holds for each eye
+                #if defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING) && (!defined(MULTIVIEW) || defined(USE_IRRADIANCE_TEXTURE_FOR_SCATTERING_EYE_TARGETS))
                     // If we have a precomputed multi-scatter texture, we can use the scatter vector to sample it and get a more accurate scattered environment light.
                     // This allows us to capture higher order scattering effects that aren't possible with just a single scatter sample.
                     vec3 mfp = vec3(100.0) / volumeParams.extinction_coeff;
-                    vec3 scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                    #ifdef MULTIVIEW
+                        vec3 scattered_light_from_irradiance_texture;
+                        if (vEyeLayer < 0.5) {
+                            scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                        } else {
+                            scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSamplerR, sceneDepthSamplerR, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projectionR, inverseProjectionR, SSS_SAMPLE_COUNT, noise.xy);
+                        }
+                    #else
+                        vec3 scattered_light_from_irradiance_texture = sss_convolve(sceneIrradianceSampler, sceneDepthSampler, renderTargetSize, sssFragmentViewport, sssTextureViewport, mfp, projection, inverseProjection, SSS_SAMPLE_COUNT, noise.xy);
+                    #endif
                     float numLights = float(LIGHTCOUNT);
                     #ifdef REFLECTION
                         numLights += 1.0;

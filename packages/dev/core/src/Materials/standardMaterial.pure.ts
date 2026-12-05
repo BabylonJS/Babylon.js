@@ -20,6 +20,7 @@ import { type ICustomShaderNameResolveOptions } from "../Materials/material";
 import { MaterialPluginEvent } from "./materialPluginEvent";
 import { MaterialDefines } from "../Materials/materialDefines";
 import { PushMaterial } from "./pushMaterial";
+import { ShaderLanguage } from "./shaderLanguage";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type CubeTexture } from "../Materials/Textures/cubeTexture.pure";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture.pure";
@@ -46,6 +47,9 @@ import {
     PrepareAttributesForMorphTargets,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForEyeLayers,
+    PrepareDefinesForReflectionEyeLayers,
+    GetEyeLayersSamplerTexture,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -174,6 +178,10 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
     public RGBDREFLECTION = false;
     public RGBDREFRACTION = false;
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
+    public REFRACTIONMAP_EYE_LAYERS = false;
+    public REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
     public ORDER_INDEPENDENT_TRANSPARENCY = false;
     public ORDER_INDEPENDENT_TRANSPARENCY_16BITS = false;
     public CAMERA_ORTHOGRAPHIC = false;
@@ -661,6 +669,33 @@ export class StandardMaterial extends StandardMaterialBase {
     }
 
     /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode and by the refraction (2D textures, see _samplesEyeLayers): any other
+     * slot, mode or plugin samples the texture itself
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        const reflects = this._reflectionTexture === texture;
+        if (!reflects && this._refractionTexture !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || texture.isCube || (reflects && texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE)) {
+            return false;
+        }
+        return !this._hasTextureInOtherSlots(texture);
+    }
+
+    /**
      * Gets the current class name of the material e.g. "StandardMaterial"
      * Mainly use in serialization.
      * @returns the class name
@@ -1037,6 +1072,17 @@ export class StandardMaterial extends StandardMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
+        // In multiview, a mirror or a refraction (2D textures sampled in projection mode) can hold the view of each eye in a layer
+        const samplesEyeLayers = this._samplesEyeLayers();
+        PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, samplesEyeLayers);
+        PrepareDefinesForEyeLayers(
+            this._refractionTexture,
+            defines,
+            "REFRACTIONMAP_EYE_LAYERS",
+            "REFRACTIONMAP_EYE_LAYERS_HIGHP",
+            samplesEyeLayers && defines.REFRACTION && !defines.REFRACTIONMAP_3D
+        );
+
         // External config
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
@@ -1160,6 +1206,7 @@ export class StandardMaterial extends StandardMaterialBase {
                 "view",
                 "viewProjection",
                 "vEyePosition",
+                "viewportInfo",
                 "vLightsType",
                 "vAmbientColor",
                 "vDiffuseColor",
@@ -1604,7 +1651,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._reflectionTexture.isCube) {
                         effect.setTexture("reflectionCubeSampler", this._reflectionTexture);
                     } else {
-                        effect.setTexture("reflection2DSampler", this._reflectionTexture);
+                        effect.setTexture("reflection2DSampler", GetEyeLayersSamplerTexture(this._reflectionTexture, defines, effect, "REFLECTIONMAP_EYE_LAYERS"));
                     }
                 }
 
@@ -1628,7 +1675,7 @@ export class StandardMaterial extends StandardMaterialBase {
                     if (this._refractionTexture.isCube) {
                         effect.setTexture("refractionCubeSampler", this._refractionTexture);
                     } else {
-                        effect.setTexture("refraction2DSampler", this._refractionTexture);
+                        effect.setTexture("refraction2DSampler", GetEyeLayersSamplerTexture(this._refractionTexture, defines, effect, "REFRACTIONMAP_EYE_LAYERS"));
                     }
                 }
             }
@@ -1687,7 +1734,7 @@ export class StandardMaterial extends StandardMaterialBase {
 
             // image processing
             if (this._imageProcessingConfiguration && !this._imageProcessingConfiguration.applyByPostProcess) {
-                this._imageProcessingConfiguration.bind(this._activeEffect);
+                this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
             }
         }
 
@@ -1793,6 +1840,11 @@ export class StandardMaterial extends StandardMaterialBase {
      * @returns a boolean specifying if the material uses the texture
      */
     public override hasTexture(texture: BaseTexture): boolean {
+        return this._reflectionTexture === texture || this._refractionTexture === texture || this._hasTextureInOtherSlots(texture);
+    }
+
+    // whether the material uses a texture elsewhere than as its reflection or its refraction (its plugins included)
+    private _hasTextureInOtherSlots(texture: BaseTexture): boolean {
         if (super.hasTexture(texture)) {
             return true;
         }
@@ -1809,10 +1861,6 @@ export class StandardMaterial extends StandardMaterialBase {
             return true;
         }
 
-        if (this._reflectionTexture === texture) {
-            return true;
-        }
-
         if (this._emissiveTexture === texture) {
             return true;
         }
@@ -1826,10 +1874,6 @@ export class StandardMaterial extends StandardMaterialBase {
         }
 
         if (this._lightmapTexture === texture) {
-            return true;
-        }
-
-        if (this._refractionTexture === texture) {
             return true;
         }
 

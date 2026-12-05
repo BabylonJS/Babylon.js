@@ -4,6 +4,8 @@ import { type Scene } from "../scene";
 import { type Effect } from "../Materials/effect";
 import { Constants } from "../Engines/constants";
 import { ShaderLanguage } from "./shaderLanguage";
+import { type Nullable } from "../types";
+import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
 
 /**
  * Configuration needed for prepass-capable materials
@@ -31,6 +33,26 @@ export class PrePassConfiguration {
     public previousBones: { [index: number]: Float32Array } = {};
 
     private _lastUpdateFrameId: number;
+
+    // The velocity histories of the eyes of a rig after the first (the first eye's, and a single view's, is this configuration), created the
+    // first time an eye renders: each eye reads and writes its own previous matrices (see GetEyeIndex)
+    private _eyeConfigurations: Nullable<PrePassConfiguration[]> = null;
+
+    /**
+     * @internal
+     * Gets the configuration holding the velocity history of the view being rendered: this configuration for a single view and for the first
+     * eye of a rig, a configuration of its own for each other eye, so that no eye reads the matrices of another eye as its previous ones
+     * @param scene defines the scene being rendered
+     * @returns the configuration holding the history of the view
+     */
+    public _getEyeConfiguration(scene: Scene): PrePassConfiguration {
+        const eye = GetEyeIndex(scene.activeCamera);
+        if (eye === 0) {
+            return this;
+        }
+        const eyes = (this._eyeConfigurations ??= []);
+        return (eyes[eye - 1] ??= new PrePassConfiguration());
+    }
 
     /**
      * Add the required uniforms to the current list.
@@ -64,36 +86,39 @@ export class PrePassConfiguration {
                 scene.prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1 ||
                 scene.prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1
             ) {
-                if (!this.previousWorldMatrices[mesh.uniqueId]) {
-                    this.previousWorldMatrices[mesh.uniqueId] = world.clone();
+                // the velocity history of the view being rendered (each eye of a rig has its own)
+                const history = this._getEyeConfiguration(scene);
+                if (!history.previousWorldMatrices[mesh.uniqueId]) {
+                    history.previousWorldMatrices[mesh.uniqueId] = world.clone();
                 }
 
                 // WGSL shaders read the camera's previous view-projection from the scene uniform buffer (Scene.finalizeSceneUbo)
                 if (effect.shaderLanguage !== ShaderLanguage.WGSL) {
-                    if (!this.previousViewProjection) {
-                        this.previousViewProjection = scene.getTransformMatrix().clone();
-                        this.currentViewProjection = scene.getTransformMatrix().clone();
+                    if (!history.previousViewProjection) {
+                        history.previousViewProjection = scene.getTransformMatrix().clone();
+                        history.currentViewProjection = scene.getTransformMatrix().clone();
                     }
 
                     const engine = scene.getEngine();
 
-                    if (this.currentViewProjection.updateFlag !== scene.getTransformMatrix().updateFlag) {
+                    if (history.currentViewProjection.updateFlag !== scene.getTransformMatrix().updateFlag) {
                         // First update of the prepass configuration for this rendering pass
-                        this._lastUpdateFrameId = engine.frameId;
-                        this.previousViewProjection.copyFrom(this.currentViewProjection);
-                        this.currentViewProjection.copyFrom(scene.getTransformMatrix());
-                    } else if (this._lastUpdateFrameId !== engine.frameId) {
+                        history._lastUpdateFrameId = engine.frameId;
+                        history.previousViewProjection.copyFrom(history.currentViewProjection);
+                        history.currentViewProjection.copyFrom(scene.getTransformMatrix());
+                    } else if (history._lastUpdateFrameId !== engine.frameId) {
                         // The scene transformation did not change from the previous frame (so no camera motion), we must update previousViewProjection accordingly
-                        this._lastUpdateFrameId = engine.frameId;
-                        this.previousViewProjection.copyFrom(this.currentViewProjection);
+                        history._lastUpdateFrameId = engine.frameId;
+                        history.previousViewProjection.copyFrom(history.currentViewProjection);
                     }
 
-                    effect.setMatrix("previousViewProjection", this.previousViewProjection);
+                    effect.setMatrix("previousViewProjection", history.previousViewProjection);
                 }
 
-                effect.setMatrix("previousWorld", this.previousWorldMatrices[mesh.uniqueId]);
+                effect.setMatrix("previousWorld", history.previousWorldMatrices[mesh.uniqueId]);
 
-                this.previousWorldMatrices[mesh.uniqueId] = world.clone();
+                // kept in place for the next frame of the view (no allocation)
+                history.previousWorldMatrices[mesh.uniqueId].copyFrom(world);
             }
         }
     }

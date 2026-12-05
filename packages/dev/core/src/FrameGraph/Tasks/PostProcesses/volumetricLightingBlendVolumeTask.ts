@@ -10,6 +10,7 @@ import {
 import { Vector3, Matrix } from "core/Maths/math.vector.pure";
 import { Constants } from "core/Engines/constants";
 import { ThinPassPostProcess } from "core/PostProcesses/thinPassPostProcess";
+import { GetCameraEyes } from "core/Cameras/cameraEyes.functions";
 import { FrameGraphPostProcessTask } from "./postProcessTask";
 
 /**
@@ -17,6 +18,12 @@ import { FrameGraphPostProcessTask } from "./postProcessTask";
  */
 class VolumetricLightingBlendVolumeThinPostProcess extends ThinPassPostProcess {
     public camera: Camera;
+
+    /**
+     * The transformation from the clip space of the camera to the clip space of the output texture, when the camera renders in a viewport of
+     * the texture (an eye of a stereo or XR camera rendering side by side with the other eye). Null when the camera renders to the whole texture.
+     */
+    public clipToTarget: Nullable<Matrix> = null;
 
     public outputTextureWidth = 0;
 
@@ -49,6 +56,7 @@ class VolumetricLightingBlendVolumeThinPostProcess extends ThinPassPostProcess {
         });
 
         this._invProjection = new Matrix();
+        this.enableExtinction = enableExtinction;
         this.alphaMode = enableExtinction ? Constants.ALPHA_DUAL_SRC0_ADD_SRC1xDST : Constants.ALPHA_ADD;
     }
 
@@ -58,6 +66,10 @@ class VolumetricLightingBlendVolumeThinPostProcess extends ThinPassPostProcess {
         const effect = this.drawWrapper.effect!;
 
         this._invProjection.copyFrom(this.camera.getProjectionMatrix());
+        if (this.clipToTarget) {
+            // reconstruct from the coordinates of the whole texture
+            this._invProjection.multiplyToRef(this.clipToTarget, this._invProjection);
+        }
         this._invProjection.invert();
 
         effect.setMatrix("invProjection", this._invProjection);
@@ -84,13 +96,19 @@ export class FrameGraphVolumetricLightingBlendVolumeTask extends FrameGraphPostP
         return "FrameGraphVolumetricLightingBlendVolumeTask";
     }
 
+    protected override _getEyes(): Nullable<Camera[]> {
+        // the extinction is computed with the projection of each eye of a stereo or XR camera (the in-scattering is only added)
+        return this.postProcess.enableExtinction ? GetCameraEyes(this.camera) : null;
+    }
+
     public override record(skipCreationOfDisabledPasses = false): FrameGraphRenderPass {
         if (this.sourceTexture === undefined || this.depthTexture === undefined || this.camera === undefined) {
             throw new Error(`FrameGraphVolumetricLightingBlendVolumeTask "${this.name}": sourceTexture, depthTexture and camera are required`);
         }
 
         const pass = super.record(skipCreationOfDisabledPasses, undefined, (context) => {
-            this.postProcess.camera = this.camera;
+            this.postProcess.camera = this._currentEye ?? this.camera;
+            this.postProcess.clipToTarget = this._currentEye ? this._currentEyeClipToTarget : null;
             context.bindTextureHandle(this._postProcessDrawWrapper.effect!, "depthSampler", this.depthTexture);
         });
 

@@ -32,16 +32,18 @@ class AtmospherePBRMaterialDefines extends MaterialDefines {
 }
 
 const OriginOffsetUniformName = "originOffsetKm";
-const InverseViewportSizeUniformName = "inverseViewportSize";
+// The transformation from the fragment coordinates to the coordinates in the viewport the material renders in (scale xy, offset zw): the
+// eyes of a stereo or XR camera render side by side in the viewports of one framebuffer, and the aerial perspective LUT of each eye covers its view.
+const ScreenToViewportUVUniformName = "screenToViewportUV";
 
 const UboArray = [
     { name: OriginOffsetUniformName, size: 3, type: "vec3" },
     { name: "_atmoPbrPadding1", size: 1, type: "float" },
-    { name: InverseViewportSizeUniformName, size: 2, type: "vec2" },
+    { name: ScreenToViewportUVUniformName, size: 4, type: "vec4" },
 ];
 const MakeUniforms = (atmosphere: Atmosphere) => ({
     ubo: UboArray,
-    fragment: `uniform vec2 ${InverseViewportSizeUniformName};\nuniform vec3 ${OriginOffsetUniformName};\n`,
+    fragment: `uniform vec4 ${ScreenToViewportUVUniformName};\nuniform vec3 ${OriginOffsetUniformName};\n`,
     externalUniforms: atmosphere.uniformBuffer.getUniformNames(),
 });
 
@@ -340,7 +342,20 @@ export class AtmospherePBRMaterialPlugin extends MaterialPluginBase {
 
         const width = engine.getRenderWidth();
         const height = engine.getRenderHeight();
-        uniformBuffer.updateFloat2(InverseViewportSizeUniformName, 1.0 / width, 1.0 / height);
+        const viewport = engine.currentViewport;
+        if (viewport) {
+            const x = Math.floor(viewport.x * width);
+            const viewportWidth = Math.floor(viewport.width * width);
+            const viewportHeight = Math.floor(viewport.height * height);
+            let y = Math.floor(viewport.y * height);
+            if (engine.isWebGPU && !engine._currentRenderTarget) {
+                // the fragment coordinates of the WebGPU back buffer start at the top
+                y = height - y - viewportHeight;
+            }
+            uniformBuffer.updateFloat4(ScreenToViewportUVUniformName, 1.0 / viewportWidth, 1.0 / viewportHeight, -x / viewportWidth, -y / viewportHeight);
+        } else {
+            uniformBuffer.updateFloat4(ScreenToViewportUVUniformName, 1.0 / width, 1.0 / height, 0, 0);
+        }
 
         if (this._isAerialPerspectiveEnabled && atmosphere.isAerialPerspectiveLutEnabled) {
             const aerialPerspectiveLutRenderTarget = atmosphere.aerialPerspectiveLutRenderTarget;
@@ -459,9 +474,17 @@ export class AtmospherePBRMaterialPlugin extends MaterialPluginBase {
             #if USE_AERIAL_PERSPECTIVE_LUT
             {
                 float distanceFromCameraKm = 0.001 * distance(vEyePosition.xyz, vPositionW);
+                #ifdef MULTIVIEW
+                    // Both eyes render at once, and the aerial perspective LUT holds the view of the left eye: each eye locates its
+                    // fragment in the view of the left eye.
+                    vec4 aerialPerspectiveLutClip = viewProjectionWithoutTranslation * vec4(vPositionW - cameraPosition, 1.);
+                    vec2 aerialPerspectiveLutUV = 0.5 * aerialPerspectiveLutClip.xy / aerialPerspectiveLutClip.w + 0.5;
+                #else
+                    vec2 aerialPerspectiveLutUV = gl_FragCoord.xy * ${ScreenToViewportUVUniformName}.xy + ${ScreenToViewportUVUniformName}.zw;
+                #endif
                 vec4 aerialPerspective = vec4(0.);
                 if (sampleAerialPerspectiveLut(
-                        gl_FragCoord.xy * ${InverseViewportSizeUniformName},
+                        aerialPerspectiveLutUV,
                         true,
                         distanceFromCameraKm,
                         NumAerialPerspectiveLutLayers,
@@ -533,7 +556,7 @@ export class AtmospherePBRMaterialPlugin extends MaterialPluginBase {
                 var distanceFromCameraKm = 0.001 * distance(scene.vEyePosition.xyz, fragmentInputs.vPositionW);
                 var aerialPerspective = vec4f(0.);
                 if (sampleAerialPerspectiveLut(
-                        fragmentInputs.position.xy * uniforms.${InverseViewportSizeUniformName},
+                        fragmentInputs.position.xy * uniforms.${ScreenToViewportUVUniformName}.xy + uniforms.${ScreenToViewportUVUniformName}.zw,
                         true,
                         distanceFromCameraKm,
                         NumAerialPerspectiveLutLayers,

@@ -38,6 +38,7 @@ import {
     PrepareAttributesForInstances,
     PrepareDefinesForAttributes,
     PrepareDefinesForFrameBoundValues,
+    PrepareDefinesForReflectionEyeLayers,
     PrepareDefinesForLights,
     PrepareDefinesForIBL,
     PrepareDefinesForMergedUV,
@@ -52,6 +53,7 @@ import { SerializationHelper } from "../../Misc/decorators.serialization";
 import { _ShaderImportLoader } from "../../Misc/shaderImportLoader";
 import { ImageProcessingMixin } from "../imageProcessing";
 import { RegisterClass } from "../../Misc/typeStore";
+import { ShaderLanguage } from "../shaderLanguage";
 
 class BackgroundMaterialDefinesBase extends MaterialDefines {}
 
@@ -215,6 +217,8 @@ class BackgroundMaterialDefines extends ImageProcessingDefinesMixin(BackgroundMa
     public LOGARITHMICDEPTH = false;
     /** Defines whether both eyes are rendered at once (multiview) */
     public MULTIVIEW = false;
+    public REFLECTIONMAP_EYE_LAYERS = false;
+    public REFLECTIONMAP_EYE_LAYERS_HIGHP = false;
     /** Defines whether non-uniform scaling is applied */
     public NONUNIFORMSCALING = false;
     /** Defines whether alpha testing is enabled */
@@ -719,6 +723,9 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         // Values that need to be evaluated on every frame
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances, null, subMesh.getRenderingMesh().hasThinInstances);
 
+        // In multiview, a mirror (a 2D reflection texture sampled in projection mode) can hold the view of each eye in a layer
+        PrepareDefinesForReflectionEyeLayers(this._reflectionTexture, defines, this._samplesEyeLayers() && defines.TEXTURELODSUPPORT);
+
         // Attribs
         if (PrepareDefinesForAttributes(mesh, defines, false, true, false)) {
             if (mesh) {
@@ -773,6 +780,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 "view",
                 "viewProjection",
                 "vEyePosition",
+                "viewportInfo",
                 "vLightsType",
                 "vFogInfos",
                 "vFogColor",
@@ -1023,7 +1031,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
                 }
 
                 if (reflectionTexture && MaterialFlags.ReflectionTextureEnabled) {
-                    BindIBLSamplers(scene, defines, this._uniformBuffer, reflectionTexture);
+                    BindIBLSamplers(scene, defines, this._uniformBuffer, reflectionTexture, false, effect);
                 }
 
                 if (defines.PROJECTED_GROUND) {
@@ -1035,6 +1043,10 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
             BindClipPlane(this._activeEffect, this, scene);
 
             scene.bindEyePosition(effect);
+            // without a scene UBO
+            if (!scene.getEngine().supportsUniformBuffers) {
+                scene._bindViewportInfo(effect);
+            }
         } else if (needToAlwaysBindUniformBuffers) {
             this._uniformBuffer.bindToEffect(effect, "Material");
             this._needToBindSceneUbo = true;
@@ -1058,7 +1070,7 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
 
             // image processing
             if (this._imageProcessingConfiguration) {
-                this._imageProcessingConfiguration.bind(this._activeEffect);
+                this._imageProcessingConfiguration._bindForViewport(this._activeEffect);
             }
         }
 
@@ -1129,6 +1141,32 @@ export class BackgroundMaterial extends BackgroundMaterialBase {
         const serializationObject = super.serialize();
         serializationObject.customType = "BABYLON.BackgroundMaterial";
         return serializationObject;
+    }
+
+    /**
+     * @internal
+     * The GLSL shaders sample the eye layers of a 2D texture sampled in projection mode (see RenderTargetTexture.renderEyeLayersInMultiview)
+     * @returns true if they do
+     */
+    public override _samplesEyeLayers(): boolean {
+        return this._shaderLanguage === ShaderLanguage.GLSL;
+    }
+
+    /**
+     * @internal
+     * The eye layers are sampled by the reflection in projection mode, with the LOD of the reflection texture (see _samplesEyeLayers): any
+     * other slot, mode or plugin samples the texture itself
+     * @param texture defines the texture
+     * @returns true if the material does not sample the texture itself
+     */
+    public override _samplesEyeLayersOf(texture: BaseTexture): boolean {
+        if (this._reflectionTexture !== texture) {
+            return !this.hasTexture(texture);
+        }
+        if (!this._samplesEyeLayers() || !this.getScene().getEngine().getCaps().textureLOD || texture.isCube || texture.coordinatesMode !== Constants.TEXTURE_PROJECTION_MODE) {
+            return false;
+        }
+        return !super.hasTexture(texture) && this._diffuseTexture !== texture;
     }
 
     /**

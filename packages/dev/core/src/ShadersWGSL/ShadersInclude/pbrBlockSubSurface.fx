@@ -51,6 +51,9 @@ struct subSurfaceOutParams
                     , refractionHighSampler: texture_cube<f32>
                     , refractionHighSamplerSampler: sampler                    
                 #endif
+            #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+                , refractionSampler: texture_2d_array<f32>
+                , refractionSamplerSampler: sampler
             #else
                 , refractionSampler: texture_2d<f32>
                 , refractionSamplerSampler: sampler
@@ -91,6 +94,15 @@ struct subSurfaceOutParams
                 refractionVector.y = refractionVector.y * vRefractionInfos.w;
                 var refractionCoords: vec3f = refractionVector;
                 refractionCoords =  (refractionMatrix *  vec4f(refractionCoords, 0)).xyz;
+            #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+                // the view of each eye is in its layer, rendered with the view-projection of the eye
+                #ifdef SS_USE_THICKNESS_AS_DEPTH
+                    var vRefractionUVW: vec3f = eyeLayerProjectionCoords(vPositionW + refractionVector * thickness);
+                #else
+                    var vRefractionUVW: vec3f = eyeLayerProjectionCoords(vPositionW + refractionVector * vRefractionInfos.z);
+                #endif
+                var refractionCoords: vec2f = vRefractionUVW.xy / vRefractionUVW.z;
+                refractionCoords.y = 1.0 - refractionCoords.y;
             #else
                 #ifdef SS_USE_THICKNESS_AS_DEPTH
                     var vRefractionUVW: vec3f =  (refractionMatrix * (view *  vec4f(vPositionW + refractionVector * thickness, 1.0))).xyz;
@@ -116,7 +128,11 @@ struct subSurfaceOutParams
                     // Note: Shader Model 4.1 or higher can provide this directly via CalculateLevelOfDetail(), and
                     // manual calculation via derivatives is also possible, but for simplicity we use the 
                     // hardware LOD calculation with the alpha channel containing the LOD for each mipmap.
-                    var automaticRefractionLOD: f32 = UNPACK_LOD(textureSample(refractionSampler, refractionSamplerSampler, refractionCoords).a);
+                    #if defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+                        var automaticRefractionLOD: f32 = UNPACK_LOD(textureSample(refractionSampler, refractionSamplerSampler, refractionCoords, fragmentInputs.vEyeLayer).a);
+                    #else
+                        var automaticRefractionLOD: f32 = UNPACK_LOD(textureSample(refractionSampler, refractionSamplerSampler, refractionCoords).a);
+                    #endif
                     var requestedRefractionLOD: f32 = max(automaticRefractionLOD, lod);
                 #else
                     var requestedRefractionLOD: f32 = lod;
@@ -124,6 +140,8 @@ struct subSurfaceOutParams
 
                 #if defined(REALTIME_FILTERING) && defined(SS_REFRACTIONMAP_3D)
                     environmentRefraction =  vec4f(radiance(alphaG, refractionSampler, refractionSamplerSampler, refractionCoords, vRefractionFilteringInfo), 1.0);
+                #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+                    environmentRefraction = textureSampleLevel(refractionSampler, refractionSamplerSampler, refractionCoords, fragmentInputs.vEyeLayer, requestedRefractionLOD);
                 #else
                     environmentRefraction = textureSampleLevel(refractionSampler, refractionSamplerSampler, refractionCoords, requestedRefractionLOD);
                 #endif
@@ -234,6 +252,9 @@ struct subSurfaceOutParams
                 , refractionHighSampler: texture_cube<f32>
                 , refractionHighSamplerSampler: sampler  
             #endif
+        #elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+            , refractionSampler: texture_2d_array<f32>
+            , refractionSamplerSampler: sampler
         #else
             , refractionSampler: texture_2d<f32>
             , refractionSamplerSampler: sampler

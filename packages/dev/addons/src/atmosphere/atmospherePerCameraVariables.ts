@@ -6,6 +6,7 @@ import { type IMatrixLike, type IVector3Like, type IVector4Like } from "core/Mat
 import { Matrix, Vector3, Vector4 } from "core/Maths/math.vector.pure";
 import { Ray } from "core/Culling/ray.core";
 import { Vector3Dot } from "core/Maths/math.vector.functions";
+import { type Nullable } from "core/types";
 
 const TempRay = new Ray(Vector3.Zero(), Vector3.Zero());
 
@@ -33,6 +34,8 @@ export class AtmospherePerCameraVariables {
     private _lastProjectionMatrix = Matrix.Identity();
     private _inverseViewMatrixWithoutTranslation = Matrix.Identity();
     private _inverseProjectionMatrix = Matrix.Identity();
+    private _viewProjectionMatrixWithoutTranslation = Matrix.Identity();
+    private _inverseViewProjectionMatrixWithoutTranslationR = Matrix.Identity();
 
     /**
      * The inverse view projection matrix is used to unproject rays.
@@ -40,6 +43,23 @@ export class AtmospherePerCameraVariables {
      */
     public get inverseViewProjectionMatrixWithoutTranslation(): IMatrixLike {
         return this._inverseViewProjectionMatrixWithoutTranslation;
+    }
+
+    /**
+     * The view projection matrix without its translation: it projects the directions from the camera.
+     * It locates the view directions in the per-camera LUTs (the aerial perspective LUT) for the views of other cameras (the right eye of a
+     * multiview camera).
+     */
+    public get viewProjectionMatrixWithoutTranslation(): IMatrixLike {
+        return this._viewProjectionMatrixWithoutTranslation;
+    }
+
+    /**
+     * The inverse view projection matrix (without translation) of the right eye, when the camera renders both eyes at once (multiview).
+     * It is the inverse view projection matrix of the camera otherwise.
+     */
+    public get inverseViewProjectionMatrixWithoutTranslationR(): IMatrixLike {
+        return this._inverseViewProjectionMatrixWithoutTranslationR;
     }
 
     /**
@@ -161,8 +181,17 @@ export class AtmospherePerCameraVariables {
      * @param atmosphereRadius - The radius of the atmosphere in kilometers.
      * @param directionToLight - The direction to the light in world space.
      * @param originHeight - The height of the origin (distance from planet's surface) in kilometers.
+     * @param rightEye - The right eye, when the camera is the left eye of a camera rendering both eyes at once (multiview).
      */
-    public update(camera: Camera, planetRadius: number, planetRadiusWithOffset: number, atmosphereRadius: number, directionToLight: IVector3Like, originHeight: number): void {
+    public update(
+        camera: Camera,
+        planetRadius: number,
+        planetRadiusWithOffset: number,
+        atmosphereRadius: number,
+        directionToLight: IVector3Like,
+        originHeight: number,
+        rightEye: Nullable<Camera> = null
+    ): void {
         this._cameraNearPlane = camera.minZ;
         this._cameraForward.copyFrom(camera.getForwardRayToRef(TempRay, 1).direction);
 
@@ -183,6 +212,14 @@ export class AtmospherePerCameraVariables {
             lastProjectionMatrix.copyFrom(projectionMatrix);
             lastProjectionMatrix.invertToRef(this._inverseProjectionMatrix);
             this._inverseProjectionMatrix.multiplyToRef(this._inverseViewMatrixWithoutTranslation, this._inverseViewProjectionMatrixWithoutTranslation);
+            this._inverseViewProjectionMatrixWithoutTranslation.invertToRef(this._viewProjectionMatrixWithoutTranslation);
+        }
+
+        // The right eye of a multiview camera sees the sky in its own directions, through its own (off-axis) projection.
+        if (rightEye) {
+            ComputeInverseViewProjectionWithoutTranslationToRef(rightEye.getViewMatrix(), rightEye.getProjectionMatrix(), this._inverseViewProjectionMatrixWithoutTranslationR);
+        } else {
+            this._inverseViewProjectionMatrixWithoutTranslationR.copyFrom(this._inverseViewProjectionMatrixWithoutTranslation);
         }
 
         // Compute the global space position of the camera in kilometers.
@@ -226,6 +263,16 @@ export class AtmospherePerCameraVariables {
         }
     }
 }
+
+const TempMatrix = Matrix.Identity();
+const TempMatrix2 = Matrix.Identity();
+
+const ComputeInverseViewProjectionWithoutTranslationToRef = (viewMatrix: Matrix, projectionMatrix: Matrix, result: Matrix): void => {
+    TempMatrix.copyFrom(viewMatrix);
+    TempMatrix.setTranslation(Vector3.ZeroReadOnly);
+    TempMatrix.multiplyToRef(projectionMatrix, TempMatrix2);
+    TempMatrix2.invertToRef(result);
+};
 
 const ComputeCosHorizonAngleFromZenith = (planetRadius: number, radius: number): number => {
     const sinHorizonAngleFromNadir = Math.min(1, planetRadius / radius);

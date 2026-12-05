@@ -34,6 +34,8 @@ export class InstancedMesh extends AbstractMesh {
     public _distanceToCamera: number = 0;
     /** @internal */
     public _previousWorldMatrix: Nullable<Matrix>;
+    /** @internal the previous world matrices kept by the eyes of a rig after the first (see GetEyeIndex) */
+    public _previousWorldMatricesOfEyes: Nullable<Matrix[]> = null;
 
     /**
      * Creates a new InstancedMesh object from the mesh source.

@@ -54,6 +54,12 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
     public textureRegexp = /var\s+(\w+)\s*:\s*((array<\s*)?(texture_\w+)\s*(<\s*(.+)\s*>)?\s*(,\s*\w+\s*>\s*)?);/;
     public noPrecision = true;
     public pureMode = false;
+    /**
+     * Whether the device has the "view-instancing" feature (a render pass drawing several views at once, one per layer of its attachments).
+     * A vertex shader reading the view it renders (vertexInputs.viewIndex) then enables the WGSL extension that declares the view_index
+     * built-in. An implementation providing the built-in without the extension (and the feature) gets the built-in alone.
+     */
+    public viewInstancing = false;
 
     protected _getArraySize(name: string, uniformType: string, preProcessors: { [key: string]: string }): [string, string, number] {
         let length = 0;
@@ -380,13 +386,23 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         vertexCode = vertexCode.replace(/#define /g, "//#define ");
         vertexCode = this._processStridedUniformArrays(vertexCode);
 
+        // The view a vertex shader renders when a pass draws several views at once (multiview): declared only for a shader reading it,
+        // since it is valid in a view-instanced pass only
+        const usesViewIndex = vertexCode.indexOf("vertexInputs.viewIndex") !== -1;
+
         let vertexInputs = "struct VertexInputs {\n  @builtin(vertex_index) vertexIndex : u32,\n  @builtin(instance_index) instanceIndex : u32,\n";
+        if (usesViewIndex) {
+            vertexInputs += "  @builtin(view_index) viewIndex : u32,\n";
+        }
         if (this._attributesInputWGSL.length > 0) {
             vertexInputs += this._attributesInputWGSL.join("\n");
         }
         vertexInputs += "\n};\nvar<private> vertexInputs" + (this._hasNonFloatAttribute ? "_" : "") + " : VertexInputs;\n";
         if (this._hasNonFloatAttribute) {
             vertexInputs += "struct VertexInputs_ {\n  vertexIndex : u32, instanceIndex : u32,\n";
+            if (usesViewIndex) {
+                vertexInputs += "  viewIndex : u32,\n";
+            }
             vertexInputs += this._attributesWGSL.join("\n");
             vertexInputs += "\n};\nvar<private> vertexInputs : VertexInputs_;\n";
         }
@@ -403,6 +419,9 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let vertexMainStartingCode = `\n  vertexInputs${this._hasNonFloatAttribute ? "_" : ""} = input;\n`;
         if (this._hasNonFloatAttribute) {
             vertexMainStartingCode += "vertexInputs.vertexIndex = vertexInputs_.vertexIndex;\nvertexInputs.instanceIndex = vertexInputs_.instanceIndex;\n";
+            if (usesViewIndex) {
+                vertexMainStartingCode += "vertexInputs.viewIndex = vertexInputs_.viewIndex;\n";
+            }
             vertexMainStartingCode += this._attributesConversionCodeWGSL.join("\n");
             vertexMainStartingCode += "\n";
         }
@@ -412,6 +431,8 @@ export class WebGPUShaderProcessorWGSL extends WebGPUShaderProcessor {
         let needDiagnosticOff = vertexCode.indexOf(Constants.DISABLEUA) !== -1;
 
         vertexCode =
+            // the extension of the view_index built-in (WebGPU view instancing), which a directive must enable before any other declaration
+            (usesViewIndex && this.viewInstancing ? "enable view_instancing;\n" : "") +
             (needDiagnosticOff ? "diagnostic(off, derivative_uniformity);\n" : "") +
             "diagnostic(off, chromium.unreachable_code);\n" +
             InjectStartingAndEndingCode(vertexCode, "fn main", vertexMainStartingCode, vertexMainEndingCode);

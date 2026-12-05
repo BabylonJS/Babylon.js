@@ -16,6 +16,7 @@ import {
     type ISpriteManager,
 } from "core/index";
 import { UniformBuffer } from "../Materials/uniformBuffer";
+import { AddSceneUboUniforms } from "../Materials/sceneUniformBuffer.functions";
 import { Observable } from "../Misc/observable";
 import { RenderingManager } from "../Rendering/renderingManager";
 import { Constants } from "../Engines/constants";
@@ -187,7 +188,8 @@ export class ObjectRenderer {
 
     /**
      * Define the camera used to calculate the LOD of the objects.
-     * If not defined, activeCamera will be used. If not defined nor activeCamera, scene's active camera will be used.
+     * If not defined, activeCamera will be used. If not defined nor activeCamera, scene's active camera will be used
+     * (the camera of the rig, for the camera of an eye of a rig: both eyes see the same level).
      */
     public cameraForLOD: Nullable<Camera>;
 
@@ -505,19 +507,8 @@ export class ObjectRenderer {
     private _createSceneUBO(name: string, isMultiview: boolean): UniformBuffer {
         const engine = this._scene.getEngine();
         const ubo = new UniformBuffer(engine, undefined, isMultiview, name, undefined, false);
-        ubo.addUniform("viewProjection", 16);
-        if (isMultiview) {
-            ubo.addUniform("viewProjectionR", 16);
-        }
-        ubo.addUniform("view", 16);
-        ubo.addUniform("projection", 16);
-        ubo.addUniform("vEyePosition", 4);
-        ubo.addUniform("inverseProjection", 16);
-        // the temporal data of the view, for WGSL shaders (see Scene.finalizeSceneUbo)
-        if (engine.isWebGPU) {
-            ubo.addUniform("previousViewProjection", 16);
-            ubo.addUniform("taaJitter", 2);
-        }
+        // the temporal data of the view is for WGSL shaders (see Scene.finalizeSceneUbo)
+        AddSceneUboUniforms(ubo, isMultiview, engine.isWebGPU);
         return ubo;
     }
 
@@ -992,6 +983,9 @@ export class ObjectRenderer {
 
         const camera = scene.activeCamera; // note that at this point, scene.activeCamera == this.activeCamera if defined, because initRender() has been called before
         const cameraForLOD = this.cameraForLOD ?? camera;
+        // the eyes of a rig select the level of detail from the rig's camera, as the scene does; a custom selector is given the camera
+        // rendering (see Scene.customLODSelector)
+        const lodSelectionCamera = this.cameraForLOD ?? camera?.rigParent ?? camera;
 
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = (scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
@@ -1041,7 +1035,7 @@ export class ObjectRenderer {
                     if (cameraForLOD) {
                         const meshToRenderAndFrameId = mesh._internalAbstractMeshDataInfo._currentLOD.get(cameraForLOD);
                         if (!meshToRenderAndFrameId || meshToRenderAndFrameId[1] !== currentFrameId) {
-                            meshToRender = scene.customLODSelector ? scene.customLODSelector(mesh, cameraForLOD) : mesh.getLOD(cameraForLOD);
+                            meshToRender = scene.customLODSelector ? scene.customLODSelector(mesh, cameraForLOD) : mesh.getLOD(lodSelectionCamera!);
                             if (!meshToRenderAndFrameId) {
                                 mesh._internalAbstractMeshDataInfo._currentLOD.set(cameraForLOD, [meshToRender, currentFrameId]);
                             } else {

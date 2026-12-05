@@ -5,6 +5,7 @@
 precision highp float;
 
 #include<__decl__pbrVertex>
+#include<multiviewEyeDeclaration>
 
 #define CUSTOM_VERTEX_BEGIN
 
@@ -127,6 +128,10 @@ void main(void) {
 
 	#define CUSTOM_VERTEX_MAIN_BEGIN
 
+#ifdef MULTIVIEW
+    vEyeLayer = float(gl_ViewID_OVR);
+#endif
+
     vec3 positionUpdated = position;
 #ifdef NORMAL
     vec3 normalUpdated = normal;
@@ -230,7 +235,13 @@ void main(void) {
 #endif
 
 #if defined(CLUSTLIGHT_BATCH) && CLUSTLIGHT_BATCH > 0
-    #ifdef RIGHT_HANDED
+    #ifdef MULTIVIEW
+        // each eye finds the depth slice of a fragment from its own view (the slices of a light cover its depths in both eyes)
+        vViewDepth = ((gl_ViewID_OVR == 0u ? view : viewR) * worldPos).z;
+        #ifdef RIGHT_HANDED
+            vViewDepth = -vViewDepth;
+        #endif
+    #elif defined(RIGHT_HANDED)
         vViewDepth = -(view * worldPos).z;
     #else
         vViewDepth = (view * worldPos).z;

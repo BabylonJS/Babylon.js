@@ -1,4 +1,5 @@
 #include<backgroundUboDeclaration>
+#include<multiviewEyeDeclaration>
 
 #include<helperFunctions>
 
@@ -55,6 +56,11 @@ varying vDirectionW: vec3f;
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
+#ifdef MULTIVIEW
+    // the eye rendered, for the fragment stage, and its position (see multiviewEyeDeclaration)
+    vertexOutputs.vEyeLayer = vertexInputs.viewIndex;
+    multiviewEyePosition = select(scene.vEyePosition, scene.vEyePositionR, vertexInputs.viewIndex != 0u).xyz;
+#endif
 #define CUSTOM_VERTEX_MAIN_BEGIN
 
 
@@ -67,7 +73,7 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #include<bakedVertexAnimation>
 
 #ifdef MULTIVIEW
-	if (gl_ViewID_OVR == 0u) {
+	if (vertexInputs.viewIndex == 0u) {
 		vertexOutputs.position = scene.viewProjection * finalWorld *  vec4f(vertexInputs.position, 1.0);
 	} else {
 		vertexOutputs.position = scene.viewProjectionR * finalWorld *  vec4f(vertexInputs.position, 1.0);
