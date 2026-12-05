@@ -567,16 +567,50 @@ export class PrePassRenderer {
             return;
         }
 
-        // The requirement of a render target that needed nothing from the prepass can go without changing the prepass. Otherwise the next check
-        // of the requirements updates the prepass, also for the same cameras, as it may no longer need the attachments of that render target. It is
-        // not marked as dirty, which would update it at the next draw, possibly after its attachments were cleared for that draw. A custom
-        // registration hook can have enabled attachments that the requirements do not show.
-        if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._cameraRequirements[index] === null) {
+        // The requirement of a render target that needed nothing from the prepass, or only effects and image processing that another render target
+        // needs, can go without changing the prepass: an update would configure it as it is. Otherwise the next check of the requirements updates
+        // the prepass, also for the same cameras, as it may no longer need the attachments of that render target. It is not marked as dirty, which
+        // would update it at the next draw, possibly after its attachments were cleared for that draw. A custom registration hook can have enabled
+        // attachments that the requirements do not show.
+        if (!this._hasUnknownCameraRequirements && this._cameraRequirements.length === this.renderTargets.length && this._isRequirementShared(index)) {
             this._cameraRequirements.splice(index, 1);
         } else {
             this._hasStaleRequirements = true;
         }
         this.renderTargets.splice(index, 1);
+    }
+
+    /**
+     * Checks if the requirement recorded for a render target is met by the other render targets: they need each of its effects, and image
+     * processing if it needs it.
+     * @param index The index of the render target
+     * @returns true if the render target needs nothing from the prepass that another render target does not need
+     */
+    private _isRequirementShared(index: number): boolean {
+        const requirement = this._cameraRequirements[index];
+        if (!requirement) {
+            return true;
+        }
+
+        let hasImageProcessing = !requirement.hasImageProcessing;
+        for (let i = 0; i < requirement.effectCount; i++) {
+            const start = requirement.textureStarts[i];
+            const end = requirement.textureStarts[i + 1];
+            let hasEffect = false;
+            for (let j = 0; j < this._cameraRequirements.length && !hasEffect; j++) {
+                const other = this._cameraRequirements[j];
+                hasEffect = j !== index && !!other && other.hasEffect(requirement.effectNames[i], requirement.textures, start, end);
+            }
+            if (!hasEffect) {
+                return false;
+            }
+        }
+
+        for (let j = 0; j < this._cameraRequirements.length && !hasImageProcessing; j++) {
+            hasImageProcessing = j !== index && !!this._cameraRequirements[j]?.hasImageProcessing;
+        }
+
+        return hasImageProcessing;
     }
 
     /**
