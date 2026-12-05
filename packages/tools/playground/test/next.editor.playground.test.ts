@@ -27,9 +27,9 @@ const BabylonDeclarations = `declare namespace BABYLON {
         class AxesViewer {}
     }
     namespace GLTF2 {
-        interface IArrayItem { schema: true; }
+        interface IAccessor { type: string; }
         namespace Loader {
-            interface IArrayItem { loader: true; }
+            interface IAccessor { index: number; }
         }
     }
 }`;
@@ -139,9 +139,9 @@ test.describe("Playground next editor", () => {
                 'import { DebugLayer } from "@babylonjs/core/Debug/debugLayer";\n' +
                 'import { DirectionalLightFrustumViewer } from "@babylonjs/core/Debug/directionalLightFrustumViewer";\n' +
                 'import { AxesViewer } from "@babylonjs/core/Debug/axesViewer";\n' +
-                'import { IArrayItem } from "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces";\n' +
+                'import { IAccessor } from "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces";\n' +
                 "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewer();\n" +
-                "/** @type {IArrayItem} */ const loaderItem = { loader: true };"
+                "/** @type {IAccessor} */ const loaderAccessor = { index: 0 };"
         );
         await expect(editor.locator(".squiggly-error")).toHaveCount(0, { timeout: 15000 });
 

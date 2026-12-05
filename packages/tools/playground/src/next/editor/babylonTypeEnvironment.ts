@@ -54,12 +54,14 @@ export class BabylonTypeEnvironment {
      * Replaces the active libraries when a document's runtime or framework changes.
      * @param runtime - The active runtime profile.
      * @param framework - The framework pin used by the document.
+     * @param imports - Explicit document import mappings.
      * @param documentGeneration - Changes only when a document is reopened or replaced.
      */
-    public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, documentGeneration: number): void {
+    public update(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, imports: Readonly<Record<string, string>>, documentGeneration: number): void {
         const configuredCdnPort: unknown = Reflect.get(globalThis, "__CDN_PORT__");
         const localCdnPort = typeof configuredCdnPort === "number" ? configuredCdnPort : 1337;
-        const selectionKey = GetBabylonTypingSetKey(runtime, framework, localCdnPort);
+        const localHostname = globalThis.location?.hostname || "localhost";
+        const selectionKey = GetBabylonTypingSetKey(runtime, framework, imports, localCdnPort, localHostname);
         if (selectionKey !== this._selectionKey) {
             this._selectionKey = selectionKey;
             this._loadedKey = undefined;
@@ -78,7 +80,7 @@ export class BabylonTypeEnvironment {
             return;
         }
 
-        const typingSet = GetBabylonTypingSet(runtime, framework, localCdnPort)!;
+        const typingSet = GetBabylonTypingSet(runtime, framework, imports, localCdnPort, localHostname)!;
         const generation = ++this._generation;
         this._abortController?.abort();
         const abortController = new AbortController();

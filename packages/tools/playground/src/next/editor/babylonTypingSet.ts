@@ -19,18 +19,18 @@ const DeclarationPaths = [
 ] as const;
 
 const BabylonPackages = [
-    ["@babylonjs/core", "core"],
-    ["@babylonjs/gui", "gui"],
-    ["@babylonjs/loaders", "loaders"],
-    ["@babylonjs/materials", "materials"],
-    ["@babylonjs/node-editor", "node-editor"],
-    ["@babylonjs/post-processes", "post-processes"],
-    ["@babylonjs/procedural-textures", "procedural-textures"],
-    ["@babylonjs/serializers", "serializers"],
-    ["@babylonjs/inspector", "inspector"],
-    ["@babylonjs/accessibility", "accessibility"],
-    ["@babylonjs/addons", "addons"],
-    ["babylonjs-gltf2interface", "babylonjs-gltf2interface"],
+    ["@babylonjs/core", "core", "babylon.esm.js"],
+    ["@babylonjs/gui", "gui", "babylon.gui.esm.js"],
+    ["@babylonjs/loaders", "loaders", "babylonjs.loaders.esm.js"],
+    ["@babylonjs/materials", "materials", "babylonjs.materials.esm.js"],
+    ["@babylonjs/node-editor", "node-editor", "babylon.nodeEditor.js"],
+    ["@babylonjs/post-processes", "post-processes", "babylonjs.postProcess.esm.js"],
+    ["@babylonjs/procedural-textures", "procedural-textures", "babylonjs.proceduralTextures.esm.js"],
+    ["@babylonjs/serializers", "serializers", "babylonjs.serializers.esm.js"],
+    ["@babylonjs/inspector", "inspector", "babylon.inspector-v2.js"],
+    ["@babylonjs/accessibility", "accessibility", "babylon.accessibility.js"],
+    ["@babylonjs/addons", "addons", "babylonjs.addons.esm.js"],
+    ["babylonjs-gltf2interface", "babylonjs-gltf2interface", "babylon.glTF2Interface.js"],
 ] as const;
 
 const ClassicGlobals = "declare var engine: BABYLON.Engine;\ndeclare var canvas: HTMLCanvasElement;";
@@ -47,7 +47,7 @@ export interface IBabylonTypingSet {
     readonly local: boolean;
 }
 
-function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: number): string | undefined {
+function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: number, localHostname: string): string | undefined {
     switch (framework.channel) {
         case "stable":
             return framework.version ? `https://cdn.babylonjs.com/v${encodeURIComponent(framework.version)}` : undefined;
@@ -56,27 +56,56 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
         case "snapshot":
             return framework.snapshot ? `https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/${framework.snapshot.split("/").map(encodeURIComponent).join("/")}` : undefined;
         case "local":
-            return `//localhost:${localCdnPort}`;
+            return `//${localHostname}:${localCdnPort}`;
     }
+}
+
+function IsKnownBabylonMapping(url: string, bundleName: string): boolean {
+    try {
+        return new URL(url).pathname.endsWith(`/${bundleName}`);
+    } catch {
+        return false;
+    }
+}
+
+function GetEnabledPackageKey(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>): string {
+    if (runtime !== "classic") {
+        return "";
+    }
+    return BabylonPackages.map(([packageName, _devPackageName, bundleName]) => {
+        const override = imports[packageName];
+        return override === undefined || IsKnownBabylonMapping(override, bundleName) ? "1" : "0";
+    }).join("");
 }
 
 /**
  * Returns the cache key for an effective Babylon typing pin without allocating its declaration set.
  * @param runtime - The document's runtime profile.
  * @param framework - The document's framework pin.
+ * @param imports - Explicit document import mappings.
  * @param localCdnPort - The paired local CDN port.
+ * @param localHostname - The development page hostname.
  * @returns The effective typing key, or undefined when Babylon typings do not apply.
  */
-export function GetBabylonTypingSetKey(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, localCdnPort = 1337): string | undefined {
-    if (runtime === "esm-module" || GetFrameworkBaseUrl(framework, localCdnPort) === undefined) {
+export function GetBabylonTypingSetKey(
+    runtime: RuntimeProfile,
+    framework: Readonly<IFrameworkPin>,
+    imports: Readonly<Record<string, string>> = {},
+    localCdnPort = 1337,
+    localHostname = "localhost"
+): string | undefined {
+    if (runtime === "esm-module" || GetFrameworkBaseUrl(framework, localCdnPort, localHostname) === undefined) {
         return undefined;
     }
-    const key = `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}`;
-    return framework.channel === "local" ? `${key}:${localCdnPort}` : key;
+    const key = `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}:${GetEnabledPackageKey(runtime, imports)}`;
+    return framework.channel === "local" ? `${key}:${localHostname}:${localCdnPort}` : key;
 }
 
-function CreateModuleDeclarations(): string {
-    const declarations = BabylonPackages.flatMap(([packageName, devPackageName]) => {
+function CreateModuleDeclarations(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>): string {
+    const declarations = BabylonPackages.flatMap(([packageName, devPackageName, bundleName]) => {
+        if (runtime === "classic" && imports[packageName] !== undefined && !IsKnownBabylonMapping(imports[packageName], bundleName)) {
+            return [];
+        }
         const namespace = GetPackageNamespace(devPackageName);
         const packageDeclarations = [
             `declare module "${packageName}" { export = ${namespace}; }`,
@@ -95,22 +124,30 @@ function CreateModuleDeclarations(): string {
  * Selects declarations for the document's runtime and the same framework pin passed into resolution.
  * @param runtime - The document's runtime profile.
  * @param framework - The document's framework pin.
+ * @param imports - Explicit document import mappings.
  * @param localCdnPort - The paired local CDN port.
+ * @param localHostname - The development page hostname.
  * @returns The typing set, or undefined when Babylon typings do not apply.
  */
-export function GetBabylonTypingSet(runtime: RuntimeProfile, framework: Readonly<IFrameworkPin>, localCdnPort = 1337): IBabylonTypingSet | undefined {
-    const key = GetBabylonTypingSetKey(runtime, framework, localCdnPort);
+export function GetBabylonTypingSet(
+    runtime: RuntimeProfile,
+    framework: Readonly<IFrameworkPin>,
+    imports: Readonly<Record<string, string>> = {},
+    localCdnPort = 1337,
+    localHostname = "localhost"
+): IBabylonTypingSet | undefined {
+    const key = GetBabylonTypingSetKey(runtime, framework, imports, localCdnPort, localHostname);
     if (!key) {
         return undefined;
     }
 
-    const baseUrl = GetFrameworkBaseUrl(framework, localCdnPort)!;
+    const baseUrl = GetFrameworkBaseUrl(framework, localCdnPort, localHostname)!;
     const declarationUrls = DeclarationPaths.map((path) => `${baseUrl}/${path}`);
     declarationUrls.push("https://assets.babylonjs.com/generated/Assets.d.ts");
     return {
         key,
         declarationUrls,
-        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations()}`,
+        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(runtime, imports)}`,
         local: framework.channel === "local",
     };
 }
