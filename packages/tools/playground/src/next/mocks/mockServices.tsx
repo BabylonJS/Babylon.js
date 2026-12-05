@@ -124,7 +124,10 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 return isDirty;
             },
             onChanged,
-            newDocument: (runtime) => {
+            newDocument: (runtime, options) => {
+                if (isDirty && !options?.discardUnsavedChanges) {
+                    throw new Error("Confirm before discarding mock edits.");
+                }
                 document = CreateMockDocument(runtime);
                 documentGeneration++;
                 metadata = { ...EmptyMetadata };

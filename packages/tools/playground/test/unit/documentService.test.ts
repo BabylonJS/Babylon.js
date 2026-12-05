@@ -132,7 +132,7 @@ describe("Playground preview document service", () => {
         expect(restored.origin.kind).toBe("local");
         expect(restored.isDirty).toBe(true);
 
-        restored.newDocument("classic");
+        restored.newDocument("classic", { discardUnsavedChanges: true });
         expect(restored.document.runtime).toBe("classic");
         expect(restored.isDirty).toBe(false);
         expect([...storage.items]).toEqual([["snippetRevisions", "legacy revision data"]]);
@@ -220,6 +220,95 @@ describe("Playground preview document service", () => {
         const restored = CreateDocumentService({ getStorage: () => storage });
         expect(restored.document.files["index.js"]).toBe(original);
         expect(restored.origin.kind).toBe("new");
+    });
+
+    it.each([false, true])("preserves the draft another tab wrote before New (loaded an earlier draft: %s)", async (loadOlderDraft) => {
+        const storage = CreateStorage();
+        const options = { getStorage: () => storage, fetchSnippet: async () => Snippet("original") };
+        const other = CreateDocumentService(options);
+        const current = CreateDocumentService(options);
+        await other.loadSnippetAsync("ABC123");
+        if (loadOlderDraft) {
+            other.setFileContent("index.js", "earlier");
+            expect(other.flushDraft()).toBe(true);
+        }
+        await current.loadSnippetAsync("ABC123");
+        other.setFileContent("index.js", "other tab's latest draft");
+        expect(other.flushDraft()).toBe(true);
+        expect(current.flushDraft()).toBe(false);
+
+        if (loadOlderDraft) {
+            expect(() => current.newDocument("classic")).toThrow("Confirm before discarding");
+            current.newDocument("classic", { discardUnsavedChanges: true });
+        } else {
+            current.newDocument("classic");
+        }
+        await current.loadSnippetAsync("ABC123");
+        expect(current.document.files["index.js"]).toBe("other tab's latest draft");
+    });
+
+    it.each([false, true])("reads the latest draft after an in-flight snippet request settles (offline: %s)", async (offline) => {
+        const storage = CreateStorage();
+        const response = Snippet("original");
+        const pending = Promise.withResolvers<ISnippetServerResponse>();
+        const other = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => response });
+        const current = CreateDocumentService({ getStorage: () => storage, fetchSnippet: () => pending.promise, reportError: vi.fn() });
+        await other.loadSnippetAsync("ABC123#2");
+        const loading = current.loadSnippetAsync("ABC123#2");
+        other.setFileContent("index.js", "written while fetching");
+        expect(other.flushDraft()).toBe(true);
+        if (offline) {
+            pending.reject(new Error("offline"));
+        } else {
+            pending.resolve(response);
+        }
+        await loading;
+
+        expect(current.document.files["index.js"]).toBe("written while fetching");
+        expect(current.isDirty).toBe(true);
+    });
+
+    it("does not discard a newer draft from another tab when reopening the same revision", async () => {
+        const storage = CreateStorage();
+        const response = Snippet("original");
+        const pending = Promise.withResolvers<ISnippetServerResponse>();
+        const other = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => response });
+        const current = CreateDocumentService({ getStorage: () => storage, fetchSnippet: vi.fn().mockResolvedValueOnce(response).mockReturnValue(pending.promise) });
+        await other.loadSnippetAsync("ABC123");
+        other.setFileContent("index.js", "earlier");
+        expect(other.flushDraft()).toBe(true);
+        await current.loadSnippetAsync("ABC123");
+        other.setFileContent("index.js", "different");
+        expect(other.flushDraft()).toBe(true);
+        expect(current.flushDraft()).toBe(false);
+
+        const loading = current.loadSnippetAsync("ABC123", { discardUnsavedChanges: true });
+        other.setFileContent("index.js", "newest");
+        expect(other.flushDraft()).toBe(true);
+        pending.resolve(response);
+        await loading;
+
+        expect(current.document.files["index.js"]).toBe("newest");
+        expect(current.flushDraft()).toBe(true);
+    });
+
+    it("does not restore the stored copy of a draft explicitly discarded on reopening", async () => {
+        const storage = CreateStorage();
+        const reportError = vi.fn();
+        const service = CreateDocumentService({ getStorage: () => storage, fetchSnippet: async () => Snippet("original"), reportError });
+        await service.loadSnippetAsync("ABC123");
+        service.setFileContent("index.js", "stored edit");
+        expect(service.flushDraft()).toBe(true);
+        vi.spyOn(storage, "setItem").mockImplementationOnce(() => {
+            throw new Error("quota exceeded");
+        });
+        service.setFileContent("index.js", "edit that could not be stored");
+
+        await service.loadSnippetAsync("ABC123", { discardUnsavedChanges: true });
+
+        expect(service.document.files["index.js"]).toBe("original");
+        expect(service.isDirty).toBe(false);
+        expect(storage.items.size).toBe(1);
     });
 
     it("blocks Open when the latest edit could not be stored unless the user discards it", async () => {

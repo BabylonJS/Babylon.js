@@ -139,11 +139,22 @@ test.describe("Playground next editor", () => {
                 'import { DebugLayer } from "@babylonjs/core/Debug/debugLayer";\n' +
                 'import { DirectionalLightFrustumViewer } from "@babylonjs/core/Debug/directionalLightFrustumViewer";\n' +
                 'import { AxesViewer } from "@babylonjs/core/Debug/axesViewer";\n' +
-                'import { IAccessor } from "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces";\n' +
                 "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewer();\n" +
-                "/** @type {IAccessor} */ const loaderAccessor = { index: 0 };"
+                '/** @type {import("@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces").IAccessor} */\n' +
+                "const loaderAccessor = { index: 0 };\n" +
+                "const loaderIndex = loaderAccessor.index;\n" +
+                "/** @type {BABYLON.GLTF2.IAccessor} */\n" +
+                "const raw = { type: 'SCALAR' };"
         );
-        await expect(editor.locator(".squiggly-error")).toHaveCount(0, { timeout: 15000 });
+        const errors = editor.locator(".squiggly-error");
+        await expect(errors).toHaveCount(0, { timeout: 15000 });
+        await input.press("Control+End");
+        await page.keyboard.insertText("\nconst rawIndex = raw.index;");
+        await expect(errors.first()).toBeVisible({ timeout: 15000 });
+        await input.press("Control+End");
+        await input.press("Shift+Home");
+        await input.press("Backspace");
+        await expect(errors).toHaveCount(0, { timeout: 15000 });
 
         await resetDocumentAsync();
         await input.press("Control+End");

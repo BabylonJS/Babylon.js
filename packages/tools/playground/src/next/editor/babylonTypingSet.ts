@@ -27,7 +27,7 @@ const BabylonPackages = [
     ["@babylonjs/post-processes", "post-processes", "babylonjs.postProcess.esm.js"],
     ["@babylonjs/procedural-textures", "procedural-textures", "babylonjs.proceduralTextures.esm.js"],
     ["@babylonjs/serializers", "serializers", "babylonjs.serializers.esm.js"],
-    ["@babylonjs/inspector", "inspector", "babylon.inspector-v2.js"],
+    ["@babylonjs/inspector", "inspector", "babylon.inspector-v2.esm.js"],
     ["@babylonjs/accessibility", "accessibility", "babylon.accessibility.js"],
     ["@babylonjs/addons", "addons", "babylonjs.addons.esm.js"],
     ["babylonjs-gltf2interface", "babylonjs-gltf2interface", "babylon.glTF2Interface.js"],
@@ -60,21 +60,14 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
     }
 }
 
-function IsKnownBabylonMapping(url: string, bundleName: string): boolean {
-    try {
-        return new URL(url).pathname.endsWith(`/${bundleName}`);
-    } catch {
-        return false;
-    }
-}
-
-function GetEnabledPackageKey(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>): string {
+function GetEnabledPackageKey(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>, baseUrl: string): string {
     if (runtime !== "classic") {
         return "";
     }
     return BabylonPackages.map(([packageName, _devPackageName, bundleName]) => {
         const override = imports[packageName];
-        return override === undefined || IsKnownBabylonMapping(override, bundleName) ? "1" : "0";
+        const mapping = baseUrl.startsWith("//") ? override?.replace(/^https?:/, "") : override;
+        return mapping === undefined || mapping === `${baseUrl}/${bundleName}` || mapping === `${baseUrl}/esm/${bundleName}` ? "1" : "0";
     }).join("");
 }
 
@@ -94,16 +87,16 @@ export function GetBabylonTypingSetKey(
     localCdnPort = 1337,
     localHostname = "localhost"
 ): string | undefined {
-    if (runtime === "esm-module" || GetFrameworkBaseUrl(framework, localCdnPort, localHostname) === undefined) {
+    const baseUrl = GetFrameworkBaseUrl(framework, localCdnPort, localHostname);
+    if (runtime === "esm-module" || baseUrl === undefined) {
         return undefined;
     }
-    const key = `${runtime}:${framework.channel}:${framework.version ?? ""}:${framework.snapshot ?? ""}:${GetEnabledPackageKey(runtime, imports)}`;
-    return framework.channel === "local" ? `${key}:${localHostname}:${localCdnPort}` : key;
+    return `${runtime}:${baseUrl}:${GetEnabledPackageKey(runtime, imports, baseUrl)}`;
 }
 
-function CreateModuleDeclarations(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>): string {
-    const declarations = BabylonPackages.flatMap(([packageName, devPackageName, bundleName]) => {
-        if (runtime === "classic" && imports[packageName] !== undefined && !IsKnownBabylonMapping(imports[packageName], bundleName)) {
+function CreateModuleDeclarations(enabledPackages: string): string {
+    const declarations = BabylonPackages.flatMap(([packageName, devPackageName], index) => {
+        if (enabledPackages[index] === "0") {
             return [];
         }
         const namespace = GetPackageNamespace(devPackageName);
@@ -136,18 +129,17 @@ export function GetBabylonTypingSet(
     localCdnPort = 1337,
     localHostname = "localhost"
 ): IBabylonTypingSet | undefined {
-    const key = GetBabylonTypingSetKey(runtime, framework, imports, localCdnPort, localHostname);
-    if (!key) {
+    const baseUrl = GetFrameworkBaseUrl(framework, localCdnPort, localHostname);
+    if (runtime === "esm-module" || baseUrl === undefined) {
         return undefined;
     }
-
-    const baseUrl = GetFrameworkBaseUrl(framework, localCdnPort, localHostname)!;
+    const enabledPackages = GetEnabledPackageKey(runtime, imports, baseUrl);
     const declarationUrls = DeclarationPaths.map((path) => `${baseUrl}/${path}`);
     declarationUrls.push("https://assets.babylonjs.com/generated/Assets.d.ts");
     return {
-        key,
+        key: `${runtime}:${baseUrl}:${enabledPackages}`,
         declarationUrls,
-        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(runtime, imports)}`,
+        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(enabledPackages)}`,
         local: framework.channel === "local",
     };
 }

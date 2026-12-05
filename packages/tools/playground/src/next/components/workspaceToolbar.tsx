@@ -271,7 +271,7 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                         appearance: "primary",
                         onClick: () => {
                             setConfirmNew(false);
-                            void actions.newDocumentAsync();
+                            void actions.newDocumentAsync(true);
                         },
                     },
                 ]}

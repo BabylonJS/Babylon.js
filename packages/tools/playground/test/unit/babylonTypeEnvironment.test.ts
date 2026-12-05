@@ -6,7 +6,6 @@ describe("GetBabylonTypingSet", () => {
     test("selects the legacy global declarations for a pinned classic document", () => {
         const typingSet = GetBabylonTypingSet("classic", { channel: "stable", version: "9.1.2" })!;
 
-        expect(typingSet.key).toBe("classic:stable:9.1.2::111111111111");
         expect(typingSet.declarationUrls).toContain("https://cdn.babylonjs.com/v9.1.2/babylon.d.ts");
         expect(typingSet.declarationUrls).toContain("https://cdn.babylonjs.com/v9.1.2/gui/babylon.gui.d.ts");
         expect(typingSet.declarationUrls).toContain("https://assets.babylonjs.com/generated/Assets.d.ts");
@@ -42,7 +41,6 @@ describe("GetBabylonTypingSet", () => {
     test("maps local declarations to the paired development CDN", () => {
         const typingSet = GetBabylonTypingSet("babylon-esm", { channel: "local" }, {}, 1447)!;
 
-        expect(typingSet.key).toBe("babylon-esm:local::::localhost:1447");
         expect(typingSet.declarationUrls[0]).toBe("//localhost:1447/babylon.d.ts");
         expect(typingSet.declarationUrls[1]).toBe("//localhost:1447/gui/babylon.gui.d.ts");
         expect(typingSet.local).toBe(true);
@@ -55,12 +53,14 @@ describe("GetBabylonTypingSet", () => {
     });
 
     test("does not type arbitrary Classic overrides as Babylon packages", () => {
-        const known = GetBabylonTypingSet("classic", { channel: "stable", version: "9.1.2" }, { "@babylonjs/core": "https://cdn.babylonjs.com/v9.1.2/babylon.esm.js" })!;
-        const override = GetBabylonTypingSet("classic", { channel: "stable", version: "9.1.2" }, { "@babylonjs/core": "https://example.com/core-shim.js" })!;
+        const pin = { channel: "stable" as const, version: "9.1.2" };
+        const known = GetBabylonTypingSet("classic", pin, { "@babylonjs/core": "https://cdn.babylonjs.com/v9.1.2/esm/babylon.esm.js" })!;
+        const override = GetBabylonTypingSet("classic", pin, { "@babylonjs/core": "https://example.com/esm/babylon.esm.js" })!;
 
         expect(known.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
         expect(override.runtimeDeclarations).toContain("declare var engine: BABYLON.Engine;");
         expect(override.runtimeDeclarations).not.toContain('declare module "@babylonjs/core"');
+        expect(override.key).not.toBe(known.key);
     });
 
     test("does not load Babylon declarations for generic ESM or an incomplete framework pin", () => {

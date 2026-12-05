@@ -28,7 +28,7 @@ export function GetDraftKey(origin: DocumentOrigin): string {
  * @param key - The namespaced storage key.
  * @returns The saved draft, if present.
  */
-export function ReadDraft(storage: DraftStorage, key: string): { document: IPlaygroundDocument; metadata: IDocumentMetadata; legacyFormat: boolean } | undefined {
+export function ReadDraft(storage: DraftStorage, key: string): { document: IPlaygroundDocument; metadata: IDocumentMetadata; legacyFormat: boolean; value: string } | undefined {
     const value = storage.getItem(key);
     if (value === null) {
         return undefined;
@@ -58,7 +58,7 @@ export function ReadDraft(storage: DraftStorage, key: string): { document: IPlay
         throw new Error("Invalid Playground preview draft.");
     }
 
-    return { document, legacyFormat, metadata: { name: metadata.name, description: metadata.description, tags: metadata.tags } };
+    return { document, legacyFormat, metadata: { name: metadata.name, description: metadata.description, tags: metadata.tags }, value };
 }
 
 /**
@@ -68,7 +68,10 @@ export function ReadDraft(storage: DraftStorage, key: string): { document: IPlay
  * @param document - The edited document.
  * @param metadata - The edited metadata.
  * @param legacyFormat - Whether the original snippet used legacy file paths.
+ * @returns The value written to storage, for a subsequent compare-before-delete.
  */
-export function WriteDraft(storage: DraftStorage, key: string, document: IPlaygroundDocument, metadata: IDocumentMetadata, legacyFormat: boolean): void {
-    storage.setItem(key, JSON.stringify({ document, metadata, legacyFormat }));
+export function WriteDraft(storage: DraftStorage, key: string, document: IPlaygroundDocument, metadata: IDocumentMetadata, legacyFormat: boolean): string {
+    const value = JSON.stringify({ document, metadata, legacyFormat });
+    storage.setItem(key, value);
+    return value;
 }

@@ -176,7 +176,7 @@ for (const { key, engine, sceneMarker, features } of fixtures) {
     });
 
     if (features.includes("BareImports")) {
-        test(`Preview type-checks the ${sceneMarker} Classic V2 fixture`, async ({ page }) => {
+        test(`Preview type-checks Classic globals without inventing types for the ${sceneMarker} fixture's shim`, async ({ page }) => {
             test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
             const { payload, ...metadata } = fixtureEnvelopes[key as keyof typeof fixtureEnvelopes];
             await page.route("https://snippet.babylonjs.com/CORPUS/0", (route) => route.fulfill({ json: { ...metadata, jsonPayload: payload } }));
@@ -203,11 +203,11 @@ for (const { key, engine, sceneMarker, features } of fixtures) {
             const errors = editor.locator(".squiggly-error");
             await input.press("Control+End");
             await page.keyboard.insertText('\nnew BABYLON.Vector3("wrong", 0, 0);');
-            await expect(errors).toHaveCount(1, { timeout: 15000 });
+            await expect(errors).toHaveCount(2, { timeout: 15000 });
             await input.press("Control+End");
             await input.press("Shift+Home");
             await input.press("Backspace");
-            await expect(errors).toHaveCount(0, { timeout: 15000 });
+            await expect(errors).toHaveCount(1, { timeout: 15000 });
         });
     }
 }

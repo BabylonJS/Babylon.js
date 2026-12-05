@@ -15,7 +15,7 @@ describe("Playground next mock services", () => {
         documentService.setFileContent("other.js", "");
         editorService.reveal("other.js");
 
-        documentService.newDocument("esm-module");
+        documentService.newDocument("esm-module", { discardUnsavedChanges: true });
 
         expect(editorService.activeFile).toBe("index.js");
         expect(documentService.document.files["index.js"]).toContain("export default");
@@ -25,7 +25,7 @@ describe("Playground next mock services", () => {
         const { documentService } = CreateDocumentAndEditor();
         documentService.setMetadata({ name: "Old title", tags: "old" });
 
-        documentService.newDocument("babylon-esm");
+        documentService.newDocument("babylon-esm", { discardUnsavedChanges: true });
 
         expect(documentService.metadata).toEqual({ name: "", description: "", tags: "" });
         expect(documentService.isDirty).toBe(false);

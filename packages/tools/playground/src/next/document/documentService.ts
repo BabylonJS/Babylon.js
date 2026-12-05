@@ -105,6 +105,7 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     const changedFiles = new Set<string>();
     let draftTimer: ReturnType<typeof setTimeout> | undefined;
     let persistedEditVersion: number | undefined;
+    let knownDraftValue: string | undefined;
     let generation = 0;
     let editVersion = 0;
     let loadRequest = 0;
@@ -121,6 +122,15 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     };
 
     const currentDraftKey = () => GetDraftKey(origin);
+    const removeKnownDraft = (key: string, value: string | undefined) => {
+        if (value !== undefined) {
+            withStorage((storage) => {
+                if (storage.getItem(key) === value) {
+                    storage.removeItem(key);
+                }
+            });
+        }
+    };
     const sameMetadata = (left: IDocumentMetadata, right: IDocumentMetadata) => left.name === right.name && left.description === right.description && left.tags === right.tags;
     const isDirty = () => !baselineFiles || changedFiles.size !== 0 || !sameMetadata(metadata, baselineMetadata);
     const trackFile = (path: string) => {
@@ -150,28 +160,29 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     };
     const flushDraft = () => {
         cancelDraftWrite();
-        if (persistedEditVersion === editVersion) {
-            return isDirty();
-        }
-        const dirty = isDirty();
-        const success = withStorage((storage) => {
-            const key = currentDraftKey();
-            if (dirty) {
-                WriteDraft(storage, key, document, metadata, origin.kind === "snippet" && origin.legacyFormat);
-            } else {
-                storage.removeItem(key);
-            }
-            return true;
-        });
-        if (success) {
+        const key = currentDraftKey();
+        if (!isDirty()) {
+            removeKnownDraft(key, knownDraftValue);
+            knownDraftValue = undefined;
             persistedEditVersion = editVersion;
+            return false;
         }
-        return dirty && success === true;
+        if (persistedEditVersion === editVersion) {
+            return knownDraftValue !== undefined && withStorage((storage) => storage.getItem(key)) === knownDraftValue;
+        }
+        const value = withStorage((storage) => WriteDraft(storage, key, document, metadata, origin.kind === "snippet" && origin.legacyFormat));
+        if (value === undefined) {
+            return false;
+        }
+        knownDraftValue = value;
+        persistedEditVersion = editVersion;
+        return true;
     };
     const readDraft = (key: string) => withStorage((storage) => ReadDraft(storage, key));
     const restoreNewDraft = () => {
         const key = currentDraftKey();
         const draft = readDraft(key);
+        knownDraftValue = draft?.value;
         if (draft) {
             ({ document, metadata } = draft);
             origin = { kind: "local", draftKey: key };
@@ -212,13 +223,18 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         try {
             const result = await writeV3(savedDocument, savedMetadata, fork ? undefined : snippet?.id);
             if (!disposed && generation === savedGeneration) {
+                const savedDraftValue = knownDraftValue;
                 // eslint-disable-next-line require-atomic-updates -- The generation guard excludes document replacements.
                 origin = { kind: "snippet", id: result.id, revision: result.revision, legacyFormat: false };
+                const draftKeyChanged = savedKey !== currentDraftKey();
+                if (draftKeyChanged) {
+                    knownDraftValue = undefined;
+                }
                 setBaseline(savedDocument.files, savedMetadata);
                 persistedEditVersion = undefined;
                 const keptEdits = flushDraft();
-                if ((!isDirty() || keptEdits) && savedKey !== currentDraftKey()) {
-                    withStorage((storage) => storage.removeItem(savedKey));
+                if ((!isDirty() || keptEdits) && draftKeyChanged) {
+                    removeKnownDraft(savedKey, savedDraftValue);
                 }
                 onChanged.notifyObservers();
             }
@@ -247,12 +263,16 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         },
         onChanged,
         flushDraft,
-        newDocument(runtime) {
+        newDocument(runtime, options) {
+            if (isDirty() && !options?.discardUnsavedChanges) {
+                throw new Error("Confirm before discarding the current edits.");
+            }
             cancelDraftWrite();
             generation++;
             loadRequest++;
             const wasSnippet = origin.kind === "snippet";
-            withStorage((storage) => storage.removeItem(currentDraftKey()));
+            removeKnownDraft(currentDraftKey(), knownDraftValue);
+            knownDraftValue = undefined;
             document = CreateDefaultDocument(runtime);
             metadata = NewMetadata();
             origin = { kind: "new" };
@@ -278,37 +298,36 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
                 throw new Error("The current edits could not be kept in this browser. Confirm before discarding them.");
             }
             const discardedKey = wouldDiscardEdits ? currentDraftKey() : undefined;
+            const discardedValue = knownDraftValue;
             const requestedEditVersion = editVersion;
             const obsolete = () => request !== loadRequest || requestedEditVersion !== editVersion;
             const targetKey = GetDraftKey({ kind: "snippet", id, revision, legacyFormat: false });
-            const draft = targetKey === discardedKey ? undefined : readDraft(targetKey);
             let response: ISnippetServerResponse | undefined;
+            let fetchError: unknown;
             try {
                 response = await fetchSnippet(`${id}#${revision}`);
             } catch (error) {
-                if (obsolete()) {
-                    return;
-                }
-                if (!draft) {
-                    throw error;
-                }
+                fetchError = error;
             }
             if (obsolete()) {
                 return;
             }
             const snippet = response && ReadSnippet(response, id, revision);
+            const storedDraft = readDraft(targetKey);
+            const draft = targetKey === discardedKey && storedDraft?.value === discardedValue ? undefined : storedDraft;
             const loaded = draft ?? snippet;
             if (!loaded) {
-                throw new Error("No source or local draft is available for this revision.");
+                throw fetchError ?? new Error("No source or local draft is available for this revision.");
             }
             if (discardedKey !== undefined) {
-                withStorage((storage) => storage.removeItem(discardedKey));
+                removeKnownDraft(discardedKey, discardedValue);
             }
             generation++;
             ({ document, metadata } = loaded);
             origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
             setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
-            persistedEditVersion = draft && !isDirty() ? undefined : editVersion;
+            knownDraftValue = draft?.value;
+            persistedEditVersion = editVersion;
             if (draft && !isDirty()) {
                 flushDraft();
             }

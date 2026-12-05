@@ -250,7 +250,7 @@ export function MakeWorkspaceActions(
                 reportError("Could not copy the snippet link", error);
             }
         },
-        newDocumentAsync: async () => {
+        newDocumentAsync: async (discardUnsavedChanges = false) => {
             if (!actions.canChangeDocument) {
                 return;
             }
@@ -258,7 +258,7 @@ export function MakeWorkspaceActions(
                 if (actions.canStop && !(await stopBeforeReplacingAsync("New"))) {
                     return;
                 }
-                documentService.newDocument(documentService.document.runtime);
+                documentService.newDocument(documentService.document.runtime, { discardUnsavedChanges });
                 if (documentService.origin.kind === "local") {
                     toastService.showToast("Resumed your local workspace draft.", { intent: "success" });
                 }
