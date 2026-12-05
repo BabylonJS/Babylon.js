@@ -511,4 +511,136 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
 
         manager.dispose();
     });
+
+    it("preserves user edits made during a deferred emit without calling setValue or publishing stale diagnostics", async () => {
+        let modelText = "export const x: number = 'old';";
+        let modelVersion = 1;
+        const setValueSpy = vi.fn((next: string) => {
+            modelText = next;
+            modelVersion++;
+        });
+        const fakeModel = {
+            uri: { path: "/pg/index.ts", toString: () => "file:///pg/index.ts" },
+            getValue: () => modelText,
+            setValue: setValueSpy,
+            isDisposed: () => false,
+            getAlternativeVersionId: () => modelVersion,
+            getPositionAt: () => ({ lineNumber: 1, column: 1 }),
+            onDidChangeContent: vi.fn(() => ({ dispose: vi.fn() })),
+            dispose: vi.fn(),
+        };
+        getModelsMock.mockReturnValue([fakeModel]);
+        getModelMock.mockReturnValue(fakeModel);
+        createModelMock.mockReturnValue(fakeModel);
+
+        const workerClient = {
+            getSyntacticDiagnostics: vi.fn(async () => []),
+            getSemanticDiagnostics: vi.fn(async () => [{ start: 0, messageText: "Stale error" }]),
+        };
+        getTypeScriptWorkerMock.mockResolvedValue(async () => workerClient);
+
+        const deferredEmit = CreateDeferred<Record<string, { js: string }>>();
+        const emitStarted = CreateDeferred<void>();
+        const emitSpy = vi.spyOn(TsPipeline.prototype, "emitFilesAsync").mockImplementation(async () => {
+            emitStarted.resolve();
+            return await deferredEmit.promise;
+        });
+
+        const globalState = new GlobalState();
+        globalState.language = "TS";
+        globalState.entryFilePath = "index.ts";
+        globalState.files = { "index.ts": modelText };
+
+        const manager = new MonacoManager(globalState);
+        vi.spyOn(manager.filesManager, "getFiles").mockImplementation(() => ({ "index.ts": modelText }));
+
+        const errors: unknown[] = [];
+        globalState.onErrorObservable.add((err) => {
+            if (err) {
+                errors.push(err);
+            }
+        });
+
+        try {
+            const runPromise = manager.getRunnableAsync();
+            await emitStarted.promise;
+
+            // User keeps typing while the compiler worker is still running.
+            modelText = "export const x: number = 42;";
+            modelVersion = 2;
+
+            deferredEmit.resolve({ "index.ts": { js: "export const x = 'old';" } });
+            await runPromise;
+
+            // Flush microtasks so any scheduled diagnostics would have started.
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(setValueSpy).not.toHaveBeenCalled();
+            expect(fakeModel.getValue()).toBe("export const x: number = 42;");
+            expect(getTypeScriptWorkerMock).not.toHaveBeenCalled();
+            expect(errors).toEqual([]);
+        } finally {
+            emitSpy.mockRestore();
+            manager.dispose();
+        }
+    });
+
+    it("preserves exported const enums in multi-file workspaces so JS files can import them at runtime", async () => {
+        const pipeline = new TsPipeline();
+        const files = {
+            "enums.ts": `export const enum RenderMode { Fast = 1, Quality = 2 }`,
+            "consumer.js": `import { RenderMode } from "./enums.js";\nexport const selected = RenderMode.Quality;`,
+            "index.ts": `export { selected } from "./consumer.js";`,
+        };
+
+        const outputs = await pipeline.emitFilesAsync(files);
+        expect(outputs["enums.ts"].js).toContain("RenderMode");
+
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-const-enum-"));
+        try {
+            await fs.writeFile(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tmpDir, "enums.js"), outputs["enums.ts"].js);
+            await fs.writeFile(path.join(tmpDir, "consumer.js"), files["consumer.js"]);
+            await fs.writeFile(path.join(tmpDir, "index.js"), outputs["index.ts"].js);
+
+            const imported = await import(pathToFileURL(path.join(tmpDir, "index.js")).href);
+            expect(imported.selected).toBe(2);
+        } finally {
+            await fs.rm(tmpDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("aborts superseded compilation without mutating the DOM import map", async () => {
+        const deferredEmit = CreateDeferred<Record<string, { js: string }>>();
+        const emitStarted = CreateDeferred<void>();
+        const pipeline = new TsPipeline();
+        const emitSpy = vi.spyOn(pipeline, "emitFilesAsync").mockImplementation(async () => {
+            emitStarted.resolve();
+            return await deferredEmit.promise;
+        });
+
+        let active = true;
+        try {
+            const runnerPromise = CreateV2Runner(
+                { v: 2, language: "TS", entry: "index.ts", imports: {}, files: { "index.ts": "export const x: number = 1;" } },
+                {
+                    monaco: monacoMock as any,
+                    skipDiagnostics: true,
+                    isRunActive: () => active,
+                },
+                pipeline
+            );
+            await emitStarted.promise;
+            active = false;
+            deferredEmit.resolve({ "index.ts": { js: "export const x = 1;" } });
+
+            await expect(runnerPromise).rejects.toThrow("superseded");
+            expect(document.head.appendChild).not.toHaveBeenCalled();
+        } finally {
+            emitSpy.mockRestore();
+            pipeline.dispose();
+        }
+    });
 });

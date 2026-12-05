@@ -1,3 +1,4 @@
+import { Logger } from "@dev/core";
 import { EmitTypeScriptFiles, type ITsEmitOutput } from "./tsEmit";
 
 interface IEmitResponse {
@@ -28,7 +29,13 @@ let CachedTsCompilerPromise: Promise<typeof import("typescript")> | null = null;
 async function LoadInProcessTsCompilerAsync(): Promise<typeof import("typescript")> {
     if (!CachedTsCompilerPromise) {
         // eslint-disable-next-line github/no-then
-        CachedTsCompilerPromise = import("monaco-editor/languages/features/typescript/lib/typescriptServices").then((m) => m.typescript);
+        CachedTsCompilerPromise = import("monaco-editor/languages/features/typescript/lib/typescriptServices").then(
+            (m) => m.typescript,
+            (err) => {
+                CachedTsCompilerPromise = null;
+                throw err;
+            }
+        );
     }
     return await CachedTsCompilerPromise;
 }
@@ -37,12 +44,13 @@ async function LoadInProcessTsCompilerAsync(): Promise<typeof import("typescript
  * Creates a lightweight off-main-thread TypeScript compiler client for Playground
  * execution. Uses a dedicated module worker without Monaco's global `.d.ts`
  * declarations, falling back to in-process compilation in non-worker environments
- * (such as Node unit tests).
+ * (such as Node unit tests or restricted CSP iframes).
  *
  * @returns A disposable TypeScript compiler client.
  */
 export function CreateTsCompilerClient(): ITsCompilerClient {
     let worker: Worker | null = null;
+    let workerUnavailable = typeof Worker === "undefined";
     let nextId = 0;
     let disposed = false;
     const pending = new Map<number, { resolve: (outputs: Record<string, ITsEmitOutput>) => void; reject: (error: Error) => void }>();
@@ -65,11 +73,17 @@ export function CreateTsCompilerClient(): ITsCompilerClient {
     };
 
     const ensureWorker = (): Worker | null => {
-        if (disposed || typeof Worker === "undefined") {
+        if (disposed || workerUnavailable) {
             return null;
         }
         if (!worker) {
-            worker = new Worker(new URL("./tsCompiler.worker.ts", import.meta.url), { type: "module" });
+            try {
+                worker = new Worker(new URL("./tsCompiler.worker.ts", import.meta.url), { type: "module" });
+            } catch (error) {
+                workerUnavailable = true;
+                Logger.Warn(`Failed to start TypeScript compiler worker, falling back to in-process emit: ${error instanceof Error ? error.message : String(error)}`);
+                return null;
+            }
             worker.onmessage = (event: MessageEvent<IEmitResponse>) => {
                 const req = pending.get(event.data.id);
                 if (!req) {
@@ -87,6 +101,9 @@ export function CreateTsCompilerClient(): ITsCompilerClient {
             worker.onerror = (event) => {
                 tearDownWorker(new Error(event.message || "TypeScript compiler worker failed."));
             };
+            worker.onmessageerror = () => {
+                tearDownWorker(new Error("TypeScript compiler worker returned an unreadable message."));
+            };
         }
         return worker;
     };
@@ -99,6 +116,9 @@ export function CreateTsCompilerClient(): ITsCompilerClient {
             const activeWorker = ensureWorker();
             if (!activeWorker) {
                 const ts = await LoadInProcessTsCompilerAsync();
+                if (disposed) {
+                    throw new Error("TypeScript compiler client was disposed.");
+                }
                 return EmitTypeScriptFiles(ts, files);
             }
             const id = ++nextId;

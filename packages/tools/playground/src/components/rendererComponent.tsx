@@ -157,6 +157,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
      * React lifecycle hook that runs when the component unmounts.
      */
     public override componentWillUnmount() {
+        this._activeRunId++;
         this._smartAssetManagerCreatedObserver?.remove();
         this._smartAssetManagerCreatedObserver = null;
     }
@@ -252,6 +253,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     };
 
     private _notifyError(message: string) {
+        this._activeRunId++;
         this.props.globalState.onErrorObservable.notifyObservers({
             message: message,
         });

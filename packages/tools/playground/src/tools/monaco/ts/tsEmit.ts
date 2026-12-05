@@ -21,7 +21,7 @@ function ToVirtualUri(path: string): string {
     return `file:///pg/${NormalizePath(path)}`;
 }
 
-function CreateBaseCompilerOptions(ts: typeof tsNs, isTsx: boolean): tsNs.CompilerOptions {
+function CreateBaseCompilerOptions(ts: typeof tsNs): tsNs.CompilerOptions {
     return {
         allowJs: true,
         allowSyntheticDefaultImports: true,
@@ -29,11 +29,12 @@ function CreateBaseCompilerOptions(ts: typeof tsNs, isTsx: boolean): tsNs.Compil
         module: ts.ModuleKind.ESNext,
         target: ts.ScriptTarget.ESNext,
         isolatedModules: true,
+        preserveConstEnums: true,
         allowUmdGlobalAccess: true,
         inlineSourceMap: true,
         inlineSources: true,
         sourceRoot: "file:///pg/",
-        jsx: isTsx ? ts.JsxEmit.ReactJSX : undefined,
+        jsx: ts.JsxEmit.ReactJSX,
         jsxFactory: "JSXAlone.createElement",
         strict: false,
     };
@@ -47,7 +48,8 @@ function CreateBaseCompilerOptions(ts: typeof tsNs, isTsx: boolean): tsNs.Compil
  * - Multi-file workspaces use an in-memory `ts.createProgram` scoped strictly to
  *   the workspace files (`noLib: true`, `types: []`) so cross-file type-only
  *   re-exports (e.g. `export { Options } from "./types"`) are elided just like
- *   the full TypeScript compiler.
+ *   the full TypeScript compiler while `preserveConstEnums: true` retains
+ *   exported `const enum` objects for JS consumers.
  *
  * @param ts TypeScript compiler namespace (e.g. from Monaco's `typescriptServices`).
  * @param files Map of workspace paths to raw (unsanitized) source text.
@@ -67,7 +69,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         const result = ts.transpileModule(code, {
             fileName: ToVirtualUri(clean),
             reportDiagnostics: false,
-            compilerOptions: CreateBaseCompilerOptions(ts, clean.endsWith(".tsx")),
+            compilerOptions: CreateBaseCompilerOptions(ts),
         });
         return {
             [origPath]: {
@@ -80,12 +82,20 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
     // Multi-file workspace: build a workspace-only Program (no global .d.ts / lib.d.ts)
     // so cross-file type-only imports/re-exports are elided without Monaco worker stalls.
     const virtualFiles = new Map<string, string>();
+    const virtualDirs = new Set<string>(["file:///pg"]);
     const origPathByUri = new Map<string, string>();
     const rootNames: string[] = [];
 
     for (const [origPath, code] of entries) {
-        const uri = ToVirtualUri(origPath);
+        const clean = NormalizePath(origPath);
+        const uri = ToVirtualUri(clean);
         virtualFiles.set(uri, code);
+        const parts = clean.split("/");
+        let dir = "file:///pg";
+        for (let i = 0; i < parts.length - 1; i++) {
+            dir += `/${parts[i]}`;
+            virtualDirs.add(dir);
+        }
         if (TsFileRegex.test(origPath)) {
             rootNames.push(uri);
             if (!DtsFileRegex.test(origPath)) {
@@ -94,10 +104,10 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         }
     }
 
-    const hasTsx = tsEntries.some(([path]) => path.toLowerCase().endsWith(".tsx"));
     const compilerOptions: tsNs.CompilerOptions = {
-        ...CreateBaseCompilerOptions(ts, hasTsx),
+        ...CreateBaseCompilerOptions(ts),
         isolatedModules: false,
+        preserveConstEnums: true,
         moduleResolution: ts.ModuleResolutionKind.NodeJs,
         allowNonTsExtensions: true,
         baseUrl: "file:///pg/",
@@ -136,7 +146,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         getNewLine: () => "\n",
         fileExists: (fileName: string) => virtualFiles.has(fileName),
         readFile: (fileName: string) => virtualFiles.get(fileName),
-        directoryExists: () => true,
+        directoryExists: (dirName: string) => virtualDirs.has(dirName.replace(/\/+$/, "")),
         getDirectories: () => [],
     };
 
@@ -148,6 +158,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         if (!sf) {
             throw new Error(`No source file found for ${origPath}`);
         }
+        emittedByUri.clear();
         const emitResult = program.emit(sf);
         if (emitResult.emitSkipped) {
             throw new Error(`Emit skipped for ${origPath}`);

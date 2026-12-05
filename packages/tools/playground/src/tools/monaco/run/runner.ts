@@ -131,33 +131,51 @@ export async function RunTypeScriptDiagnosticsAsync(
         return;
     }
 
-    const ensureModel = (path: string, code: string) => {
-        const existing = monaco.editor.getModels().find((m) => m.uri.path.endsWith("/" + path));
-        if (existing) {
-            if (existing.getValue() !== code) {
-                existing.setValue(code);
-            }
-            return existing;
-        }
-        if (opts.createModelsIfMissing !== false) {
-            const uri = monaco.Uri.parse(`file:///pg/${path.replace(/^\//, "")}`);
-            return monaco.editor.createModel(code, "typescript", uri);
-        }
-        return null;
+    const findExistingModel = (path: string) => {
+        const clean = path.replace(/^\/+/, "");
+        const expectedPath = `/pg/${clean}`;
+        const uri = monaco.Uri.parse(`file://${expectedPath}`);
+        return monaco.editor.getModel(uri) ?? monaco.editor.getModels().find((m) => m.uri.path === expectedPath) ?? null;
     };
 
+    // Never overwrite existing models with the snapshot captured at Run time —
+    // the user may have kept typing while ATA or worker compilation was running.
+    // Check all existing models first before creating any missing ones so a
+    // stale pass bails out cleanly with zero side effects.
+    const existingByPath = new Map<string, monacoNs.editor.ITextModel | null>();
     for (const p of tsPaths) {
-        ensureModel(p, manifest.files[p]);
+        const expectedCode = manifest.files[p];
+        const existing = findExistingModel(p);
+        if (existing && (existing.isDisposed() || existing.getValue() !== expectedCode)) {
+            return;
+        }
+        existingByPath.set(p, existing);
     }
 
-    const modelsToCheck = monaco.editor
-        .getModels()
-        .filter((m) => /[.]tsx?$/.test(m.uri.path) && !m.isDisposed())
-        .map((model) => ({
-            model,
-            uriStr: model.uri.toString(),
-            versionId: typeof model.getAlternativeVersionId === "function" ? model.getAlternativeVersionId() : undefined,
-        }));
+    const modelsToCheck: Array<{
+        model: monacoNs.editor.ITextModel;
+        uriStr: string;
+        expectedCode: string;
+        versionId: number | undefined;
+    }> = [];
+
+    for (const p of tsPaths) {
+        const expectedCode = manifest.files[p];
+        let model = existingByPath.get(p) ?? null;
+        if (!model && opts.createModelsIfMissing !== false) {
+            const clean = p.replace(/^\/+/, "");
+            const uri = monaco.Uri.parse(`file:///pg/${clean}`);
+            model = monaco.editor.createModel(expectedCode, "typescript", uri);
+        }
+        if (model && !model.isDisposed()) {
+            modelsToCheck.push({
+                model,
+                uriStr: model.uri.toString(),
+                expectedCode,
+                versionId: typeof model.getAlternativeVersionId === "function" ? model.getAlternativeVersionId() : undefined,
+            });
+        }
+    }
 
     if (!modelsToCheck.length || !isRunActive()) {
         return;
@@ -177,36 +195,45 @@ export async function RunTypeScriptDiagnosticsAsync(
         throw error;
     }
 
-    if (!isRunActive()) {
-        return;
-    }
-
-    const isModelStillCurrent = (entry: (typeof modelsToCheck)[number]) => {
-        if (!isRunActive() || entry.model.isDisposed()) {
+    const areModelsStillCurrent = () => {
+        if (!isRunActive()) {
             return false;
         }
-        if (entry.versionId !== undefined && typeof entry.model.getAlternativeVersionId === "function") {
-            return entry.model.getAlternativeVersionId() === entry.versionId;
+        for (const item of modelsToCheck) {
+            if (item.model.isDisposed()) {
+                return false;
+            }
+            if (item.versionId !== undefined && typeof item.model.getAlternativeVersionId === "function") {
+                if (item.model.getAlternativeVersionId() !== item.versionId) {
+                    return false;
+                }
+            } else if (item.model.getValue() !== item.expectedCode) {
+                return false;
+            }
         }
         return true;
     };
 
+    if (!areModelsStillCurrent()) {
+        return;
+    }
+
     for (const entry of modelsToCheck) {
-        if (!isModelStillCurrent(entry)) {
-            continue;
+        if (!areModelsStillCurrent()) {
+            return;
         }
 
         let syn: Awaited<ReturnType<Awaited<ReturnType<typeof worker>>["getSyntacticDiagnostics"]>>;
         let sem: Awaited<ReturnType<Awaited<ReturnType<typeof worker>>["getSemanticDiagnostics"]>>;
         try {
             const svc = await worker(entry.model.uri);
-            if (!isModelStillCurrent(entry)) {
-                continue;
+            if (!areModelsStillCurrent()) {
+                return;
             }
             [syn, sem] = await Promise.all([svc.getSyntacticDiagnostics(entry.uriStr), svc.getSemanticDiagnostics(entry.uriStr)]);
         } catch (error) {
-            if (!isModelStillCurrent(entry)) {
-                continue;
+            if (!areModelsStillCurrent()) {
+                return;
             }
             if (opts.onDiagnosticError) {
                 Logger.Warn(`TypeScript diagnostics failed for ${entry.uriStr}: ${error instanceof Error ? error.message : String(error)}`);
@@ -215,8 +242,8 @@ export async function RunTypeScriptDiagnosticsAsync(
             throw error;
         }
 
-        if (!isModelStillCurrent(entry)) {
-            continue;
+        if (!areModelsStillCurrent()) {
+            return;
         }
 
         const first = [...syn, ...sem][0];
@@ -356,6 +383,9 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
     }
 
     const emittedTs = hasTsFilesToEmit && ts ? await pipeline.emitFilesAsync(tsWorkspaceFiles) : {};
+    if (opts.isRunActive && !opts.isRunActive()) {
+        throw new Error("Run was superseded during TypeScript compilation.");
+    }
 
     for (const [path, rawSrc] of Object.entries(manifest.files)) {
         // Shader wrap as raw string

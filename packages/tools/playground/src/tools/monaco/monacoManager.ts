@@ -422,10 +422,11 @@ export class MonacoManager {
             // Diagnostics are scheduled independently of the compiled runner cache below.
             skipDiagnostics: true,
             onDiagnosticError,
+            isRunActive: runOptions?.isRunActive,
         };
 
         const scheduleDiagnosticsIfRequested = () => {
-            if (skipDiagnostics) {
+            if (skipDiagnostics || (runOptions?.isRunActive && !runOptions.isRunActive())) {
                 return;
             }
             const diagGen = ++this._diagnosticsGeneration;
@@ -458,10 +459,15 @@ export class MonacoManager {
             }
         }
 
+        if (runOptions?.isRunActive && !runOptions.isRunActive()) {
+            throw new Error("Run was superseded before runner creation.");
+        }
+
         // Dispose the previous runner if it exists
         try {
             this.globalState.currentRunner?.dispose?.();
         } catch {}
+        this.globalState.currentRunner = undefined;
 
         // Create new runner and cache the configuration
         this.globalState.currentRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
