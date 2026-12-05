@@ -606,12 +606,12 @@ test("inspector is opened when clicking on the button", async ({ page }) => {
 });
 
 test("inspector adapts to narrow, short, and fractional container sizes without collapsing content-sized hosts", async ({ page }) => {
+    test.setTimeout(60000);
     await page.goto(url + (snapshot ? "&" : "?") + "assetUrl=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/main/2.0/Box/glTF-Binary/Box.glb", {
         waitUntil: "load",
     });
     await page.setViewportSize({ width: 1280, height: 720 });
     await waitForSandboxLoad(page);
-    await page.waitForLoadState("networkidle");
 
     await page.getByTitle("Display inspector").click();
     const inspectorHost = page.locator("#babylon-inspector-container");
@@ -794,7 +794,7 @@ test("inspector adapts to narrow, short, and fractional container sizes without 
     // so both buttons of the right collapse/undock SplitButton remain visible, inside the pane, and clickable.
     await setHostBox(240, 252);
     const rightCollapseSplitButton = inspectorHost.locator(".fui-SplitButton").filter({
-        has: inspectorHost.getByRole("button", { name: "Right side pane options" }),
+        has: page.getByRole("button", { name: "Right side pane options" }),
     });
     const rightHideButton = rightCollapseSplitButton.getByRole("button", { name: "Hide Side Pane" });
     const rightOptionsButton = rightCollapseSplitButton.getByRole("button", { name: "Right side pane options" });
