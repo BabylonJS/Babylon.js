@@ -162,14 +162,14 @@ export function _ProcessShaderCode(
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
     // Report a shader file that failed to load, or loaded shader code whose processing threw, once even if both stages fail.
     let loadFailed = false;
-    const shaderLoadFailed = onLoadError
-        ? (error: Error) => {
-              if (!loadFailed) {
-                  loadFailed = true;
-                  onLoadError(error);
-              }
-          }
-        : undefined;
+    const shaderLoadFailed =
+        onLoadError &&
+        ((error: Error) => {
+            if (!loadFailed) {
+                loadFailed = true;
+                onLoadError(error);
+            }
+        });
     const shadersLoaded = () => {
         if (shaderCodes[0] && shaderCodes[1]) {
             const [vertexCode, fragmentCode] = shaderCodes;
@@ -295,7 +295,8 @@ function LoadShader(
         // we got to this point and loadFile was not injected - throw an error
         throw new Error("loadFileInjection is not defined");
     }
-    const url = shaderUrl + "." + key.toLowerCase() + ".fx";
+    const stage = key.toLowerCase();
+    const url = shaderUrl + "." + stage + ".fx";
     if (!onError) {
         _loadFileInjection(url, callback);
         return;
@@ -310,7 +311,8 @@ function LoadShader(
             try {
                 callback(data);
             } catch (e) {
-                onError(e instanceof Error ? e : new Error(String(e)));
+                // The thrown value is forwarded as is: the effect error path accepts any value
+                onError(e as Error);
             }
         },
         undefined,
@@ -322,8 +324,7 @@ function LoadShader(
             }
             // Built from the stage, the numeric status and the path only: the loader text and the rest of the URL
             // (credentials, query, fragment) are not shown or logged, as they can hold a signature (Tools.PreprocessUrl)
-            const status = typeof request?.status === "number" && request.status ? ` (status ${request.status})` : "";
-            onError(new Error(`Unable to load ${key.toLowerCase()} shader "${_GetUrlPath(url)}"${status}`));
+            onError(new Error(`Unable to load ${stage} shader "${_GetUrlPath(url)}"${request?.status ? ` (status ${request.status})` : ""}`));
         }
     );
 }
@@ -335,15 +336,8 @@ function LoadShader(
  * @internal
  */
 export function _GetUrlPath(url: string): string {
-    const authority = /^([a-z][a-z0-9+.-]*:)?\/\//i.exec(url);
-    if (authority) {
-        // The host follows the last "@" (credentials can hold "/", "?" or "#" when they are not encoded); the path starts at the next "/"
-        url = url.substring(authority[0].length);
-        url = url.substring(url.lastIndexOf("@") + 1);
-        const slash = url.indexOf("/");
-        url = slash < 0 ? "" : url.substring(slash);
-    }
-    return url.split(/[?#]/)[0];
+    // The host follows the last "@" (credentials can hold "/", "?" or "#" when they are not encoded); the path starts at the next "/"
+    return url.replace(/^([a-z][a-z0-9+.-]*:)?\/\/(.*@)?[^/]*/i, "").split(/[?#]/)[0];
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {
