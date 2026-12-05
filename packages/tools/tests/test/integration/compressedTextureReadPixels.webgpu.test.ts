@@ -145,7 +145,7 @@ test("decodes signed and HDR compressed texels to floats", async ({ page }) => {
     ]);
 });
 
-test("computes irradiance in linear space from the available mips of a wrapped cube", async ({ page }) => {
+test("computes irradiance and exports linear colors from the available mips of a wrapped cube", async ({ page }) => {
     const { baseUrl } = getGlobalConfig();
     await page.goto(baseUrl + "/empty.html");
     await page.waitForFunction(() => window.BABYLON?.Tools);
@@ -168,6 +168,7 @@ test("computes irradiance in linear space from the available mips of a wrapped c
         let lateExportRejected = false;
         let suppliedPolynomialSurvived = false;
         let exportedCoefficient: number | undefined;
+        let reloadedRed: number | undefined;
         let uniformLinearTerms: number[] = [];
         for (const [mipLevelCount, targetSize, format, uniform] of [
             [5, 1, "bc1-rgba-unorm-srgb", false],
@@ -244,8 +245,27 @@ test("computes irradiance in linear space from the available mips of a wrapped c
                     } catch {
                         suppliedPolynomialSurvived = texture.sphericalPolynomial === supplied && internal._sphericalPolynomialPromise === null;
                     }
-                    const env = window.BABYLON.EnvironmentTextureTools.GetEnvInfo(new Uint8Array(await exporting));
+                    const file = await exporting;
+                    const env = window.BABYLON.EnvironmentTextureTools.GetEnvInfo(new Uint8Array(file));
                     exportedCoefficient = env?.irradiance?.xx[0];
+
+                    // The specular mip in the file should retain the linear half-red sample.
+                    const url = URL.createObjectURL(new Blob([file]));
+                    const scene = new window.BABYLON.Scene(engine);
+                    try {
+                        const reloaded = await new Promise<InstanceType<typeof window.BABYLON.CubeTexture>>((resolve, reject) => {
+                            const cube = new window.BABYLON.CubeTexture(url, scene, {
+                                forcedExtension: ".env",
+                                prefiltered: true,
+                                onLoad: () => resolve(cube),
+                                onError: reject,
+                            });
+                        });
+                        reloadedRed = ((await reloaded.readPixels(0, mipLevel)) as Float32Array)[0];
+                    } finally {
+                        scene.dispose();
+                        URL.revokeObjectURL(url);
+                    }
                 }
             } finally {
                 texture.dispose();
@@ -259,6 +279,7 @@ test("computes irradiance in linear space from the available mips of a wrapped c
             lateExportRejected,
             suppliedPolynomialSurvived,
             exportedCoefficient,
+            reloadedRed,
             error: (await device.popErrorScope())?.message,
         };
     });
@@ -275,4 +296,5 @@ test("computes irradiance in linear space from the available mips of a wrapped c
     expect(result.lateExportRejected).toBe(true);
     expect(result.suppliedPolynomialSurvived).toBe(true);
     expect(result.exportedCoefficient).toBe(0.375);
+    expect(result.reloadedRed).toBeCloseTo(59 / 255, 2);
 });
