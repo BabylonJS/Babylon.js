@@ -8,6 +8,13 @@ import { FileToolsOptions, LoadFile } from "core/Misc/fileTools.pure";
 
 type LoadFile = NonNullable<typeof EngineFunctionContext.loadFile>;
 
+// A real Error without a stack (some engines leave it out), with a cause
+function StacklessTypeError() {
+    const error = new TypeError("processFinalCode got a bad uniform", { cause: "the cause" });
+    delete error.stack;
+    return error;
+}
+
 // A Proxy whose traps all throw, instanceof included
 function RevokedProxy() {
     const { proxy, revoke } = Proxy.revocable({}, {});
@@ -296,6 +303,8 @@ describe("Effect shader file loading", () => {
 
         it.each([
             ["an Error", new Error("processFinalCode failed on the vertex stage"), "processFinalCode failed on the vertex stage"],
+            // The diagnostic falls back to its message: the original error is kept (type and cause)
+            ["a stackless TypeError", StacklessTypeError(), "processFinalCode got a bad uniform"],
             ["a non-Error object with a numeric message", { message: 404 }, "404"],
             ["a string", "processFinalCode failed", "processFinalCode failed"],
             ["a Symbol", Symbol("processFinalCode failed"), "Symbol(processFinalCode failed)"],
@@ -342,7 +351,11 @@ describe("Effect shader file loading", () => {
             expect(rejection.message).toBe(expectedText);
             expect(onError).toHaveBeenCalledOnce();
             // A real Error is kept intact, any other thrown value is wrapped
-            expect(rejection === processingError).toBe(_kind === "an Error");
+            const isRealError = _kind === "an Error" || _kind === "a stackless TypeError";
+            expect(rejection === processingError).toBe(isRealError);
+            // The kept error keeps its type and cause
+            expect(rejection.constructor).toBe(_kind === "a stackless TypeError" ? TypeError : Error);
+            expect(rejection.cause).toBe(_kind === "a stackless TypeError" ? "the cause" : undefined);
             const error = effect.getCompilationError();
             expect(typeof error).toBe("string");
             expect(error).toContain(expectedText);

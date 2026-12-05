@@ -304,7 +304,8 @@ function LoadShader(
     // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
     // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
     let loaded = false;
-    // Returns a thrown Error with a stack as is. Builds an error from a message, or from any other thrown value with its message
+    // Returns a thrown Error as is when the text the effect diagnostic reads from it (its stack, else its message) is a
+    // nonempty string, keeping its type and cause. Builds an error from a message, or from any other thrown value with its message
     // converted to a string; a fixed message is used if that message is empty (an empty message would read as no compilation
     // error) or if the checks throw (a revoked Proxy, an object without a prototype, a throwing getter...). It carries its
     // message as its stack: the effect diagnostic prefers the stack, which some browsers (Firefox) give without the message,
@@ -312,8 +313,11 @@ function LoadShader(
     const toError = (value: any) => {
         let message = "";
         try {
-            if (value instanceof Error && value.stack) {
-                return value;
+            if (value instanceof Error) {
+                const text = typeof value.stack == "string" ? value.stack : value.message;
+                if (typeof text == "string" && text) {
+                    return value;
+                }
             }
             message = String(value?.message ?? value);
         } catch {
