@@ -859,6 +859,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         if (body._pluginDataInstances && body._pluginDataInstances.length > 0) {
             for (const instance of body._pluginDataInstances) {
                 this._bodyCollisionObservable.delete(instance.hpBodyId[0]);
+                this._bodyCollisionEndedObservable.delete(instance.hpBodyId[0]);
                 this._hknp.HP_World_RemoveBody(instance.worldRegion.world, instance.hpBodyId);
                 this._bodies.delete(instance.hpBodyId[0]);
                 this._worldRegionsPendingRelease.add(instance.worldRegion);
@@ -866,6 +867,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
         }
         if (body._pluginData) {
             this._bodyCollisionObservable.delete(body._pluginData.hpBodyId[0]);
+            this._bodyCollisionEndedObservable.delete(body._pluginData.hpBodyId[0]);
             this._hknp.HP_World_RemoveBody(body._pluginData.worldRegion.world, body._pluginData.hpBodyId);
             this._bodies.delete(body._pluginData.hpBodyId[0]);
             this._worldRegionsPendingRelease.add(body._pluginData.worldRegion);
@@ -978,6 +980,8 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
             const instancesToRemove = pluginInstancesCount - instancesCount;
             for (let i = 0; i < instancesToRemove; i++) {
                 const hkbody = body._pluginDataInstances.pop();
+                this._bodyCollisionObservable.delete(hkbody.hpBodyId[0]);
+                this._bodyCollisionEndedObservable.delete(hkbody.hpBodyId[0]);
                 this._bodies.delete(hkbody.hpBodyId[0]);
                 this._hknp.HP_World_RemoveBody(hkbody.worldRegion.world, hkbody.hpBodyId);
                 this._worldRegionsPendingRelease.add(hkbody.worldRegion);
@@ -2949,7 +2953,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                         };
                         observableB.notifyObservers(collisionInfoB);
                     }
-                } else if (this._bodyCollisionEndedObservable.size) {
+                } else if (this._bodyCollisionEndedObservable.size && collisionInfo.type === PhysicsEventType.COLLISION_FINISHED) {
                     const observableA = this._bodyCollisionEndedObservable.get(event.contactOnA.bodyId);
                     const observableB = this._bodyCollisionEndedObservable.get(event.contactOnB.bodyId);
                     event.contactOnA.position.subtractToRef(event.contactOnB.position, this._tmpVec3[0]);
