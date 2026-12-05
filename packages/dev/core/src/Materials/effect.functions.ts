@@ -316,26 +316,34 @@ function LoadShader(
         undefined,
         undefined,
         undefined,
-        (request, exception) => {
+        (request) => {
             if (loaded) {
                 return;
             }
-            // Shown and logged without the query, fragment and credentials of the URL, which can hold a signature (Tools.PreprocessUrl)
-            const status = request?.status ? ` (status ${request.status})` : "";
-            const reason = exception?.message ? `: ${_RemoveUrlSecrets(exception.message)}` : "";
-            onError(new Error(`Unable to load ${key.toLowerCase()} shader "${_RemoveUrlSecrets(url)}"${status}${reason}`));
+            // Built from the stage, the numeric status and the path only: the loader text and the rest of the URL
+            // (credentials, query, fragment) are not shown or logged, as they can hold a signature (Tools.PreprocessUrl)
+            const status = typeof request?.status === "number" && request.status ? ` (status ${request.status})` : "";
+            onError(new Error(`Unable to load ${key.toLowerCase()} shader "${_GetUrlPath(url)}"${status}`));
         }
     );
 }
 
 /**
- * Removes the credentials, query and fragment of the URLs in a text
- * @param text the text (a URL or a message containing URLs)
- * @returns the text with the URLs reduced to their scheme, host and path
+ * Gets the path of a URL, without its scheme, authority (with any credentials), query and fragment
+ * @param url the URL (absolute, scheme-relative or relative)
+ * @returns the path of the URL
  * @internal
  */
-export function _RemoveUrlSecrets(text: string): string {
-    return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"']*@/gi, "$1").replace(/[?#][^\s"']*/g, "");
+export function _GetUrlPath(url: string): string {
+    const authority = /^([a-z][a-z0-9+.-]*:)?\/\//i.exec(url);
+    if (authority) {
+        // The host follows the last "@" (credentials can hold "/", "?" or "#" when they are not encoded); the path starts at the next "/"
+        url = url.substring(authority[0].length);
+        url = url.substring(url.lastIndexOf("@") + 1);
+        const slash = url.indexOf("/");
+        url = slash < 0 ? "" : url.substring(slash);
+    }
+    return url.split(/[?#]/)[0];
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {

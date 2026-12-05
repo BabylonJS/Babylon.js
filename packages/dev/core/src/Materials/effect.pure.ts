@@ -317,6 +317,9 @@ export class Effect implements IDisposable {
     /** The error of the failed loading, for whenCompiledAsync callers */
     private _shaderSourceLoadError: Nullable<Error> = null;
 
+    /** Rejections of the whenCompiledAsync calls waiting when the shader code fails to load */
+    private _loadErrorWaiters: Nullable<Array<(error: Error) => void>> = null;
+
     /**
      * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
      * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
@@ -546,6 +549,10 @@ export class Effect implements IDisposable {
                 // Recorded before the notification: whenCompiledAsync callers reject with it and the readiness poll stops
                 this._shaderSourceLoadFailed = true;
                 this._shaderSourceLoadError = error;
+                // Pending whenCompiledAsync calls are settled before the public notification, which a listener can stop
+                const waiters = this._loadErrorWaiters;
+                this._loadErrorWaiters = null;
+                waiters?.forEach((settle) => settle(error));
                 // Define fallbacks cannot recover a shader file that failed to load.
                 this._processCompilationErrors(error, null, false);
             }
@@ -716,19 +723,19 @@ export class Effect implements IDisposable {
                 reject(this._shaderSourceLoadError ?? new Error(this._compilationError));
                 return;
             }
-            let errorObserver: Nullable<Observer<Effect>> = null;
+            // Other errors keep the wait: a define fallback can still compile the effect
+            const onLoadError = (error: Error) => {
+                this.onCompileObservable.remove(compileObserver);
+                reject(error);
+            };
             const compileObserver = this.onCompileObservable.add((effect) => {
-                this.onErrorObservable.remove(errorObserver);
+                const index = this._loadErrorWaiters?.indexOf(onLoadError) ?? -1;
+                if (index >= 0) {
+                    this._loadErrorWaiters!.splice(index, 1);
+                }
                 resolve(effect);
             });
-            errorObserver = this.onErrorObservable.add(() => {
-                // Other errors keep the wait: a define fallback can still compile the effect
-                if (this._shaderSourceLoadFailed) {
-                    this.onCompileObservable.remove(compileObserver);
-                    this.onErrorObservable.remove(errorObserver);
-                    reject(this._shaderSourceLoadError ?? new Error(this._compilationError));
-                }
-            });
+            (this._loadErrorWaiters ??= []).push(onLoadError);
             if (!this._pipelineContext || this._pipelineContext.isAsync) {
                 this._checkIsReady(null);
             }

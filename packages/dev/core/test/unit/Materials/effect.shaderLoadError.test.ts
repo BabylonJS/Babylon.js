@@ -72,7 +72,9 @@ describe("Effect shader file loading", () => {
 
         await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
         expect(engineError).toHaveBeenCalledOnce();
-        expect(effect.getCompilationError()).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404): Not Found');
+        expect(effect.getCompilationError()).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+        // The loader text is not forwarded
+        expect(effect.getCompilationError()).not.toContain("Not Found");
         expect(effect.isReady()).toBe(false);
         expect(effect.allFallbacksProcessed()).toBe(true);
         expect(reduce).not.toHaveBeenCalled();
@@ -164,6 +166,30 @@ describe("Effect shader file loading", () => {
         }
     });
 
+    it("rejects a pending whenCompiledAsync call even when an earlier error listener stops the propagation", async () => {
+        const loadFile = useLoader({ "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }" });
+        const later = vi.fn();
+
+        const effect = createEffect();
+        effect.onErrorObservable.add((_effect, eventState) => {
+            eventState.skipNextObservers = true;
+        });
+        const result = effect.whenCompiledAsync().then(
+            () => "resolved",
+            (error: Error) => error
+        );
+        effect.onErrorObservable.add(later);
+        await vi.waitFor(() => expect(loadFile).toHaveBeenCalledTimes(2));
+        settleRequests();
+
+        const error = await result;
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+        expect(later).not.toHaveBeenCalled();
+        // Observers are unregistered on the next tick
+        await vi.waitFor(() => expect(effect.onCompileObservable.observers).toHaveLength(0));
+    });
+
     describe("through the file loader", () => {
         // A minimal XMLHttpRequest answering each request when the test says so
         class FakeXhr {
@@ -223,12 +249,16 @@ describe("Effect shader file loading", () => {
             vi.unstubAllGlobals();
         });
 
-        it("does not report the signature that PreprocessUrl adds to a shader URL", async () => {
-            FileToolsOptions.PreprocessUrl = (url) => url + "?sig=DUMMY-SECRET&expires=1";
+        it.each([
+            ["an absolute", "https://user:password@cdn.example.com/shaders/missing"],
+            ["a scheme-relative", "//user:password@cdn.example.com/shaders/missing"],
+            ["a scheme-relative (unencoded credentials)", "//user:pass/word?#x@cdn.example.com/shaders/missing"],
+        ])("does not report the credentials or the PreprocessUrl signature of %s shader URL", async (_kind, vertexUrl) => {
+            FileToolsOptions.PreprocessUrl = (url) => url + "?sig=DUMMY-SECRET&expires=1#frag-SECRET";
             const onError = vi.fn();
 
             const effect = new Effect(
-                { vertex: "https://user:password@cdn.example.com/shaders/missing", fragment: "https://cdn.example.com/shaders/present" },
+                { vertex: vertexUrl, fragment: "https://cdn.example.com/shaders/present" },
                 { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any,
                 engine
             );
@@ -238,17 +268,16 @@ describe("Effect shader file loading", () => {
             FakeXhr.Requests[0].respond(404, "");
 
             await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
-            const error = effect.getCompilationError();
-            expect(error).toContain('Unable to load vertex shader "https://cdn.example.com/shaders/missing.vertex.fx" (status 404)');
-            expect(error).not.toContain("DUMMY-SECRET");
-            expect(error).not.toContain("password");
             const logged = vi
                 .mocked(Logger.Error)
                 .mock.calls.map((call) => String(call[0]))
                 .join("\n");
-            expect(logged).toContain("missing.vertex.fx");
-            expect(logged).not.toContain("DUMMY-SECRET");
-            expect(logged).not.toContain("password");
+            for (const text of [effect.getCompilationError(), logged]) {
+                expect(text).toContain('Unable to load vertex shader "/shaders/missing.vertex.fx" (status 404)');
+                for (const secret of ["SECRET", "user", "pass", "word", "cdn.example.com"]) {
+                    expect(text).not.toContain(secret);
+                }
+            }
         });
 
         it("reports a processing error of loaded files as it is, not as a failed file load", async () => {
