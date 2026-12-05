@@ -31,6 +31,7 @@ import { type Scene } from "../../scene.pure";
 import { TransformNode } from "../../Meshes/transformNode.pure";
 import { Quaternion } from "../../Maths/math.vector.pure";
 import { type BaseTexture } from "../../Materials/Textures/baseTexture";
+import { TextureUsage } from "../../Engines/WebGPU/webgpuConstants";
 import { type WebXRFallbackLayerWrapper, type IWebXRFallbackLayerDimensions } from "./Layers/WebXRFallbackLayer";
 
 export { WebXRCompositionLayerWrapper, WebXRCubeLayerWrapper, WebXRMediaLayerWrapper, WebXRSpatialLayerWrapper } from "./Layers/WebXRCompositionLayer";
@@ -46,6 +47,15 @@ const WebGPUQuadLayerSubImageWarning =
 type WebXRGraphicsLayerInit = XRLayerInit & { textureType?: XRTextureType };
 type WebXRGPUGraphicsLayerInit = XRGPULayerInit;
 
+function GetRenderableLayerTextureUsage(textureUsage: GPUTextureUsageFlags | undefined): GPUTextureUsageFlags {
+    // Match Web IDL's [EnforceRange] unsigned long conversion before combining the flags.
+    const usage = Math.trunc(textureUsage ?? 0);
+    if (!Number.isFinite(usage) || usage < 0 || usage > 0xffffffff) {
+        throw new TypeError("WebXR textureUsage must be within the unsigned 32-bit range.");
+    }
+    return (usage | TextureUsage.RenderAttachment) >>> 0;
+}
+
 /**
  * Configuration options of the layers feature
  */
@@ -57,9 +67,12 @@ export interface IWebXRLayersOptions {
     preferMultiviewOnInit?: boolean;
 
     /**
-     * Optional configuration for the base projection layer.
+     * Optional configuration for the base projection layer. On WebGPU, textureUsage adds usages
+     * (for example GPUTextureUsage.TEXTURE_BINDING) to GPUTextureUsage.RENDER_ATTACHMENT, which is always
+     * kept because Babylon renders into the layer. Both the color and depth/stencil formats must support
+     * the requested usages; for example, depth24plus-stencil8 does not support STORAGE_BINDING.
      */
-    projectionLayerInit?: Partial<XRProjectionLayerInit>;
+    projectionLayerInit?: Partial<XRProjectionLayerInit> & Pick<XRGPUProjectionLayerInit, "textureUsage">;
 }
 
 /**
@@ -76,6 +89,8 @@ export interface IWebXRCompositionLayerCreationOptions<TWebGLInit, TWebGPUInit> 
     /**
      * WebGPU-specific initialization overrides.
      * Shared spatial and layout values are copied from `layerInit` before these overrides are applied.
+     * Babylon adds GPUTextureUsage.RENDER_ATTACHMENT for layers it renders into. For cube layers, the caller
+     * populates the faces and an explicit `textureUsage` is passed through (for example, COPY_DST for uploads).
      */
     gpuLayerInit?: Partial<TWebGPUInit>;
     /**
@@ -250,6 +265,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrWebGLBinding = binding.binding;
 
             const projectionLayerInit = { ...DefaultXRProjectionLayerInit, ...this._options.projectionLayerInit };
+            delete projectionLayerInit.textureUsage;
             this._isMultiviewEnabled = this._options.preferMultiviewOnInit && engine.getCaps().multiview;
             this.createProjectionLayer(projectionLayerInit /*, projectionLayerMultiview*/);
         }
@@ -446,7 +462,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             const binding = this._xrGPUBinding!;
             const gpuParams = {
                 colorFormat: binding.getPreferredColorFormat(),
-                textureUsage: 0x10,
+                textureUsage: TextureUsage.RenderAttachment,
                 space: populatedParams.space,
                 viewPixelWidth: populatedParams.viewPixelWidth,
                 viewPixelHeight: populatedParams.viewPixelHeight,
@@ -456,6 +472,9 @@ export class WebXRLayers extends WebXRAbstractFeature {
             } as TWebGPUInit;
             copyWebGPUSpecificInit(populatedParams, gpuParams);
             Object.assign(gpuParams, options.gpuLayerInit);
+            if (layerType !== "XRCubeLayer") {
+                gpuParams.textureUsage = GetRenderableLayerTextureUsage(gpuParams.textureUsage);
+            }
             if (layerType === "XRCubeLayer" && gpuParams.viewPixelWidth !== gpuParams.viewPixelHeight) {
                 throw new Error("WebXR cube layer faces must have equal pixel width and height.");
             }
@@ -602,6 +621,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
+        init.textureUsage = GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this.addXRSessionLayer(layer);

@@ -3,6 +3,7 @@
  */
 
 import { NullEngine } from "core/Engines/nullEngine";
+import { TextureUsage } from "core/Engines/WebGPU/webgpuConstants";
 import { DynamicTexture } from "core/Materials/Textures/dynamicTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type StandardMaterial } from "core/Materials/standardMaterial.pure";
@@ -298,7 +299,17 @@ describe("WebXRLayers", () => {
     });
 
     describe("WebGPU projection layer initialization", () => {
-        it.each([undefined, 0.75, 1.5])("uses the requested scale (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor) => {
+        // Babylon renders color and depth into the layer, so RENDER_ATTACHMENT (0x10) stays in every mask: the binding
+        // spec requires callers that override textureUsage to include it. Expected masks are spelled out as literals.
+        it.each([
+            [undefined, undefined, 0x10],
+            [0.75, TextureUsage.RenderAttachment | TextureUsage.CopySrc, 0x11],
+            [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding, 0x14],
+            [undefined, 0, 0x10],
+            [undefined, TextureUsage.TextureBinding, 0x14],
+            [undefined, TextureUsage.CopySrc + 0.5, 0x11],
+            [undefined, 2 ** 31, 0x80000010],
+        ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage, expectedUsage) => {
             const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
             testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
                 return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
@@ -306,15 +317,29 @@ describe("WebXRLayers", () => {
             (engine as any)._isWebGPU = true;
             (engine as any)._device = {};
             initializeSession();
-            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, colorFormat: 0x1908 } });
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor, textureUsage, colorFormat: 0x1908 } });
 
             expect(feature.attach()).toBe(true);
             expect(createProjectionLayer).toHaveBeenCalledExactlyOnceWith({
                 colorFormat: "rgba8unorm",
                 depthStencilFormat: "depth24plus-stencil8",
-                textureUsage: 0x10,
+                textureUsage: expectedUsage,
                 scaleFactor: scaleFactor ?? 1,
             });
+        });
+
+        it.each([NaN, Infinity, -1, 2 ** 32])("rejects textureUsage %s before calling the projection binding", (textureUsage) => {
+            const createProjectionLayer = vi.fn();
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage } });
+
+            expect(() => feature.attach()).toThrow(TypeError);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
         });
     });
 
@@ -355,7 +380,9 @@ describe("WebXRLayers", () => {
             (engine as any)._gl = glContext;
             initializeSession();
             sessionManager.worldScalingFactor = 2;
-            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { scaleFactor: 0.75 } });
+            const feature = new WebXRLayers(sessionManager, {
+                projectionLayerInit: { scaleFactor: 0.75, textureUsage: TextureUsage.RenderAttachment | TextureUsage.TextureBinding },
+            });
 
             expect(feature.attach()).toBe(true);
 
@@ -559,8 +586,8 @@ describe("WebXRLayers", () => {
                 layerInit: { radius: 3, centralAngle: 1.25, aspectRatio: 1.5, isStatic: true },
                 gpuLayerInit: { depthStencilFormat: "depth24plus", space: gpuSpace, viewPixelWidth: 256 },
             });
-            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI } });
-            feature.createCubeLayer();
+            feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI }, gpuLayerInit: { textureUsage: TextureUsage.TextureBinding } });
+            feature.createCubeLayer({ gpuLayerInit: { textureUsage: TextureUsage.CopyDst } });
 
             expect(binding.createCylinderLayer).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -578,8 +605,11 @@ describe("WebXRLayers", () => {
             expect(cylinder!.getWidth()).toBe(256);
             sessionManager.onXRReferenceSpaceChanged.notifyObservers({ name: "recentered" } as unknown as XRReferenceSpace);
             expect(cylinderLayer.space).toBe(gpuSpace);
-            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI }));
-            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace }));
+            // An overriding mask keeps RENDER_ATTACHMENT (0x10): Babylon renders into the layer.
+            expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI, textureUsage: 0x14 }));
+            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace, textureUsage: 0x02 }));
+            expect(() => feature.createEquirectLayer({ gpuLayerInit: { textureUsage: 2 ** 32 } })).toThrow(TypeError);
+            expect(binding.createEquirectLayer).toHaveBeenCalledTimes(1);
             expect(() => feature.createCubeLayer({ gpuLayerInit: { viewPixelWidth: 256, viewPixelHeight: 128 } })).toThrow(
                 "WebXR cube layer faces must have equal pixel width and height."
             );
