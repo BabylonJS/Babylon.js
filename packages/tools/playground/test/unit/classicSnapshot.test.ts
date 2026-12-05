@@ -64,4 +64,10 @@ describe("classic Playground snapshot", () => {
         expect(entry).not.toContain("ammo.js");
         expect(entry).not.toContain("recast.js");
     });
+
+    it("keeps Cannon available for serialized physics loaded through SceneLoader", () => {
+        const snapshot = CreateClassicSnapshot(Document(), 'BABYLON.SceneLoader.Append("", "physics.babylon", scene);');
+
+        expect(snapshot.modules["index.js"]).toContain("cannon.js");
+    });
 });

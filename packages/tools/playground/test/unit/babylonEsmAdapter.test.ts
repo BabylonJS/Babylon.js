@@ -222,6 +222,7 @@ describe("Babylon.js ESM runtime adapter", () => {
 
             expect(setup.webglEngine.stopRenderLoop).toHaveBeenCalledOnce();
             expect(setup.webglEngine.dispose).toHaveBeenCalledOnce();
+            await expect(disposal).resolves.toBeUndefined();
 
             if (inspectorLoadSucceeds) {
                 inspectorLoad.resolve({ ShowInspector: setup.ShowInspector });
@@ -230,7 +231,6 @@ describe("Babylon.js ESM runtime adapter", () => {
                 inspectorLoad.reject(new Error("Inspector failed to load"));
                 await expect(opening).rejects.toThrow("Inspector failed to load");
             }
-            await expect(disposal).resolves.toBeUndefined();
             expect(setup.ShowInspector).not.toHaveBeenCalled();
         }
     });

@@ -388,6 +388,19 @@ describe("Playground resolver", () => {
         });
     });
 
+    it("preserves a standalone Classic dynamic import of an absolute URL", async () => {
+        const source = 'void import("https://cdn.example/tool.js"); var createScene = function () {};';
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: { "index.ts": source }, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic" }))).resolves.toMatchObject({
+            runtime: "classic",
+            modules: { "index.ts": expect.stringContaining("https://cdn.example/tool.js") },
+        });
+    });
+
     it("rejects cancellation after compilation without resolving dependencies", async () => {
         const controller = new AbortController();
         const source = 'import "example-package";';

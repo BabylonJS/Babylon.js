@@ -153,7 +153,7 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
         restoreConsole?.();
         let error: IRunError | undefined;
         try {
-            await Promise.race([startup, new Promise<void>((resolve) => setTimeout(resolve, 0))]);
+            await startup;
             await disposeHandleAsync();
         } catch (reason) {
             error = ToRunError("dispose", reason);

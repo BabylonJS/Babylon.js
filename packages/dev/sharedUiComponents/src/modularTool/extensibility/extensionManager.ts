@@ -71,27 +71,38 @@ function GetExtensionInstalledKey(name: string): string {
     return `${ExtensionInstalledKeyPrefix}/${name}`;
 }
 
+function IsUnavailableStorageError(error: unknown): boolean {
+    return error instanceof DOMException && error.name === "SecurityError";
+}
+
 function GetStoredValue(key: string): Nullable<string> {
     try {
         return localStorage.getItem(key);
-    } catch {
-        return null;
+    } catch (error) {
+        if (IsUnavailableStorageError(error)) {
+            return null;
+        }
+        throw error;
     }
 }
 
 function SetStoredValue(key: string, value: string): void {
     try {
         localStorage.setItem(key, value);
-    } catch {
-        // Storage is unavailable in opaque sandboxed frames.
+    } catch (error) {
+        if (!IsUnavailableStorageError(error)) {
+            throw error;
+        }
     }
 }
 
 function RemoveStoredValue(key: string): void {
     try {
         localStorage.removeItem(key);
-    } catch {
-        // Storage is unavailable in opaque sandboxed frames.
+    } catch (error) {
+        if (!IsUnavailableStorageError(error)) {
+            throw error;
+        }
     }
 }
 

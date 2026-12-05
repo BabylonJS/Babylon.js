@@ -15,6 +15,8 @@ const adapter: IRuntimeAdapter = {
         console.info("fixture started", entryModule.result);
         if (entryModule.waitForAbort) {
             await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
         return {
             backend: "webgl2",

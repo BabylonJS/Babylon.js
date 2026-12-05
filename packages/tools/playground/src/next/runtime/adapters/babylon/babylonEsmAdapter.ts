@@ -94,7 +94,7 @@ function GetEffectiveBackend(engine: IBabylonEngine): EffectiveBackend {
     return engine.webGLVersion === 1 ? "webgl1" : "webgl2";
 }
 
-async function WaitForAbortableAsync(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+async function WaitForAbortableAsync<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     signal.throwIfAborted();
     let onAbort: (() => void) | undefined;
     const abort = new Promise<never>((_resolve, reject) => {
@@ -102,9 +102,20 @@ async function WaitForAbortableAsync(promise: Promise<void>, signal: AbortSignal
         signal.addEventListener("abort", onAbort, { once: true });
     });
     try {
-        await Promise.race([promise, abort]);
+        return await Promise.race([promise, abort]);
     } finally {
         signal.removeEventListener("abort", onAbort!);
+    }
+}
+
+async function DisposeLateResultAsync<T>(operation: Promise<T>, shouldDispose: () => boolean, dispose: (value: T) => void): Promise<void> {
+    try {
+        const value = await operation;
+        if (shouldDispose()) {
+            dispose(value);
+        }
+    } catch {
+        // The primary await reports failures; this observer only cleans up late results.
     }
 }
 
@@ -182,7 +193,17 @@ export function CreateBabylonEsmAdapter(
             let backend: EffectiveBackend;
             if (customEngineFactory) {
                 try {
-                    const customEngine = await customEngineFactory(canvas);
+                    const customEngineOperation = Promise.resolve(customEngineFactory(canvas));
+                    void DisposeLateResultAsync(
+                        customEngineOperation,
+                        () => signal.aborted,
+                        (lateEngine) => {
+                            if (IsEngine(lateEngine)) {
+                                lateEngine.dispose();
+                            }
+                        }
+                    );
+                    const customEngine = await WaitForAbortableAsync(customEngineOperation, signal);
                     if (!IsEngine(customEngine)) {
                         throw new Error("The createEngine factory did not return a Babylon.js Engine.");
                     }
@@ -251,7 +272,6 @@ export function CreateBabylonEsmAdapter(
                     inspectorVisible = false;
                     signal.removeEventListener("abort", onAbort);
 
-                    const inspectorOperation = inspectorUpdate;
                     const token = inspectorToken;
                     inspectorToken = undefined;
                     const cleanupErrors: unknown[] = [];
@@ -272,7 +292,9 @@ export function CreateBabylonEsmAdapter(
                         cleanupErrors.push(error);
                     }
 
-                    await Promise.allSettled([inspectorOperation, token && !token.isDisposed ? token.dispose() : undefined]);
+                    if (token && !token.isDisposed) {
+                        await token.dispose();
+                    }
 
                     if (cleanupErrors.length === 1) {
                         throw cleanupErrors[0];
@@ -298,7 +320,17 @@ export function CreateBabylonEsmAdapter(
             signal.addEventListener("abort", onAbort, { once: true });
 
             try {
-                const createdScene = await GetSceneFactory(entry)(engine, canvas);
+                const sceneOperation = Promise.resolve(GetSceneFactory(entry)(engine, canvas));
+                void DisposeLateResultAsync(
+                    sceneOperation,
+                    () => disposed,
+                    (lateScene) => {
+                        if (IsScene(lateScene)) {
+                            lateScene.dispose();
+                        }
+                    }
+                );
+                const createdScene = await WaitForAbortableAsync(sceneOperation, signal);
                 if (!IsScene(createdScene)) {
                     throw RunError("scene", "The Babylon.js scene factory did not return a renderable Scene.");
                 }

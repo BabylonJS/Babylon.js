@@ -83,9 +83,8 @@ async function LoadScriptAsync(url: string, signal: AbortSignal): Promise<HTMLSc
 function Evaluate(source: string, babylon: ClassicNamespace, canvas: HTMLCanvasElement): IClassicBindings {
     const factory = new Function(
         "BABYLON",
-        "initialCanvas",
-        `let canvas = initialCanvas;
-${source}
+        "canvas",
+        `${source}
 return {
     createEngine: typeof createEngine === "function" ? createEngine : undefined,
     createScene: typeof createScene === "function" ? createScene : undefined,
@@ -130,6 +129,33 @@ async function WaitForSceneReadyAsync(scene: IClassicScene, signal: AbortSignal)
     });
 }
 
+async function WaitForAbortableAsync<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+    signal.throwIfAborted();
+    let onAbort: (() => void) | undefined;
+    const abort = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+        return await Promise.race([operation, abort]);
+    } finally {
+        if (onAbort) {
+            signal.removeEventListener("abort", onAbort);
+        }
+    }
+}
+
+async function DisposeLateResultAsync<T>(operation: Promise<T>, shouldDispose: () => boolean, dispose: (value: T) => void): Promise<void> {
+    try {
+        const value = await operation;
+        if (shouldDispose()) {
+            dispose(value);
+        }
+    } catch {
+        // The primary await reports failures; this observer only cleans up late results.
+    }
+}
+
 /** Legacy BABYLON-global runtime for existing Playground snippets. */
 export const ClassicRuntimeAdapter: IRuntimeAdapter = {
     profile: "classic",
@@ -162,28 +188,32 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
         let activeCanvas = canvas;
         let bindings: IClassicBindings | undefined;
         let disposed = false;
+        let disposePromise: Promise<void> | undefined;
         const globals = globalThis as typeof globalThis & Record<string, unknown>;
         const render = () => {
             if (scene?.activeCamera || scene?.frameGraph || scene?.activeCameras?.length) {
                 scene.render();
             }
         };
-        const disposeAsync = async () => {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            engine?.stopRenderLoop(render);
-            scene?.dispose();
-            engine?.dispose();
-            for (const script of scripts) {
-                script.remove();
-            }
-            base.remove();
-            for (const key of ["BABYLON", "canvas", "engine", "scene", "createDefaultEngine", "startRenderLoop"]) {
-                delete globals[key];
-            }
+        const disposeAsync = async (): Promise<void> => {
+            disposePromise ??= (async () => {
+                disposed = true;
+                signal.removeEventListener("abort", onAbort);
+                engine?.stopRenderLoop(render);
+                scene?.dispose();
+                engine?.dispose();
+                for (const script of scripts) {
+                    script.remove();
+                }
+                base.remove();
+                for (const key of ["BABYLON", "canvas", "engine", "scene", "createDefaultEngine", "startRenderLoop"]) {
+                    delete globals[key];
+                }
+            })();
+            await disposePromise;
         };
+        const onAbort = () => void disposeAsync();
+        signal.addEventListener("abort", onAbort, { once: true });
 
         try {
             for (const url of runtime.scripts) {
@@ -208,9 +238,11 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
                     }
                     webGPUEngine = new babylon.WebGPUEngine(activeCanvas, { enableAllFeatures: true, setMaximumLimits: true, enableGPUDebugMarkers: true });
                     await webGPUEngine.initAsync();
+                    signal.throwIfAborted();
                     return webGPUEngine;
                 } catch (error) {
                     webGPUEngine?.dispose();
+                    signal.throwIfAborted();
                     const replacement = activeCanvas.cloneNode(false) as HTMLCanvasElement;
                     activeCanvas.replaceWith(replacement);
                     activeCanvas = replacement;
@@ -226,8 +258,19 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
             bindings = Evaluate(runtime.source, babylon, activeCanvas);
 
             try {
-                engine = (await bindings.createEngine?.()) as IClassicEngine | undefined;
+                const engineOperation = Promise.resolve(bindings.createEngine?.()) as Promise<IClassicEngine | undefined>;
+                void DisposeLateResultAsync(
+                    engineOperation,
+                    () => disposed,
+                    (lateEngine) => {
+                        if (lateEngine) {
+                            lateEngine.dispose();
+                        }
+                    }
+                );
+                engine = await WaitForAbortableAsync(engineOperation, signal);
             } catch (error) {
+                signal.throwIfAborted();
                 Warn(`Failed to call user createEngine(): ${error instanceof Error ? error.message : String(error)}`);
             }
             engine ??= await createDefaultEngine();
@@ -237,8 +280,19 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
             if (!createScene) {
                 throw RunError("scene", new Error("No createScene or delayCreateScene function was found."));
             }
-            scene = (await createScene(engine, activeCanvas)) as IClassicScene | undefined;
-            scene ??= (await createScene()) as IClassicScene | undefined;
+            const createSceneAsync = async (...args: unknown[]) => {
+                const sceneOperation = Promise.resolve(createScene(...args)) as Promise<IClassicScene | undefined>;
+                void DisposeLateResultAsync(
+                    sceneOperation,
+                    () => disposed,
+                    (lateScene) => {
+                        lateScene?.dispose();
+                    }
+                );
+                return await WaitForAbortableAsync(sceneOperation, signal);
+            };
+            scene = await createSceneAsync(engine, activeCanvas);
+            scene ??= await createSceneAsync();
             if (!scene) {
                 throw RunError("scene", new Error("createScene returned no scene."));
             }

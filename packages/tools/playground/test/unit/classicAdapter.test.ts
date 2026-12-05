@@ -63,7 +63,7 @@ class FakeScene {
 describe("classic Playground adapter", () => {
     afterEach(() => {
         vi.restoreAllMocks();
-        for (const key of ["BABYLON", "canvas", "engine", "scene", "createDefaultEngine", "startRenderLoop"]) {
+        for (const key of ["BABYLON", "canvas", "engine", "scene", "createDefaultEngine", "startRenderLoop", "createLateClassicScene"]) {
             delete (globalThis as Record<string, unknown>)[key];
         }
         document.head.replaceChildren();
@@ -256,6 +256,7 @@ var createScene = function () { return new BABYLON.Scene(engine); };`,
     if (!(result instanceof Promise)) { throw new Error("WebGPU helper must be asynchronous"); }
     return result;
 };
+                    var canvas = canvas;
                     var createScene = function () {
                         if (canvas.dataset.replacement !== "true") { throw new Error("createScene received the retired WebGPU canvas"); }
                         return new BABYLON.Scene(engine);
@@ -297,6 +298,58 @@ var createScene = function () { return new BABYLON.Scene(engine); };`,
         });
         expect(webGPU.backend).toBe("webgpu");
         await webGPU.dispose();
+    });
+
+    it("disposes an acquired engine while an aborted scene factory settles later", async () => {
+        const engines: FakeEngine[] = [];
+        const lateScene = new FakeScene();
+        let resolveScene: ((scene: FakeScene) => void) | undefined;
+        const babylon = {
+            Engine: class extends FakeEngine {
+                public constructor() {
+                    super();
+                    engines.push(this);
+                }
+            },
+            Scene: FakeScene,
+            Tools: {},
+        };
+        vi.spyOn(document.head, "appendChild").mockImplementation((node) => {
+            const element = node as HTMLElement;
+            if (element instanceof HTMLScriptElement) {
+                (globalThis as Record<string, unknown>).BABYLON = babylon;
+                queueMicrotask(() => element.onload?.(new Event("load")));
+            } else {
+                Node.prototype.appendChild.call(document.head, node);
+            }
+            return element;
+        });
+        (globalThis as Record<string, unknown>).createLateClassicScene = () =>
+            new Promise<FakeScene>((resolve) => {
+                resolveScene = resolve;
+            });
+        const abort = new AbortController();
+        const running = ClassicRuntimeAdapter.runAsync({
+            canvas: document.createElement("canvas"),
+            entryModule: {
+                classicRuntime: {
+                    source: "var createScene = function () { return globalThis.createLateClassicScene(); };",
+                    scripts: ["core.js"],
+                    scriptBaseUrl: "https://cdn.babylonjs.com/v9.38.0",
+                    assetBaseUrl: "https://playground.babylonjs.com/",
+                },
+            },
+            backend: "webgl2",
+            signal: abort.signal,
+        });
+
+        await vi.waitFor(() => expect(engines).toHaveLength(1));
+        abort.abort();
+        await expect(running).rejects.toMatchObject({ name: "AbortError" });
+        expect(engines[0].disposed).toBe(true);
+        resolveScene!(lateScene);
+        await vi.waitFor(() => expect(lateScene.disposed).toBe(true));
+        delete (globalThis as Record<string, unknown>).createLateClassicScene;
     });
 
     it("cancels while waiting for scene readiness and disposes resources", async () => {
