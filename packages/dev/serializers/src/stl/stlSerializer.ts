@@ -137,7 +137,7 @@ export class STLExport {
                 }
             }
             if (!binary && exportIndividualMeshes) {
-                data += "endsolid " + name + "\r\n";
+                data += "endsolid " + mesh.name + "\r\n";
             }
         }
 
