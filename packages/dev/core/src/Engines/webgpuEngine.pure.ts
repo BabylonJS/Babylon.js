@@ -529,11 +529,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Gets or sets the snapshot rendering mode
      */
     public override get snapshotRenderingMode(): number {
-        return this._snapshotRendering.mode;
+        return this._snapshotRendering ? this._snapshotRendering.mode : this._snapshotRenderingMode;
     }
 
     public override set snapshotRenderingMode(mode: number) {
-        this._snapshotRendering.mode = mode;
+        this._snapshotRenderingMode = mode;
+        if (this._snapshotRendering) {
+            this._snapshotRendering.mode = mode;
+        }
     }
 
     /**
@@ -602,11 +605,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * Note that the WebGL engine does not support snapshot rendering so setting the value won't have any effect for this engine
      */
     public override get snapshotRendering(): boolean {
-        return this._snapshotRendering.enabled;
+        return this._snapshotRendering ? this._snapshotRendering.enabled : false;
     }
 
     public override set snapshotRendering(activate) {
-        this._snapshotRendering.enabled = activate;
+        if (this._snapshotRendering) {
+            this._snapshotRendering.enabled = activate;
+        }
     }
 
     /**
@@ -930,7 +935,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const initGen = ++this._initGeneration;
         let acquiredDevice: Nullable<GPUDevice> = null;
         let isAcquiredDeviceLost = false;
+        let recoveryPromise: Nullable<Promise<void>> = null;
+        let resolveRecovery: (() => void) | null = null;
+        let rejectRecovery: ((reason?: unknown) => void) | null = null;
         const isCurrentInitActive = () => !this._isDisposed && !isAcquiredDeviceLost && this._initGeneration === initGen && this._device === acquiredDevice;
+        const awaitRecoveryOrRejectIfLostAsync = async (): Promise<boolean> => {
+            if (this._isDisposed) {
+                return true;
+            }
+            if (isAcquiredDeviceLost) {
+                if (recoveryPromise) {
+                    await recoveryPromise;
+                    return true;
+                }
+                throw new Error("WebGPU device was lost during initialization.");
+            }
+            return !isCurrentInitActive();
+        };
         return (
             // The pure import path does not register the clear shaders until they are explicitly loaded.
             Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
@@ -987,10 +1008,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         return;
                     }
                     acquiredDevice = device;
-                    // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                    device.lost?.then(() => {
-                        isAcquiredDeviceLost = true;
-                    });
+                    if (!this._doNotHandleContextLost) {
+                        recoveryPromise = new Promise<void>((resolve, reject) => {
+                            resolveRecovery = resolve;
+                            rejectRecovery = reject;
+                        });
+                        // Prevent unhandled rejections if a later context-loss restoration fails after initAsync() has already settled.
+                        // eslint-disable-next-line github/no-then
+                        recoveryPromise.catch(() => {});
+                    }
                     this._device = device;
                     this._deviceEnabledExtensions = [];
                     this._device.features?.forEach((feature) => {
@@ -1011,42 +1037,61 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         }
                     });
 
-                    if (!this._doNotHandleContextLost) {
-                        // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                        this._device.lost?.then((info) => {
+                    // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+                    device.lost?.then((info) => {
+                        isAcquiredDeviceLost = true;
+                        if (this._isDisposed) {
+                            resolveRecovery?.();
+                            return;
+                        }
+                        if (this._doNotHandleContextLost) {
+                            return;
+                        }
+                        this._contextWasLost = true;
+                        // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
+                        this._notifySubmitted();
+                        Logger.Warn("WebGPU context lost. " + info);
+                        this.onContextLostObservable.notifyObservers(this);
+                        // eslint-disable-next-line @typescript-eslint/no-misused-promises
+                        this._restoreEngineAfterContextLost(async () => {
                             if (this._isDisposed) {
+                                resolveRecovery?.();
                                 return;
                             }
-                            this._contextWasLost = true;
-                            // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
-                            this._notifySubmitted();
-                            Logger.Warn("WebGPU context lost. " + info);
-                            this.onContextLostObservable.notifyObservers(this);
-                            // eslint-disable-next-line @typescript-eslint/no-misused-promises
-                            this._restoreEngineAfterContextLost(async () => {
+                            try {
                                 const snapshotRenderingMode = this.snapshotRenderingMode;
                                 const snapshotRendering = this.snapshotRendering;
                                 const disableCacheSamplers = this.disableCacheSamplers;
                                 const disableCacheRenderPipelines = this.disableCacheRenderPipelines;
                                 const disableCacheBindGroups = this.disableCacheBindGroups;
-                                const enableGPUTimingMeasurements = this.enableGPUTimingMeasurements;
+                                const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
 
                                 await this.initAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
 
+                                if (this._isDisposed) {
+                                    resolveRecovery?.();
+                                    return;
+                                }
                                 this.snapshotRenderingMode = snapshotRenderingMode;
                                 this.snapshotRendering = snapshotRendering;
                                 this.disableCacheSamplers = disableCacheSamplers;
                                 this.disableCacheRenderPipelines = disableCacheRenderPipelines;
                                 this.disableCacheBindGroups = disableCacheBindGroups;
-                                this.enableGPUTimingMeasurements = enableGPUTimingMeasurements;
+                                if (this._timestampQuery) {
+                                    this.enableGPUTimingMeasurements = enableGPUTimingMeasurements;
+                                }
                                 this._currentRenderPass = null;
-                            });
+                                resolveRecovery?.();
+                            } catch (err) {
+                                rejectRecovery?.(err);
+                                throw err;
+                            }
                         });
-                    }
+                    });
                 })
                 // eslint-disable-next-line github/no-then
                 .then(async () => {
-                    if (!acquiredDevice || !isCurrentInitActive()) {
+                    if (!acquiredDevice || (await awaitRecoveryOrRejectIfLostAsync())) {
                         return;
                     }
                     this._initializeLimits();
@@ -1107,7 +1152,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
                     this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
                     await this._clearQuad.whenReadyAsync();
-                    if (!isCurrentInitActive()) {
+                    if (await awaitRecoveryOrRejectIfLostAsync()) {
                         return;
                     }
                     this._defaultDrawContext = this.createDrawContext()!;
@@ -1120,7 +1165,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this.resize();
 
                     const hasUnpremultipliedBug = await this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive);
-                    if (!isCurrentInitActive()) {
+                    if (await awaitRecoveryOrRejectIfLostAsync()) {
                         return;
                     }
                     this._hasUnpremultipliedImageBitmapBug = hasUnpremultipliedBug;
@@ -1351,51 +1396,87 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return null;
         }
 
-        if (this._webglUnpacker?.gl.isContextLost?.()) {
+        try {
+            if (this._webglUnpacker?.gl.isContextLost?.()) {
+                this._disposeWebGLUnpacker();
+            }
+        } catch {
             this._disposeWebGLUnpacker();
         }
 
         let unpacker = this._webglUnpacker;
         if (!unpacker) {
-            const canvas = document.createElement("canvas");
-            canvas.width = 1;
-            canvas.height = 1;
-            const ctxOpts: WebGLContextAttributes = {
-                alpha: true,
-                premultipliedAlpha: false,
-                antialias: false,
-                depth: false,
-                stencil: false,
-                preserveDrawingBuffer: false,
-            };
-            const gl = (canvas.getContext("webgl2", ctxOpts) ?? canvas.getContext("webgl", ctxOpts)) as Nullable<WebGL2RenderingContext | WebGLRenderingContext>;
-            if (!gl) {
+            let canvas: Nullable<HTMLCanvasElement> = null;
+            let gl: Nullable<WebGL2RenderingContext | WebGLRenderingContext> = null;
+            let tex: Nullable<WebGLTexture> = null;
+            let fb: Nullable<WebGLFramebuffer> = null;
+            try {
+                canvas = document.createElement("canvas");
+                canvas.width = 1;
+                canvas.height = 1;
+                const ctxOpts: WebGLContextAttributes = {
+                    alpha: true,
+                    premultipliedAlpha: false,
+                    antialias: false,
+                    depth: false,
+                    stencil: false,
+                    preserveDrawingBuffer: false,
+                };
+                try {
+                    gl = canvas.getContext("webgl2", ctxOpts) as Nullable<WebGL2RenderingContext>;
+                } catch {
+                    gl = null;
+                }
+                if (!gl) {
+                    gl = canvas.getContext("webgl", ctxOpts) as Nullable<WebGLRenderingContext>;
+                }
+                if (!gl) {
+                    return null;
+                }
+                tex = gl.createTexture();
+                fb = gl.createFramebuffer();
+                if (!tex || !fb) {
+                    if (tex) {
+                        gl.deleteTexture(tex);
+                    }
+                    if (fb) {
+                        gl.deleteFramebuffer(fb);
+                    }
+                    gl.getExtension("WEBGL_lose_context")?.loseContext();
+                    return null;
+                }
+                const maxTextureSize = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.bindTexture(gl.TEXTURE_2D, null);
+                unpacker = { canvas, gl, tex, fb, maxTextureSize };
+                this._webglUnpacker = unpacker;
+            } catch {
+                try {
+                    if (gl) {
+                        if (fb) {
+                            gl.deleteFramebuffer(fb);
+                        }
+                        if (tex) {
+                            gl.deleteTexture(tex);
+                        }
+                        gl.getExtension("WEBGL_lose_context")?.loseContext();
+                    }
+                    if (canvas) {
+                        canvas.width = 0;
+                        canvas.height = 0;
+                    }
+                } catch {
+                    // Ignore cleanup errors after failed WebGL setup.
+                }
                 return null;
             }
-            const tex = gl.createTexture();
-            const fb = gl.createFramebuffer();
-            if (!tex || !fb) {
-                if (tex) {
-                    gl.deleteTexture(tex);
-                }
-                if (fb) {
-                    gl.deleteFramebuffer(fb);
-                }
-                gl.getExtension("WEBGL_lose_context")?.loseContext();
-                return null;
-            }
-            const maxTextureSize = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            unpacker = { canvas, gl, tex, fb, maxTextureSize };
-            this._webglUnpacker = unpacker;
         }
 
         if (width > unpacker.maxTextureSize || height > unpacker.maxTextureSize) {
@@ -1510,20 +1591,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         };
 
         const decodeBlobAsync = async (blob: Blob) => {
-            if (!(await WebGPUEngine._BlobMayHaveZeroAlphaAsync(blob))) {
-                fallbackToBitmap(blob);
+            let pixels: Nullable<IDecodedPixels> = null;
+            try {
+                if (await WebGPUEngine._BlobMayHaveZeroAlphaAsync(blob)) {
+                    const img = await WebGPUEngine._LoadBlobIntoHTMLImageElementAsync(blob);
+                    if (img && !this._isDisposed) {
+                        pixels = this._unpackHTMLImageElementUnpremultiplied(img);
+                    }
+                }
+            } catch {
+                pixels = null;
+            }
+            if (pixels) {
+                onLoad(pixels as unknown as ImageBitmap);
                 return;
             }
-            const img = await WebGPUEngine._LoadBlobIntoHTMLImageElementAsync(blob);
-            if (img && !this._isDisposed) {
-                const pixels = this._unpackHTMLImageElementUnpremultiplied(img);
-                if (pixels) {
-                    onLoad(pixels as unknown as ImageBitmap);
-                    return;
-                }
-            }
-            // Fall back to the original createImageBitmap path when CSP disallows blob: URLs,
-            // WebGL context creation fails, the image exceeds MAX_TEXTURE_SIZE, or a GL error occurs.
+            // Fall back to the original createImageBitmap path when the image is opaque, CSP disallows
+            // blob: URLs, WebGL context setup/unpack fails, the image exceeds MAX_TEXTURE_SIZE, or a GL error occurs.
             fallbackToBitmap(blob);
         };
 
@@ -1934,6 +2018,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
         }
         this._uniformBuffers = uboList;
+
+        if (this._depthCullingState.depthFunc === null) {
+            this._depthCullingState.depthFunc = Constants.LEQUAL;
+        }
 
         super._restoreEngineAfterContextLost(initEngine);
     }

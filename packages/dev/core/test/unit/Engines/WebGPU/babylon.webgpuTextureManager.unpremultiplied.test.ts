@@ -122,6 +122,7 @@ function installBrowserImageGlobals(options: {
     imageWidth?: number;
     imageHeight?: number;
     glContext?: ReturnType<typeof createMockWebGLContext>["gl"] | null;
+    getContextImpl?: (type: string) => unknown;
 }) {
     const createObjectURL = vi.fn(() => "blob:mock-url");
     const revokeObjectURL = vi.fn();
@@ -155,7 +156,7 @@ function installBrowserImageGlobals(options: {
             return {
                 width: 0,
                 height: 0,
-                getContext: vi.fn(() => options.glContext ?? null),
+                getContext: vi.fn((type: string) => (options.getContextImpl ? options.getContextImpl(type) : (options.glContext ?? null))),
             };
         }),
         removeEventListener: vi.fn(),
@@ -303,6 +304,39 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         });
         expect(resRed).toBe(bmpRed);
         expect(envFmt.createObjectURL).not.toHaveBeenCalled();
+
+        // Exception thrown during scratch WebGL context creation falls back to createImageBitmap
+        vi.restoreAllMocks();
+        installBrowserImageGlobals({
+            imageOutcome: "load",
+            getContextImpl: () => {
+                throw new Error("WebGL context creation blocked");
+            },
+        });
+        const { engine: engThrowCtx, fakeBitmap: bmpThrowCtx } = createMinimalEngineForLoadImage(true);
+        const resThrowCtx = await new Promise<ImageBitmap>((resolve, reject) => {
+            engThrowCtx._loadTextureImage(RgbaPngBytes, resolve, reject, null, "image/png", undefined, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTURETYPE_UNSIGNED_BYTE);
+        });
+        expect(resThrowCtx).toBe(bmpThrowCtx);
+        expect(engThrowCtx.createImageBitmap).toHaveBeenCalledTimes(1);
+
+        // Exception thrown midway through scratch FBO/texture setup cleans up partial resources and falls back to createImageBitmap
+        vi.restoreAllMocks();
+        const failingSetupGl = createMockWebGLContext();
+        failingSetupGl.gl.framebufferTexture2D.mockImplementation(() => {
+            throw new Error("framebufferTexture2D failed");
+        });
+        installBrowserImageGlobals({ imageOutcome: "load", glContext: failingSetupGl.gl });
+        const { engine: engThrowSetup, fakeBitmap: bmpThrowSetup } = createMinimalEngineForLoadImage(true);
+        const resThrowSetup = await new Promise<ImageBitmap>((resolve, reject) => {
+            engThrowSetup._loadTextureImage(RgbaPngBytes, resolve, reject, null, "image/png", undefined, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTURETYPE_UNSIGNED_BYTE);
+        });
+        expect(resThrowSetup).toBe(bmpThrowSetup);
+        expect(engThrowSetup.createImageBitmap).toHaveBeenCalledTimes(1);
+        expect(failingSetupGl.deleteFramebuffer).toHaveBeenCalledTimes(1);
+        expect(failingSetupGl.deleteTexture).toHaveBeenCalledTimes(1);
+        expect(failingSetupGl.loseContext).toHaveBeenCalledTimes(1);
+        expect(engThrowSetup._webglUnpacker).toBeNull();
     });
 
     it("rejects unpacked pixels and falls back to createImageBitmap when texImage2D or readPixels sets a GL error without throwing", async () => {
@@ -632,5 +666,172 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(lateBmp.close).toHaveBeenCalledTimes(1);
         expect(device.createTexture).not.toHaveBeenCalled();
         expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+    });
+
+    it("waits for recovery or rejects when the first acquired device is already lost before snapshot creation", async () => {
+        const makeMockDevice = (label: string, lostPromise: Promise<GPUDeviceLostInfo>, probeReadbackR: number) => {
+            const mappedBuf = new Uint8Array(256);
+            mappedBuf[0] = probeReadbackR;
+            return {
+                label,
+                features: new Set<string>(),
+                limits: {
+                    maxTextureDimension2D: 4096,
+                    maxTextureDimension3D: 2048,
+                    maxTextureArrayLayers: 256,
+                    maxSampledTexturesPerShaderStage: 16,
+                    maxUniformBufferBindingSize: 65536,
+                    maxStorageBufferBindingSize: 134217728,
+                    maxBindGroups: 4,
+                    maxVertexBuffers: 8,
+                    maxVertexAttributes: 16,
+                    maxVertexBufferArrayStride: 2048,
+                    maxColorAttachments: 4,
+                    minUniformBufferOffsetAlignment: 256,
+                    minStorageBufferOffsetAlignment: 256,
+                },
+                lost: lostPromise,
+                addEventListener: vi.fn(),
+                destroy: vi.fn(),
+                createBuffer: vi.fn(() => ({
+                    getMappedRange: () => mappedBuf.buffer,
+                    mapAsync: vi.fn(async () => {}),
+                    unmap: vi.fn(),
+                    destroy: vi.fn(),
+                })),
+                createTexture: vi.fn(() => ({
+                    createView: vi.fn(() => ({})),
+                    destroy: vi.fn(),
+                })),
+                createCommandEncoder: vi.fn(() => ({
+                    copyTextureToBuffer: vi.fn(),
+                    finish: vi.fn(() => ({})),
+                })),
+                createBindGroupLayout: vi.fn(() => ({})),
+                createPipelineLayout: vi.fn(() => ({})),
+                createSampler: vi.fn(() => ({})),
+                createShaderModule: vi.fn(() => ({})),
+                createRenderPipeline: vi.fn(() => ({
+                    getBindGroupLayout: vi.fn(() => ({})),
+                })),
+                queue: {
+                    writeBuffer: vi.fn(),
+                    copyExternalImageToTexture: vi.fn(),
+                    submit: vi.fn(),
+                },
+            };
+        };
+
+        const makeCanvas = () =>
+            ({
+                width: 300,
+                height: 150,
+                getContext: vi.fn(() => ({
+                    configure: vi.fn(),
+                    getCurrentTexture: vi.fn(() => ({ createView: vi.fn(() => ({})) })),
+                })),
+                addEventListener: vi.fn(),
+                removeEventListener: vi.fn(),
+            }) as unknown as HTMLCanvasElement;
+
+        // 1. With context-loss handling enabled, initAsync() waits for restoration and completes on device2.
+        const lostDevice1 = makeMockDevice("lostDev1", Promise.resolve({ reason: "destroyed", message: "already lost" } as GPUDeviceLostInfo), 0);
+        const healthyDevice2 = makeMockDevice("healthyDev2", new Promise(() => {}), 200);
+        let requestCount = 0;
+
+        vi.stubGlobal("HTMLImageElement", class {});
+        vi.stubGlobal("createImageBitmap", vi.fn());
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: lostDevice1.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => (++requestCount === 1 ? lostDevice1 : healthyDevice2)),
+                })),
+            },
+        });
+        vi.spyOn(WebGPUClearQuad, "LoadShadersAsync").mockResolvedValue(undefined);
+        vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue(undefined);
+
+        const engine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        vi.spyOn(engine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+        vi.spyOn(engine as any, "_initializeMainAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "resize").mockImplementation(() => {});
+        vi.spyOn(engine, "createDrawContext").mockReturnValue({} as any);
+        vi.spyOn(engine, "createMaterialContext").mockReturnValue({} as any);
+        vi.spyOn(engine, "createImageBitmap").mockResolvedValue(createFakeBitmap("recoveredProbe"));
+
+        let runDeferredRestore!: () => Promise<void>;
+        let restoreScheduled = false;
+        vi.spyOn(engine as any, "_restoreEngineAfterContextLost").mockImplementation((fn: any) => {
+            restoreScheduled = true;
+            runDeferredRestore = fn as () => Promise<void>;
+        });
+
+        let initSettled = false;
+        const initPromise = engine.initAsync().then(() => {
+            initSettled = true;
+        });
+
+        await vi.waitFor(() => expect(restoreScheduled).toBe(true));
+        // Flush microtasks: initAsync() must NOT fulfill before recovery runs!
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(initSettled).toBe(false);
+        expect((engine as any)._snapshotRendering).toBeUndefined();
+
+        // Running restoration reads snapshotRenderingMode without throwing and brings up healthyDevice2.
+        await runDeferredRestore();
+        await initPromise;
+
+        expect(initSettled).toBe(true);
+        expect((engine as any)._device).toBe(healthyDevice2);
+        expect((engine as any)._snapshotRendering).toBeDefined();
+        expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+        expect(engine._depthCullingState.depthFunc).toBe(Constants.LEQUAL);
+
+        // 2. With doNotHandleContextLost: true, an already-lost initial device rejects initAsync() instead of fulfilling.
+        const lostDeviceNoRecover = makeMockDevice("lostNoRecover", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: lostDeviceNoRecover.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => lostDeviceNoRecover),
+                })),
+            },
+        });
+        const engineNoRecover = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: true });
+        await expect(engineNoRecover.initAsync()).rejects.toThrow("WebGPU device was lost during initialization.");
+
+        // 3. When recovery itself fails (e.g., adapter unavailable on retry), initAsync() rejects with the failure.
+        const lostDeviceFailRecover = makeMockDevice("lostFailRecover", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
+        let adapterCall = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () =>
+                    ++adapterCall === 1
+                        ? {
+                              features: new Set<string>(),
+                              limits: lostDeviceFailRecover.limits,
+                              info: {},
+                              requestDevice: vi.fn(async () => lostDeviceFailRecover),
+                          }
+                        : null
+                ),
+            },
+        });
+        const engineFailRecover = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        vi.spyOn(engineFailRecover as any, "_restoreEngineAfterContextLost").mockImplementation((fn: any) => {
+            void Promise.resolve()
+                .then(() => (fn as () => Promise<void>)())
+                .catch(() => {});
+        });
+        await expect(engineFailRecover.initAsync()).rejects.toContain("Could not retrieve a WebGPU adapter");
     });
 });
