@@ -145,4 +145,32 @@ describe("Babylon Material", function () {
             expect(computePrimaryColorsSpy).toHaveBeenCalledTimes(1);
         });
     });
+
+    describe("#forceCompilation", () => {
+        it("calls the onCompiled of a material that stores its effects on the submeshes once when the compilation takes several polls", async () => {
+            const scene = new Scene(subject);
+            const mesh = MeshBuilder.CreateBox("mesh", { size: 1 }, scene);
+            const material = new StandardMaterial("material", scene);
+            const onCompiled = vi.fn();
+            material.onCompiled = onCompiled;
+            // Holds the compilation of the effect, so that forceCompilation polls the material several times before it is compiled
+            const prepare = subject._preparePipelineContextAsync.bind(subject);
+            let compile: (() => void) | undefined;
+            vi.spyOn(subject, "_preparePipelineContextAsync").mockImplementationOnce((...args) => {
+                compile = () => prepare(...args);
+            });
+            const isReadyForSubMesh = vi.spyOn(material, "isReadyForSubMesh");
+
+            const compiled = new Promise<void>((resolve) => material.forceCompilation(mesh, () => resolve()));
+            await vi.waitFor(() => expect(compile).toBeDefined());
+            const polls = isReadyForSubMesh.mock.calls.length;
+            await vi.waitFor(() => expect(isReadyForSubMesh.mock.calls.length).toBeGreaterThan(polls + 2));
+            compile!();
+            await compiled;
+
+            expect(onCompiled).toHaveBeenCalledExactlyOnceWith(isReadyForSubMesh.mock.calls[0][1].effect);
+
+            scene.dispose();
+        });
+    });
 });

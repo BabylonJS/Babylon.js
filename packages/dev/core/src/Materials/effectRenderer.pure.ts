@@ -606,6 +606,8 @@ export class EffectWrapper {
                     fallbacks: null,
                     onCompiled: onCompiled ?? this.options.onCompiled,
                     onError: onError ?? this.options.onError,
+                    // The wrapper cancels the request of its callbacks when it is disposed while the effect compiles (see DrawWrapper.dispose)
+                    requester: this._drawWrapper,
                     indexParameters: indexParameters || this.options.indexParameters,
                     processCodeAfterIncludes: customShaderCodeProcessing?.processCodeAfterIncludes
                         ? (shaderType: string, code: string) => customShaderCodeProcessing.processCodeAfterIncludes!(this.name, shaderType, code)
