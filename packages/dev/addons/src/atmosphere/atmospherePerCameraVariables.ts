@@ -88,7 +88,8 @@ export class AtmospherePerCameraVariables {
      * The camera position in global space kilometers.
      *
      * The behavior of this value depends on whether floating origin mode is enabled:
-     * - If floating origin mode is enabled, this is simply the camera's global position scaled to kilometers. The atmosphere's origin height is used to offset the camera position along its geocentric normal.
+     * - If floating origin mode is enabled and world origin is the planet center, this is the camera's global position scaled to kilometers, then offset along its geocentric normal by origin height.
+     * - If floating origin mode is enabled and world origin is on the planet surface, this follows the non-floating path and offsets +Y by `planetRadius + originHeight`.
      * - If floating origin mode is disabled, the camera's y position is offset by the planet radius plus any origin height.
      */
     public get cameraPositionGlobal(): IVector3Like {
@@ -161,8 +162,17 @@ export class AtmospherePerCameraVariables {
      * @param atmosphereRadius - The radius of the atmosphere in kilometers.
      * @param directionToLight - The direction to the light in world space.
      * @param originHeight - The height of the origin (distance from planet's surface) in kilometers.
+     * @param isWorldOriginAtPlanetCenterInFloatingOriginMode - Whether floating-origin mode should treat world origin as the planet center.
      */
-    public update(camera: Camera, planetRadius: number, planetRadiusWithOffset: number, atmosphereRadius: number, directionToLight: IVector3Like, originHeight: number): void {
+    public update(
+        camera: Camera,
+        planetRadius: number,
+        planetRadiusWithOffset: number,
+        atmosphereRadius: number,
+        directionToLight: IVector3Like,
+        originHeight: number,
+        isWorldOriginAtPlanetCenterInFloatingOriginMode = true
+    ): void {
         this._cameraNearPlane = camera.minZ;
         this._cameraForward.copyFrom(camera.getForwardRayToRef(TempRay, 1).direction);
 
@@ -189,7 +199,7 @@ export class AtmospherePerCameraVariables {
         const cameraPositionGlobal = this._cameraPosition.copyFrom(camera.globalPosition).scaleToRef(0.001, this._cameraPositionGlobal); // scale to kilometers
 
         // Apply the origin height to the camera position, and in doing so, compute the camera geocentric normal.
-        if (scene.floatingOriginMode) {
+        if (scene.floatingOriginMode && isWorldOriginAtPlanetCenterInFloatingOriginMode) {
             // When in floating origin mode, assume world space origin is at the planet center.
             // Therefore "up" is away from the planet center (0, 0, 0).
             cameraPositionGlobal.normalizeToRef(this._cameraGeocentricNormal);
