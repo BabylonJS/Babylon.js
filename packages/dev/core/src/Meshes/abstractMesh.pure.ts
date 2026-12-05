@@ -1176,6 +1176,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @internal Internal use only.
      */
     public _uniformBuffer: UniformBuffer;
+    private _canCreateUniformBuffer = false;
 
     // Constructor
 
@@ -1196,6 +1197,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
         // Mesh Uniform Buffer.
         this._uniformBuffer = new UniformBuffer(this.getScene().getEngine(), undefined, undefined, name, !this.getScene().getEngine().isWebGPU);
         this._buildUniformLayout();
+        this._canCreateUniformBuffer = true;
 
         switch (scene.performancePriority) {
             case ScenePerformancePriority.Aggressive:
@@ -1218,7 +1220,10 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @param world The world matrix associated with the mesh
      */
     public transferToEffect(world: Matrix): void {
-        const ubo = this.getMeshUniformBuffer();
+        const ubo = this._uniformBuffer;
+        if (!this._canCreateUniformBuffer && ubo.useUbo) {
+            return;
+        }
 
         ubo.updateMatrix("world", world);
         ubo.updateFloat("visibility", this._internalAbstractMeshDataInfo._visibility);
@@ -1231,7 +1236,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns the uniform buffer of the mesh.
      */
     public getMeshUniformBuffer(): UniformBuffer {
-        if (!this.isDisposed()) {
+        if (this._canCreateUniformBuffer) {
             this._uniformBuffer.create();
         }
         return this._uniformBuffer;
@@ -2579,6 +2584,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
             this.disableFacetData();
         }
 
+        this._canCreateUniformBuffer = false;
         this._uniformBuffer.dispose();
 
         this.onAfterWorldMatrixUpdateObservable.clear();
