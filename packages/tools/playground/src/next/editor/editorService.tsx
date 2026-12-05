@@ -41,6 +41,13 @@ const useStyles = makeStyles({
         minWidth: 0,
         minHeight: 0,
     },
+    typingStatus: {
+        flexShrink: 0,
+        padding: `2px ${tokens.spacingHorizontalS}`,
+        color: tokens.colorNeutralForeground3,
+        fontSize: tokens.fontSizeBase200,
+        backgroundColor: tokens.colorNeutralBackground2,
+    },
 });
 
 type EditorSurfaceProps = {
@@ -61,6 +68,10 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
     const activeFile = useObservableState(
         useCallback(() => service.activeFile, [service]),
         service.onActiveFileChanged
+    );
+    const typingStatus = useObservableState(
+        useCallback(() => service.typingStatus, [service]),
+        service.onTypingStatusChanged
     );
     const panelId = useId();
     const hasTabs = files.length > 1;
@@ -99,6 +110,11 @@ const EditorSurface: FunctionComponent<EditorSurfaceProps> = (props) => {
                     ))}
                 </TabList>
             </Collapse>
+            {typingStatus && (
+                <div className={classes.typingStatus} role="status">
+                    {typingStatus}
+                </div>
+            )}
             <div
                 ref={editorHostRef}
                 className={classes.editor}
@@ -209,11 +225,17 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     public readonly component: FunctionComponent = () => <EditorSurface service={this} />;
     public readonly onDiagnosticsChanged = new Observable<void>();
     public readonly onActiveFileChanged = new Observable<void>();
+    public readonly onTypingStatusChanged = new Observable<void>();
     public readonly diagnostics: readonly IEditorDiagnostic[] = [];
 
     private readonly _id = RandomGUID();
     private readonly _models = new Map<string, EditorModel>();
-    private readonly _typeEnvironment = new BabylonTypeEnvironment();
+    private readonly _typeEnvironment = new BabylonTypeEnvironment((status) => {
+        if (status !== this._typingStatus) {
+            this._typingStatus = status;
+            this.onTypingStatusChanged.notifyObservers();
+        }
+    });
     private readonly _viewStates = new Map<string, monaco.editor.ICodeEditorViewState | null>();
     private readonly _documentObserver: IObserver;
     private _editor: monaco.editor.IStandaloneCodeEditor | undefined;
@@ -222,6 +244,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
     private _documentLanguage: IDocumentService["document"]["language"] | undefined;
     private _isSynchronizing = false;
     private _isDarkMode = false;
+    private _typingStatus: string | undefined;
 
     public constructor(public readonly documentService: IDocumentService) {
         this._documentGeneration = documentService.documentGeneration;
@@ -232,6 +255,10 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
 
     public get activeFile(): string | undefined {
         return this._activeFile;
+    }
+
+    public get typingStatus(): string | undefined {
+        return this._typingStatus;
     }
 
     public attach(host: HTMLDivElement): () => void {
@@ -303,6 +330,7 @@ export class PlaygroundEditorService implements IEditorService, IDisposable {
         this._clearModels();
         this.onDiagnosticsChanged.clear();
         this.onActiveFileChanged.clear();
+        this.onTypingStatusChanged.clear();
     }
 
     private _getInitialFile(): string | undefined {

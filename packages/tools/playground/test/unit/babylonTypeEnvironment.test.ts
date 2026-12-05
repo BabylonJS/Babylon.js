@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { GetBabylonTypingSet, LocalTypingsWarning } from "../../src/next/editor/babylonTypingSet";
+import { GetBabylonTypingSet } from "../../src/next/editor/babylonTypingSet";
 
 describe("GetBabylonTypingSet", () => {
     test("selects the legacy global declarations for a pinned classic document", () => {
@@ -36,10 +36,17 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/gui" { export = BABYLON.GUI; }');
     });
 
-    test("does not load Babylon declarations for generic ESM, local builds, or an incomplete framework pin", () => {
+    test("maps local declarations to the paired development CDN", () => {
+        const typingSet = GetBabylonTypingSet("babylon-esm", { channel: "local" }, 1447)!;
+
+        expect(typingSet.key).toBe("babylon-esm:local:::1447");
+        expect(typingSet.declarationUrls[0]).toBe("//localhost:1447/babylon.d.ts");
+        expect(typingSet.declarationUrls[1]).toBe("//localhost:1447/gui/babylon.gui.d.ts");
+        expect(typingSet.local).toBe(true);
+    });
+
+    test("does not load Babylon declarations for generic ESM or an incomplete framework pin", () => {
         expect(GetBabylonTypingSet("esm-module", { channel: "stable", version: "9.1.2" })).toBeUndefined();
-        expect(GetBabylonTypingSet("babylon-esm", { channel: "local" })).toBeUndefined();
-        expect(LocalTypingsWarning).toContain("does not provide paired declarations");
         expect(GetBabylonTypingSet("classic", { channel: "stable" })).toBeUndefined();
         expect(GetBabylonTypingSet("classic", { channel: "snapshot" })).toBeUndefined();
     });
