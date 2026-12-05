@@ -8,6 +8,13 @@ import { FileToolsOptions, LoadFile } from "core/Misc/fileTools.pure";
 
 type LoadFile = NonNullable<typeof EngineFunctionContext.loadFile>;
 
+// A Proxy whose traps all throw, instanceof included
+function RevokedProxy() {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+}
+
 describe("Effect shader file loading", () => {
     let engine: NullEngine;
     let previousLoadFile: typeof EngineFunctionContext.loadFile;
@@ -294,6 +301,11 @@ describe("Effect shader file loading", () => {
             ["a Symbol", Symbol("processFinalCode failed"), "Symbol(processFinalCode failed)"],
             // String() throws for an object without a prototype: a fixed message is used
             ["an object whose message cannot be converted", { message: Object.create(null) }, "Shader processing failed"],
+            // An empty message would read as no compilation error: a fixed message is used
+            ["an empty string", "", "Shader processing failed"],
+            ["an object with an empty message", { message: "" }, "Shader processing failed"],
+            // instanceof throws for a revoked Proxy: a fixed message is used
+            ["a revoked Proxy", RevokedProxy(), "Shader processing failed"],
         ])("reports a processing error of loaded files (%s thrown) as a string, not as a failed file load", async (_kind, processingError, expectedText) => {
             const onError = vi.fn();
             const onErrorCallback = vi.fn();
@@ -330,10 +342,11 @@ describe("Effect shader file loading", () => {
             expect(rejection.message).toBe(expectedText);
             expect(onError).toHaveBeenCalledOnce();
             // A real Error is kept intact, any other thrown value is wrapped
-            expect(rejection === processingError).toBe(processingError instanceof Error);
+            expect(rejection === processingError).toBe(_kind === "an Error");
             const error = effect.getCompilationError();
             expect(typeof error).toBe("string");
             expect(error).toContain(expectedText);
+            expect(effect.isSupported).toBe(false);
             // The error callback of the effect options receives the same string
             expect(onErrorCallback).toHaveBeenCalledExactlyOnceWith(effect, error);
             expect(error).not.toContain("Unable to load");

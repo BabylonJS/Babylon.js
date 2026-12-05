@@ -310,10 +310,11 @@ export class Effect implements IDisposable {
     /**
      * The error of the last loading of the shader code of the effect when it failed (a shader file failed to load or its
      * processing threw), for whenCompiledAsync callers. The effect cannot get ready from it: it is cleared when a later
-     * processing of the shader code succeeds.
+     * processing of the shader code succeeds. Typed as an object (an Error at run time): the cause of an Error is unknown,
+     * which DeepImmutable cannot map, and the effect is reachable from types that it maps.
      * @internal
      */
-    public _loadError: Nullable<Error>;
+    public _loadError: Nullable<object>;
 
     /** Rejections of the whenCompiledAsync calls waiting when the shader code fails to load */
     private _loadWaiters: Nullable<Array<(error: Error) => void>>;
@@ -717,7 +718,7 @@ export class Effect implements IDisposable {
             }
             // A shader file that failed to load will not compile: reject with its error instead of waiting forever
             if (this._loadError) {
-                reject(this._loadError);
+                reject(this._loadError as Error);
                 return;
             }
             // Other errors keep the wait: a define fallback can still compile the effect.
