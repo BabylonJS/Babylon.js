@@ -4,6 +4,12 @@ import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
 import { Effect } from "core/Materials/effect";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { Logger } from "core/Misc/logger";
+import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { WebGPUCacheRenderPipelineTree } from "core/Engines/WebGPU/webgpuCacheRenderPipelineTree";
+import { type WebGPUPipelineContext } from "core/Engines/WebGPU/webgpuPipelineContext";
+import { type WebGPUShaderProcessingContext } from "core/Engines/WebGPU/webgpuShaderProcessingContext";
+import { WebGPUShaderProcessorGLSL } from "core/Engines/WebGPU/webgpuShaderProcessorsGLSL";
 
 type LoadFile = NonNullable<typeof EngineFunctionContext.loadFile>;
 
@@ -192,25 +198,39 @@ describe("Effect shader file loading", () => {
 
     it("rebuilds from the sources and the processing context they were processed with when a reprocessing failed", async () => {
         // WebGPU fills the processing context with the binding metadata of the sources it processes, and builds the pipeline layout
-        // from it: a reprocessing for new vertex formats gets a new context, which stays empty if a shader file fails to load
+        // from it: a reprocessing for new vertex formats gets a new context, which stays empty if a shader file fails to load.
+        // The sources go through the real WebGPU GLSL shader processor; only the GPU device is a mock, which records the bind group
+        // layouts the engine's real render pipeline cache creates for the restored pipeline context.
         const files = {
-            "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
-            "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }",
+            "./missing.vertex.fx": "attribute vec3 position; void main() { gl_Position = vec4(position, 1.0); }",
+            "./present.fragment.fx": "uniform sampler2D textureSampler; void main() { gl_FragColor = texture2D(textureSampler, vec2(0.5)); }",
         };
-        const compiledContext = { bindings: "of the compiled sources" } as any;
-        const failedContext = { bindings: "never filled" } as any;
-        vi.spyOn(engine, "_getShaderProcessingContext").mockReturnValue(compiledContext);
+        const webgpuEngine = Object.create(WebGPUEngine.prototype);
+        webgpuEngine._shaderProcessor = new WebGPUShaderProcessorGLSL();
+        const processingContexts: WebGPUShaderProcessingContext[] = [];
+        const newProcessingContext = () => {
+            const context = WebGPUEngine.prototype._getShaderProcessingContext.call(webgpuEngine, ShaderLanguage.GLSL, false) as WebGPUShaderProcessingContext;
+            processingContexts.push(context);
+            return context;
+        };
+        vi.spyOn(engine, "_getShaderProcessor").mockImplementation((language) => WebGPUEngine.prototype._getShaderProcessor.call(webgpuEngine, language));
+        vi.spyOn(engine, "_getShaderProcessingContext").mockImplementation(newProcessingContext);
         const createPipelineContext = vi.spyOn(engine, "createPipelineContext");
         useLoader(files);
-        const effect = engine.createEffect({ vertex: "./missing", fragment: "./present" }, { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any, engine);
+        const effect = engine.createEffect(
+            { vertex: "./missing", fragment: "./present" },
+            { attributes: ["position"], uniformsNames: [], samplers: ["textureSampler"], defines: "" } as any,
+            engine
+        );
         await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
         settleRequests();
         await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        const compiledContext = processingContexts[0];
         expect(createPipelineContext).toHaveBeenLastCalledWith(compiledContext);
         const compiledVertex = effect.vertexSourceCode;
 
         useLoader({ "./present.fragment.fx": files["./present.fragment.fx"] });
-        void effect._processShaderCodeAsync(null, true, failedContext);
+        void effect._processShaderCodeAsync(null, true, newProcessingContext());
         await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
         settleRequests();
         await vi.waitFor(() => expect(effect._shaderSourceLoadFailed).toBe(true));
@@ -220,6 +240,21 @@ describe("Effect shader file loading", () => {
         await vi.waitFor(() => expect(effect.isReady()).toBe(true));
         expect(effect.vertexSourceCode).toBe(compiledVertex);
         expect(createPipelineContext).toHaveBeenCalledExactlyOnceWith(compiledContext);
+
+        // The pipeline layout WebGPU creates for the restored pipeline context still binds the texture and its sampler
+        const device = {
+            limits: { maxVertexBufferArrayStride: 2048, maxVertexAttributes: 16 },
+            createBindGroupLayout: vi.fn((descriptor: GPUBindGroupLayoutDescriptor) => descriptor),
+            createPipelineLayout: vi.fn(() => ({})),
+        } as unknown as GPUDevice;
+        WebGPUCacheRenderPipelineTree.ResetCache();
+        const pipelineCache = new WebGPUCacheRenderPipelineTree(device, {} as any);
+        const restoredContext = createPipelineContext.mock.calls[0][0] as WebGPUShaderProcessingContext;
+        const pipelineContext = WebGPUEngine.prototype.createPipelineContext.call(webgpuEngine, restoredContext) as WebGPUPipelineContext;
+        (pipelineCache as any)._createPipelineLayout(pipelineContext);
+        const layoutEntries = (device.createBindGroupLayout as any).mock.calls.flatMap(([descriptor]: [GPUBindGroupLayoutDescriptor]) => [...descriptor.entries]);
+        expect(layoutEntries.filter((entry: GPUBindGroupLayoutEntry) => entry.texture)).toHaveLength(1);
+        expect(layoutEntries.filter((entry: GPUBindGroupLayoutEntry) => entry.sampler)).toHaveLength(1);
         effect.dispose();
     });
 

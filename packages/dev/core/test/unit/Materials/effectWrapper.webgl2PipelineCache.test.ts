@@ -225,6 +225,47 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
         ).toThrow("onCompiled failed");
         expect(deletedPrograms.has(program)).toBe(true);
     });
+    it("keeps the shared program when a second effect with the same key disposes itself in onCompiled, then throws", async () => {
+        const key = "throwingAfterSelfDispose";
+        const first = new Effect(shaderName, ["position"], ["level"], [], engine, "", null, null, null, undefined, key);
+        await first.whenCompiledAsync();
+        const pipelineContext = first.getPipelineContext() as WebGLPipelineContext;
+        const program = pipelineContext.program;
+
+        expect(
+            () =>
+                new Effect(
+                    shaderName,
+                    ["position"],
+                    ["level"],
+                    [],
+                    engine,
+                    "",
+                    null,
+                    (effect) => {
+                        // The disposal gives back the second effect's use of the program: the failed construction must not give it back again
+                        effect.dispose();
+                        expect(pipelineContext._effectCount).toBe(1);
+                        throw new Error("onCompiled failed");
+                    },
+                    null,
+                    undefined,
+                    key
+                )
+        ).toThrow("onCompiled failed");
+        expect(pipelineContext._effectCount).toBe(1);
+        expect(deletedPrograms.has(program)).toBe(false);
+
+        // The original owner still draws with its uniform, and only its own disposal deletes the program
+        engine.enableEffect(first);
+        first.setFloat("level", 0.25);
+        engine.drawElementsType(0, 0, 3);
+        expect(uploads).toEqual([{ program, name: "level", value: 0.25 }]);
+        expect(drawnPrograms).toEqual([program]);
+        expect(deletedPrograms.has(program)).toBe(false);
+        first.dispose();
+        expect(deletedPrograms.has(program)).toBe(true);
+    });
     it("finds a pipeline precompiled with the same key when the key has carriage returns", async () => {
         const key = "precompiled\r\n#define VARIANT_A\r\n#define VARIANT_B";
         const gl = (engine as any)._gl;

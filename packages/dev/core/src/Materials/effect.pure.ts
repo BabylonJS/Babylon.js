@@ -471,9 +471,11 @@ export class Effect implements IDisposable {
                 // The retain stays during onCompiled, which can create and release effects with the same key
                 this._onRenderingStateCompiled(this._pipelineContext);
             } catch (e) {
-                // The effect is not constructed and nothing will release it: give up its use of the shared pipeline context
+                // The effect is not constructed and nothing will release it: give up its use of the shared pipeline context,
+                // unless onCompiled disposed the effect, which already gave it up
+                const releasedByDispose = this._isDisposed;
                 this._pipelineContext = null;
-                if (retainedSharedPipeline && !_ReleaseSharedPipeline(cachedPipeline)) {
+                if (retainedSharedPipeline && !releasedByDispose && !_ReleaseSharedPipeline(cachedPipeline)) {
                     if (sharedPipelineWasCounted) {
                         // The effects that shared it were released during onCompiled: this was its last user
                         this._engine._deletePipelineContext(cachedPipeline);
