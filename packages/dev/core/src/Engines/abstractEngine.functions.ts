@@ -36,6 +36,7 @@ export const EngineFunctionContext: {
         imageBitmapOptions?: ImageBitmapOptions,
         engine?: Nullable<AbstractEngine>
     ) => Nullable<HTMLImageElement>;
+    prepareImageUrl?: (url: string) => string;
 } = {};
 
 /**

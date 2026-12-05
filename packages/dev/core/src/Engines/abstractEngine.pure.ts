@@ -763,32 +763,42 @@ export abstract class AbstractEngine {
         this._contextWasLost = false;
     }
 
+    protected _onContextRestoreFailed(_error: unknown): void {
+        // Hook for subclasses to clean up/settle recovery tracking when restoration throws.
+    }
+
     protected _restoreEngineAfterContextLost(initEngine: () => void | Promise<void>): void {
         // Adding a timeout to avoid race condition at browser level
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
-            this._clearEmptyResources();
-
-            const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
-            const depthFunc = this._depthCullingState.depthFunc;
-            const depthMask = this._depthCullingState.depthMask;
-            const stencilTest = this._stencilState.stencilTest;
-
-            // Rebuild context
-            try {
-                await initEngine();
-            } catch (error) {
-                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+            if (this._isDisposed) {
                 return;
             }
-            this._rebuildGraphicsResources();
+            try {
+                this._clearEmptyResources();
 
-            this._depthCullingState.depthTest = depthTest;
-            this._depthCullingState.depthFunc = depthFunc;
-            this._depthCullingState.depthMask = depthMask;
-            this._stencilState.stencilTest = stencilTest;
+                const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
+                const depthFunc = this._depthCullingState.depthFunc;
+                const depthMask = this._depthCullingState.depthMask;
+                const stencilTest = this._stencilState.stencilTest;
 
-            this._flagContextRestored();
+                // Rebuild context
+                await initEngine();
+                if (this._isDisposed) {
+                    return;
+                }
+                this._rebuildGraphicsResources();
+
+                this._depthCullingState.depthTest = depthTest;
+                this._depthCullingState.depthFunc = depthFunc;
+                this._depthCullingState.depthMask = depthMask;
+                this._stencilState.stencilTest = stencilTest;
+
+                this._flagContextRestored();
+            } catch (error) {
+                Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+                this._onContextRestoreFailed(error);
+            }
         }, 0);
     }
 
@@ -1961,31 +1971,36 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
+            const effectiveFormat = (texture.format !== -1 ? texture.format : format) ?? undefined;
+            const effectiveType = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
+
             if (this._isUploadableDecodedPixels(buffer)) {
                 onload(<ImageBitmap>buffer);
             } else if (!fromData || isBase64) {
                 if (buffer && (typeof (<HTMLImageElement>buffer).decoding === "string" || (<ImageBitmap>buffer).close)) {
                     onload(<HTMLImageElement>buffer);
                 } else {
-                    AbstractEngine._FileToolsLoadImage(
+                    this._loadTextureImage(
                         url || "",
                         onload,
                         onInternalError,
                         scene ? scene.offlineProvider : null,
                         mimeType,
                         texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                        this
+                        effectiveFormat,
+                        effectiveType
                     );
                 }
             } else if (typeof buffer === "string" || buffer instanceof ArrayBuffer || ArrayBuffer.isView(buffer) || buffer instanceof Blob) {
-                AbstractEngine._FileToolsLoadImage(
+                this._loadTextureImage(
                     buffer,
                     onload,
                     onInternalError,
                     scene ? scene.offlineProvider : null,
                     mimeType,
                     texture.invertY && this._features.needsInvertingBitmap ? { imageOrientation: "flipY" } : undefined,
-                    this
+                    effectiveFormat,
+                    effectiveType
                 );
             } else if (buffer) {
                 onload(buffer);
@@ -2008,6 +2023,32 @@ export abstract class AbstractEngine {
      * @returns inlined code
      */
     public abstract inlineShaderCode(code: string): string;
+
+    /**
+     * Loads an image source for texture creation. Subclasses may override this to decode
+     * into uploadable pixel buffers when needed, falling back to the default FileTools loader.
+     * @param input URL, ArrayBuffer, ArrayBufferView, or Blob to load
+     * @param onLoad Callback invoked with the loaded image
+     * @param onError Callback invoked on load failure
+     * @param offlineProvider Optional offline provider
+     * @param mimeType Optional MIME type
+     * @param imageBitmapOptions Optional ImageBitmap decoding options
+     * @param _format Optional destination texture format
+     * @param _type Optional destination texture type
+     * @internal
+     */
+    protected _loadTextureImage(
+        input: string | ArrayBuffer | ArrayBufferView | Blob,
+        onLoad: (img: HTMLImageElement | ImageBitmap) => void,
+        onError: (message?: string, exception?: any) => void,
+        offlineProvider: Nullable<IOfflineProvider>,
+        mimeType: string = "",
+        imageBitmapOptions?: ImageBitmapOptions,
+        _format?: Nullable<number>,
+        _type?: Nullable<number>
+    ): void {
+        AbstractEngine._FileToolsLoadImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, this);
+    }
 
     /**
      * Gets a boolean indicating that the engine supports uniform buffers
@@ -3002,6 +3043,16 @@ export abstract class AbstractEngine {
             }
         });
         return request;
+    }
+
+    /**
+     * Applies the shared image URL cleaning and preprocessing steps if FileTools is registered.
+     * @param url Raw image URL
+     * @returns Cleaned and preprocessed image URL
+     * @internal
+     */
+    public static _FileToolsPrepareImageUrl(url: string): string {
+        return EngineFunctionContext.prepareImageUrl ? EngineFunctionContext.prepareImageUrl(url) : url;
     }
 
     /**
