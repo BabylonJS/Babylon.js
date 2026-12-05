@@ -13,11 +13,11 @@ interface IClassicBindings {
 interface IClassicEngine {
     dispose(): void;
     getFps(): number;
+    isWebGPU?: boolean;
     resize(): void;
     runRenderLoop(callback: () => void): void;
     stopRenderLoop(callback?: () => void): void;
     webGLVersion?: number;
-    getClassName?(): string;
 }
 
 interface IClassicScene {
@@ -94,16 +94,7 @@ return {
     return factory(babylon, canvas);
 }
 
-async function CreateDefaultEngineAsync(babylon: ClassicNamespace, canvas: HTMLCanvasElement, backend: "auto" | EffectiveBackend): Promise<IClassicEngine> {
-    if (backend === "webgpu" && babylon.WebGPUEngine && (await babylon.WebGPUEngine.IsSupportedAsync)) {
-        try {
-            const engine = new babylon.WebGPUEngine(canvas, { enableAllFeatures: true, setMaximumLimits: true, enableGPUDebugMarkers: true });
-            await engine.initAsync();
-            return engine;
-        } catch (error) {
-            Warn(`WebGPU initialization failed; falling back to WebGL2: ${error instanceof Error ? error.message : String(error)}`);
-        }
-    }
+function CreateWebGLEngine(babylon: ClassicNamespace, canvas: HTMLCanvasElement, backend: "auto" | EffectiveBackend): IClassicEngine {
     return new babylon.Engine(canvas, true, {
         disableWebGL2Support: backend === "webgl1",
         preserveDrawingBuffer: true,
@@ -112,7 +103,7 @@ async function CreateDefaultEngineAsync(babylon: ClassicNamespace, canvas: HTMLC
 }
 
 function EffectiveBackendOf(engine: IClassicEngine): EffectiveBackend {
-    if (engine.getClassName?.() === "WebGPUEngine") {
+    if (engine.isWebGPU) {
         return "webgpu";
     }
     return engine.webGLVersion === 1 ? "webgl1" : "webgl2";
@@ -120,6 +111,20 @@ function EffectiveBackendOf(engine: IClassicEngine): EffectiveBackend {
 
 function Warn(message: string): void {
     globalThis.console["warn"](message);
+}
+
+async function WaitForSceneReadyAsync(scene: IClassicScene, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    return await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", abort, { once: true });
+        scene.executeWhenReady(() => {
+            signal.removeEventListener("abort", abort);
+            if (!signal.aborted) {
+                resolve();
+            }
+        });
+    });
 }
 
 /** Legacy BABYLON-global runtime for existing Playground snippets. */
@@ -151,6 +156,7 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
         document.head.appendChild(base);
         let engine: IClassicEngine | undefined;
         let scene: IClassicScene | undefined;
+        let activeCanvas = canvas;
         let disposed = false;
         const globals = globalThis as typeof globalThis & Record<string, unknown>;
         const render = () => {
@@ -189,30 +195,50 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
             if (babylon.Tools) {
                 babylon.Tools.ScriptBaseUrl = runtime.scriptBaseUrl;
             }
-            globals.canvas = canvas;
-            globals.createDefaultEngine = async () => await CreateDefaultEngineAsync(babylon, canvas, backend);
-            const bindings = Evaluate(runtime.source, babylon, canvas);
+            const createWebGLEngine = () => CreateWebGLEngine(babylon, activeCanvas, backend);
+            const createWebGPUEngineAsync = async () => {
+                let webGPUEngine: (IClassicEngine & { initAsync(): Promise<void> }) | undefined;
+                try {
+                    if (!babylon.WebGPUEngine || !(await babylon.WebGPUEngine.IsSupportedAsync)) {
+                        return null;
+                    }
+                    webGPUEngine = new babylon.WebGPUEngine(activeCanvas, { enableAllFeatures: true, setMaximumLimits: true, enableGPUDebugMarkers: true });
+                    await webGPUEngine.initAsync();
+                    return webGPUEngine;
+                } catch (error) {
+                    webGPUEngine?.dispose();
+                    const replacement = activeCanvas.cloneNode(false) as HTMLCanvasElement;
+                    activeCanvas.replaceWith(replacement);
+                    activeCanvas = replacement;
+                    globals.canvas = replacement;
+                    Warn(`WebGPU initialization failed; falling back to WebGL2: ${error instanceof Error ? error.message : String(error)}`);
+                    return null;
+                }
+            };
+            const createDefaultEngine = backend === "webgpu" ? async () => (await createWebGPUEngineAsync()) ?? createWebGLEngine() : createWebGLEngine;
+            globals.canvas = activeCanvas;
+            globals.createDefaultEngine = createDefaultEngine;
+            const bindings = Evaluate(runtime.source, babylon, activeCanvas);
 
             try {
                 engine = (await bindings.createEngine?.()) as IClassicEngine | undefined;
             } catch (error) {
                 Warn(`Failed to call user createEngine(): ${error instanceof Error ? error.message : String(error)}`);
             }
-            engine ??= await CreateDefaultEngineAsync(babylon, canvas, backend);
+            engine ??= await createDefaultEngine();
             globals.engine = engine;
 
             const createScene = bindings.createScene ?? bindings.delayCreateScene ?? bindings.playgroundCreateScene;
             if (!createScene) {
                 throw RunError("scene", new Error("No createScene or delayCreateScene function was found."));
             }
-            scene = (await createScene(engine, canvas)) as IClassicScene | undefined;
+            scene = (await createScene(engine, activeCanvas)) as IClassicScene | undefined;
             scene ??= (await createScene()) as IClassicScene | undefined;
             if (!scene) {
                 throw RunError("scene", new Error("createScene returned no scene."));
             }
             globals.scene = scene;
-            await new Promise<void>((resolve) => scene!.executeWhenReady(resolve));
-            signal.throwIfAborted();
+            await WaitForSceneReadyAsync(scene, signal);
             render();
             engine.runRenderLoop(render);
 

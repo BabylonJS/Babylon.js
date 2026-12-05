@@ -15,13 +15,13 @@ const FrameworkScripts = [
     "accessibility/babylon.accessibility.js",
 ] as const;
 const RuntimeScripts = [
-    "https://cdn.babylonjs.com/ammo.js",
-    "https://cdn.babylonjs.com/havok/HavokPhysics_umd.js",
-    "https://cdn.babylonjs.com/recast.js",
-    "https://cdn.babylonjs.com/cannon.js",
-    "https://cdn.babylonjs.com/Oimo.js",
-    "https://cdn.babylonjs.com/earcut.min.js",
-    "https://assets.babylonjs.com/generated/Assets.js",
+    { pattern: /\b(?:Ammo|AmmoJSPlugin)\b/, url: "https://cdn.babylonjs.com/ammo.js" },
+    { pattern: /\b(?:HavokPhysics|HavokPlugin)\b/, url: "https://cdn.babylonjs.com/havok/HavokPhysics_umd.js" },
+    { pattern: /\b(?:Recast|RecastJSPlugin)\b/, url: "https://cdn.babylonjs.com/recast.js" },
+    { pattern: /\b(?:CANNON|CannonJSPlugin)\b/, url: "https://cdn.babylonjs.com/cannon.js" },
+    { pattern: /\b(?:OIMO|OimoJSPlugin)\b/, url: "https://cdn.babylonjs.com/Oimo.js" },
+    { pattern: /\bearcut\b|\bPolygonMeshBuilder\b/, url: "https://cdn.babylonjs.com/earcut.min.js" },
+    { pattern: /\bAssets\b/, url: "https://assets.babylonjs.com/generated/Assets.js" },
 ] as const;
 
 export interface IClassicRuntimeSnapshot {
@@ -60,7 +60,7 @@ function FrameworkBase(framework: DeepReadonly<IFrameworkPin>): { url: string; i
  */
 export function CreateClassicSnapshot(document: DeepReadonly<IPlaygroundDocument>, compiledSource: string): IExecutionSnapshot {
     const framework = FrameworkBase(document.framework);
-    const scripts = [...RuntimeScripts, ...FrameworkScripts.map((path) => `${framework.url}/${path}`)];
+    const scripts = [...RuntimeScripts.filter(({ pattern }) => pattern.test(compiledSource)).map(({ url }) => url), ...FrameworkScripts.map((path) => `${framework.url}/${path}`)];
     const classicRuntime: IClassicRuntimeSnapshot = {
         source: compiledSource,
         scripts,
