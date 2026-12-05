@@ -59,7 +59,7 @@ class MapMap<Ka, Kb, V> {
 
 // the depth effect of a sub mesh in a render pass of a shadow map: its draw wrapper, the effect of the base material it is built from,
 // and the shadow map defines it is built with
-type DepthPass = { drawWrapper: DrawWrapper; sourceEffect: Effect; depthDefines: string };
+type DepthPass = { drawWrapper: DrawWrapper; sourceEffect: Nullable<Effect>; depthDefines: string };
 
 /**
  * Class that can be used to wrap a base material to generate accurate shadows when using custom vertex/fragment code in the base material
@@ -70,7 +70,7 @@ export class ShadowDepthWrapper {
     private _baseMaterial: Material;
     private _onEffectCreatedObserver: Nullable<Observer<{ effect: Effect; subMesh: Nullable<SubMesh> }>>;
     // the effect of the base material for a sub mesh, the render pass it was created for, and the uniform buffer of the material it was created with
-    private _subMeshToEffect: Map<Nullable<SubMesh>, [Effect, number, UniformBuffer]>;
+    private _subMeshToEffect: Map<Nullable<SubMesh>, [Effect, number | undefined, UniformBuffer]>;
     // for a material bound in place of the base material: whether its uniform buffer can be bound to an effect compiled for the
     // layout of the base material buffer it was compared with
     private _boundBufferStates = new WeakMap<Material, [UniformBuffer, UniformBuffer, boolean]>();
@@ -83,9 +83,10 @@ export class ShadowDepthWrapper {
     private _standaloneEffects = new WeakMap<SubMesh, Map<number, [Effect, UniformBuffer]>>();
     // materials found binding no uniform buffer to the Material block at draw time, warned about once
     private _unboundMaterials = new WeakSet<Material>();
-    // standalone, base material keeping its effect itself (storeEffectOnSubMeshes false): its last effect, and the uniform buffer it
-    // was created with
-    private _materialEffect: Nullable<[Effect, UniformBuffer]> = null;
+    // a base material keeping its effect itself (storeEffectOnSubMeshes false): the uniform buffer each effect it notified was created
+    // with, and the last buffer notified (see _getBaseEffect)
+    private _materialEffects = new WeakMap<Effect, UniformBuffer>();
+    private _materialUniformBuffer: Nullable<UniformBuffer> = null;
     // the depth effect of each render pass of a shadow map (the faces of a cube map have their own pass), key is (subMesh + shadowGenerator)
     private _subMeshToDepthWrapper: MapMap<Nullable<SubMesh>, ShadowGenerator, Array<DepthPass | undefined>>;
     // the token of the code of the depth effects built from an effect of the base material, in the effect cache of the engine
@@ -136,30 +137,68 @@ export class ShadowDepthWrapper {
                 this._watchMesh(mesh);
             }
 
+            const uniformBuffer = this._baseMaterial._uniformBuffer;
+            if (!this._baseMaterial._storeEffectOnSubMeshes) {
+                // the material switches between the variants of the meshes sharing it (vertex colors, bones...) and notifies each switch:
+                // a variant is not a new source for the other meshes, whose depth effects are built again when their own source changes
+                // (see _makeEffect), but a new layout releases them all
+                if (this._materialUniformBuffer && this._materialUniformBuffer !== uniformBuffer) {
+                    for (const subMesh of this._subMeshToDepthWrapper.mm.keys()) {
+                        this._deleteDepthWrapperEffect(subMesh);
+                    }
+                }
+                this._materialUniformBuffer = uniformBuffer;
+                this._materialEffects.set(params.effect, uniformBuffer);
+                return;
+            }
+            if (!params.subMesh) {
+                // nothing is drawn without a sub mesh (forceCompilation of some materials): a record would keep the observer of the
+                // render pass releases for good
+                return;
+            }
+
             const renderPassId = this._scene.getEngine().currentRenderPassId;
-            if (this.standalone && params.subMesh) {
+            if (this.standalone) {
                 let slots = this._standaloneEffects.get(params.subMesh);
                 if (!slots) {
                     slots = new Map();
                     this._standaloneEffects.set(params.subMesh, slots);
                 }
                 // the depth effect of each shadow generator is built again if the effect of its pass changes (see _makeEffect)
-                slots.set(renderPassId, [params.effect, this._baseMaterial._uniformBuffer]);
+                slots.set(renderPassId, [params.effect, uniformBuffer]);
             }
-            if (this.standalone && !this._baseMaterial._storeEffectOnSubMeshes) {
-                this._materialEffect = [params.effect, this._baseMaterial._uniformBuffer];
-            }
-
             const previous = this._subMeshToEffect.get(params.subMesh);
-            if (previous?.[0] !== params.effect || previous[2] !== this._baseMaterial._uniformBuffer) {
+            if (previous?.[0] !== params.effect || previous[2] !== uniformBuffer) {
                 // standalone: a new variant in one pass rebuilds the depth effect of its generators only (see _makeEffect), but a new
                 // layout releases them all
-                if (!this.standalone || previous?.[2] !== this._baseMaterial._uniformBuffer) {
+                if (!this.standalone || previous?.[2] !== uniformBuffer) {
                     this._deleteDepthWrapperEffect(params.subMesh);
                 }
-                this._subMeshToEffect.set(params.subMesh, [params.effect, renderPassId, this._baseMaterial._uniformBuffer]);
+                this._subMeshToEffect.set(params.subMesh, [params.effect, renderPassId, uniformBuffer]);
+                // the render pass recorded must not outlive its release (see _releaseRenderPass)
+                this._watchRenderPasses();
             }
         });
+    }
+
+    // The effect of the base material the depth effect of a sub mesh is built from, the render pass it was created for, and the uniform
+    // buffer of the material it was created with. A base material that keeps its effect itself (storeEffectOnSubMeshes false, as a
+    // ShaderMaterial can) creates it once for all the sub meshes and passes it is made ready for with the same defines, notifying it for
+    // the first sub mesh only: its current effect is the source of the sub mesh it was last made ready for, with no render pass of its
+    // own (it does not depend on the pass it is made ready in). Meshes needing other defines (vertex colors, bones...) switch it to
+    // their variant when made ready: the material is made ready for the sub mesh before this is read (see _isBaseEffectUpToDate)
+    private _getBaseEffect(subMesh: Nullable<SubMesh>): [Effect, number | undefined, UniformBuffer] | undefined {
+        if (this._baseMaterial._storeEffectOnSubMeshes) {
+            return this._subMeshToEffect.get(subMesh);
+        }
+        const effect = this._baseMaterial._getDrawWrapper().effect;
+        const uniformBuffer = effect && this._materialEffects.get(effect);
+        return effect && uniformBuffer ? [effect, undefined, uniformBuffer] : undefined;
+    }
+
+    private _watchRenderPasses(): void {
+        const engine = this._scene.getEngine();
+        this._releaseRenderPassObserver ??= (engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((renderPassId) => this._releaseRenderPass(renderPassId));
     }
 
     // Releases what the wrapper keeps for the sub meshes of a mesh when the mesh is disposed. A mesh is watched as soon as the wrapper
@@ -183,6 +222,7 @@ export class ShadowDepthWrapper {
                         this._deleteDepthWrapperEffect(subMesh);
                     }
                 }
+                this._stopWatchingRenderPassesIfIdle();
             })
         );
     }
@@ -191,8 +231,9 @@ export class ShadowDepthWrapper {
     // releases its passes and gets new ones, a disposed shadow map releases its passes. The depth effects of a released pass are
     // released the way the engine releases the draw wrappers of the pass (DrawWrapper.dispose): at the end of the next frame, so that
     // a recreated map takes them again from the effect cache instead of compiling them again. An effect of the base material recorded
-    // for a released pass (a disposed camera) is forgotten: it is created again in a pass of the wrapper when needed (see
-    // _isBaseEffectUpToDate), or recorded again when a camera pass notifies it
+    // for a released pass (a disposed camera, possibly before any shadow map is checked) is forgotten: it is created again in a pass of
+    // the wrapper when needed (see _isBaseEffectUpToDate), or recorded again when a camera pass notifies it. An effect the base material
+    // keeps itself is not recorded per pass (see _getBaseEffect)
     private _releaseRenderPass(renderPassId: number): void {
         for (const [subMesh, entries] of this._subMeshToDepthWrapper.mm) {
             for (const [shadowGenerator, passes] of entries) {
@@ -213,7 +254,11 @@ export class ShadowDepthWrapper {
             if (origEffectAndRenderPassId[1] === renderPassId) {
                 this._subMeshToEffect.delete(subMesh);
             }
-            if (subMesh) {
+        }
+        // what is kept per render pass for the sub meshes of the meshes watched, including the ones that share the effect of a material
+        // keeping it itself without being recorded
+        for (const mesh of this._meshes.keys()) {
+            for (const subMesh of mesh.subMeshes ?? []) {
                 this._standaloneEffects.get(subMesh)?.delete(renderPassId);
                 this._renderPassUniformBuffers.get(subMesh)?.delete(renderPassId);
             }
@@ -222,9 +267,10 @@ export class ShadowDepthWrapper {
     }
 
     // The engine keeps its observers as long as it lives: the wrapper only watches the release of render passes while it keeps depth
-    // effects, so that a wrapper whose meshes are all disposed can be collected without being disposed
+    // effects or effects recorded for a render pass, so that a wrapper whose meshes are all disposed can be collected without being
+    // disposed
     private _stopWatchingRenderPassesIfIdle(): void {
-        if (!this._subMeshToDepthWrapper.mm.size && this._releaseRenderPassObserver) {
+        if (!this._subMeshToDepthWrapper.mm.size && !this._subMeshToEffect.size && this._releaseRenderPassObserver) {
             this._scene.getEngine()._onReleaseRenderPassObservable?.remove(this._releaseRenderPassObserver);
             this._releaseRenderPassObserver = null;
         }
@@ -246,10 +292,11 @@ export class ShadowDepthWrapper {
     private _deleteDepthWrapperEffect(subMesh: Nullable<SubMesh>): void {
         const depthWrapperEntries = this._subMeshToDepthWrapper.mm.get(subMesh);
         if (depthWrapperEntries) {
-            // release the depth effects (each pass holds a reference to its own)
+            // release the depth effects (each pass holds a reference to its own) and the draw contexts of the passes: an effect shared
+            // with the depth entries of other casters stays alive, while the draw context of this entry is not used any more
             depthWrapperEntries.forEach((passes) => {
                 for (const pass of passes) {
-                    pass?.drawWrapper.effect?.dispose();
+                    pass?.drawWrapper.dispose(true);
                 }
             });
             this._subMeshToDepthWrapper.mm.delete(subMesh); // trigger a depth effect recreation
@@ -266,7 +313,27 @@ export class ShadowDepthWrapper {
      */
     public getEffect(subMesh: Nullable<SubMesh>, shadowGenerator: ShadowGenerator, passIdForDrawWrapper: number): Nullable<DrawWrapper> {
         // the depth effect of the pass is made by isReadyForSubMesh, called for that pass before the sub mesh is drawn in it
-        return this._subMeshToDepthWrapper.mm.get(subMesh)?.get(shadowGenerator)?.[passIdForDrawWrapper]?.drawWrapper ?? null;
+        const passes = this._subMeshToDepthWrapper.mm.get(subMesh)?.get(shadowGenerator);
+        if (!passes) {
+            return null;
+        }
+        let pass = passes[passIdForDrawWrapper];
+        if (!pass) {
+            // a pass not made ready yet gets its own draw wrapper, with the depth effect of another pass of the shadow generator until
+            // isReadyForSubMesh checks it for its own source: the pass holds a reference to that effect, as to the one it builds
+            const other = passes.find((candidate) => candidate?.drawWrapper.effect);
+            pass = passes[passIdForDrawWrapper] = {
+                drawWrapper: new DrawWrapper(this._scene.getEngine()),
+                sourceEffect: other?.sourceEffect ?? null,
+                depthDefines: other?.depthDefines ?? "",
+            };
+            const effect = other?.drawWrapper.effect;
+            if (effect) {
+                effect._refCount++;
+                pass.drawWrapper.setEffect(effect, other.drawWrapper.defines);
+            }
+        }
+        return pass.drawWrapper;
     }
 
     /**
@@ -331,12 +398,29 @@ export class ShadowDepthWrapper {
     // created yet is created in the pass of the wrapper as well: the shadow map can be checked before any camera pass draws the caster
     // (forceCompilation before the first frame), and the camera may never draw the base material (a material set for the shadow map pass)
     private _isBaseEffectUpToDate(subMesh: SubMesh, useInstances: boolean): boolean {
-        const origEffectAndRenderPassId = this._subMeshToEffect.get(subMesh);
+        const engine = this._scene.getEngine();
+        if (!this._baseMaterial._storeEffectOnSubMeshes) {
+            // the effect of a material keeping it itself is the variant of the sub mesh it was last made ready for (see _getBaseEffect):
+            // make it ready for this one (nothing is created again while its defines stay the same), in the pass of the wrapper, where
+            // no draw slot of the sub mesh is used. A material that is not ready (a texture still loading) may not have switched to the
+            // variant of the sub mesh: its effect can be the variant of another mesh
+            this._renderPassId ??= engine.createRenderPassId(`ShadowDepthWrapper - ${this._baseMaterial.name}`);
+            const currentRenderPassId = engine.currentRenderPassId;
+            engine.currentRenderPassId = this._renderPassId;
+            let isReady: boolean;
+            try {
+                isReady = this._baseMaterial.isReadyForSubMesh(subMesh.getMesh(), subMesh, useInstances);
+            } finally {
+                engine.currentRenderPassId = currentRenderPassId;
+            }
+            return isReady && this._getBaseEffect(subMesh)?.[2] === this._baseMaterial._uniformBuffer;
+        }
+
+        const origEffectAndRenderPassId = this._getBaseEffect(subMesh);
         if (origEffectAndRenderPassId?.[2] === this._baseMaterial._uniformBuffer) {
             return true;
         }
 
-        const engine = this._scene.getEngine();
         let renderPassId = origEffectAndRenderPassId?.[1];
         if (renderPassId === undefined || (renderPassId !== this._renderPassId && subMesh.getMaterial(false, renderPassId) !== this._baseMaterial)) {
             this._renderPassId ??= engine.createRenderPassId(`ShadowDepthWrapper - ${this._baseMaterial.name}`);
@@ -355,7 +439,7 @@ export class ShadowDepthWrapper {
         }
 
         // the effect created with the new uniform buffer has been recorded by the onEffectCreated observer
-        return this._subMeshToEffect.get(subMesh)?.[2] === this._baseMaterial._uniformBuffer;
+        return this._getBaseEffect(subMesh)?.[2] === this._baseMaterial._uniformBuffer;
     }
 
     // Resets the draw slot of the sub mesh in a render pass the base material creates its effect in without being the material of that
@@ -385,7 +469,7 @@ export class ShadowDepthWrapper {
     // and cached
     private _getBoundBufferState(subMesh: SubMesh, buildLayout: boolean): Nullable<boolean> {
         const material = subMesh.getMaterial();
-        if (!material || material === this._baseMaterial || !this._subMeshToEffect.has(subMesh)) {
+        if (!material || material === this._baseMaterial || !this._getBaseEffect(subMesh)) {
             return true;
         }
 
@@ -478,7 +562,7 @@ export class ShadowDepthWrapper {
      * @internal
      */
     public _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
-        if (this.standalone || this._subMeshToEffect.get(subMesh)?.[2] !== this._baseMaterial._uniformBuffer) {
+        if (this.standalone || this._getBaseEffect(subMesh)?.[2] !== this._baseMaterial._uniformBuffer) {
             return false;
         }
 
@@ -508,7 +592,8 @@ export class ShadowDepthWrapper {
             this._deleteDepthWrapperEffect(subMesh);
         }
         this._subMeshToEffect.clear();
-        this._materialEffect = null;
+        this._materialEffects = new WeakMap();
+        this._materialUniformBuffer = null;
 
         if (this._renderPassId !== undefined) {
             this._scene.getEngine().releaseRenderPassId(this._renderPassId);
@@ -541,18 +626,12 @@ export class ShadowDepthWrapper {
 
     private _makeEffect(subMesh: SubMesh, defines: string[], shadowGenerator: ShadowGenerator, passIdForDrawWrapper: number): Nullable<Effect> {
         const engine = this._scene.getEngine();
-        let origEffectAndRenderPassId = this._subMeshToEffect.get(subMesh);
-        if (this.standalone) {
-            // the effect of the base material in the draw slot of the shadow map pass (see isReadyForSubMesh). A base material that keeps
-            // its effect itself (storeEffectOnSubMeshes false, as a ShaderMaterial can) creates it once for all the passes and sub meshes
-            // it is made ready for with the same defines, without a notification for the others: its own effect, just made ready for this
-            // pass, is the source
+        let origEffectAndRenderPassId = this._getBaseEffect(subMesh);
+        if (this.standalone && this._baseMaterial._storeEffectOnSubMeshes) {
+            // the effect of the base material in the draw slot of the shadow map pass (see isReadyForSubMesh); the effect of a base
+            // material that keeps it itself is the one it has just been made ready with (see _getBaseEffect)
             const renderPassId = engine.currentRenderPassId;
-            const slotEffect = this._baseMaterial._storeEffectOnSubMeshes
-                ? this._standaloneEffects.get(subMesh)?.get(renderPassId)
-                : this._materialEffect?.[0] === this._baseMaterial._getDrawWrapper().effect
-                  ? this._materialEffect
-                  : null;
+            const slotEffect = this._standaloneEffects.get(subMesh)?.get(renderPassId);
             origEffectAndRenderPassId = slotEffect ? [slotEffect[0], renderPassId, slotEffect[1]] : undefined;
         }
 
@@ -577,7 +656,7 @@ export class ShadowDepthWrapper {
             this._subMeshToDepthWrapper.set(subMesh, shadowGenerator, passes);
             // the depth effects of the sub mesh are released when its mesh is disposed, and the ones of a pass when the pass is released
             this._watchMesh(subMesh.getMesh());
-            this._releaseRenderPassObserver ??= (engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((renderPassId) => this._releaseRenderPass(renderPassId));
+            this._watchRenderPasses();
         }
 
         const join = defines.join("\n");
@@ -597,6 +676,7 @@ export class ShadowDepthWrapper {
             fragmentCode = origEffect.fragmentSourceCodeBeforeMigration;
 
         if (!vertexCode && !fragmentCode) {
+            passes[passIdForDrawWrapper] ??= { drawWrapper: new DrawWrapper(engine), sourceEffect: origEffect, depthDefines: join };
             return null;
         }
 
@@ -690,8 +770,7 @@ export class ShadowDepthWrapper {
         );
 
         // the defines of the base material, read when it is bound with the depth effect (kept by the material or by the sub mesh)
-        const originalDefines = (this.standalone && !this._baseMaterial._storeEffectOnSubMeshes ? this._baseMaterial._getDrawWrapper() : subMesh._getDrawWrapper(origRenderPassId))
-            ?.defines;
+        const originalDefines = (this._baseMaterial._storeEffectOnSubMeshes ? subMesh._getDrawWrapper(origRenderPassId) : this._baseMaterial._getDrawWrapper())?.defines;
         return this._setDepthEffect(passes, passIdForDrawWrapper, effect, typeof originalDefines === "string" ? null : (originalDefines ?? null), origEffect, join);
     }
 }

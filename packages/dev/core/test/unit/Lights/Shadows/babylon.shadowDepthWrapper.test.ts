@@ -13,6 +13,7 @@ import { type PushMaterial } from "core/Materials/pushMaterial";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
+import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
@@ -318,6 +319,200 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
         // nothing renders in the pass of the disposed camera again, nor releases what would be made in it
         expect(sphere.subMeshes[0]._getDrawWrapper(releasedPassId)).toBeUndefined();
+    });
+
+    it("keeps drawing a source that keeps its effect itself once the camera that made it ready is disposed and replaced", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        // the camera draws the source: its effect is notified once, in the pass of the first camera, and kept by the material
+        const material = createScaledShaderMaterial(scene, "1.0", false);
+        sphere.material = material;
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+
+        let shadowDraws = 0;
+        generator.onBeforeShadowMapRenderObservable.add(() => shadowDraws++);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(shadowDraws).toBeGreaterThan(0);
+        });
+        const sourceEffect = material.getEffect();
+        const created = vi.fn();
+        material.onEffectCreatedObservable.add(created);
+
+        // another camera replaces the first one: the material keeps its effect and its defines, and notifies nothing
+        scene.activeCamera!.dispose();
+        new FreeCamera("camera2", new Vector3(0, 5, -10), scene).setTarget(Vector3.Zero());
+        shadowDraws = 0;
+        for (let i = 0; i < 4; ++i) {
+            scene.render();
+        }
+
+        expect(created).not.toHaveBeenCalled();
+        expect(material.getEffect()).toBe(sourceEffect);
+        expect(shadowDraws).toBe(4);
+        // the shadow map is still ready for the caster
+        await expect(generator.forceCompilationAsync()).resolves.toBeUndefined();
+    });
+
+    it("draws every caster sharing a source that keeps its effect itself, notified for the first caster made ready only", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const spheres = [0, 1].map((i) => {
+            const sphere: Mesh = CreateSphere(`sphere${i}`, { diameter: 2, segments: 4 }, scene);
+            sphere.position.x = i * 3;
+            return sphere;
+        });
+
+        // the material creates one effect for both spheres, and notifies it for the first one only
+        const material = createScaledShaderMaterial(scene, "1.0", false);
+        const created = vi.fn();
+        material.onEffectCreatedObservable.add(created);
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = new ShadowGenerator(64, light);
+        for (const sphere of spheres) {
+            sphere.material = material;
+            generator.addShadowCaster(sphere);
+        }
+
+        const drawn = new Set<Mesh>();
+        generator.onBeforeShadowMapRenderMeshObservable.add((mesh) => drawn.add(mesh));
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawn.size).toBe(2);
+        });
+        expect(created).toHaveBeenCalledTimes(1);
+
+        // the first caster gone, the other one keeps the effect of the material
+        spheres[0].dispose();
+        drawn.clear();
+        scene.render();
+        expect([...drawn]).toEqual([spheres[1]]);
+    });
+
+    it.each([false, true])(
+        "builds the depth effect of each caster sharing a source that keeps its effect itself from the variant of its own mesh, releasing none (standalone: %s)",
+        async (standalone) => {
+            const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+            light.position = new Vector3(5, 10, 5);
+            const source = createScaledShaderMaterial(scene, "1.0", false);
+            const wrapper = new ShadowDepthWrapper(source, scene, { standalone });
+            // standalone, the casters are drawn with another material and the source shades the shadow map only
+            const material = standalone ? new StandardMaterial("mat", scene) : source;
+            material.shadowDepthWrapper = wrapper;
+            const generator = new ShadowGenerator(64, light);
+
+            // the colored sphere needs another variant of the source (VERTEXCOLOR): the source switches its effect from one sphere to the
+            // other, and notifies each switch
+            const plain: Mesh = CreateSphere("plain", { diameter: 2, segments: 4 }, scene);
+            const colored: Mesh = CreateSphere("colored", { diameter: 2, segments: 4 }, scene);
+            colored.position.x = 3;
+            colored.setVerticesData("color", new Array(colored.getTotalVertices() * 4).fill(1));
+            for (const sphere of [plain, colored]) {
+                sphere.material = material;
+                generator.addShadowCaster(sphere);
+            }
+
+            const drawn = new Set<Mesh>();
+            generator.onBeforeShadowMapRenderMeshObservable.add((mesh) => drawn.add(mesh));
+            await vi.waitFor(() => {
+                scene.render();
+                expect(drawn.size).toBe(2);
+            });
+
+            const released = vi.spyOn(engine as unknown as { _releaseEffect: (effect: Effect) => void }, "_releaseEffect");
+            const variants = new Set<string>();
+            generator.onAfterShadowMapRenderMeshObservable.add((mesh) => {
+                const effect = wrapper.getEffect(mesh.subMeshes[0], generator, engine.currentRenderPassId)?.effect;
+                variants.add(`${mesh.name}:${effect ? (effect.defines.includes("VERTEXCOLOR") ? "color" : "plain") : "none"}`);
+            });
+            for (let i = 0; i < 3; ++i) {
+                scene.render();
+            }
+
+            // each depth effect comes from the variant of its own mesh, and none is released (and compiled again) on each switch
+            expect([...variants].sort()).toEqual(["colored:color", "plain:plain"]);
+            expect(released).not.toHaveBeenCalled();
+        }
+    );
+
+    it("does not build the depth effect of a caster from the variant of another mesh while a source that keeps its effect itself is not ready", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const source = createScaledShaderMaterial(scene, "1.0", false);
+        // a texture of the source that can be loading again: the material is not ready, and does not switch to the variant of a mesh
+        let textureReady = true;
+        const texture = new BaseTexture(scene);
+        vi.spyOn(texture, "isReady").mockImplementation(() => textureReady);
+        source.setTexture("tex", texture);
+        const wrapper = new ShadowDepthWrapper(source, scene);
+        source.shadowDepthWrapper = wrapper;
+        const generator = new ShadowGenerator(64, light);
+        const plain: Mesh = CreateSphere("plain", { diameter: 2, segments: 4 }, scene);
+        const colored: Mesh = CreateSphere("colored", { diameter: 2, segments: 4 }, scene);
+        colored.position.x = 3;
+        colored.setVerticesData("color", new Array(colored.getTotalVertices() * 4).fill(1));
+        for (const sphere of [plain, colored]) {
+            sphere.material = source;
+            generator.addShadowCaster(sphere);
+        }
+
+        const variants: string[] = [];
+        generator.onAfterShadowMapRenderMeshObservable.add((mesh) => {
+            const effect = wrapper.getEffect(mesh.subMeshes[0], generator, engine.currentRenderPassId)?.effect;
+            variants.push(`${mesh.name}:${effect ? (effect.defines.includes("VERTEXCOLOR") ? "color" : "plain") : "none"}`);
+        });
+        await vi.waitFor(() => {
+            scene.render();
+            expect(new Set(variants).size).toBe(2);
+        });
+
+        const released = vi.spyOn(engine as unknown as { _releaseEffect: (effect: Effect) => void }, "_releaseEffect");
+        variants.length = 0;
+        textureReady = false;
+        scene.render();
+        scene.render();
+        textureReady = true;
+        await vi.waitFor(() => {
+            scene.render();
+            expect(variants).toEqual(expect.arrayContaining(["plain:plain", "colored:color"]));
+        });
+
+        // no caster is drawn with the variant of the other one, and no depth effect is released (and compiled again) meanwhile
+        expect([...new Set(variants)].sort()).toEqual(["colored:color", "plain:plain"]);
+        expect(released).not.toHaveBeenCalled();
+    });
+
+    it("does not build a depth effect from an effect recorded for the pass of a camera disposed before the shadow map is checked", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+
+        // the camera draws the source, then is replaced by one that does not draw it, before any shadow generator
+        scene.render();
+        const releasedPassId = scene.activeCamera!.renderPassId;
+        scene.activeCamera!.dispose();
+        new FreeCamera("camera2", new Vector3(0, 5, -10), scene).layerMask = 0;
+
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+        let shadowDraws = 0;
+        generator.onBeforeShadowMapRenderObservable.add(() => shadowDraws++);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(shadowDraws).toBeGreaterThan(0);
+        });
+
+        // the depth effect binds the source with defines of a live pass, and nothing is created in the released one
+        const subMesh = sphere.subMeshes[0];
+        expect(material.shadowDepthWrapper.getEffect(subMesh, generator, generator.getShadowMap()!.renderPassId)?.defines).toBeTruthy();
+        expect((subMesh as unknown as { _drawWrappers: unknown[] })._drawWrappers[releasedPassId]).toBeUndefined();
     });
 
     it("does not bind the uniform buffer of a render pass material whose layout differs from the material the depth effect is built from", async () => {
@@ -1226,6 +1421,21 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
     };
 
     it("releases the depth effects of each caster sharing a standalone source that keeps its effect itself when the caster is disposed", async () => {
+        // the draw contexts alive (WebGPU: each one holds uniform buffer slots), the NullEngine creating none
+        const liveDrawContexts = new Set<object>();
+        let drawContextId = 0;
+        vi.spyOn(engine, "createDrawContext").mockImplementation(() => {
+            const context = {
+                uniqueId: drawContextId++,
+                useInstancing: false,
+                enableIndirectDraw: false,
+                setIndirectData: () => {},
+                reset: () => {},
+                dispose: () => liveDrawContexts.delete(context),
+            };
+            liveDrawContexts.add(context);
+            return context;
+        });
         const cameraMaterial = new StandardMaterial("camera", scene);
         // the source creates its effect once for all the casters: only the first one is notified
         const sourceMaterial = createScaledShaderMaterial(scene, "1.0", false);
@@ -1243,6 +1453,7 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
         });
         const depthEffect = wrapper.getEffect(first.subMeshes[0], generator, renderPassId)!.effect!;
         const refCount = depthEffect._refCount;
+        const drawContexts = liveDrawContexts.size;
 
         // casters spawned and disposed one after the other
         for (let i = 0; i < 3; ++i) {
@@ -1259,9 +1470,10 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
 
             caster.dispose();
 
-            // ...released with its entry when it is disposed
+            // ...released with its entry when it is disposed, as the draw context of the entry
             expect([...depthEntries(wrapper).keys()]).toEqual([first.subMeshes[0]]);
             expect(depthEffect._refCount).toBe(refCount);
+            expect(liveDrawContexts.size).toBe(drawContexts);
         }
 
         wrapper.dispose();
@@ -1293,6 +1505,32 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
             // the observable unregisters an observer at the next tick
             await vi.waitFor(() => expect(releaseObservers()).toBe(before));
         }
+    });
+
+    it("stops watching the release of render passes once its meshes are disposed after a compilation that notifies no sub mesh", async () => {
+        const material = new PBRMaterial("pbr", scene);
+        const wrapper = new ShadowDepthWrapper(material, scene);
+        material.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const releaseObservers = () => (engine as unknown as { _onReleaseRenderPassObservable?: { observers: unknown[] } })._onReleaseRenderPassObservable?.observers.length ?? 0;
+        const before = releaseObservers();
+
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        sphere.material = material;
+        generator.addShadowCaster(sphere);
+        // PBRMaterial.forceCompilation notifies its effect without a sub mesh
+        const created = vi.fn();
+        material.onEffectCreatedObservable.add((params) => created(params.subMesh));
+        await material.forceCompilationAsync(sphere);
+        expect(created).toHaveBeenCalledWith(null);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(depthEntries(wrapper).size).toBe(1);
+        });
+
+        sphere.dispose();
+        // the observable unregisters an observer at the next tick
+        await vi.waitFor(() => expect(releaseObservers()).toBe(before));
     });
 
     it("releases the depth effects of the passes of a shadow map that is recreated or disposed, taking the compiled effect again", async () => {
@@ -1455,5 +1693,16 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
         const [a, b, c, d] = meshes.map((mesh) => mesh.subMeshes[0].effect);
         expect(b).toBe(a);
         expect(new Set([a, c, d]).size).toBe(3);
+
+        // the layout is part of the key of the effect in the cache of the engine, and leaves it with the effects compiled for it
+        const compiledKeys = () => Object.keys((engine as unknown as { _compiledEffects: Record<string, unknown> })._compiledEffects);
+        const layoutOfD = ",slotA:vec4:4,slotB:vec4:4\n";
+        expect(compiledKeys().filter((key) => key.includes(layoutOfD))).toHaveLength(1);
+        meshes[3].dispose(false, true);
+        // the engine releases the effects of a disposed material at the end of a frame
+        await vi.waitFor(() => {
+            frame();
+            expect(compiledKeys().filter((key) => key.includes(layoutOfD))).toHaveLength(0);
+        });
     });
 });
