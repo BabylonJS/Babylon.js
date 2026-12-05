@@ -256,7 +256,10 @@ var createScene = function () { return new BABYLON.Scene(engine); };`,
     if (!(result instanceof Promise)) { throw new Error("WebGPU helper must be asynchronous"); }
     return result;
 };
-var createScene = function () { return new BABYLON.Scene(engine); };`,
+                    var createScene = function () {
+                        if (canvas.dataset.replacement !== "true") { throw new Error("createScene received the retired WebGPU canvas"); }
+                        return new BABYLON.Scene(engine);
+                    };`,
                     scripts: ["core.js"],
                     scriptBaseUrl: "https://cdn.babylonjs.com/v9.38.0",
                     assetBaseUrl: "https://playground.babylonjs.com/",
@@ -269,6 +272,7 @@ var createScene = function () { return new BABYLON.Scene(engine); };`,
         expect(webGPUEngines).toHaveLength(1);
         expect(webGPUEngines[0].disposed).toBe(true);
         expect(webGLEngines).toHaveLength(1);
+        expect((globalThis as Record<string, HTMLCanvasElement>).canvas.dataset.replacement).toBe("true");
         expect(fallback.backend).toBe("webgl2");
         await fallback.dispose();
 

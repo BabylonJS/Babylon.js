@@ -18,9 +18,9 @@ const RuntimeScripts = [
     { pattern: /\b(?:Ammo|AmmoJSPlugin)\b/, url: "https://cdn.babylonjs.com/ammo.js" },
     { pattern: /\b(?:HavokPhysics|HavokPlugin)\b/, url: "https://cdn.babylonjs.com/havok/HavokPhysics_umd.js" },
     { pattern: /\b(?:Recast|RecastJSPlugin)\b/, url: "https://cdn.babylonjs.com/recast.js" },
-    { pattern: /\b(?:CANNON|CannonJSPlugin)\b/, url: "https://cdn.babylonjs.com/cannon.js" },
+    { pattern: /\b(?:CANNON|CannonJSPlugin)\b|\.enablePhysics\s*\(/, url: "https://cdn.babylonjs.com/cannon.js" },
     { pattern: /\b(?:OIMO|OimoJSPlugin)\b/, url: "https://cdn.babylonjs.com/Oimo.js" },
-    { pattern: /\bearcut\b|\bPolygonMeshBuilder\b/, url: "https://cdn.babylonjs.com/earcut.min.js" },
+    { pattern: /\bearcut\b|\b(?:PolygonMeshBuilder|CreatePolygon|ExtrudePolygon|CreateText)\b/, url: "https://cdn.babylonjs.com/earcut.min.js" },
     { pattern: /\bAssets\b/, url: "https://assets.babylonjs.com/generated/Assets.js" },
 ] as const;
 

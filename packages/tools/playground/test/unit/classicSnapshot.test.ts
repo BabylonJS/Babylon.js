@@ -54,10 +54,11 @@ describe("classic Playground snapshot", () => {
     });
 
     it("includes optional legacy globals only when the source uses them", () => {
-        const snapshot = CreateClassicSnapshot(Document(), "new BABYLON.HavokPlugin(); new BABYLON.PolygonMeshBuilder(); Assets.meshes.box;");
+        const snapshot = CreateClassicSnapshot(Document(), "new BABYLON.HavokPlugin(); BABYLON.MeshBuilder.CreatePolygon(); scene.enablePhysics(); Assets.meshes.box;");
         const entry = snapshot.modules["index.js"];
 
         expect(entry).toContain("HavokPhysics_umd.js");
+        expect(entry).toContain("cannon.js");
         expect(entry).toContain("earcut.min.js");
         expect(entry).toContain("Assets.js");
         expect(entry).not.toContain("ammo.js");

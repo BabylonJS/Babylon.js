@@ -8,6 +8,7 @@ interface IClassicBindings {
     createScene?: (...args: unknown[]) => unknown;
     delayCreateScene?: (...args: unknown[]) => unknown;
     playgroundCreateScene?: (...args: unknown[]) => unknown;
+    setCanvas(canvas: HTMLCanvasElement): void;
 }
 
 interface IClassicEngine {
@@ -82,13 +83,15 @@ async function LoadScriptAsync(url: string, signal: AbortSignal): Promise<HTMLSc
 function Evaluate(source: string, babylon: ClassicNamespace, canvas: HTMLCanvasElement): IClassicBindings {
     const factory = new Function(
         "BABYLON",
-        "canvas",
-        `${source}
+        "initialCanvas",
+        `let canvas = initialCanvas;
+${source}
 return {
     createEngine: typeof createEngine === "function" ? createEngine : undefined,
     createScene: typeof createScene === "function" ? createScene : undefined,
     delayCreateScene: typeof delayCreateScene === "function" ? delayCreateScene : undefined,
-    playgroundCreateScene: typeof Playground !== "undefined" && typeof Playground.CreateScene === "function" ? Playground.CreateScene : undefined
+    playgroundCreateScene: typeof Playground !== "undefined" && typeof Playground.CreateScene === "function" ? Playground.CreateScene : undefined,
+    setCanvas: (value) => canvas = value
 };`
     ) as (babylon: ClassicNamespace, canvas: HTMLCanvasElement) => IClassicBindings;
     return factory(babylon, canvas);
@@ -157,6 +160,7 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
         let engine: IClassicEngine | undefined;
         let scene: IClassicScene | undefined;
         let activeCanvas = canvas;
+        let bindings: IClassicBindings | undefined;
         let disposed = false;
         const globals = globalThis as typeof globalThis & Record<string, unknown>;
         const render = () => {
@@ -211,6 +215,7 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
                     activeCanvas.replaceWith(replacement);
                     activeCanvas = replacement;
                     globals.canvas = replacement;
+                    bindings?.setCanvas(replacement);
                     Warn(`WebGPU initialization failed; falling back to WebGL2: ${error instanceof Error ? error.message : String(error)}`);
                     return null;
                 }
@@ -218,7 +223,7 @@ export const ClassicRuntimeAdapter: IRuntimeAdapter = {
             const createDefaultEngine = backend === "webgpu" ? async () => (await createWebGPUEngineAsync()) ?? createWebGLEngine() : createWebGLEngine;
             globals.canvas = activeCanvas;
             globals.createDefaultEngine = createDefaultEngine;
-            const bindings = Evaluate(runtime.source, babylon, activeCanvas);
+            bindings = Evaluate(runtime.source, babylon, activeCanvas);
 
             try {
                 engine = (await bindings.createEngine?.()) as IClassicEngine | undefined;

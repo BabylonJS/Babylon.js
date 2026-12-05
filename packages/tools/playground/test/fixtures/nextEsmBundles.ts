@@ -24,7 +24,9 @@ export async function MountEsmBundlesAsync(page: Page, routeBaseUrl: string): Pr
     const snapshot = process.env.SNAPSHOT;
     const playgroundBaseUrl = process.env.PLAYGROUND_BASE_URL;
     if (snapshot && playgroundBaseUrl) {
-        const deployedBaseUrl = new URL(`../../${encodeURIComponent(snapshot)}/esm/`, playgroundBaseUrl).href;
+        const deployedUrl = new URL(playgroundBaseUrl.replace(/\/?$/u, "/"));
+        deployedUrl.pathname = deployedUrl.pathname.replace("/PLAYGROUND/", "/esm/");
+        const deployedBaseUrl = deployedUrl.href;
         const response = await page.request.get(new URL("manifest.json", deployedBaseUrl).href);
         if (response.ok()) {
             return deployedBaseUrl;
