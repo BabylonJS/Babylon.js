@@ -14,11 +14,12 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
     let deletedPrograms: Set<unknown>;
     let usedPrograms: unknown[];
     let drawnPrograms: unknown[];
+    let uploads: Array<{ program: unknown; name: string; value: number }>;
 
     beforeEach(() => {
         vi.stubGlobal("WebGL2RenderingContext", { SRGB: 0x8c40, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43 });
         Effect.ShadersStore[shaderName + "VertexShader"] = "attribute vec2 position; void main() { gl_Position = vec4(position, 0., 1.); }";
-        Effect.ShadersStore[shaderName + "PixelShader"] = "void main() { gl_FragColor = vec4(1.); }";
+        Effect.ShadersStore[shaderName + "PixelShader"] = "uniform float level; void main() { gl_FragColor = vec4(level); }";
 
         const { canvas, context } = CreateMockWebGL2Canvas();
         // Shaders compile and programs link
@@ -26,12 +27,15 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
         deletedPrograms = new Set();
         usedPrograms = [];
         drawnPrograms = [];
+        uploads = [];
         Object.assign(context, {
             createShader: () => ({ shader: nextId++ }),
             createProgram: () => ({ program: nextId++ }),
             getShaderParameter: () => true,
             getProgramParameter: () => true,
-            getUniformLocation: () => ({}),
+            // A location knows its program and uniform, so that an upload can be checked
+            getUniformLocation: (program: unknown, name: string) => ({ program, name }),
+            uniform1f: (location: { program: unknown; name: string }, value: number) => uploads.push({ program: location.program, name: location.name, value }),
             getAttribLocation: () => 0,
             deleteProgram: (program: unknown) => deletedPrograms.add(program),
             useProgram: (program: unknown) => usedPrograms.push(program),
@@ -96,7 +100,7 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
             vertexShader: shaderName,
             fragmentShader: shaderName,
             attributeNames: ["position"],
-            uniformNames: [],
+            uniformNames: ["level"],
             samplerNames: [],
             useShaderStore: true,
         };
@@ -130,21 +134,96 @@ describe("EffectWrapper.updateEffect with the WebGL2 pipeline cache", () => {
         expect(other.effect).toBe(effect);
         await other.effect.whenCompiledAsync();
 
+        // Each draw uploads its own value of the uniform to the shared program
+        let level = 0;
+        const setLevel = (w: EffectWrapper) => w.onApplyObservable.add(() => w.effect.setFloat("level", ++level));
+        setLevel(wrapper);
+        setLevel(other);
         const renderer = new EffectRenderer(engine);
         renderer.render(wrapper);
         renderer.render(other);
         expect(drawnPrograms).toEqual([program, program]);
         expect(deletedPrograms.has(program)).toBe(false);
+        expect(uploads).toEqual([
+            { program, name: "level", value: 1 },
+            { program, name: "level", value: 2 },
+        ]);
 
         // The program is deleted once, when the last user releases it
         wrapper.dispose(true);
         expect(deletedPrograms.has(program)).toBe(false);
         renderer.render(other);
         expect(drawnPrograms).toEqual([program, program, program]);
+        expect(uploads[uploads.length - 1]).toEqual({ program, name: "level", value: 3 });
         other.dispose(true);
         expect(deletedPrograms.has(program)).toBe(true);
         expect((engine as any)._compiledEffects[effect._key]).toBeUndefined();
         renderer.dispose();
+    });
+    it("deletes the shared program with its last owner when a second effect with the same key throws from onCompiled", async () => {
+        const key = "throwingSecondAcquisition";
+        const first = new Effect(shaderName, ["position"], ["level"], [], engine, "", null, null, null, undefined, key);
+        await first.whenCompiledAsync();
+        const pipelineContext = first.getPipelineContext() as WebGLPipelineContext;
+        const program = pipelineContext.program;
+
+        // The second effect gets the program from the pipeline cache and calls onCompiled while it is constructed
+        expect(
+            () =>
+                new Effect(
+                    shaderName,
+                    ["position"],
+                    ["level"],
+                    [],
+                    engine,
+                    "",
+                    null,
+                    () => {
+                        throw new Error("onCompiled failed");
+                    },
+                    null,
+                    undefined,
+                    key
+                )
+        ).toThrow("onCompiled failed");
+        expect(pipelineContext._effectCount).toBe(1);
+        expect(deletedPrograms.has(program)).toBe(false);
+
+        // The original owner still draws with its uniform, then deletes the program when it is disposed
+        engine.enableEffect(first);
+        first.setFloat("level", 0.5);
+        expect(uploads).toEqual([{ program, name: "level", value: 0.5 }]);
+        first.dispose();
+        expect(deletedPrograms.has(program)).toBe(true);
+    });
+    it("deletes the shared program when its owner was released during the onCompiled that throws", async () => {
+        const key = "throwingAfterOwnerRelease";
+        const first = new Effect(shaderName, ["position"], [], [], engine, "", null, null, null, undefined, key);
+        await first.whenCompiledAsync();
+        const program = (first.getPipelineContext() as WebGLPipelineContext).program;
+
+        expect(
+            () =>
+                new Effect(
+                    shaderName,
+                    ["position"],
+                    [],
+                    [],
+                    engine,
+                    "",
+                    null,
+                    () => {
+                        first.dispose();
+                        // The second effect still holds the program
+                        expect(deletedPrograms.has(program)).toBe(false);
+                        throw new Error("onCompiled failed");
+                    },
+                    null,
+                    undefined,
+                    key
+                )
+        ).toThrow("onCompiled failed");
+        expect(deletedPrograms.has(program)).toBe(true);
     });
     it("finds a pipeline precompiled with the same key when the key has carriage returns", async () => {
         const key = "precompiled\r\n#define VARIANT_A\r\n#define VARIANT_B";

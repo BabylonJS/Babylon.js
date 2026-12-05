@@ -190,6 +190,39 @@ describe("Effect shader file loading", () => {
         effect.dispose();
     });
 
+    it("rebuilds from the sources and the processing context they were processed with when a reprocessing failed", async () => {
+        // WebGPU fills the processing context with the binding metadata of the sources it processes, and builds the pipeline layout
+        // from it: a reprocessing for new vertex formats gets a new context, which stays empty if a shader file fails to load
+        const files = {
+            "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
+            "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }",
+        };
+        const compiledContext = { bindings: "of the compiled sources" } as any;
+        const failedContext = { bindings: "never filled" } as any;
+        vi.spyOn(engine, "_getShaderProcessingContext").mockReturnValue(compiledContext);
+        const createPipelineContext = vi.spyOn(engine, "createPipelineContext");
+        useLoader(files);
+        const effect = engine.createEffect({ vertex: "./missing", fragment: "./present" }, { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any, engine);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        expect(createPipelineContext).toHaveBeenLastCalledWith(compiledContext);
+        const compiledVertex = effect.vertexSourceCode;
+
+        useLoader({ "./present.fragment.fx": files["./present.fragment.fx"] });
+        void effect._processShaderCodeAsync(null, true, failedContext);
+        await vi.waitFor(() => expect(pendingRequests).toHaveLength(2));
+        settleRequests();
+        await vi.waitFor(() => expect(effect._shaderSourceLoadFailed).toBe(true));
+
+        createPipelineContext.mockClear();
+        (engine as any)._rebuildEffects();
+        await vi.waitFor(() => expect(effect.isReady()).toBe(true));
+        expect(effect.vertexSourceCode).toBe(compiledVertex);
+        expect(createPipelineContext).toHaveBeenCalledExactlyOnceWith(compiledContext);
+        effect.dispose();
+    });
+
     it("still compiles shaders that load", async () => {
         useLoader({
             "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
