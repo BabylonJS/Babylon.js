@@ -423,6 +423,7 @@ export class MonacoManager {
             skipDiagnostics: true,
             onDiagnosticError,
             isRunActive: runOptions?.isRunActive,
+            signal: runOptions?.signal,
         };
 
         const scheduleDiagnosticsIfRequested = () => {
@@ -459,7 +460,7 @@ export class MonacoManager {
             }
         }
 
-        if (runOptions?.isRunActive && !runOptions.isRunActive()) {
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
             throw new Error("Run was superseded before runner creation.");
         }
 
@@ -470,13 +471,18 @@ export class MonacoManager {
         this.globalState.currentRunner = undefined;
 
         // Create new runner and cache the configuration
-        this.globalState.currentRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        const newRunner = await CreateV2Runner(manifest, options, this._tsPipeline);
+        if (runOptions?.signal?.aborted || (runOptions?.isRunActive && !runOptions.isRunActive())) {
+            newRunner.dispose?.();
+            throw new Error("Run was superseded after runner creation.");
+        }
+        this.globalState.currentRunner = newRunner;
         this._lastRunConfig = config;
         this._lastRunConfigHash = configHash;
 
         scheduleDiagnosticsIfRequested();
 
-        return this.globalState.currentRunner;
+        return newRunner;
     }
 
     /**

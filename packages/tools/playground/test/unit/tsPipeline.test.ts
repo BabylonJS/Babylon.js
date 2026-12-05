@@ -90,6 +90,7 @@ vi.mock("../../src/tools/utilities", () => ({
 }));
 
 import { TsPipeline } from "../../src/tools/monaco/ts/tsPipeline";
+import { CreateTsCompilerClient } from "../../src/tools/monaco/ts/tsCompilerClient";
 import { CreateV2Runner } from "../../src/tools/monaco/run/runner";
 import { MonacoManager } from "../../src/tools/monaco/monacoManager";
 import { GlobalState } from "../../src/globalState";
@@ -641,6 +642,227 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         } finally {
             emitSpy.mockRestore();
             pipeline.dispose();
+        }
+    });
+
+    it("keeps colliding workspace outputs (scene.ts, scene.tsx, scene.js) distinct during multi-file emit", async () => {
+        const pipeline = new TsPipeline();
+        const runner = await CreateV2Runner(
+            {
+                v: 2,
+                language: "TS",
+                entry: "index.ts",
+                imports: {},
+                files: {
+                    "scene.ts": "export interface SceneConfig { id: number; }\nexport const tsValue: number = 10;",
+                    "scene.tsx": "export interface ViewProps { label: string; }\nexport const tsxValue = (p: ViewProps) => ({ el: <span />, text: p.label.toUpperCase() });",
+                    "scene.js": "export const jsValue = 'raw-js';",
+                    "index.ts": [
+                        'export { SceneConfig, tsValue } from "./scene.ts";',
+                        'export { ViewProps, tsxValue } from "./scene.tsx";',
+                        'export { jsValue } from "./scene.js";',
+                    ].join("\n"),
+                },
+            },
+            {
+                monaco: monacoMock as any,
+                skipDiagnostics: true,
+            },
+            pipeline
+        );
+
+        const snap = runner.getPackSnapshot();
+        const stripSourceMap = (src: string) => src.replace(/\/\/# sourceMappingURL=.*$/m, "");
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-collision-"));
+        try {
+            const rewriteToLocalMjs = (src: string) =>
+                stripSourceMap(src)
+                    .replace(/__pg__\/scene\.ts\?v=[^"']+/g, "./scene-ts.mjs")
+                    .replace(/__pg__\/scene\.tsx\?v=[^"']+/g, "./scene-tsx.mjs")
+                    .replace(/__pg__\/scene\.js\?v=[^"']+/g, "./scene-js.mjs")
+                    .replace(/https:\/\/esm\.sh\/react\/jsx-runtime/g, "./jsx-runtime.mjs");
+
+            await fs.writeFile(path.join(tempDir, "jsx-runtime.mjs"), "export const jsx = (tag) => ({ tag });\n", "utf8");
+            await fs.writeFile(path.join(tempDir, "scene-ts.mjs"), rewriteToLocalMjs(snap.rewritten["scene.ts"]), "utf8");
+            await fs.writeFile(path.join(tempDir, "scene-tsx.mjs"), rewriteToLocalMjs(snap.rewritten["scene.tsx"]), "utf8");
+            await fs.writeFile(path.join(tempDir, "scene-js.mjs"), rewriteToLocalMjs(snap.rewritten["scene.js"]), "utf8");
+            await fs.writeFile(path.join(tempDir, "index.mjs"), rewriteToLocalMjs(snap.rewritten["index.ts"]), "utf8");
+
+            const entryMod = await import(pathToFileURL(path.join(tempDir, "index.mjs")).href);
+            expect(Object.keys(entryMod).sort()).toEqual(["jsValue", "tsValue", "tsxValue"]);
+            expect(entryMod.tsValue).toBe(10);
+            expect(entryMod.tsxValue({ label: "ok" })).toEqual({ el: { tag: "span" }, text: "OK" });
+            expect(entryMod.jsValue).toBe("raw-js");
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("terminates a stalled compiler worker on abort and re-dispatches remaining requests on a fresh worker", async () => {
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+        const createdWorkers: Array<{
+            onmessage: ((event: MessageEvent) => void) | null;
+            onerror: ((event: ErrorEvent) => void) | null;
+            onmessageerror: (() => void) | null;
+            messages: Array<{ id: number; files: Record<string, string> }>;
+            terminated: boolean;
+            postMessage: ReturnType<typeof vi.fn>;
+            terminate: ReturnType<typeof vi.fn>;
+        }> = [];
+
+        class FakeWorker {
+            public onmessage: ((event: MessageEvent) => void) | null = null;
+            public onerror: ((event: ErrorEvent) => void) | null = null;
+            public onmessageerror: (() => void) | null = null;
+            public messages: Array<{ id: number; files: Record<string, string> }> = [];
+            public terminated = false;
+            public postMessage = vi.fn((msg: { id: number; files: Record<string, string> }) => {
+                this.messages.push(msg);
+            });
+            public terminate = vi.fn(() => {
+                this.terminated = true;
+            });
+
+            constructor() {
+                createdWorkers.push(this);
+            }
+        }
+
+        Object.defineProperty(globalThis, "Worker", { value: FakeWorker, configurable: true });
+        const client = CreateTsCompilerClient();
+        try {
+            const ac1 = new AbortController();
+            const ac2 = new AbortController();
+
+            const req1 = client.emitFilesAsync({ "a.ts": "export const a: number = 1;" }, ac1.signal);
+            const req2 = client.emitFilesAsync({ "b.ts": "export const b: number = 2;" }, ac2.signal);
+
+            expect(createdWorkers).toHaveLength(1);
+            expect(createdWorkers[0].messages).toHaveLength(2);
+
+            // Abort request 1 while worker #1 is hung: worker #1 must be terminated and request 2 re-dispatched to worker #2.
+            ac1.abort(new Error("Timed out"));
+            await expect(req1).rejects.toThrow("Timed out");
+            expect(createdWorkers[0].terminate).toHaveBeenCalledTimes(1);
+            expect(createdWorkers).toHaveLength(2);
+            expect(createdWorkers[1].messages).toHaveLength(1);
+
+            const req2Msg = createdWorkers[1].messages[0];
+            createdWorkers[1].onmessage?.({ data: { type: "ready" } } as MessageEvent);
+            createdWorkers[1].onmessage?.({
+                data: { type: "result", id: req2Msg.id, outputs: { "b.ts": { js: "export const b = 2;" } } },
+            } as MessageEvent);
+
+            await expect(req2).resolves.toEqual({ "b.ts": { js: "export const b = 2;" } });
+        } finally {
+            client.dispose();
+            if (originalWorker) {
+                Object.defineProperty(globalThis, "Worker", originalWorker);
+            } else {
+                delete (globalThis as Record<string, unknown>).Worker;
+            }
+        }
+    });
+
+    it("falls back to in-process compilation when the compiler worker fails asynchronously during startup", async () => {
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+        let workerConstructions = 0;
+        const createdWorkers: Array<{
+            onmessage: ((event: MessageEvent) => void) | null;
+            onerror: ((event: ErrorEvent) => void) | null;
+            terminate: ReturnType<typeof vi.fn>;
+        }> = [];
+
+        class FailingStartupWorker {
+            public onmessage: ((event: MessageEvent) => void) | null = null;
+            public onerror: ((event: ErrorEvent) => void) | null = null;
+            public onmessageerror: (() => void) | null = null;
+            public terminate = vi.fn();
+            public postMessage = vi.fn(() => {
+                queueMicrotask(() => {
+                    this.onerror?.({ message: "Failed to fetch module worker" } as ErrorEvent);
+                });
+            });
+
+            constructor() {
+                workerConstructions++;
+                createdWorkers.push(this);
+            }
+        }
+
+        Object.defineProperty(globalThis, "Worker", { value: FailingStartupWorker, configurable: true });
+        const client = CreateTsCompilerClient();
+        try {
+            const first = await client.emitFilesAsync({ "index.ts": "export const answer: number = 42;" });
+            expect(first["index.ts"].js).toContain("export const answer = 42;");
+            expect(createdWorkers[0].terminate).toHaveBeenCalledTimes(1);
+            expect(loggerWarnMock).toHaveBeenCalledWith(expect.stringContaining("Failed to fetch module worker"));
+
+            // Subsequent calls should go straight to in-process fallback without constructing another broken worker.
+            const second = await client.emitFilesAsync({ "index.ts": "export const next: number = 99;" });
+            expect(second["index.ts"].js).toContain("export const next = 99;");
+            expect(workerConstructions).toBe(1);
+        } finally {
+            client.dispose();
+            if (originalWorker) {
+                Object.defineProperty(globalThis, "Worker", originalWorker);
+            } else {
+                delete (globalThis as Record<string, unknown>).Worker;
+            }
+        }
+    });
+
+    it("recovers with a fresh worker after a post-startup runtime worker crash", async () => {
+        const originalWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+        const createdWorkers: Array<{
+            onmessage: ((event: MessageEvent) => void) | null;
+            onerror: ((event: ErrorEvent) => void) | null;
+            terminate: ReturnType<typeof vi.fn>;
+        }> = [];
+
+        class CrashingOnceWorker {
+            public onmessage: ((event: MessageEvent) => void) | null = null;
+            public onerror: ((event: ErrorEvent) => void) | null = null;
+            public onmessageerror: (() => void) | null = null;
+            public terminate = vi.fn();
+            private readonly _index: number;
+
+            constructor() {
+                this._index = createdWorkers.length;
+                createdWorkers.push(this);
+            }
+
+            public postMessage = vi.fn((msg: { id: number }) => {
+                queueMicrotask(() => {
+                    this.onmessage?.({ data: { type: "ready" } } as MessageEvent);
+                    if (this._index === 0) {
+                        this.onerror?.({ message: "Worker OOM" } as ErrorEvent);
+                    } else {
+                        this.onmessage?.({
+                            data: { type: "result", id: msg.id, outputs: { "index.ts": { js: "export const ok = true;" } } },
+                        } as MessageEvent);
+                    }
+                });
+            });
+        }
+
+        Object.defineProperty(globalThis, "Worker", { value: CrashingOnceWorker, configurable: true });
+        const client = CreateTsCompilerClient();
+        try {
+            await expect(client.emitFilesAsync({ "index.ts": "export const ok: boolean = true;" })).rejects.toThrow("Worker OOM");
+            expect(createdWorkers[0].terminate).toHaveBeenCalledTimes(1);
+
+            const recovered = await client.emitFilesAsync({ "index.ts": "export const ok: boolean = true;" });
+            expect(recovered["index.ts"].js).toBe("export const ok = true;");
+            expect(createdWorkers).toHaveLength(2);
+        } finally {
+            client.dispose();
+            if (originalWorker) {
+                Object.defineProperty(globalThis, "Worker", originalWorker);
+            } else {
+                delete (globalThis as Record<string, unknown>).Worker;
+            }
         }
     });
 });

@@ -64,6 +64,8 @@ export interface IRunOptions {
 export interface IGetRunnableOptions extends IRunOptions {
     /** Returns false once the requesting run has been superseded or has failed. */
     isRunActive?: () => boolean;
+    /** Optional abort signal to cancel in-flight compilation when runnable preparation times out or fails. */
+    signal?: AbortSignal;
 }
 
 /**

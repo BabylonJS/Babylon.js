@@ -7,7 +7,8 @@ interface IEmitRequest {
 }
 
 interface IEmitResponse {
-    id: number;
+    type?: "ready" | "result";
+    id?: number;
     outputs?: Record<string, ITsEmitOutput>;
     error?: string;
 }
@@ -19,11 +20,16 @@ self.onmessage = (event: MessageEvent<IEmitRequest>) => {
     const { id, files } = event.data;
     try {
         const outputs = EmitTypeScriptFiles(ts, files);
-        self.postMessage({ id, outputs } satisfies IEmitResponse);
+        self.postMessage({ type: "result", id, outputs } satisfies IEmitResponse);
     } catch (error) {
         self.postMessage({
+            type: "result",
             id,
             error: error instanceof Error ? error.message : String(error),
         } satisfies IEmitResponse);
     }
 };
+
+// Signal successful module evaluation so the client can distinguish async
+// bootstrap failures (e.g. missing/blocked worker bundle) from runtime crashes.
+self.postMessage({ type: "ready" } satisfies IEmitResponse);

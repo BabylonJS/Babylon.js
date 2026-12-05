@@ -166,11 +166,11 @@ declare module "blob:*";`;
         return this._compiler;
     }
 
-    async emitFilesAsync(files: Readonly<Record<string, string>>): Promise<Record<string, ITsEmitOutput>> {
-        return await this._getCompiler().emitFilesAsync(files);
+    async emitFilesAsync(files: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<Record<string, ITsEmitOutput>> {
+        return await this._getCompiler().emitFilesAsync(files, signal);
     }
 
-    async emitOneAsync(path: string, source?: string): Promise<ITsEmitOutput> {
+    async emitOneAsync(path: string, source?: string, signal?: AbortSignal): Promise<ITsEmitOutput> {
         const clean = path.replace(/^\//, "");
         const uri = monaco.Uri.parse(`file:///pg/${clean}`);
         const code = source ?? monaco.editor.getModel(uri)?.getValue();
@@ -178,7 +178,7 @@ declare module "blob:*";`;
             throw new Error(`No source available for ${clean}`);
         }
 
-        const outputs = await this.emitFilesAsync({ [clean]: code });
+        const outputs = await this.emitFilesAsync({ [clean]: code }, signal);
         const emitted = outputs[clean];
         if (!emitted) {
             throw new Error(`No JS output for ${clean}`);

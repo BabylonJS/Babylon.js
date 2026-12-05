@@ -158,6 +158,8 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
      */
     public override componentWillUnmount() {
         this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error("RenderingComponent unmounted."));
+        this._activeRunAbortController = null;
         this._smartAssetManagerCreatedObserver?.remove();
         this._smartAssetManagerCreatedObserver = null;
     }
@@ -254,6 +256,8 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
 
     private _notifyError(message: string) {
         this._activeRunId++;
+        this._activeRunAbortController?.abort(new Error(message));
+        this._activeRunAbortController = null;
         this.props.globalState.onErrorObservable.notifyObservers({
             message: message,
         });
@@ -261,10 +265,13 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     }
 
     private _failRun(error: unknown, fallbackMessage: string) {
-        // Invalidate any in-flight background diagnostics for this failed run so they
-        // cannot overwrite the fatal error banner.
+        // Invalidate any in-flight background diagnostics and cancel in-flight compilation
+        // for this failed run so stale diagnostics cannot overwrite the fatal error banner
+        // and an abandoned compile cannot stall the compiler worker.
         this._activeRunId++;
         const normalizedError = error instanceof Error ? error : new Error(fallbackMessage);
+        this._activeRunAbortController?.abort(normalizedError);
+        this._activeRunAbortController = null;
         (window as any).handleException(normalizedError);
         this._disposeTransientResources();
         this._finishRun();
@@ -295,6 +302,7 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
     private _queuedRunRequested = false;
     private _queuedRunOptions: IRunOptions | undefined = undefined;
     private _activeRunId = 0;
+    private _activeRunAbortController: AbortController | null = null;
 
     private _lastEngineKind: "webgpu" | "webgl2" | "webgl" | null = null;
 
@@ -379,6 +387,9 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
         }
         this._preventReentrancy = true;
         const runId = ++this._activeRunId;
+        this._activeRunAbortController?.abort(new Error("Superseded by a newer run."));
+        const runAbortController = new AbortController();
+        this._activeRunAbortController = runAbortController;
 
         this.props.globalState.onErrorObservable.notifyObservers(null);
 
@@ -495,11 +506,15 @@ export class RenderingComponent extends React.Component<IRenderingComponentProps
                 runner = await this._withTimeout(
                     this.props.globalState.getRunnable!({
                         skipDiagnostics: runOptions?.skipDiagnostics,
-                        isRunActive: () => this._activeRunId === runId,
+                        isRunActive: () => this._activeRunId === runId && !runAbortController.signal.aborted,
+                        signal: runAbortController.signal,
                     }),
                     RunnableCreationTimeoutMs,
                     "The playground timed out while preparing the runnable."
                 );
+                if (this._activeRunAbortController === runAbortController) {
+                    this._activeRunAbortController = null;
+                }
                 if (runner) {
                     // Local file revision storage for #{snippetId}#local support
                     AddFileRevision(this.props.globalState, runner!.getPackSnapshot().manifest);

@@ -17,8 +17,78 @@ function NormalizePath(path: string): string {
     return path.replace(/^\/+/, "");
 }
 
-function ToVirtualUri(path: string): string {
-    return `file:///pg/${NormalizePath(path)}`;
+function ToVirtualUri(path: string, slotPrefix?: string): string {
+    const clean = NormalizePath(path);
+    return slotPrefix ? `file:///pg/${slotPrefix}/${clean}` : `file:///pg/${clean}`;
+}
+
+function ResolveRelativeCleanPath(fromClean: string, spec: string): string {
+    if (spec.startsWith("/")) {
+        return NormalizePath(spec);
+    }
+    const base = fromClean.split("/");
+    base.pop();
+    for (const seg of spec.split("/")) {
+        if (!seg || seg === ".") {
+            continue;
+        }
+        if (seg === "..") {
+            base.pop();
+        } else {
+            base.push(seg);
+        }
+    }
+    return base.join("/");
+}
+
+function GetTsExtension(ts: typeof tsNs, cleanPath: string): tsNs.Extension {
+    const lower = cleanPath.toLowerCase();
+    if (lower.endsWith(".d.ts")) {
+        return ts.Extension.Dts;
+    }
+    if (lower.endsWith(".tsx")) {
+        return ts.Extension.Tsx;
+    }
+    if (lower.endsWith(".ts")) {
+        return ts.Extension.Ts;
+    }
+    if (lower.endsWith(".jsx")) {
+        return ts.Extension.Jsx;
+    }
+    if (lower.endsWith(".mjs")) {
+        return ts.Extension.Mjs;
+    }
+    if (lower.endsWith(".cjs")) {
+        return ts.Extension.Cjs;
+    }
+    return ts.Extension.Js;
+}
+
+function ResolveWorkspaceModule(ts: typeof tsNs, spec: string, fromClean: string, virtualUriByClean: ReadonlyMap<string, string>): tsNs.ResolvedModuleFull | undefined {
+    const isRelative = spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/");
+    const base = isRelative ? ResolveRelativeCleanPath(fromClean, spec) : NormalizePath(spec);
+
+    const candidates: string[] = [base];
+    const lower = base.toLowerCase();
+    if (lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+        const stem = base.replace(/\.(?:js|jsx|mjs|cjs)$/i, "");
+        candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.d.ts`);
+    } else if (!lower.endsWith(".ts") && !lower.endsWith(".tsx")) {
+        candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`, `${base}.mjs`);
+    }
+    candidates.push(`${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`, `${base}/index.js`);
+
+    for (const candidate of candidates) {
+        const resolvedFileName = virtualUriByClean.get(candidate);
+        if (resolvedFileName) {
+            return {
+                resolvedFileName,
+                extension: GetTsExtension(ts, candidate),
+                isExternalLibraryImport: false,
+            };
+        }
+    }
+    return undefined;
 }
 
 function CreateBaseCompilerOptions(ts: typeof tsNs): tsNs.CompilerOptions {
@@ -81,24 +151,48 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
 
     // Multi-file workspace: build a workspace-only Program (no global .d.ts / lib.d.ts)
     // so cross-file type-only imports/re-exports are elided without Monaco worker stalls.
+    // Assign collision-free virtual URIs when distinct workspace files share the same
+    // emitted JS path (e.g. `scene.ts` and `scene.tsx`, or `scene.ts` and `scene.js`),
+    // and resolve imports back through the original workspace paths.
     const virtualFiles = new Map<string, string>();
     const virtualDirs = new Set<string>(["file:///pg"]);
+    const virtualUriByClean = new Map<string, string>();
+    const origCleanByVirtualUri = new Map<string, string>();
     const origPathByUri = new Map<string, string>();
+    const claimedOutputPaths = new Set<string>();
     const rootNames: string[] = [];
+    let collisionSlot = 0;
 
     for (const [origPath, code] of entries) {
         const clean = NormalizePath(origPath);
-        const uri = ToVirtualUri(clean);
+        const isTs = TsFileRegex.test(origPath);
+        const isDts = DtsFileRegex.test(origPath);
+        const outputPath = isTs && !isDts ? clean.replace(/[.]tsx?$/i, ".js") : clean;
+
+        let slotPrefix: string | undefined;
+        if (!isDts && claimedOutputPaths.has(outputPath)) {
+            collisionSlot++;
+            slotPrefix = `__pg_slot_${collisionSlot}__`;
+        } else if (!isDts) {
+            claimedOutputPaths.add(outputPath);
+        }
+
+        const uri = ToVirtualUri(clean, slotPrefix);
         virtualFiles.set(uri, code);
-        const parts = clean.split("/");
+        virtualUriByClean.set(clean, uri);
+        origCleanByVirtualUri.set(uri, clean);
+
+        const virtualClean = slotPrefix ? `${slotPrefix}/${clean}` : clean;
+        const parts = virtualClean.split("/");
         let dir = "file:///pg";
         for (let i = 0; i < parts.length - 1; i++) {
             dir += `/${parts[i]}`;
             virtualDirs.add(dir);
         }
-        if (TsFileRegex.test(origPath)) {
+
+        if (isTs) {
             rootNames.push(uri);
-            if (!DtsFileRegex.test(origPath)) {
+            if (!isDts) {
                 origPathByUri.set(uri, origPath);
             }
         }
@@ -148,6 +242,10 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         readFile: (fileName: string) => virtualFiles.get(fileName),
         directoryExists: (dirName: string) => virtualDirs.has(dirName.replace(/\/+$/, "")),
         getDirectories: () => [],
+        resolveModuleNames(moduleNames: string[], containingFile: string): Array<tsNs.ResolvedModule | undefined> {
+            const fromClean = origCleanByVirtualUri.get(containingFile) ?? "";
+            return moduleNames.map((spec) => ResolveWorkspaceModule(ts, spec, fromClean, virtualUriByClean));
+        },
     };
 
     const program = ts.createProgram(rootNames, compilerOptions, host);

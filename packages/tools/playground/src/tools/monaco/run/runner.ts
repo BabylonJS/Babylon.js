@@ -40,6 +40,7 @@ export type V2RunnerOptions = {
     runtime?: RuntimeDeps;
     skipDiagnostics?: boolean; // Skip TypeScript diagnostics to avoid timeout issues
     isRunActive?: () => boolean; // Returns false once a run is superseded, failed, or disposed
+    signal?: AbortSignal; // Optional abort signal to cancel in-flight TS compilation
 };
 
 export type V2Runner = {
@@ -382,8 +383,8 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
         }
     }
 
-    const emittedTs = hasTsFilesToEmit && ts ? await pipeline.emitFilesAsync(tsWorkspaceFiles) : {};
-    if (opts.isRunActive && !opts.isRunActive()) {
+    const emittedTs = hasTsFilesToEmit && ts ? await pipeline.emitFilesAsync(tsWorkspaceFiles, opts.signal) : {};
+    if (opts.signal?.aborted || (opts.isRunActive && !opts.isRunActive())) {
         throw new Error("Run was superseded during TypeScript compilation.");
     }
 
