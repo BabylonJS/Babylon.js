@@ -42,6 +42,10 @@ export function RegisterEnginesWebGPUExtensionsEngineMultiRender(): void {
         }
 
         this._currentRenderTarget = null;
+        if (this._lazyClearPending) {
+            // the default framebuffer is the current target again
+            this._lazyClearArmed = this._lazyClearTarget === null;
+        }
 
         this._mrtAttachments = [];
         this._cacheRenderPipeline.setMRT([]);

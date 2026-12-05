@@ -20,3 +20,4 @@ import "./AbstractEngine/abstractEngine.texture";
 import "./AbstractEngine/abstractEngine.loadFile";
 import "./AbstractEngine/abstractEngine.textureLoaders";
 import "./thinEngine.scissor";
+import "./thinEngine.lazyClear";
