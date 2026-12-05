@@ -1430,13 +1430,15 @@ export class GaussianSplattingMeshBase extends Mesh {
             return false;
         }
 
-        // Before the first successful render, require an applied index buffer. A pending refresh can
-        // use the latest completed buffer, otherwise a transform changed every frame would starve the
-        // first render. Once rendered, the render loop continuously re-sorts as the camera/world changes.
-        if (sortRequired && !this._hasRenderedOnce && !this._disableDepthSort) {
+        // Every camera needs its own applied index buffer: render() draws nothing for a camera without one.
+        // This holds after the first render too, since a render target with its own camera can ask for the
+        // first time later. Before the first successful render, also wait for pending refreshes; a pending
+        // refresh can use the latest completed buffer, otherwise a transform changed every frame would starve
+        // the first render. Once rendered, the render loop continuously re-sorts as the camera/world changes.
+        if (sortRequired && !this._disableDepthSort) {
             const cameras = this._scene.activeCameras?.length ? this._scene.activeCameras : [this._scene.activeCamera!];
-            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
-            const worldMatrix = this.computeWorldMatrix(true);
+            // Refreshes are only checked before the first render.
+            const worldMatrix = this._hasRenderedOnce ? null : this.computeWorldMatrix(true);
             let sortBufferMissing = false;
             let sortRefreshPending = false;
             let worldMatrixDirty = false;
@@ -1448,6 +1450,10 @@ export class GaussianSplattingMeshBase extends Mesh {
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
                 if (!cameraViewInfo || !cameraViewInfo.splatIndexBufferSet || cameraViewInfo.sortAppliedId === 0) {
                     sortBufferMissing = true;
+                    continue;
+                }
+
+                if (!worldMatrix) {
                     continue;
                 }
 
@@ -1471,6 +1477,7 @@ export class GaussianSplattingMeshBase extends Mesh {
                 // A single-camera scene may use its latest completed sort while a transform refresh is
                 // pending, which prevents continuously changing transforms from starving the first render.
                 // Multi-camera scenes must wait because each viewport needs its own refreshed ordering.
+                const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
                 if (sortBufferMissing || !canRenderWithPendingRefresh) {
                     return false;
                 }
