@@ -45,8 +45,8 @@ function createEffect(textureNames: string[]): Effect {
 function createEngine(textureFloatLinearFiltering: boolean) {
     const device = {
         limits: { maxVertexBufferArrayStride: 2048, maxVertexAttributes: 16 },
-        createRenderPipeline: vi.fn(() => ({})),
-        createRenderPipelineAsync: vi.fn(async () => ({})),
+        createRenderPipeline: vi.fn((descriptor: GPURenderPipelineDescriptor) => ({ sync: true, descriptor })),
+        createRenderPipelineAsync: vi.fn(async (descriptor: GPURenderPipelineDescriptor) => ({ async: true, descriptor })),
         createPipelineLayout: vi.fn(() => ({})),
         createBindGroupLayout: vi.fn(() => ({})),
     };
@@ -104,7 +104,7 @@ function createEngine(textureFloatLinearFiltering: boolean) {
         engine.drawElementsType(Constants.MATERIAL_TriangleFillMode, 0, 3);
     };
 
-    return { engine, device, mesh, draw };
+    return { engine, device, mesh, draw, cache, renderPass };
 }
 
 describe("WebGPUEngine.createRenderPipelineAsync", () => {
@@ -131,26 +131,135 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
     it("keeps the current blend equation and other targets' blend state when preparing a different blend mode", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();
-        const { engine, device, mesh, draw } = createEngine(true);
+        const { engine, device, mesh, draw, renderPass } = createEngine(true);
         const effect = createEffect([]);
         engine.setAlphaMode(Constants.ALPHA_ADD, true, 1);
-        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+        engine.setAlphaMode(Constants.ALPHA_ONEONE_ONEONE, true);
         engine.alphaState.setAlphaEquationParameters(Constants.GL_ALPHA_EQUATION_MAX, Constants.GL_ALPHA_EQUATION_MAX);
 
-        await Promise.all(
+        const warmed = await Promise.all(
             engine.createRenderPipelineAsync([
                 { effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY },
-                { effect, mesh, alphaMode: Constants.ALPHA_COMBINE },
+                { effect, mesh, alphaMode: Constants.ALPHA_ONEONE_ONEONE },
             ])
         );
 
         expect(engine.alphaState._blendEquationParameters[0]).toBe(Constants.GL_ALPHA_EQUATION_MAX);
         expect(engine.getAlphaMode(1)).toBe(Constants.ALPHA_ADD);
+
+        const maxDescriptor = device.createRenderPipelineAsync.mock.calls[1][0] as GPURenderPipelineDescriptor;
+        const maxBlend = (maxDescriptor.fragment?.targets?.[0] as GPUColorTargetState | undefined)?.blend;
+        expect(maxBlend).toEqual({
+            color: { srcFactor: "one", dstFactor: "one", operation: "max" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "max" },
+        });
+
         draw(effect, {});
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[1]);
         engine.setAlphaMode(Constants.ALPHA_MULTIPLY, true);
         draw(effect, {});
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[0]);
         expect(device.createRenderPipeline).not.toHaveBeenCalled();
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps MRT blend keys order-sensitive so prewarming target 0 cannot collide with a draw swapping targets 0 and 1", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw, cache, renderPass } = createEngine(true);
+        const effect = createEffect([]);
+        const mrtTarget0 = { _hardwareTexture: { format: "bgra8unorm" } } as unknown as InternalTexture;
+        const mrtTarget1 = { _hardwareTexture: { format: "rgba8unorm" } } as unknown as InternalTexture;
+        cache.setMRT([mrtTarget0, mrtTarget1]);
+
+        engine.setAlphaMode(Constants.ALPHA_ONEONE, true, 0);
+        engine.setAlphaMode(Constants.ALPHA_ONEONE, true, 1);
+
+        const [prewarmedPipeline] = await Promise.all(engine.createRenderPipelineAsync({ effect, mesh, alphaMode: Constants.ALPHA_PREMULTIPLIED }));
+
+        // Draw with PREMULTIPLIED on target 1 and ONEONE on target 0 (swapped from prewarm).
+        engine.setAlphaMode(Constants.ALPHA_PREMULTIPLIED, true, 1);
+        draw(effect, {});
+
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const swappedDescriptor = device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor;
+        const swappedTargets = swappedDescriptor.fragment?.targets as GPUColorTargetState[];
+        expect(swappedTargets[0].blend?.color).toEqual({ srcFactor: "one", dstFactor: "one", operation: "add" });
+        expect(swappedTargets[1].blend?.color).toEqual({ srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" });
+        const swappedPipeline = device.createRenderPipeline.mock.results[0].value;
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(swappedPipeline);
+        expect(swappedPipeline).not.toBe(prewarmedPipeline);
+
+        // Drawing with the matching orientation (PREMULTIPLIED on target 0, ONEONE on target 1) reuses the prewarmed pipeline.
+        engine.setAlphaMode(Constants.ALPHA_PREMULTIPLIED, true, 0);
+        engine.setAlphaMode(Constants.ALPHA_ONEONE, true, 1);
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(prewarmedPipeline);
+    });
+
+    it("restores the live cache blend state when a later batch entry throws", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+        const meshWithoutGeometry = { geometry: null } as unknown as AbstractMesh;
+
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+
+        expect(() =>
+            engine.createRenderPipelineAsync([
+                { effect, mesh, alphaMode: Constants.ALPHA_ADD },
+                { effect, mesh: meshWithoutGeometry, alphaMode: Constants.ALPHA_ADD },
+            ])
+        ).toThrow("mesh has no geometry");
+
+        expect(engine.getAlphaMode()).toBe(Constants.ALPHA_COMBINE);
+        draw(effect, {});
+
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const drawDescriptor = device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor;
+        const drawBlend = (drawDescriptor.fragment?.targets?.[0] as GPUColorTargetState | undefined)?.blend;
+        expect(drawBlend?.color).toEqual({ srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" });
+    });
+
+    it("preserves secondary-target blending in MRT batches mixing ALPHA_DISABLE and blended primary entries", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw, cache, renderPass } = createEngine(true);
+        const effect = createEffect([]);
+        const mrtTarget0 = { _hardwareTexture: { format: "bgra8unorm" } } as unknown as InternalTexture;
+        const mrtTarget1 = { _hardwareTexture: { format: "rgba8unorm" } } as unknown as InternalTexture;
+        cache.setMRT([mrtTarget0, mrtTarget1]);
+
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true, 0);
+        engine.setAlphaMode(Constants.ALPHA_ADD, true, 1);
+
+        const warmed = await Promise.all(
+            engine.createRenderPipelineAsync([
+                { effect, mesh, alphaMode: Constants.ALPHA_DISABLE },
+                { effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY },
+                { effect, mesh, alphaMode: Constants.ALPHA_COMBINE },
+            ])
+        );
+
+        expect(engine.getAlphaMode(0)).toBe(Constants.ALPHA_COMBINE);
+        expect(engine.getAlphaMode(1)).toBe(Constants.ALPHA_ADD);
+
+        engine.setAlphaMode(Constants.ALPHA_DISABLE, true, 0);
+        draw(effect, {});
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[0]);
+
+        engine.setAlphaMode(Constants.ALPHA_MULTIPLY, true, 0);
+        draw(effect, {});
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[1]);
+
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true, 0);
+        draw(effect, {});
+        expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[2]);
+
+        expect(device.createRenderPipeline).not.toHaveBeenCalled();
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(3);
     });
 
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {

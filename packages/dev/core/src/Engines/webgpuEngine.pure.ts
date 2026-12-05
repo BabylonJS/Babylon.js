@@ -5051,96 +5051,103 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         const cache = this._cacheRenderPipeline;
         let prewarmAlphaState: Nullable<AlphaState> = null;
 
-        for (const entry of entries) {
-            // Render target formats
-            cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
-            cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
+        try {
+            for (const entry of entries) {
+                // Render target formats
+                cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
+                cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
 
-            // Vertex / index buffers from mesh
-            const geometry = entry.mesh.geometry;
-            if (!geometry) {
-                throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
-            }
-            cache.setBuffers(geometry.getVertexBuffers(), geometry.getIndexBuffer(), null);
+                // Vertex / index buffers from mesh
+                const geometry = entry.mesh.geometry;
+                if (!geometry) {
+                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
+                }
+                cache.setBuffers(geometry.getVertexBuffers(), geometry.getIndexBuffer(), null);
 
-            // Alpha / blend state
-            const alphaMode = entry.alphaMode ?? Constants.ALPHA_DISABLE;
-            if (alphaMode === Constants.ALPHA_DISABLE) {
-                cache.setAlphaBlendEnabled([false], 0);
-            } else {
-                let alpha = this._alphaState;
-                if (alphaMode !== this._alphaMode[0] || !alpha._alphaBlend[0]) {
-                    // The cache retains these arrays by reference. Don't change the live blend factors or depth mask to build a pipeline key.
-                    if (!prewarmAlphaState) {
-                        prewarmAlphaState = new AlphaState(this._caps.blendParametersPerTarget);
-                        if (alpha._numTargetEnabled > Number(alpha._alphaBlend[0])) {
-                            prewarmAlphaState._alphaBlend = alpha._alphaBlend.slice();
-                            prewarmAlphaState._numTargetEnabled = alpha._numTargetEnabled;
-                            prewarmAlphaState._blendFunctionParameters = alpha._blendFunctionParameters.slice();
-                            prewarmAlphaState._blendEquationParameters = alpha._blendEquationParameters.slice();
+                // Alpha / blend state
+                const alphaMode = entry.alphaMode ?? Constants.ALPHA_DISABLE;
+                const liveAlpha = this._alphaState;
+                const hasSecondaryTargetBlend = liveAlpha._numTargetEnabled > Number(liveAlpha._alphaBlend[0]);
+                if (alphaMode === Constants.ALPHA_DISABLE && !hasSecondaryTargetBlend) {
+                    cache.setAlphaBlendEnabled([false], 0);
+                } else {
+                    const wantTarget0Blend = alphaMode !== Constants.ALPHA_DISABLE;
+                    let alpha = liveAlpha;
+                    if (wantTarget0Blend !== liveAlpha._alphaBlend[0] || (wantTarget0Blend && alphaMode !== this._alphaMode[0])) {
+                        // The cache retains these arrays by reference. Don't change the live blend factors or depth mask to build a pipeline key.
+                        if (!prewarmAlphaState) {
+                            prewarmAlphaState = new AlphaState(this._caps.blendParametersPerTarget);
+                            if (hasSecondaryTargetBlend) {
+                                prewarmAlphaState._alphaBlend = liveAlpha._alphaBlend.slice();
+                                prewarmAlphaState._numTargetEnabled = liveAlpha._numTargetEnabled;
+                                prewarmAlphaState._blendFunctionParameters = liveAlpha._blendFunctionParameters.slice();
+                                prewarmAlphaState._blendEquationParameters = liveAlpha._blendEquationParameters.slice();
+                            }
                         }
-                        prewarmAlphaState.setAlphaBlend(true);
+                        alpha = prewarmAlphaState;
+                        alpha.setAlphaBlend(wantTarget0Blend, 0);
+                        if (wantTarget0Blend) {
+                            alpha.setAlphaMode(alphaMode, 0);
+                        }
                     }
-                    alpha = prewarmAlphaState;
-                    alpha.setAlphaMode(alphaMode, 0);
+                    cache.setAlphaBlendEnabled(alpha._alphaBlend, alpha._numTargetEnabled);
+                    cache.setAlphaBlendFactors(alpha._blendFunctionParameters, alpha._blendEquationParameters);
                 }
-                cache.setAlphaBlendEnabled(alpha._alphaBlend, alpha._numTargetEnabled);
-                cache.setAlphaBlendFactors(alpha._blendFunctionParameters, alpha._blendEquationParameters);
-            }
 
-            // Depth / stencil state
-            cache.setDepthWriteEnabled(entry.depthWrite ?? true);
-            cache.setDepthTestEnabled(entry.depthTest ?? true);
-            cache.setDepthCompare(entry.depthCompare ?? Constants.LEQUAL);
+                // Depth / stencil state
+                cache.setDepthWriteEnabled(entry.depthWrite ?? true);
+                cache.setDepthTestEnabled(entry.depthTest ?? true);
+                cache.setDepthCompare(entry.depthCompare ?? Constants.LEQUAL);
 
-            // Rasterization state
-            cache.setCullEnabled(entry.cullEnabled ?? true);
-            cache.setCullFace(entry.cullFace ?? 1);
-            cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
+                // Rasterization state
+                cache.setCullEnabled(entry.cullEnabled ?? true);
+                cache.setCullFace(entry.cullFace ?? 1);
+                cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
 
-            // Write mask
-            cache.setWriteMask(entry.writeMask ?? 0xf);
+                // Write mask
+                cache.setWriteMask(entry.writeMask ?? 0xf);
 
-            // Stencil
-            cache.setStencilEnabled(entry.stencilEnabled ?? false);
+                // Stencil
+                cache.setStencilEnabled(entry.stencilEnabled ?? false);
 
-            const fillMode = entry.fillMode ?? Constants.MATERIAL_TriangleFillMode;
-            const sampleCount = entry.sampleCount ?? this.currentSampleCount;
+                const fillMode = entry.fillMode ?? Constants.MATERIAL_TriangleFillMode;
+                const sampleCount = entry.sampleCount ?? this.currentSampleCount;
 
-            // the texture state a draw gets from the same textures
-            let textureState = 0;
-            if (entry.textures) {
-                const materialContext = new WebGPUMaterialContext();
-                for (const name in entry.textures) {
-                    materialContext.setTexture(name, entry.textures[name]);
+                // the texture state a draw gets from the same textures
+                let textureState = 0;
+                if (entry.textures) {
+                    const materialContext = new WebGPUMaterialContext();
+                    for (const name in entry.textures) {
+                        materialContext.setTexture(name, entry.textures[name]);
+                    }
+                    textureState = this._getTextureState(entry.effect._pipelineContext as WebGPUPipelineContext, materialContext);
                 }
-                textureState = this._getTextureState(entry.effect._pipelineContext as WebGPUPipelineContext, materialContext);
-            }
 
-            const promise = cache.preWarmPipeline(fillMode, entry.effect, sampleCount, textureState);
-            if (promise) {
-                promises.push(promise);
+                const promise = cache.preWarmPipeline(fillMode, entry.effect, sampleCount, textureState);
+                if (promise) {
+                    promises.push(promise);
+                }
             }
+        } finally {
+            // Restore the cache state to the engine's current tracked state once after the entire batch
+            cache.setColorFormat(this._colorFormat);
+            cache.setDepthStencilFormat(this._depthTextureFormat);
+            cache.setBuffers(this._currentVertexBuffers ?? null, this._currentIndexBuffer, this._currentOverrideVertexBuffers ?? null);
+            cache.setDepthCullingState(
+                this._depthCullingState.cull ?? false,
+                this._depthCullingState.frontFace ?? 2,
+                this._depthCullingState.cullFace ?? 1,
+                this._depthCullingState.zOffset,
+                this._depthCullingState.zOffsetUnits,
+                this._depthCullingState.depthTest ?? true,
+                this._depthCullingState.depthMask ?? true,
+                this._depthCullingState.depthFunc
+            );
+            cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
+            cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
+            cache.setStencilEnabled(this._stencilStateComposer.enabled ?? false);
+            cache.setWriteMask(this._colorWrite ? 0xf : 0);
         }
-
-        // Restore the cache state to the engine's current tracked state once after the entire batch
-        cache.setColorFormat(this._colorFormat);
-        cache.setDepthStencilFormat(this._depthTextureFormat);
-        cache.setBuffers(this._currentVertexBuffers ?? null, this._currentIndexBuffer, this._currentOverrideVertexBuffers ?? null);
-        cache.setDepthCullingState(
-            this._depthCullingState.cull ?? false,
-            this._depthCullingState.frontFace ?? 2,
-            this._depthCullingState.cullFace ?? 1,
-            this._depthCullingState.zOffset,
-            this._depthCullingState.zOffsetUnits,
-            this._depthCullingState.depthTest ?? true,
-            this._depthCullingState.depthMask ?? true,
-            this._depthCullingState.depthFunc
-        );
-        cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
-        cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
-        cache.setStencilEnabled(this._stencilStateComposer.enabled ?? false);
-        cache.setWriteMask(this._colorWrite ? 0xf : 0);
 
         return promises;
     }

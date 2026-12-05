@@ -851,7 +851,7 @@ export abstract class WebGPUCacheRenderPipeline {
     }
 
     private _getColorBlendState(targetIndex: number): Nullable<GPUBlendComponent> {
-        if (!this._alphaBlendEnabled) {
+        if (!this._alphaBlendEnabled[targetIndex]) {
             return null;
         }
 
@@ -895,8 +895,8 @@ export abstract class WebGPUCacheRenderPipeline {
         // This means that we need 25*2=50 bits to pack 2 blend targets, and we can use the remaining 3 bits for other states (write mask, depth write, color format).
         // The color format is encoded on 6 bits, so we dispatch it over 3 bits to the last two color states.
 
-        colorStates[0] = (this._writeMask ? 1 : 0) * 2 ** 53;
-        colorStates[1] = (this._depthWriteEnabled ? 1 : 0) * 2 ** 53;
+        colorStates[0] = (this._writeMask ? 1 : 0) * 2 ** 50;
+        colorStates[1] = (this._depthWriteEnabled ? 1 : 0) * 2 ** 50;
         colorStates[2] = (this._colorFormat & 0x07) * 2 ** 50;
         colorStates[3] = (this._colorFormat & 0x38) * 2 ** 47;
 
@@ -913,13 +913,14 @@ export abstract class WebGPUCacheRenderPipeline {
                 const indexEq1 = i * 2 + 1;
                 const eq0 = this._alphaBlendEqParams[indexEq0] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq0]];
                 const eq1 = this._alphaBlendEqParams[indexEq1] === null ? 0 : alphaBlendEquationToIndex[this._alphaBlendEqParams[indexEq1]];
-
-                colorStates[colorStateIndex] +=
+                const blendState =
                     ((this._alphaBlendFuncParams[index0] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index0]]) << 0) +
                     ((this._alphaBlendFuncParams[index1] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index1]]) << 5) +
                     ((this._alphaBlendFuncParams[index2] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index2]]) << 10) +
                     ((this._alphaBlendFuncParams[index3] === null ? 1 : alphaBlendFactorToIndex[this._alphaBlendFuncParams[index3]]) << 15) +
                     (eq0 + eq1 * 5) * (1 << 20);
+
+                colorStates[colorStateIndex] += i & 1 ? blendState * 2 ** 25 : blendState;
             }
 
             if (i & 1) {
