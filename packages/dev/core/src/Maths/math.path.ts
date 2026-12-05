@@ -1,6 +1,6 @@
 import { type DeepImmutable, type Nullable } from "../types";
 import { Clamp, WithinEpsilon } from "./math.scalar.functions";
-import { Vector2, Vector3, Quaternion, Matrix, type Vector4 } from "./math.vector.pure";
+import { Vector2, Vector3, Quaternion, Matrix, TmpVectors, type Vector4 } from "./math.vector.pure";
 import { Epsilon } from "./math.constants";
 
 /**
@@ -595,6 +595,7 @@ export class Path3D {
 
         position: 0,
         subPosition: 0,
+        isVertex: true,
 
         interpolateReady: false,
         interpolationMatrix: Matrix.Identity(),
@@ -967,7 +968,7 @@ export class Path3D {
     private _updatePointAtData(position: number, interpolateTNB: boolean = false) {
         // set an id for caching the result
         if (this._pointAtData.id === position) {
-            if (!this._pointAtData.interpolateReady) {
+            if (interpolateTNB && !this._pointAtData.interpolateReady) {
                 this._updateInterpolationMatrix();
             }
             return this._pointAtData;
@@ -978,9 +979,9 @@ export class Path3D {
 
         // clamp position between 0.0 and 1.0
         if (position <= 0.0) {
-            return this._setPointAtData(0.0, 0.0, curvePoints[0], 0, interpolateTNB);
+            return this._setPointAtData(0.0, 0.0, curvePoints[0], 0, true, interpolateTNB);
         } else if (position >= 1.0) {
-            return this._setPointAtData(1.0, 1.0, curvePoints[curvePoints.length - 1], curvePoints.length - 1, interpolateTNB);
+            return this._setPointAtData(1.0, 1.0, curvePoints[curvePoints.length - 1], curvePoints.length - 1, true, interpolateTNB);
         }
 
         let previousPoint: Vector3 = curvePoints[0];
@@ -993,13 +994,13 @@ export class Path3D {
             const distance = Vector3.Distance(previousPoint, currentPoint);
             currentLength += distance;
             if (currentLength === targetLength) {
-                return this._setPointAtData(position, 1.0, currentPoint, i, interpolateTNB);
+                return this._setPointAtData(position, 1.0, currentPoint, i, true, interpolateTNB);
             } else if (currentLength > targetLength) {
                 const toLength = currentLength - targetLength;
                 const diff = toLength / distance;
                 const dir = previousPoint.subtract(currentPoint);
                 const point = currentPoint.add(dir.scaleInPlace(diff));
-                return this._setPointAtData(position, 1 - diff, point, i - 1, interpolateTNB);
+                return this._setPointAtData(position, 1 - diff, point, i - 1, false, interpolateTNB);
             }
             previousPoint = currentPoint;
         }
@@ -1012,15 +1013,17 @@ export class Path3D {
      * @param subPosition
      * @param point the interpolated point
      * @param parentIndex the index of an existing curve point that is on, or else positionally the first behind, the interpolated point
+     * @param isVertex whether the sample is at an existing curve point
      * @param interpolateTNB whether to compute the interpolated tangent, normal and binormal
      * @returns the (updated) point at data
      */
-    private _setPointAtData(position: number, subPosition: number, point: Vector3, parentIndex: number, interpolateTNB: boolean) {
+    private _setPointAtData(position: number, subPosition: number, point: Vector3, parentIndex: number, isVertex: boolean, interpolateTNB: boolean) {
         this._pointAtData.point = point;
         this._pointAtData.position = position;
         this._pointAtData.subPosition = subPosition;
         this._pointAtData.previousPointArrayIndex = parentIndex;
-        this._pointAtData.interpolateReady = interpolateTNB;
+        this._pointAtData.isVertex = isVertex;
+        this._pointAtData.interpolateReady = false;
 
         if (interpolateTNB) {
             this._updateInterpolationMatrix();
@@ -1032,19 +1035,30 @@ export class Path3D {
      * Updates the point at interpolation matrix for the tangents, normals and binormals
      */
     private _updateInterpolationMatrix() {
-        this._pointAtData.interpolationMatrix = Matrix.Identity();
-        const { point, previousPointArrayIndex: index, subPosition } = this._pointAtData;
-        const from = Quaternion.RotationQuaternionFromAxis(this._normals[index].clone(), this._binormals[index].clone(), this._tangents[index].clone());
-
-        // At an exact vertex, the cached point is the vertex itself and there is no segment to interpolate.
-        if (point === this._curve[index]) {
-            from.toRotationMatrix(this._pointAtData.interpolationMatrix);
-            return;
+        const { previousPointArrayIndex: index, subPosition, isVertex, interpolationMatrix } = this._pointAtData;
+        const from = TmpVectors.Quaternion[0];
+        this._getFrameRotationToRef(index, from);
+        if (!isVertex) {
+            const to = TmpVectors.Quaternion[1];
+            this._getFrameRotationToRef(index + 1, to);
+            Quaternion.SlerpToRef(from, to, subPosition, from);
         }
+        from.toRotationMatrix(interpolationMatrix);
+        this._pointAtData.interpolateReady = true;
+    }
 
-        const nextIndex = index + 1;
-        const to = Quaternion.RotationQuaternionFromAxis(this._normals[nextIndex].clone(), this._binormals[nextIndex].clone(), this._tangents[nextIndex].clone());
-        Quaternion.Slerp(from, to, subPosition).toRotationMatrix(this._pointAtData.interpolationMatrix);
+    private _getFrameRotationToRef(index: number, result: Quaternion): void {
+        // A zero-length segment can leave a vertex without a usable frame.
+        for (let i = Math.min(index, this._tangents.length - 1); i >= 0; i--) {
+            const tangent = this._tangents[i];
+            const normal = this._normals[i];
+            const binormal = this._binormals[i];
+            if (tangent.lengthSquared() > 0 && normal.lengthSquared() > 0 && binormal.lengthSquared() > 0) {
+                Quaternion.RotationQuaternionFromAxisToRef(normal, binormal, tangent, result);
+                return;
+            }
+        }
+        result.set(0, 0, 0, 1);
     }
 }
 
