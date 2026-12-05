@@ -2034,8 +2034,8 @@ export abstract class AbstractEngine {
         offlineProvider: Nullable<IOfflineProvider>,
         mimeType: string = "",
         imageBitmapOptions?: ImageBitmapOptions,
-        _format?: number,
-        _type?: number
+        _format?: Nullable<number>,
+        _type?: Nullable<number>
     ): void {
         AbstractEngine._FileToolsLoadImage(input, onLoad, onError, offlineProvider, mimeType, imageBitmapOptions, this);
     }

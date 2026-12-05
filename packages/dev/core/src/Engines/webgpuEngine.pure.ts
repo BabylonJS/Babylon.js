@@ -1556,12 +1556,17 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         offlineProvider: Nullable<IOfflineProvider>,
         mimeType: string = "",
         imageBitmapOptions?: ImageBitmapOptions,
-        format?: number,
-        type?: number
+        format?: Nullable<number>,
+        type?: Nullable<number>
     ): void {
-        const isSupportedFormat = format === undefined || format === -1 || format === Constants.TEXTUREFORMAT_RGBA;
+        const isSupportedFormat = format === undefined || format === null || format === -1 || format === Constants.TEXTUREFORMAT_RGBA;
         const isSupportedType =
-            type === undefined || type === -1 || type === Constants.TEXTURETYPE_UNSIGNED_BYTE || type === Constants.TEXTURETYPE_HALF_FLOAT || type === Constants.TEXTURETYPE_FLOAT;
+            type === undefined ||
+            type === null ||
+            type === -1 ||
+            type === Constants.TEXTURETYPE_UNSIGNED_BYTE ||
+            type === Constants.TEXTURETYPE_HALF_FLOAT ||
+            type === Constants.TEXTURETYPE_FLOAT;
         if (
             !this._hasUnpremultipliedImageBitmapBug ||
             typeof HTMLImageElement === "undefined" ||

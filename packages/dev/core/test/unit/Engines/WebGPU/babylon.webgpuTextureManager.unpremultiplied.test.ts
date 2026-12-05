@@ -202,7 +202,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
 
         expect(loaded.width).toBe(1);
         expect(loaded.height).toBe(1);
-        expect(Array.from(loaded.data)).toEqual([238, 51, 0, 0]);
+        expect(loaded.data).toBeInstanceOf(Uint8Array);
+        expect(Array.from(new Uint8Array(loaded.data.buffer, loaded.data.byteOffset, loaded.data.byteLength))).toEqual([238, 51, 0, 0]);
         expect(engine.createImageBitmap).not.toHaveBeenCalled();
         expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
         expect(mockGl.pixelStoreCalls).toContainEqual([mockGl.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0]);
