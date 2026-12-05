@@ -310,9 +310,9 @@ function LoadShader(
             loaded = true;
             try {
                 callback(data);
-            } catch (e) {
-                // The thrown value is forwarded as is: the effect error path accepts any value
-                onError(e as Error);
+            } catch (e: any) {
+                // An Error is forwarded as is; any other thrown value becomes one (its message converted to a string)
+                onError(e instanceof Error ? e : new Error(e?.message ?? e));
             }
         },
         undefined,
@@ -322,22 +322,18 @@ function LoadShader(
             if (loaded) {
                 return;
             }
-            // Built from the stage, the numeric status and the path only: the loader text and the rest of the URL
-            // (credentials, query, fragment) are not shown or logged, as they can hold a signature (Tools.PreprocessUrl)
-            onError(new Error(`Unable to load ${stage} shader "${_GetUrlPath(url)}"${request?.status ? ` (status ${request.status})` : ""}`));
+            // Built from the stage, the numeric status and the path parsed by URL only (none if the URL cannot be parsed; a
+            // relative URL gets a root path): the loader text and the rest of the URL (credentials, query, fragment) are not
+            // shown or logged, as they can hold a signature (Tools.PreprocessUrl)
+            let path = "";
+            try {
+                path = ` "${new URL(url, "http://x").pathname}"`;
+            } catch {
+                // No path
+            }
+            onError(new Error(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`));
         }
     );
-}
-
-/**
- * Gets the path of a URL, without its scheme, authority (with any credentials), query and fragment
- * @param url the URL (absolute, scheme-relative or relative)
- * @returns the path of the URL
- * @internal
- */
-export function _GetUrlPath(url: string): string {
-    // The host follows the last "@" (credentials can hold "/", "?" or "#" when they are not encoded); the path starts at the next "/"
-    return url.replace(/^([a-z][a-z0-9+.-]*:)?\/\/(.*@)?[^/]*/i, "").split(/[?#]/)[0];
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {

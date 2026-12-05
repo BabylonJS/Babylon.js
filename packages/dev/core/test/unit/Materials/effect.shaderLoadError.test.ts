@@ -72,7 +72,7 @@ describe("Effect shader file loading", () => {
 
         await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
         expect(engineError).toHaveBeenCalledOnce();
-        expect(effect.getCompilationError()).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+        expect(effect.getCompilationError()).toContain('Unable to load vertex shader "/missing.vertex.fx" (status 404)');
         // The loader text is not forwarded
         expect(effect.getCompilationError()).not.toContain("Not Found");
         expect(effect.isReady()).toBe(false);
@@ -150,7 +150,7 @@ describe("Effect shader file loading", () => {
 
             const pendingError = await pendingResult;
             expect(pendingError).toBeInstanceOf(Error);
-            expect((pendingError as Error).message).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+            expect((pendingError as Error).message).toContain('Unable to load vertex shader "/missing.vertex.fx" (status 404)');
             await expect(effect.whenCompiledAsync()).rejects.toBe(pendingError);
 
             // Past the 120 s readiness timeout: no second error, no fallback, the load error is kept
@@ -184,7 +184,7 @@ describe("Effect shader file loading", () => {
 
         const error = await result;
         expect(error).toBeInstanceOf(Error);
-        expect((error as Error).message).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+        expect((error as Error).message).toContain('Unable to load vertex shader "/missing.vertex.fx" (status 404)');
         expect(later).not.toHaveBeenCalled();
         // Observers are unregistered on the next tick
         await vi.waitFor(() => expect(effect.onCompileObservable.observers).toHaveLength(0));
@@ -250,10 +250,17 @@ describe("Effect shader file loading", () => {
         });
 
         it.each([
-            ["an absolute", "https://user:password@cdn.example.com/shaders/missing"],
-            ["a scheme-relative", "//user:password@cdn.example.com/shaders/missing"],
-            ["a scheme-relative (unencoded credentials)", "//user:pass/word?#x@cdn.example.com/shaders/missing"],
-        ])("does not report the credentials or the PreprocessUrl signature of %s shader URL", async (_kind, vertexUrl) => {
+            ["an absolute", "https://user:password@cdn.example.com/shaders/missing", 'vertex shader "/shaders/missing.vertex.fx" (status 404)'],
+            ["a scheme-relative", "//user:password@cdn.example.com/shaders/missing", 'vertex shader "/shaders/missing.vertex.fx" (status 404)'],
+            // The query and the fragment of the original URL hold the ".vertex.fx" suffix: only the parsed path is shown
+            [
+                "a query and fragment in the",
+                "https://user:password@cdn.example.com/shaders/missing?token=QUERY-SECRET#FRAGMENT-SECRET",
+                'vertex shader "/shaders/missing" (status 404)',
+            ],
+            // Not parsable (the port would be "pass"): no path is shown
+            ["an unparsable (unencoded credentials)", "//user:pass/word?#x@cdn.example.com/shaders/missing", "vertex shader (status 404)"],
+        ])("does not report the credentials, query, fragment or PreprocessUrl signature of %s shader URL", async (_kind, vertexUrl, expected) => {
             FileToolsOptions.PreprocessUrl = (url) => url + "?sig=DUMMY-SECRET&expires=1#frag-SECRET";
             const onError = vi.fn();
 
@@ -273,16 +280,20 @@ describe("Effect shader file loading", () => {
                 .mock.calls.map((call) => String(call[0]))
                 .join("\n");
             for (const text of [effect.getCompilationError(), logged]) {
-                expect(text).toContain('Unable to load vertex shader "/shaders/missing.vertex.fx" (status 404)');
-                for (const secret of ["SECRET", "user", "pass", "word", "cdn.example.com"]) {
+                expect(text).toContain(`Unable to load ${expected}`);
+                for (const secret of ["SECRET", "user", "pass", "word", "cdn.example.com", "token", "?", "#"]) {
                     expect(text).not.toContain(secret);
                 }
             }
         });
 
-        it("reports a processing error of loaded files as it is, not as a failed file load", async () => {
-            const processingError = new Error("processFinalCode failed on the vertex stage");
+        it.each([
+            ["an Error", new Error("processFinalCode failed on the vertex stage"), "processFinalCode failed on the vertex stage"],
+            ["a non-Error object with a numeric message", { message: 404 }, "404"],
+            ["a string", "processFinalCode failed", "processFinalCode failed"],
+        ])("reports a processing error of loaded files (%s thrown) as a string, not as a failed file load", async (_kind, processingError, expectedText) => {
             const onError = vi.fn();
+            const onErrorCallback = vi.fn();
 
             const effect = new Effect(
                 { vertex: "./loaded", fragment: "./alsoLoaded" },
@@ -291,6 +302,7 @@ describe("Effect shader file loading", () => {
                     uniformsNames: [],
                     samplers: [],
                     defines: "",
+                    onError: onErrorCallback,
                     processFinalCode: (type: string, code: string) => {
                         if (type === "vertex") {
                             throw processingError;
@@ -308,9 +320,16 @@ describe("Effect shader file loading", () => {
             FakeXhr.Requests[1].respond(200, "void main() { gl_FragColor = vec4(1.0); }");
 
             await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
-            expect(await result).toBe(processingError);
+            const rejection = await result;
+            expect(rejection).toBeInstanceOf(Error);
+            expect(rejection.message).toBe(expectedText);
+            // A real Error is kept intact, any other thrown value is wrapped
+            expect(rejection === processingError).toBe(processingError instanceof Error);
             const error = effect.getCompilationError();
-            expect(error).toContain("processFinalCode failed on the vertex stage");
+            expect(typeof error).toBe("string");
+            expect(error).toContain(expectedText);
+            // The error callback of the effect options receives the same string
+            expect(onErrorCallback).toHaveBeenCalledExactlyOnceWith(effect, error);
             expect(error).not.toContain("Unable to load");
             expect(error).not.toContain("status 200");
         });
