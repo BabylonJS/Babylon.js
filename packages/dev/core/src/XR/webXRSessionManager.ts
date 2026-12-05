@@ -7,7 +7,7 @@ import { type WebXRRenderTarget } from "./webXRTypes";
 import { WebXRManagedOutputCanvas, WebXRManagedOutputCanvasOptions } from "./webXRManagedOutputCanvas";
 import { type IWebXRRenderTargetTextureProvider, type WebXRLayerRenderTargetTextureProvider } from "./webXRRenderTargetTextureProvider";
 import { type Viewport } from "../Maths/math.viewport";
-import { type WebXRLayerWrapper } from "./webXRLayerWrapper";
+import { type WebXRLayerWrapper, type WebXRSupportedLayerType } from "./webXRLayerWrapper";
 import { NativeXRLayerWrapper, NativeXRRenderTarget } from "./native/nativeXRRenderTarget";
 import { WebXRWebGLLayerWrapper } from "./webXRWebGLLayer";
 import {
@@ -22,6 +22,10 @@ import {
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
+// XRSession.updateRenderState returns nothing per the WebXR spec; some runtimes return a promise.
+function IsPromiseLike(value: unknown): value is PromiseLike<void> {
+    return typeof value === "object" && value !== null && typeof Reflect.get(value, "then") === "function";
+}
 /**
  * Manages an XRSession to work with Babylon's engine
  * @see https://doc.babylonjs.com/features/featuresDeepDive/webXR/webXRSessionManagers
@@ -38,6 +42,56 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _onEngineDisposedObserver: Nullable<Observer<AbstractEngine>>;
     private _sessionCleanup: Nullable<() => void> = null;
     private _referenceSpaceInitialized = false;
+    /**
+     * The render state requests that set layers in the current session, see {@link _requestRenderState}.
+     */
+    private _layerRequests: Nullable<{
+        session: XRSession;
+        /** The layers of the last accepted request, or null until a request is accepted. */
+        accepted: Nullable<XRLayer[]>;
+        /** Every layer of a request accepted in this session, see {@link _isLayerInUse}. */
+        everAccepted: WeakSet<XRLayer>;
+        acceptedId: number;
+        nextId: number;
+        /** The layers of each request that the session has neither accepted nor rejected yet, oldest first. */
+        pending: Array<{ layers: XRLayer[]; id: number }>;
+        /** Settles once every pending request has settled. */
+        settled: Nullable<Promise<void>>;
+        /**
+         * Layer edits waiting for the pending requests to settle, oldest first, with the layer each can add (recorded when it
+         * is queued, so that checking a layer in an XR frame replays no edit, see {@link _isLayerInUse}).
+         */
+        queued: Array<{
+            edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>;
+            onSettled?: (accepted: boolean) => void;
+            adds: Nullable<XRLayer>;
+            stillAdds?: () => boolean;
+        }>;
+    }> = null;
+    /**
+     * The base layer to switch to once the render state that holds it is in effect, with the XR frame (and its timestamp)
+     * in which the session accepted that render state. See {@link _useBaseLayerWrapperWhenInEffect}.
+     */
+    private _pendingBaseLayer: Nullable<{ wrappedLayer: Nullable<WebXRLayerWrapper>; frame: Nullable<XRFrame>; timestamp: number }> = null;
+    /**
+     * Whether the render state in effect in the current XR frame holds another layer in place of the base layer (the app
+     * set layers of its own): the session does not compose the base layer, and the runtime rejects a request for its
+     * sub-images. Updated when an XR frame starts, see {@link _applyPendingBaseLayer}.
+     */
+    private _baseLayerNotInEffect = false;
+    /**
+     * Layer wrappers to dispose once the session no longer uses their layers, with the last XR frame (and its timestamp)
+     * in which the session could still use them. The session manager owns them, so they outlive the feature that retired
+     * them (detached, disposed or replaced by a new instance).
+     */
+    private _retiredLayers: Array<{ wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>; frame: Nullable<XRFrame>; timestamp: number }> = [];
+    private _removeRetirementObservers: Nullable<() => void> = null;
+    /**
+     * Whether the session manager confirmed that the session it cleaned up has ended. It is false while cleaning up after
+     * `session.end()` failed, when the runtime may still be running the session.
+     * @internal
+     */
+    public _sessionEndConfirmed = true;
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -67,6 +121,13 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * Fires when the xr session is ended either by the device or manually done
      */
     public onXRSessionEnded: Observable<any> = new Observable<any>();
+    /**
+     * Notified once the session has ended, after {@link onXRSessionEnded}, whether the session's end event or the
+     * manager's own cleanup ended it. Unlike the public observables, {@link dispose} does not clear it: dispose() starts an
+     * asynchronous exit and clears those before it completes. Observers release what they hold for the session.
+     * @internal
+     */
+    public readonly _onSessionCleanupObservable = new Observable<void>();
     /**
      * Fires when the xr session is initialized: right after requestSession was called and returned with a successful result
      */
@@ -145,6 +206,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             // Set the scene's pointer camera to null to stop the XR camera being used for picking.
             scene.cameraToUseForPointers = null;
         });
+        // Don't keep the ended session and its layers alive until the next one.
+        this._onSessionCleanupObservable.add(() => {
+            this._layerRequests = null;
+            this._pendingBaseLayer = null;
+            this._baseLayerNotInEffect = false;
+        });
     }
 
     /**
@@ -202,6 +269,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 await this.session.end();
             } catch {
                 Logger.Warn("Could not end XR session.");
+                this._sessionEndConfirmed = false;
             }
             try {
                 this._sessionCleanup?.();
@@ -219,7 +287,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns whether the operation was successful
      */
     public trySetViewportForView(viewport: Viewport, view: XRView): boolean {
-        return this._baseLayerRTTProvider?.trySetViewportForView(viewport, view) || false;
+        return this._eyeRTTProvider?.trySetViewportForView(viewport, view) || false;
     }
 
     /**
@@ -228,7 +296,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns the render target for the specified eye or null if not available
      */
     public getRenderTargetTextureForEye(eye: XREye): Nullable<RenderTargetTexture> {
-        return this._baseLayerRTTProvider?.getRenderTargetTextureForEye(eye) || null;
+        return this._eyeRTTProvider?.getRenderTargetTextureForEye(eye) || null;
     }
 
     /**
@@ -237,7 +305,15 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @returns the render target for the specified view or null if not available
      */
     public getRenderTargetTextureForView(view: XRView): Nullable<RenderTargetTexture> {
-        return this._baseLayerRTTProvider?.getRenderTargetTextureForView(view) || null;
+        return this._eyeRTTProvider?.getRenderTargetTextureForView(view) || null;
+    }
+
+    /**
+     * The base layer's render target provider, or null in an XR frame whose render state does not hold the base layer:
+     * the camera then has no eye render target, as in a session without a base layer.
+     */
+    private get _eyeRTTProvider(): Nullable<WebXRLayerRenderTargetTextureProvider> {
+        return this._baseLayerNotInEffect ? null : this._baseLayerRTTProvider;
     }
 
     /**
@@ -399,6 +475,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
         }
 
         this.session = session;
+        this._layerRequests = null;
+        this._pendingBaseLayer = null;
+        this._baseLayerNotInEffect = false;
+        // No XR frame of this session has started yet (see _useBaseLayerWrapperWhenInEffect).
+        this.currentFrame = null;
+        this._sessionEndConfirmed = true;
         this._referenceSpaceInitialized = false;
         this._sessionMode = xrSessionMode;
         this.inXRSession = true;
@@ -418,8 +500,12 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             const engine = this._engine;
 
             try {
-                // Notify frame observers
-                this.onXRSessionEnded.notifyObservers(null);
+                try {
+                    // Notify frame observers
+                    this.onXRSessionEnded.notifyObservers(null);
+                } finally {
+                    this._onSessionCleanupObservable.notifyObservers();
+                }
             } finally {
                 try {
                     if (engine && !engine.isDisposed) {
@@ -500,7 +586,9 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 this.currentTimestamp = timestamp;
                 if (xrFrame) {
                     this.inXRFrameLoop = true;
-                    const framebufferDimensionsObject = this._baseLayerRTTProvider?.getFramebufferDimensions() || null;
+                    // Before reading the base layer's framebuffer dimensions for this frame.
+                    this._applyPendingBaseLayer(xrFrame);
+                    const framebufferDimensionsObject = this._eyeRTTProvider?.getFramebufferDimensions() || null;
                     // equality can be tested as it should be the same object
                     if (this._engine.framebufferDimensionsObject !== framebufferDimensionsObject) {
                         this._engine.framebufferDimensionsObject = framebufferDimensionsObject;
@@ -559,6 +647,515 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
+     * The layers of the render state most recently accepted in this session through {@link updateRenderState} or
+     * {@link updateRenderStateAsync}. A render state update takes effect when the next XR frame starts, so until then
+     * `session.renderState` still holds the previous layers. Rejected and still pending updates are not included.
+     * @internal
+     */
+    public get _requestedRenderStateLayers(): readonly XRLayer[] {
+        const requests = this._layerRequests;
+        return (requests && requests.session === this.session ? requests.accepted : null) ?? this.session?.renderState?.layers ?? [];
+    }
+
+    /**
+     * Requests a render state update, and records its layers once the session accepts it: when the call returns, or, for
+     * runtimes that return a promise, when that promise resolves (in request order). A rejected update is not recorded.
+     * @param state the render state to request
+     * @param onSettled for a request that sets layers or a base layer: called once the session accepted the request (true)
+     * or rejected it through the returned promise (false). A synchronous rejection throws instead.
+     * @returns what `XRSession.updateRenderState` returned
+     */
+    private _requestRenderState(state: XRRenderStateInit, onSettled?: (accepted: boolean) => void): unknown {
+        const layers = state.baseLayer ? [] : state.layers ? [...state.layers] : null;
+        // A synchronous rejection throws here, before anything is recorded.
+        const result: unknown = this.session.updateRenderState(state);
+        if (layers) {
+            let requests = this._layerRequests;
+            if (!requests || requests.session !== this.session) {
+                requests = this._layerRequests = {
+                    session: this.session,
+                    accepted: null,
+                    everAccepted: new WeakSet(),
+                    acceptedId: 0,
+                    nextId: 0,
+                    pending: [],
+                    settled: null,
+                    queued: [],
+                };
+            }
+            const id = ++requests.nextId;
+            if (IsPromiseLike(result)) {
+                const pending = { layers, id };
+                requests.pending.push(pending);
+                requests.settled = this._settleRenderStateRequestAsync(requests, requests.settled, result, pending, onSettled);
+            } else {
+                WebXRSessionManager._RecordAcceptedLayers(requests, layers);
+                if (id > requests.acceptedId) {
+                    requests.accepted = layers;
+                    requests.acceptedId = id;
+                }
+                onSettled?.(true);
+            }
+        }
+        return result;
+    }
+
+    private async _settleRenderStateRequestAsync(
+        requests: NonNullable<WebXRSessionManager["_layerRequests"]>,
+        previous: Nullable<Promise<void>>,
+        result: PromiseLike<void>,
+        pending: { layers: XRLayer[]; id: number },
+        onSettled?: (accepted: boolean) => void
+    ): Promise<void> {
+        // Settle in request order, so that an earlier request never overwrites a later one.
+        if (previous) {
+            await previous;
+        }
+        let accepted = true;
+        try {
+            await result;
+        } catch {
+            // Rejected: the caller learns of it through the promise it was given.
+            accepted = false;
+        }
+        requests.pending.splice(requests.pending.indexOf(pending), 1);
+        if (accepted) {
+            WebXRSessionManager._RecordAcceptedLayers(requests, pending.layers);
+        }
+        if (accepted && pending.id > requests.acceptedId) {
+            requests.accepted = pending.layers;
+            requests.acceptedId = pending.id;
+        }
+        if (!requests.pending.length) {
+            requests.settled = null;
+        }
+        // Once the session has ended, nothing the request asked for applies anymore.
+        const current = this._layerRequests === requests;
+        try {
+            onSettled?.(accepted && current);
+        } catch (error) {
+            // Later requests settle after this one: keep the chain going.
+            Logger.Warn(["Could not apply a render state update.", error]);
+        }
+        if (current && !requests.settled) {
+            this._runQueuedLayerEdits(requests);
+        }
+    }
+
+    /**
+     * Edits the layers of the render state: `edit` receives the layers of the last accepted request and returns the new
+     * list, or null to leave the render state as it is. While earlier requests are pending, the edit waits until they are
+     * accepted or rejected, so that it starts from the render state the session settled on and never overwrites a newer
+     * request. A rejected edit is logged; the layers it took out stay in the render state.
+     * @param edit computes the new layers from the current ones, or throws if they would be invalid, which rejects the edit; it
+     * must not have side effects, see {@link _projectedRenderStateLayers}
+     * @param onSettled called with true once the session accepted the edit (or the edit left the render state as it was),
+     * or with false once the session rejected it or ended before it applied. Not called outside a session.
+     * @param adds the only layer the edit can put in the render state, if any: every other layer of its result is in the
+     * layers it receives
+     * @param stillAdds whether the edit still adds `adds` when it runs (it can wait for earlier requests to settle)
+     * @internal
+     */
+    public _editRenderStateLayers(
+        edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>,
+        onSettled?: (accepted: boolean) => void,
+        adds: Nullable<XRLayer> = null,
+        stillAdds?: () => boolean
+    ): void {
+        if (!this.session || !this.inXRSession) {
+            return;
+        }
+        const requests = this._layerRequests;
+        if (requests && requests.session === this.session && (requests.settled || requests.queued.length)) {
+            requests.queued.push({ edit, onSettled, adds, stillAdds });
+            return;
+        }
+        this._runLayerEdit(edit, onSettled);
+    }
+
+    private _runLayerEdit(edit: (layers: readonly XRLayer[]) => Nullable<XRLayer[]>, onSettled?: (accepted: boolean) => void): void {
+        let layers: Nullable<XRLayer[]>;
+        try {
+            layers = edit(this._requestedRenderStateLayers);
+        } catch (error) {
+            // The layers the edit computed are invalid (for example, too many): it is rejected without a request.
+            Logger.Warn(["Could not apply a render state update.", error]);
+            onSettled?.(false);
+            return;
+        }
+        if (!layers) {
+            onSettled?.(true);
+            return;
+        }
+        let settled = false;
+        try {
+            this._requestRenderState({ layers }, (accepted) => {
+                settled = true;
+                if (!accepted) {
+                    Logger.Warn("The XR session rejected a render state update.");
+                }
+                onSettled?.(accepted);
+            });
+        } catch (error) {
+            if (settled) {
+                // Accepted, and applying it threw: like a promise-returning host, don't report it as rejected as well.
+                Logger.Warn(["Could not apply a render state update.", error]);
+                return;
+            }
+            Logger.Warn(["The XR session rejected a render state update.", error]);
+            onSettled?.(false);
+        }
+    }
+
+    private _runQueuedLayerEdits(requests: NonNullable<WebXRSessionManager["_layerRequests"]>): void {
+        // An edit that makes a request the session answers with a promise waits for it again.
+        while (requests.queued.length && !requests.settled && this._layerRequests === requests && this.inXRSession) {
+            const queued = requests.queued.shift()!;
+            this._runLayerEdit(queued.edit, queued.onSettled);
+        }
+    }
+
+    /**
+     * The layers of the render state once every pending request is accepted and every queued edit applies: what the
+     * session will compose if nothing is rejected. Use it to check limits before adding a layer.
+     * @internal
+     */
+    public get _projectedRenderStateLayers(): readonly XRLayer[] {
+        let layers = this._requestedRenderStateLayers;
+        const requests = this._layerRequests;
+        if (requests && requests.session === this.session) {
+            const latest = requests.pending.length ? requests.pending[requests.pending.length - 1] : null;
+            if (latest && latest.id > requests.acceptedId) {
+                layers = latest.layers;
+            }
+            for (const queued of requests.queued) {
+                try {
+                    layers = queued.edit(layers) ?? layers;
+                } catch {
+                    // The edit will be rejected when it runs, leaving the layers as they are.
+                }
+            }
+        }
+        return layers;
+    }
+
+    /**
+     * Disposes a layer wrapper that the session no longer uses. If a step of its disposal throws, the wrapper still releases
+     * what it can (disposing it again retries the rest) and the error is logged, so that the caller goes on releasing the
+     * others.
+     * @param wrappedLayer the layer wrapper to dispose
+     * @param destroyNativeLayer false to leave its native layer alone, because the runtime may still be composing it
+     */
+    private static _DisposeLayerWrapper(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>, destroyNativeLayer: boolean): void {
+        try {
+            if (destroyNativeLayer) {
+                wrappedLayer.dispose();
+            } else {
+                wrappedLayer._disposeKeepingNativeLayer();
+            }
+        } catch (error) {
+            Logger.Warn(["Could not dispose an XR layer wrapper.", error]);
+        }
+    }
+
+    private static _RecordAcceptedLayers(requests: NonNullable<WebXRSessionManager["_layerRequests"]>, layers: readonly XRLayer[]): void {
+        for (const layer of layers) {
+            requests.everAccepted.add(layer);
+        }
+    }
+
+    private static async _WarnIfRejectedAsync(result: PromiseLike<void>): Promise<void> {
+        try {
+            await result;
+        } catch {
+            Logger.Warn("The XR session rejected a render state update.");
+        }
+    }
+
+    /**
+     * Whether the session may still use a layer: it is the base layer, in the render state in effect, in the last
+     * accepted request, in a request the session has not settled yet, or added by an edit waiting for those requests
+     * (see {@link _editRenderStateLayers}).
+     * A runtime that does not report the layers it composes (no `session.renderState.layers`) may compose a layer that the
+     * app put in the render state on the XRSession directly, which cannot be seen. A layer that no request accepted through
+     * this session manager in this session included is therefore in use until the session ends; once one did, the last
+     * accepted request tells (a later request replaces the whole list).
+     * @param wrappedLayer the layer wrapper to check
+     * @returns whether the session may still use the layer
+     */
+    private _isLayerInUse(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): boolean {
+        if (wrappedLayer === this._baseLayerWrapper) {
+            return true;
+        }
+        const layer = wrappedLayer.layer;
+        const effective = this.session?.renderState?.layers;
+        if ((effective && effective.includes(layer)) || this._requestedRenderStateLayers.includes(layer)) {
+            return true;
+        }
+        const requests = this._layerRequests;
+        const recorded = requests && requests.session === this.session ? requests : null;
+        if (!effective && !recorded?.everAccepted.has(layer)) {
+            return true;
+        }
+        if (recorded) {
+            for (const pending of recorded.pending) {
+                if (pending.layers.includes(layer)) {
+                    return true;
+                }
+            }
+            // An edit waiting for the pending requests to settle can still put the layer in the render state: destroyed
+            // before that, the request would hold a destroyed layer. Each queued edit recorded the layer it can add, so this
+            // runs every XR frame without replaying the edits (an edit otherwise only keeps or takes out layers).
+            for (const queued of recorded.queued) {
+                if (queued.adds === layer && (!queued.stillAdds || queued.stillAdds())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Disposes a layer wrapper once the session no longer uses its layer.
+     * `updateRenderState` takes effect when the next XR frame starts, and destroying a layer that is still in the render
+     * state in effect can crash the runtime. During a session, the wrapper is disposed when an XR frame starts after the
+     * frame in which the session stopped using it (see {@link _isLayerInUse}), or when the session ends, however it ends.
+     * A session that never ends (for example, `session.end()` never settles) is still using its layers, so they stay until
+     * it ends. Outside a session, it is disposed now; if ending the session failed, the runtime may still be composing the
+     * layer, so only what Babylon owns is released.
+     * @param wrappedLayer the layer wrapper to dispose
+     * @internal
+     */
+    public _retireLayerWrapper(wrappedLayer: WebXRLayerWrapper<WebXRSupportedLayerType>): void {
+        if (!this.inXRSession) {
+            WebXRSessionManager._DisposeLayerWrapper(wrappedLayer, this._sessionEndConfirmed);
+            return;
+        }
+        if (this._isLayerWrapperRetired(wrappedLayer)) {
+            return;
+        }
+        this._retiredLayers.push({ wrappedLayer, frame: this.currentFrame, timestamp: this.currentTimestamp });
+        this._observeFrameStarts();
+    }
+
+    /**
+     * Makes a layer the base layer, whose render target provider feeds the WebXR camera, once the render state that holds
+     * it is in effect: a render state update takes effect when the next XR frame starts, and until then the session keeps
+     * composing the previous base layer. Call it once the session accepted that render state.
+     * An accepted render state is the session's pending render state until an XR animation frame applies it (WebXR Device
+     * API, 4.1 "XRSession" and 4.3 "Animation Frames"), so this holds before the first XR frame as well: a base layer that is
+     * already registered stays until a frame starts with the new one in effect.
+     * @param wrappedLayer the new base layer
+     * @internal
+     */
+    public _useBaseLayerWrapperWhenInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): void {
+        if (!this.inXRSession || (!this.currentFrame && !this._baseLayerWrapper)) {
+            // No XR frame of this session has started yet and there is no base layer to keep: the first frame uses the new
+            // render state, unless a later update supersedes it before that frame, which the start of every frame checks
+            // (see _applyPendingBaseLayer).
+            this._pendingBaseLayer = null;
+            this._switchBaseLayer(wrappedLayer);
+            return;
+        }
+        this._pendingBaseLayer = { wrappedLayer, frame: this.currentFrame, timestamp: this.currentTimestamp };
+        this._observeFrameStarts();
+    }
+
+    private _switchBaseLayer(wrappedLayer: Nullable<WebXRLayerWrapper>): void {
+        // A retired base layer's wrapper keeps its render target provider, and disposes it once the session no longer
+        // renders through it: replacing the base layer must not dispose it now.
+        const previous = this._baseLayerWrapper;
+        if (previous === wrappedLayer) {
+            // Unchanged (the app restored the registered base layer, for example): it keeps its provider, retired or not.
+            return;
+        }
+        if (previous && this._isLayerWrapperRetired(previous) && this._baseLayerRTTProvider === previous.renderTargetTextureProvider) {
+            this._baseLayerRTTProvider = null;
+        }
+        this._setBaseLayerWrapper(wrappedLayer);
+    }
+
+    /**
+     * Observes the start of every XR frame (first, so that the camera renders through the base layer in effect) and the
+     * end of the session, while a base layer switch is pending or a layer is retired.
+     */
+    private _observeFrameStarts(): void {
+        if (!this._removeRetirementObservers) {
+            const disposeAll = () => {
+                this._pendingBaseLayer = null;
+                this._baseLayerNotInEffect = false;
+                this._disposeRetiredLayers(null);
+            };
+            const frameObserver = this.onXRFrameObservable.add((frame) => this._onFrameStart(frame), undefined, true);
+            const sessionEndedObserver = this.onXRSessionEnded.add(disposeAll);
+            // dispose() clears the public observables before the session it ends has ended; this one survives that.
+            const sessionCleanupObserver = this._onSessionCleanupObservable.add(disposeAll);
+            this._removeRetirementObservers = () => {
+                this.onXRFrameObservable.remove(frameObserver);
+                this.onXRSessionEnded.remove(sessionEndedObserver);
+                this._onSessionCleanupObservable.remove(sessionCleanupObserver);
+            };
+        }
+    }
+
+    /**
+     * @param wrappedLayer a layer wrapper
+     * @returns whether the wrapper is waiting to be disposed once the session stops using its layer
+     * @internal
+     */
+    public _isLayerWrapperRetired(wrappedLayer: Nullable<WebXRLayerWrapper<WebXRSupportedLayerType>>): boolean {
+        if (wrappedLayer) {
+            for (const retired of this._retiredLayers) {
+                if (retired.wrappedLayer === wrappedLayer) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param layer an XR layer
+     * @returns the wrapper of the layer if it is waiting to be disposed once the session stops using it, null otherwise
+     * @internal
+     */
+    public _getRetiredLayerWrapper(layer: XRLayer): Nullable<WebXRLayerWrapper<WebXRSupportedLayerType>> {
+        for (const retired of this._retiredLayers) {
+            if (retired.wrappedLayer.layer === layer) {
+                return retired.wrappedLayer;
+            }
+        }
+        return null;
+    }
+
+    private _onFrameStart(frame: XRFrame): void {
+        this._applyPendingBaseLayer(frame);
+        this._disposeRetiredLayers(frame);
+    }
+
+    /**
+     * Switches to the pending base layer once a frame after the one in which the session accepted it starts with a render
+     * state that holds it (see {@link _isBaseLayerInEffect}). A later accepted update can supersede that render state
+     * before it takes effect (the app puts the previous layers back, or sets layers of its own): the camera then stays on
+     * the current base layer, and the switch stays pending until the pending layer is in effect, another base layer is
+     * requested, the pending layer is disposed or the session ends.
+     * The render state in effect may hold neither (the app set a projection layer or a base layer of its own): for as long
+     * as it does not hold the current base layer, the camera gets no eye render target, see {@link _eyeRTTProvider}.
+     * @param frame the XR frame that is starting
+     */
+    private _applyPendingBaseLayer(frame: XRFrame): void {
+        const pending = this._pendingBaseLayer;
+        // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        if (pending && (pending.frame !== frame || pending.timestamp !== this.currentTimestamp) && this._isBaseLayerInEffect(pending.wrappedLayer)) {
+            this._pendingBaseLayer = null;
+            this._switchBaseLayer(pending.wrappedLayer);
+            this._baseLayerNotInEffect = false;
+            return;
+        }
+        // Every update accepted so far was accepted before this frame started.
+        this._baseLayerNotInEffect = !!this._baseLayerWrapper && !this._isBaseLayerInEffect(this._baseLayerWrapper);
+    }
+
+    /**
+     * Whether the render state that makes a layer the base layer is in effect, when a frame starts after the one in which
+     * the session accepted it.
+     * A runtime that reports the layers it composes (`session.renderState` names a base layer or at least one layer)
+     * answers directly: the layer is in effect only if that render state holds it, whatever else was requested since.
+     * Otherwise (a runtime without `renderState.layers`, or one that composes nothing at the moment) only timing is left: an
+     * accepted render state applies when the next frame starts, unless a later request accepted through this session
+     * manager replaced its layers with others. An update made directly on the XRSession cannot be seen in that case.
+     * @param wrappedLayer the pending base layer, or null for a render state without layers
+     * @returns whether the camera can render through the layer in this frame
+     */
+    private _isBaseLayerInEffect(wrappedLayer: Nullable<WebXRLayerWrapper>): boolean {
+        const layer = wrappedLayer?.layer;
+        if (layer) {
+            return this._isLayerInEffect(layer);
+        }
+        // A render state without layers is in effect unless the runtime reports one with layers.
+        const renderState = this.session?.renderState;
+        return !(renderState && (renderState.baseLayer || renderState.layers?.length));
+    }
+
+    /**
+     * Whether a layer is in the render state in effect, from a frame after the one in which the session accepted the
+     * render state that adds it, with the same rule as {@link _isBaseLayerInEffect}: what the runtime reports if it names a
+     * base layer or a layer, otherwise the layers of the last request accepted through this session manager.
+     * @param layer the layer to check
+     * @returns whether the session composes the layer in this frame
+     * @internal
+     */
+    public _isLayerInEffect(layer: XRLayer): boolean {
+        const renderState = this.session?.renderState;
+        const effective = renderState?.layers;
+        if (renderState && (renderState.baseLayer || (effective && effective.length))) {
+            return renderState.baseLayer === layer || !!effective?.includes(layer);
+        }
+        const requests = this._layerRequests;
+        const accepted = requests && requests.session === this.session ? requests.accepted : null;
+        // A base layer request records no layers.
+        return !accepted || !accepted.length || accepted.includes(layer);
+    }
+
+    /**
+     * Disposes the retired wrappers that the session can no longer use.
+     * @param frame the XR frame that is starting, or null to dispose every retired wrapper (the session ended)
+     */
+    private _disposeRetiredLayers(frame: Nullable<XRFrame>): void {
+        // Some hosts pass the same XRFrame object to every frame callback, so the frame timestamp tells frames apart as well.
+        const timestamp = this.currentTimestamp;
+        // Runs at the start of every XR frame while anything is retired, so it compacts the queue in place and only
+        // allocates when something is released.
+        const retiredLayers = this._retiredLayers;
+        let ready: Nullable<Array<WebXRLayerWrapper<WebXRSupportedLayerType>>> = null;
+        let kept = 0;
+        for (let index = 0; index < retiredLayers.length; index++) {
+            const retired = retiredLayers[index];
+            let keep = false;
+            if (frame) {
+                if (this._isLayerInUse(retired.wrappedLayer)) {
+                    // Still in use in this frame.
+                    retired.frame = frame;
+                    retired.timestamp = timestamp;
+                    keep = true;
+                } else if (retired.frame === frame && retired.timestamp === timestamp) {
+                    // Left the render state during this frame, so it is still in the render state of this frame.
+                    keep = true;
+                }
+            }
+            if (keep) {
+                retiredLayers[kept++] = retired;
+            } else {
+                (ready ??= []).push(retired.wrappedLayer);
+            }
+        }
+        if (ready) {
+            retiredLayers.length = kept;
+            const pendingBaseLayer = this._pendingBaseLayer?.wrappedLayer;
+            if (pendingBaseLayer && ready.includes(pendingBaseLayer)) {
+                // Disposed before the render state with it took effect: it never will.
+                this._pendingBaseLayer = null;
+            }
+        }
+        if (!kept && !this._pendingBaseLayer && !this._baseLayerNotInEffect && this._removeRetirementObservers) {
+            this._removeRetirementObservers();
+            this._removeRetirementObservers = null;
+        }
+        if (!ready) {
+            return;
+        }
+        // If ending the session failed, the runtime may still be composing these layers: release only what Babylon owns.
+        const destroyNativeLayers = !!frame || this._sessionEndConfirmed;
+        for (const wrappedLayer of ready) {
+            if (wrappedLayer === this._baseLayerWrapper && this._baseLayerRTTProvider === wrappedLayer.renderTargetTextureProvider) {
+                // The wrapper disposes its provider: the session cleanup must not dispose it a second time.
+                this._baseLayerRTTProvider = null;
+            }
+            WebXRSessionManager._DisposeLayerWrapper(wrappedLayer, destroyNativeLayers);
+        }
+    }
+
+    /**
      * Updates the render state of the session.
      * Note that this is deprecated in favor of WebXRSessionManager.updateRenderState().
      * @param state state to set
@@ -566,7 +1163,25 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @deprecated Use updateRenderState() instead.
      */
     public async updateRenderStateAsync(state: XRRenderState): Promise<void> {
-        return await this.session.updateRenderState(state);
+        const baseLayerWrapper = state.baseLayer ? this._wrapBaseLayer(state.baseLayer) : null;
+        await this._requestRenderState(
+            state,
+            baseLayerWrapper
+                ? (accepted) => {
+                      if (accepted) {
+                          this._useBaseLayerWrapperWhenInEffect(baseLayerWrapper);
+                      }
+                  }
+                : undefined
+        );
+    }
+
+    private _wrapBaseLayer(baseLayer: XRWebGLLayer): WebXRLayerWrapper {
+        // Setting the base layer in use again keeps its wrapper, and with it the render target provider of that layer.
+        if (this._baseLayerWrapper?.layer === baseLayer) {
+            return this._baseLayerWrapper;
+        }
+        return this.isNative ? new NativeXRLayerWrapper(baseLayer) : new WebXRWebGLLayerWrapper(baseLayer);
     }
 
     /**
@@ -636,12 +1251,32 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @param state state to set
      */
     public updateRenderState(state: XRRenderStateInit): void {
-        if (state.baseLayer && state.baseLayer !== this._baseLayerWrapper?.layer) {
-            this._setBaseLayerWrapper(this.isNative ? new NativeXRLayerWrapper(state.baseLayer) : new WebXRWebGLLayerWrapper(state.baseLayer));
-        }
+        this._updateRenderState(state, state.baseLayer ? this._wrapBaseLayer(state.baseLayer) : undefined);
+    }
 
-        // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        this.session.updateRenderState(state);
+    /**
+     * Updates the render state of the session, and switches the base layer once that render state is in effect (see
+     * {@link _useBaseLayerWrapperWhenInEffect}). The camera keeps rendering through the current base layer if the session
+     * rejects the update.
+     * @param state state to set
+     * @param baseLayerWrapper the base layer of that render state, if it changes the base layer
+     * @internal
+     */
+    public _updateRenderState(state: XRRenderStateInit, baseLayerWrapper?: Nullable<WebXRLayerWrapper>): void {
+        const result = this._requestRenderState(
+            state,
+            baseLayerWrapper === undefined
+                ? undefined
+                : (accepted) => {
+                      if (accepted) {
+                          this._useBaseLayerWrapperWhenInEffect(baseLayerWrapper);
+                      }
+                  }
+        );
+        if (IsPromiseLike(result)) {
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises
+            WebXRSessionManager._WarnIfRejectedAsync(result);
+        }
     }
 
     /**
