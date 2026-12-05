@@ -25,3 +25,7 @@ declare module "monaco-editor/esm/vs/base/common/color.js" {
     export const Color: any;
     export const HSLA: any;
 }
+
+declare module "monaco-editor/languages/features/typescript/lib/typescriptServices" {
+    export const typescript: typeof import("typescript");
+}
