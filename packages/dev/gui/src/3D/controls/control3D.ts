@@ -445,9 +445,31 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     }
 
     /**
+     * Releases the control for a pointer whose press was canceled. The release is not a click. Only that pointer lets go:
+     * the control stays down, without a pointer up, for as long as another pointer holds it.
+     * @param pointerId the pointer whose press was canceled
      * @internal
      */
-    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number): boolean {
+    public _cancelPointerDown(pointerId: number) {
+        // A pointer the control no longer counts as down (e.g. forcePointerUp() released it) has nothing to let go: releasing
+        // it anyway would take a press away from another pointer.
+        const count = this._downPointerIds[pointerId];
+        if (!(count > 0)) {
+            return;
+        }
+        // Only the downs counted on entry are released, in one pointer up whose bookkeeping is done before its observers run:
+        // a press one of them starts for this pointer is a new one, which stays down.
+        if (count > 1) {
+            this._downPointerIds[pointerId] = 1;
+            this._downCount = Math.max(this._downCount - (count - 1), 1);
+        }
+        this._onPointerUp(this, Vector3.Zero(), pointerId, 0, false);
+    }
+
+    /**
+     * @internal
+     */
+    public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number, notifyClick = true): boolean {
         if (this._isTouchButton3D(this) && originMeshPosition) {
             type = this._generatePointerEventType(type, originMeshPosition, this._downCount);
         }
@@ -476,10 +498,13 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
         }
 
         if (type === PointerEventTypes.POINTERUP || type === PointerEventTypes.POINTERDOUBLETAP) {
-            if (this._host._lastControlDown[pointerId]) {
-                this._host._lastControlDown[pointerId]._onPointerUp(this, pickedPoint, pointerId, buttonIndex, true);
+            const lastControlDown = this._host._lastControlDown[pointerId];
+            if (lastControlDown) {
+                // Forgotten before the control's observers run: a press one of them starts for this pointer is a new one
+                delete this._host._lastControlDown[pointerId];
+                this._host._pointerUpTookPress = true;
+                lastControlDown._onPointerUp(this, pickedPoint, pointerId, buttonIndex, notifyClick);
             }
-            delete this._host._lastControlDown[pointerId];
             return true;
         }
 

@@ -518,6 +518,30 @@ describe("WebXRControllerPointerSelection", () => {
             expect(frame()).toBe(main);
         });
 
+        // What GUI3DManager.dispose() does on a live XR scene: the next frames must not bring an empty overlay back.
+        it("does not create a replacement utility layer once the default one is disposed", () => {
+            const frame = prepareFrame();
+            const main = createPick(2);
+            vi.spyOn(scene, "pickWithRay").mockReturnValue(main);
+            const layer = UtilityLayerRenderer._CreateDefaultUtilityLayerFromScene(scene);
+            const utility = createPick(1);
+            const utilityPick = vi.spyOn(layer.utilityLayerScene, "pickWithRay").mockReturnValue(utility);
+            expect(frame()).toBe(utility);
+            const afterCameraRenderObservers = scene.onAfterRenderCameraObservable.observers.length;
+            const created = vi.spyOn(UtilityLayerRenderer, "_CreateDefaultUtilityLayerFromScene");
+
+            layer.dispose();
+            utilityPick.mockClear();
+            for (let i = 0; i < 3; i++) {
+                expect(frame()).toBe(main);
+            }
+
+            expect(created).not.toHaveBeenCalled();
+            expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
+            expect(utilityPick).not.toHaveBeenCalled();
+            expect(scene.onAfterRenderCameraObservable.observers.filter((observer) => !observer._willBeUnregistered).length).toBe(afterCameraRenderObservers - 1);
+        });
+
         it("picks the custom utility scene instead of the default", () => {
             const defaultPick = vi.spyOn(UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene, "pickWithRay");
             const customScene = new Scene(engine);
@@ -682,9 +706,10 @@ describe("WebXRControllerPointerSelection", () => {
                 const frame = prepareFrame();
                 defaultLayerFor(scene).dispose();
 
-                // the disposed utility scene is still the default layer: it has nothing left to pick
-                expect(UtilityLayerRenderer._DefaultUtilityLayer!.utilityLayerScene.isDisposed).toBe(true);
+                // the disposed layer is no longer the default one, and picking does not create another
+                expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
                 expect(frame()).toBe(main);
+                expect(UtilityLayerRenderer._DefaultUtilityLayer).toBeNull();
             });
         });
     });
