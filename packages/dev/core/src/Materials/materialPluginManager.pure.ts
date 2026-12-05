@@ -39,6 +39,11 @@ export class MaterialPluginManager {
     /** Map a plugin class name to a #define name (used in the vertex/fragment shaders as a marker of the plugin usage) */
     private static _MaterialPluginClassToMainDefine: { [name: string]: string } = {};
     private static _MaterialPluginCounter: number = 0;
+    /** Map the uniform declarations of the plugins of a material, in plugin order, to the value of the layout define */
+    private static _UniformLayoutIds: { [layout: string]: number } = {};
+    private static _UniformLayoutCounter: number = 0;
+    /** Define whose value identifies the uniform declarations of the plugins, part of the identity of the effect in the effect cache */
+    private static readonly _UniformLayoutDefine = "MATERIALPLUGIN_UNIFORMLAYOUT";
 
     protected _material: Material;
     protected _scene: Scene;
@@ -69,6 +74,8 @@ export class MaterialPluginManager {
     protected _uniformList: string[];
     protected _samplerList: string[];
     protected _uboList: string[];
+    /** Value of the layout define for the current uniform declarations of the plugins (0: no declaration) */
+    protected _uniformLayoutId = 0;
 
     /**
      * Creates a new instance of the plugin manager
@@ -112,7 +119,9 @@ export class MaterialPluginManager {
 
         this._codeInjectionPoints = {};
 
-        const defineNamesFromPlugins: { [name: string]: { type: string; default: any } } = {};
+        const defineNamesFromPlugins: { [name: string]: { type: string; default: any } } = {
+            [MaterialPluginManager._UniformLayoutDefine]: { type: "number", default: 0 },
+        };
 
         for (const plugin of this._plugins) {
             // Every registered plugin (enabled or not) needs its marker: disabled plugins still add their uniforms to the UBO layout
@@ -287,6 +296,10 @@ export class MaterialPluginManager {
                     eventData.uniformBuffersNames.push(...this._uboList);
                 }
                 eventData.customCode = this._injectCustomCode(eventData, eventData.customCode);
+                // The engine caches the effects by shader names and defines. The plugins declare their uniforms in priority order, and
+                // two plugins can have the same defines in either order (two instances of a plugin class): the defines must tell the
+                // layouts apart, or an effect compiled for another order is reused and reads the uniforms at the wrong offsets
+                eventData.defines[MaterialPluginManager._UniformLayoutDefine] = this._uniformLayoutId;
                 break;
             }
 
@@ -353,6 +366,14 @@ export class MaterialPluginManager {
                 this._uboDeclaration = uboDeclaration.join("");
                 this._vertexDeclaration = vertexDeclaration.join("");
                 this._fragmentDeclaration = fragmentDeclaration.join("");
+                // the materials whose plugins declare the same uniforms in the same order share the value, and so their effects
+                const layout = this._uboDeclaration + "\0" + this._vertexDeclaration + "\0" + this._fragmentDeclaration;
+                const layoutIds = MaterialPluginManager._UniformLayoutIds;
+                let layoutId = layout.length > 2 ? layoutIds[layout] : 0;
+                if (layoutId === undefined) {
+                    layoutId = layoutIds[layout] = ++MaterialPluginManager._UniformLayoutCounter;
+                }
+                this._uniformLayoutId = layoutId;
                 break;
             }
         }

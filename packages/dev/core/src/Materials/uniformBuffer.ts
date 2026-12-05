@@ -349,6 +349,34 @@ export class UniformBuffer {
     }
 
     /**
+     * Checks that every uniform of another buffer has the same offset, size and shape in this one (an array has the same element
+     * size and length: a float[2] and a vec4[2] take the same padded size), so that this buffer can be bound to an effect compiled
+     * for the layout of the other one. The buffer does not know the scalar type of a uniform (float or int). A buffer created from
+     * packed data has no named uniforms: only its size can be checked
+     * @param other the buffer whose layout the effect was compiled for
+     * @returns true if this buffer can be bound in place of the other one
+     * @internal
+     */
+    public _hasCompatibleLayout(other: UniformBuffer): boolean {
+        if (!this._uniformNames.length) {
+            return (this._bufferData?.length ?? this._data.length) >= (other._bufferData?.length ?? other._data.length);
+        }
+        for (const name in other._uniformLocations) {
+            const arraySizes = this._uniformArraySizes[name];
+            const otherArraySizes = other._uniformArraySizes[name];
+            if (
+                this._uniformLocations[name] !== other._uniformLocations[name] ||
+                this._uniformSizes[name] !== other._uniformSizes[name] ||
+                arraySizes?.strideSize !== otherArraySizes?.strideSize ||
+                arraySizes?.arraySize !== otherArraySizes?.arraySize
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Indicates if the WebGL underlying uniform buffer is in sync
      * with the javascript cache data.
      */

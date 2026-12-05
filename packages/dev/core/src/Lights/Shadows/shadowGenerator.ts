@@ -1161,7 +1161,7 @@ export class ShadowGenerator implements IShadowGenerator {
 
                 const isTransparent = material.needAlphaBlendingForMesh(renderingMesh);
 
-                isReady = this.isReady(subMesh, hardwareInstancedRendering, isTransparent) && isReady;
+                isReady = (this.isReady(subMesh, hardwareInstancedRendering, isTransparent) || this._isLeftOutOfShadowMap(subMesh)) && isReady;
             }
 
             return isReady;
@@ -1537,7 +1537,10 @@ export class ShadowGenerator implements IShadowGenerator {
                 effect.setFloat2("softTransparentShadowSM", effectiveMesh.visibility * material.alpha, alphaFromRGB ? 1 : 0);
             }
 
+            // a buffer bound to the Material block of the depth effect by an observer of the draw is checked once they have run
+            let checkMaterialBlock = false;
             if (shadowDepthWrapper) {
+                checkMaterialBlock = shadowDepthWrapper._startMaterialBlockCheck(subMesh, effect);
                 subMesh._setMainDrawWrapperOverride(drawWrapper);
                 if (shadowDepthWrapper.standalone) {
                     shadowDepthWrapper.baseMaterial.bindForSubMesh(effectiveMesh.getWorldMatrix(), renderingMesh, subMesh);
@@ -1597,16 +1600,21 @@ export class ShadowGenerator implements IShadowGenerator {
             this.onBeforeShadowMapRenderMeshObservable.notifyObservers(renderingMesh);
             this.onBeforeShadowMapRenderObservable.notifyObservers(effect);
 
+            // without a buffer bound to its Material block, the depth effect would read the one of another draw
+            const drawn = !checkMaterialBlock || shadowDepthWrapper!._endMaterialBlockCheck(subMesh, effect);
+
             // Draw
-            renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
-                if (effectiveMesh !== renderingMesh && !isInstance) {
-                    renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    renderingMesh.transferToEffect(worldOverride);
-                } else {
-                    effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
-                    effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
-                }
-            });
+            if (drawn) {
+                renderingMesh._processRendering(effectiveMesh, subMesh, effect, material.fillMode, batch, hardwareInstancedRendering, (isInstance, worldOverride) => {
+                    if (effectiveMesh !== renderingMesh && !isInstance) {
+                        renderingMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        renderingMesh.transferToEffect(worldOverride);
+                    } else {
+                        effectiveMesh.getMeshUniformBuffer().bindToEffect(effect, "Mesh");
+                        effectiveMesh.transferToEffect(isInstance ? worldOverride : world);
+                    }
+                });
+            }
 
             if (this.forceBackFacesOnly) {
                 engine.setState(true, 0, false, false, material.cullBackFaces);
@@ -1618,15 +1626,41 @@ export class ShadowGenerator implements IShadowGenerator {
 
             // as Mesh.render and the replay path: a caster still rendered for its instances or its batch but not drawn itself
             // submits nothing, so its slot keeps last frame's bytes and must not become this frame's reference
-            if (replayable && batch.renderSelf[subMesh._id]) {
+            if (drawn && replayable && batch.renderSelf[subMesh._id]) {
                 renderingMesh._keepRecordedDraw(drawWrapper, subMesh, material, effectiveMesh, false, this._getRecordedDrawsDomain(), domainState);
             }
         } else {
-            // Need to reset refresh rate of the shadowMap
-            if (this._shadowMap) {
+            // Need to reset refresh rate of the shadowMap, unless the caster cannot be drawn before its materials change
+            if (this._shadowMap && !this._isLeftOutOfShadowMap(subMesh)) {
                 this._shadowMap.resetRefreshCounter();
             }
         }
+    }
+
+    // a caster that is not ready because it cannot be drawn before its materials change (see ShadowDepthWrapper._isLeftOutOfShadowMap):
+    // nothing to wait for
+    private _isLeftOutOfShadowMap(subMesh: SubMesh): boolean {
+        return this._shadersLoaded && !!subMesh.getMaterial()?.shadowDepthWrapper?._isLeftOutOfShadowMap(subMesh);
+    }
+
+    // whether the shadow map has nothing left to wait for to draw the sub mesh, checked in its own render passes rather than in the pass
+    // of the caller: the material it draws there can differ from the camera material (setMaterialForRenderPass)
+    private _isReadyForShadowMap(subMesh: SubMesh, useInstances: boolean): boolean {
+        const engine = this._scene.getEngine();
+        const currentRenderPassId = engine.currentRenderPassId;
+        try {
+            const renderPassIds = this._shadowMap?.renderPassIds;
+            for (const renderPassId of renderPassIds?.length ? renderPassIds : [currentRenderPassId]) {
+                engine.currentRenderPassId = renderPassId;
+                const isTransparent = subMesh.getMaterial()?.needAlphaBlendingForMesh(subMesh.getMesh()) ?? false;
+                if (!this.isReady(subMesh, useInstances, isTransparent) && !this._isLeftOutOfShadowMap(subMesh)) {
+                    return false;
+                }
+            }
+        } finally {
+            engine.currentRenderPassId = currentRenderPassId;
+        }
+        return true;
     }
 
     protected _applyFilterValues(): void {
@@ -1686,13 +1720,7 @@ export class ShadowGenerator implements IShadowGenerator {
                 return;
             }
 
-            while (
-                this.isReady(
-                    subMeshes[currentIndex],
-                    localOptions.useInstances,
-                    subMeshes[currentIndex].getMaterial()?.needAlphaBlendingForMesh(subMeshes[currentIndex].getMesh()) ?? false
-                )
-            ) {
+            while (this._isReadyForShadowMap(subMeshes[currentIndex], localOptions.useInstances)) {
                 currentIndex++;
                 if (currentIndex >= subMeshes.length) {
                     if (onCompiled) {
