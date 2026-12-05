@@ -127,6 +127,12 @@ describe("WebGPUTextureManager raw data uploads", () => {
             expect(submit).toHaveBeenCalledOnce();
         });
 
+        it.each([NaN, -Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])("rejects invalid limits (%s) at initialization", (limit) => {
+            expect(() => createManager({ maxWriteTextureUploadSize: limit })).toThrow(RangeError);
+            WebGPUTextureManager.MaxWriteTextureUploadSize = limit;
+            expect(() => createManager()).toThrow(RangeError);
+        });
+
         it.each([
             // option, data size, path
             [0, 512, "staging"],

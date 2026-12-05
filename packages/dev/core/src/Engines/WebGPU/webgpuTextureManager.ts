@@ -555,7 +555,11 @@ export class WebGPUTextureManager {
         this._device = device;
         this._bufferManager = bufferManager;
         this._enabledExtensions = enabledExtensions;
-        this._maxWriteTextureUploadSize = engine._options?.maxWriteTextureUploadSize ?? WebGPUTextureManager.MaxWriteTextureUploadSize;
+        const maxWriteSize = engine._options?.maxWriteTextureUploadSize ?? WebGPUTextureManager.MaxWriteTextureUploadSize;
+        if (maxWriteSize !== Infinity && (!Number.isSafeInteger(maxWriteSize) || maxWriteSize < 0)) {
+            throw new RangeError("maxWriteTextureUploadSize must be a non-negative safe integer or Infinity.");
+        }
+        this._maxWriteTextureUploadSize = maxWriteSize;
 
         if (enabledExtensions.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1) {
             const keys = Object.keys(renderableTextureFormatToIndex);
