@@ -613,6 +613,29 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }
     });
 
+    it("reads const enums from the declaration sidecar of an explicit .js import", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-sidecar-"));
+        const files = {
+            "flags.js": "export const enabled = true;",
+            "flags.d.ts": "export const enum Mode { Fast = 17 }\nexport const enabled: boolean;",
+            "index.ts": 'import { Mode, enabled } from "./flags.js";\nexport const selected = enabled ? Mode.Fast : 0;',
+        };
+        try {
+            const outputs = await pipeline.emitFilesAsync(files);
+            expect(outputs["index.ts"].js).toContain('import { enabled } from "./flags.js"');
+            await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tempDir, "flags.js"), files["flags.js"]);
+            await fs.writeFile(path.join(tempDir, "flags.d.ts"), files["flags.d.ts"]);
+            await fs.writeFile(path.join(tempDir, "index.js"), outputs["index.ts"].js);
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.js")).href);
+            expect(entry.selected).toBe(17);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
     it("aborts superseded compilation without mutating the DOM import map", async () => {
         const deferredEmit = CreateDeferred<Record<string, { js: string }>>();
         const emitStarted = CreateDeferred<void>();
@@ -645,7 +668,7 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }
     });
 
-    it("keeps colliding workspace outputs (scene.ts, scene.tsx, scene.js) distinct during multi-file emit", async () => {
+    it("keeps colliding outputs distinct even if a workspace owns the first virtual slot name", async () => {
         const pipeline = new TsPipeline();
         const runner = await CreateV2Runner(
             {
@@ -657,10 +680,12 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
                     "scene.ts": "export interface SceneConfig { id: number; }\nexport const tsValue: number = 10;",
                     "scene.tsx": "export interface ViewProps { label: string; }\nexport const tsxValue = (p: ViewProps) => ({ el: <span />, text: p.label.toUpperCase() });",
                     "scene.js": "export const jsValue = 'raw-js';",
+                    "__pg_slot_1__/scene.tsx": 'export const reserved = "workspace-file";',
                     "index.ts": [
                         'export { SceneConfig, tsValue } from "./scene.ts";',
                         'export { ViewProps, tsxValue } from "./scene.tsx";',
                         'export { jsValue } from "./scene.js";',
+                        'export { reserved } from "./__pg_slot_1__/scene.tsx";',
                     ].join("\n"),
                 },
             },
@@ -680,19 +705,22 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
                     .replace(/__pg__\/scene\.ts\?v=[^"']+/g, "./scene-ts.mjs")
                     .replace(/__pg__\/scene\.tsx\?v=[^"']+/g, "./scene-tsx.mjs")
                     .replace(/__pg__\/scene\.js\?v=[^"']+/g, "./scene-js.mjs")
+                    .replace(/__pg__\/__pg_slot_1__\/scene\.tsx\?v=[^"']+/g, "./workspace-file.mjs")
                     .replace(/https:\/\/esm\.sh\/react\/jsx-runtime/g, "./jsx-runtime.mjs");
 
             await fs.writeFile(path.join(tempDir, "jsx-runtime.mjs"), "export const jsx = (tag) => ({ tag });\n", "utf8");
             await fs.writeFile(path.join(tempDir, "scene-ts.mjs"), rewriteToLocalMjs(snap.rewritten["scene.ts"]), "utf8");
             await fs.writeFile(path.join(tempDir, "scene-tsx.mjs"), rewriteToLocalMjs(snap.rewritten["scene.tsx"]), "utf8");
             await fs.writeFile(path.join(tempDir, "scene-js.mjs"), rewriteToLocalMjs(snap.rewritten["scene.js"]), "utf8");
+            await fs.writeFile(path.join(tempDir, "workspace-file.mjs"), rewriteToLocalMjs(snap.rewritten["__pg_slot_1__/scene.tsx"]), "utf8");
             await fs.writeFile(path.join(tempDir, "index.mjs"), rewriteToLocalMjs(snap.rewritten["index.ts"]), "utf8");
 
             const entryMod = await import(pathToFileURL(path.join(tempDir, "index.mjs")).href);
-            expect(Object.keys(entryMod).sort()).toEqual(["jsValue", "tsValue", "tsxValue"]);
+            expect(Object.keys(entryMod).sort()).toEqual(["jsValue", "reserved", "tsValue", "tsxValue"]);
             expect(entryMod.tsValue).toBe(10);
             expect(entryMod.tsxValue({ label: "ok" })).toEqual({ el: { tag: "span" }, text: "OK" });
             expect(entryMod.jsValue).toBe("raw-js");
+            expect(entryMod.reserved).toBe("workspace-file");
         } finally {
             await fs.rm(tempDir, { recursive: true, force: true });
             pipeline.dispose();
@@ -765,7 +793,7 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }
     });
 
-    it("falls back to in-process compilation when the compiler worker fails asynchronously during startup", async () => {
+    it("falls back for a startup failure and tries a fresh worker on the next request", async () => {
         const originalWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
         let workerConstructions = 0;
         const createdWorkers: Array<{
@@ -775,18 +803,23 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }> = [];
 
         class FailingStartupWorker {
+            private readonly _attempt: number;
             public onmessage: ((event: MessageEvent) => void) | null = null;
             public onerror: ((event: ErrorEvent) => void) | null = null;
             public onmessageerror: (() => void) | null = null;
             public terminate = vi.fn();
-            public postMessage = vi.fn(() => {
+            public postMessage = vi.fn((message: { id: number }) => {
                 queueMicrotask(() => {
-                    this.onerror?.({ message: "Failed to fetch module worker" } as ErrorEvent);
+                    if (this._attempt === 1) {
+                        this.onerror?.({ message: "Failed to fetch module worker" } as ErrorEvent);
+                    } else {
+                        this.onmessage?.({ data: { type: "result", id: message.id, outputs: { "index.ts": { js: "worker result" } } } } as MessageEvent);
+                    }
                 });
             });
 
             constructor() {
-                workerConstructions++;
+                this._attempt = ++workerConstructions;
                 createdWorkers.push(this);
             }
         }
@@ -799,10 +832,9 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
             expect(createdWorkers[0].terminate).toHaveBeenCalledTimes(1);
             expect(loggerWarnMock).toHaveBeenCalledWith(expect.stringContaining("Failed to fetch module worker"));
 
-            // Subsequent calls should go straight to in-process fallback without constructing another broken worker.
             const second = await client.emitFilesAsync({ "index.ts": "export const next: number = 99;" });
-            expect(second["index.ts"].js).toContain("export const next = 99;");
-            expect(workerConstructions).toBe(1);
+            expect(second["index.ts"].js).toBe("worker result");
+            expect(workerConstructions).toBe(2);
         } finally {
             client.dispose();
             if (originalWorker) {

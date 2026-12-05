@@ -72,7 +72,14 @@ function ResolveWorkspaceModule(ts: typeof tsNs, spec: string, fromClean: string
     const lower = base.toLowerCase();
     if (lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
         const stem = base.replace(/\.(?:js|jsx|mjs|cjs)$/i, "");
-        candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.d.ts`);
+        const declaration = `${stem}.d.ts`;
+        if (virtualUriByClean.has(base)) {
+            // Type-check an explicit JavaScript implementation through its declaration sidecar.
+            candidates.unshift(declaration);
+            candidates.push(`${stem}.ts`, `${stem}.tsx`);
+        } else {
+            candidates.push(`${stem}.ts`, `${stem}.tsx`, declaration);
+        }
     } else if (!lower.endsWith(".ts") && !lower.endsWith(".tsx")) {
         candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`, `${base}.mjs`);
     }
@@ -160,6 +167,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
     const origCleanByVirtualUri = new Map<string, string>();
     const origPathByUri = new Map<string, string>();
     const claimedOutputPaths = new Set<string>();
+    const workspaceRoots = new Set(entries.map(([path]) => NormalizePath(path).split("/", 1)[0]));
     const rootNames: string[] = [];
     let collisionSlot = 0;
 
@@ -171,8 +179,9 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
 
         let slotPrefix: string | undefined;
         if (!isDts && claimedOutputPaths.has(outputPath)) {
-            collisionSlot++;
-            slotPrefix = `__pg_slot_${collisionSlot}__`;
+            do {
+                slotPrefix = `__pg_slot_${++collisionSlot}__`;
+            } while (workspaceRoots.has(slotPrefix));
         } else if (!isDts) {
             claimedOutputPaths.add(outputPath);
         }

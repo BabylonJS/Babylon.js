@@ -118,7 +118,6 @@ export function CreateTsCompilerClient(): ITsCompilerClient {
     };
 
     const retryPendingInProcess = (reason: string) => {
-        workerUnavailable = true;
         Logger.Warn(`TypeScript compiler worker failed during startup, falling back to in-process emit: ${reason}`);
         terminateWorker();
 
