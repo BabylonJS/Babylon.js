@@ -2394,13 +2394,15 @@ describe("WebXRLayers lifecycle", () => {
         const held = harness.holdEveryRequest();
         const quad = feature.createQuadLayer()!;
         const quadLayer = quad.layer as unknown as MockLayer;
-        sessionManager.updateRenderStateAsync({ layers: [...harness.renderState.layers, harness.createLayer("app")] } as unknown as XRRenderState).catch(() => {});
+        const appLayer = harness.createLayer("app");
+        sessionManager.updateRenderState({ layers: [...harness.renderState.layers, appLayer] as unknown as XRLayer[] });
         expect(held).toHaveLength(2);
         while (held.length) {
             held.shift()!.resolve();
             await flush();
         }
         harness.frame();
+        expect(harness.renderState.layers).toContain(appLayer);
         expect(harness.renderState.layers).not.toContain(quadLayer);
         expect(((feature as any)._additionsNotInEffect as Map<unknown, unknown>).has(quad)).toBe(true);
 
