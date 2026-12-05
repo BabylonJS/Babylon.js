@@ -277,6 +277,49 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
     });
 
+    it("does not make the source material ready in the render pass of a disposed camera when its layout changes", async () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        new DisplacePlugin(material);
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = new ShadowGenerator(64, light);
+        generator.addShadowCaster(sphere);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+
+        // another camera replaces the first one: it draws the caster with the same effect and the same uniform buffer
+        const disposedCamera = scene.activeCamera!;
+        const releasedPassId = disposedCamera.renderPassId;
+        disposedCamera.dispose();
+        new FreeCamera("camera2", new Vector3(0, 5, -10), scene).setTarget(Vector3.Zero());
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        drawnSources.length = 0;
+        new ShiftPlugin(material);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        expect(drawnSources.filter((source) => !source.includes("shiftColor"))).toEqual([]);
+        // nothing renders in the pass of the disposed camera again, nor releases what would be made in it
+        expect(sphere.subMeshes[0]._getDrawWrapper(releasedPassId)).toBeUndefined();
+    });
+
     it("does not bind the uniform buffer of a render pass material whose layout differs from the material the depth effect is built from", async () => {
         const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
         light.position = new Vector3(5, 10, 5);
@@ -1090,5 +1133,327 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         // ...and each face holds one reference to its depth effect: five faces share one, the sixth has its own
         expect([...drawnEffects].map((effect) => effect._refCount)).toEqual(refCounts);
         expect(refCounts.slice().sort()).toEqual([1, 5]);
+    });
+});
+
+// Instances of one plugin class: same defines, a uniform of their own, declared in priority order
+class SlotPlugin extends MaterialPluginBase {
+    private _uniformName: string;
+
+    constructor(material: Material, name: string, priority: number, uniformName: string) {
+        super(material, name, priority, { SLOT: false });
+        this._uniformName = uniformName;
+        this._enable(true);
+    }
+
+    public override prepareDefines(defines: any): void {
+        defines.SLOT = true;
+    }
+
+    public override getClassName(): string {
+        return "ShadowDepthWrapperTestSlotPlugin";
+    }
+
+    public override getUniforms() {
+        return { ubo: [{ name: this._uniformName, size: 4, type: "vec4" }], fragment: `#ifdef SLOT\nuniform vec4 ${this._uniformName};\n#endif` };
+    }
+
+    public override bindForSubMesh(uniformBuffer: UniformBuffer): void {
+        uniformBuffer.updateFloat4(this._uniformName, 1, 1, 1, 1);
+    }
+}
+
+type UniformShape = { size: number; type: string; arraySize?: number };
+
+// A plugin declaring one uniform "pair" of a given shape
+class PairPlugin extends MaterialPluginBase {
+    private _shape: UniformShape;
+
+    constructor(material: Material, shape: UniformShape) {
+        super(material, "Pair", 600, { PAIR: false });
+        this._shape = shape;
+        this._enable(true);
+    }
+
+    public override prepareDefines(defines: any): void {
+        defines.PAIR = true;
+    }
+
+    public override getClassName(): string {
+        return "ShadowDepthWrapperTestPairPlugin";
+    }
+
+    public override getUniforms() {
+        const { type, arraySize } = this._shape;
+        return { ubo: [{ name: "pair", ...this._shape }], fragment: `#ifdef PAIR\nuniform ${type} pair${arraySize ? `[${arraySize}]` : ""};\n#endif` };
+    }
+}
+
+describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", () => {
+    let engine: NullEngine;
+    let scene: Scene;
+
+    beforeEach(() => {
+        engine = new NullEngine({ renderHeight: 64, renderWidth: 64, textureSize: 64, deterministicLockstep: false, lockstepMaxSteps: 1 });
+        // Act as a WebGL2 engine so that materials use uniform buffers.
+        (engine as unknown as { _webGLVersion: number })._webGLVersion = 2;
+        scene = new Scene(engine);
+        new FreeCamera("camera", new Vector3(0, 5, -10), scene).setTarget(Vector3.Zero());
+    });
+
+    afterEach(() => {
+        engine.dispose();
+        vi.restoreAllMocks();
+    });
+
+    const createGenerator = () => {
+        const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+        light.position = new Vector3(5, 10, 5);
+        return new ShadowGenerator(64, light);
+    };
+    // the sub meshes the wrapper keeps depth effects for
+    const depthEntries = (wrapper: ShadowDepthWrapper) => (wrapper as unknown as { _subMeshToDepthWrapper: { mm: Map<unknown, Map<unknown, unknown>> } })._subMeshToDepthWrapper.mm;
+    const uniformBuffer = (material: Material) =>
+        material._uniformBuffer as unknown as {
+            _uniformLocations: Record<string, number>;
+            _uniformSizes: Record<string, number>;
+        };
+    // a frame as the render loop runs it: the engine releases what it disposes at the end of a frame
+    const frame = () => {
+        engine.beginFrame();
+        scene.render();
+        engine.endFrame();
+    };
+
+    it("releases the depth effects of each caster sharing a standalone source that keeps its effect itself when the caster is disposed", async () => {
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        // the source creates its effect once for all the casters: only the first one is notified
+        const sourceMaterial = createScaledShaderMaterial(scene, "1.0", false);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+        cameraMaterial.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const renderPassId = generator.getShadowMap()!.renderPassId;
+
+        const first: Mesh = CreateSphere("first", { diameter: 2, segments: 4 }, scene);
+        first.material = cameraMaterial;
+        generator.addShadowCaster(first);
+        await vi.waitFor(() => {
+            scene.render();
+            expect(wrapper.getEffect(first.subMeshes[0], generator, renderPassId)?.effect?.isReady()).toBe(true);
+        });
+        const depthEffect = wrapper.getEffect(first.subMeshes[0], generator, renderPassId)!.effect!;
+        const refCount = depthEffect._refCount;
+
+        // casters spawned and disposed one after the other
+        for (let i = 0; i < 3; ++i) {
+            const caster: Mesh = CreateSphere(`caster${i}`, { diameter: 1, segments: 4 }, scene);
+            caster.position.x = 2;
+            caster.material = cameraMaterial;
+            generator.addShadowCaster(caster);
+            await vi.waitFor(() => {
+                scene.render();
+                expect(wrapper.getEffect(caster.subMeshes[0], generator, renderPassId)?.effect).toBe(depthEffect);
+            });
+            // the second caster draws with the depth effect of the first one (same source effect, same defines) and holds a reference to it...
+            expect(depthEffect._refCount).toBe(refCount + 1);
+
+            caster.dispose();
+
+            // ...released with its entry when it is disposed
+            expect([...depthEntries(wrapper).keys()]).toEqual([first.subMeshes[0]]);
+            expect(depthEffect._refCount).toBe(refCount);
+        }
+
+        wrapper.dispose();
+        expect(depthEntries(wrapper).size).toBe(0);
+        expect(depthEffect._refCount).toBe(refCount - 1);
+    });
+
+    it("stops watching the release of render passes once the meshes holding depth effects are disposed", async () => {
+        const material = new StandardMaterial("mat", scene);
+        const wrapper = new ShadowDepthWrapper(material, scene);
+        material.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const releaseObservers = () => (engine as unknown as { _onReleaseRenderPassObservable?: { observers: unknown[] } })._onReleaseRenderPassObservable?.observers.length ?? 0;
+        const before = releaseObservers();
+
+        for (let i = 0; i < 2; ++i) {
+            const sphere: Mesh = CreateSphere(`sphere${i}`, { diameter: 2, segments: 4 }, scene);
+            sphere.material = material;
+            generator.addShadowCaster(sphere);
+            await vi.waitFor(() => {
+                scene.render();
+                expect(depthEntries(wrapper).size).toBe(1);
+            });
+            expect(releaseObservers()).toBe(before + 1);
+
+            // the engine outlives the wrapper: it does not keep the wrapper of meshes that are all gone
+            sphere.dispose();
+            expect(depthEntries(wrapper).size).toBe(0);
+            // the observable unregisters an observer at the next tick
+            await vi.waitFor(() => expect(releaseObservers()).toBe(before));
+        }
+    });
+
+    it("releases the depth effects of the passes of a shadow map that is recreated or disposed, taking the compiled effect again", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        new DisplacePlugin(material);
+        const wrapper = new ShadowDepthWrapper(material, scene);
+        material.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        generator.addShadowCaster(sphere);
+        const drawnEffect = () => wrapper.getEffect(sphere.subMeshes[0], generator, generator.getShadowMap()!.renderPassId)?.effect;
+
+        await vi.waitFor(() => {
+            frame();
+            expect(drawnEffect()?.isReady()).toBe(true);
+        });
+        const depthEffect = drawnEffect()!;
+        const refCount = depthEffect._refCount;
+        expect(refCount).toBe(1);
+
+        for (const size of [128, 32, 64]) {
+            // a new size recreates the shadow map, with new render passes
+            const renderPassId = generator.getShadowMap()!.renderPassId;
+            generator.getShadowMap()!.resize(size);
+            expect(generator.getShadowMap()!.renderPassId).not.toBe(renderPassId);
+
+            // the new pass takes the compiled depth effect again...
+            await vi.waitFor(() => {
+                frame();
+                expect(drawnEffect()).toBe(depthEffect);
+            });
+            // ...and the retired pass releases its reference at the end of the next frame
+            await vi.waitFor(() => {
+                frame();
+                expect(depthEffect._refCount).toBe(refCount);
+            });
+            for (let i = 0; i < 3; ++i) {
+                frame();
+            }
+            expect(depthEffect._refCount).toBe(refCount);
+            expect([...depthEntries(wrapper).values()].map((entries) => entries.size)).toEqual([1]);
+        }
+
+        generator.dispose();
+        expect(depthEntries(wrapper).size).toBe(0);
+        await vi.waitFor(() => {
+            frame();
+            expect(depthEffect._refCount).toBe(0);
+        });
+    });
+
+    it.each([
+        ["float[2] in place of vec4[2]", { size: 4, type: "vec4", arraySize: 2 }, { size: 1, type: "float", arraySize: 2 }],
+        ["vec4[4] in place of mat4", { size: 16, type: "mat4" }, { size: 4, type: "vec4", arraySize: 4 }],
+    ])("does not bind a render pass material whose uniform has the offset and padded size of the source one but another shape (%s)", async (_, sourceShape, boundShape) => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        // the depth effect comes from the material of the camera pass...
+        const sourceMaterial = new StandardMaterial("source", scene);
+        sphere.material = sourceMaterial;
+        new PairPlugin(sourceMaterial, sourceShape);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene);
+        sourceMaterial.shadowDepthWrapper = wrapper;
+
+        // ...and the shadow map binds another material, whose "pair" uniform has another shape
+        const generator = createGenerator();
+        generator.addShadowCaster(sphere);
+        const boundMaterial = new StandardMaterial("bound", scene);
+        new PairPlugin(boundMaterial, boundShape);
+        boundMaterial.shadowDepthWrapper = wrapper;
+        sphere.setMaterialForRenderPass(generator.getShadowMap()!.renderPassId, boundMaterial);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+        const warnings = vi.spyOn(Logger, "Warn");
+
+        await vi.waitFor(() => {
+            scene.render();
+            expect(sourceMaterial.isReadyForSubMesh(sphere, sphere.subMeshes[0])).toBe(true);
+            expect(uniformBuffer(boundMaterial)._uniformLocations["pair"]).toBeDefined();
+        });
+        for (let i = 0; i < 5; ++i) {
+            scene.render();
+        }
+
+        // same offset and same padded size...
+        expect(uniformBuffer(boundMaterial)._uniformLocations["pair"]).toBe(uniformBuffer(sourceMaterial)._uniformLocations["pair"]);
+        expect(uniformBuffer(boundMaterial)._uniformSizes["pair"]).toBe(uniformBuffer(sourceMaterial)._uniformSizes["pair"]);
+        // ...but not the same shape: the caster is left out of the shadow map, with one warning
+        expect(drawnSources).toEqual([]);
+        expect(warnings.mock.calls.filter(([message]) => String(message).includes("does not match"))).toHaveLength(1);
+    });
+
+    it("draws the shadow map with a source effect compiled for the new layout when an instance of the same plugin class is inserted ahead", async () => {
+        const sphere: Mesh = CreateSphere("sphere", { diameter: 2, segments: 4 }, scene);
+        const material = new StandardMaterial("mat", scene);
+        sphere.material = material;
+        new SlotPlugin(material, "SlotA", 200, "slotA");
+        material.shadowDepthWrapper = new ShadowDepthWrapper(material, scene);
+        const generator = createGenerator();
+        generator.addShadowCaster(sphere);
+
+        const drawnSources: string[] = [];
+        generator.onBeforeShadowMapRenderObservable.add((effect) => drawnSources.push(effect.vertexSourceCodeBeforeMigration));
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        const offsetBefore = uniformBuffer(material)._uniformLocations["slotA"];
+        expect(drawnSources.filter((source) => !source.includes("slotA") || source.includes("slotB"))).toEqual([]);
+
+        // a second instance of the class, with the same defines, sorts ahead of the first one and shifts its uniform; it stays behind
+        // the plugins of the material (DetailMap, 140), so the defines keep their order
+        drawnSources.length = 0;
+        new SlotPlugin(material, "SlotB", 150, "slotB");
+        await vi.waitFor(() => {
+            scene.render();
+            expect(drawnSources.length).toBeGreaterThan(0);
+        });
+        for (let i = 0; i < 3; ++i) {
+            scene.render();
+        }
+
+        expect(uniformBuffer(material)._uniformLocations["slotA"]).toBeGreaterThan(offsetBefore);
+        // every shadow draw used a shader that declares slotB ahead of slotA, as the new uniform buffer lays them out
+        const declaresNewLayout = (source: string) => source.includes("slotB") && source.indexOf("slotB") < source.indexOf("slotA");
+        expect(drawnSources.filter((source) => !declaresNewLayout(source))).toEqual([]);
+        expect(declaresNewLayout(material.getEffect()!.vertexSourceCodeBeforeMigration)).toBe(true);
+    });
+
+    it("keeps one effect for the materials whose plugins declare the same uniforms in the same order", async () => {
+        const createCaster = (name: string, x: number, slots: Array<[string, number]>) => {
+            const mesh = CreateSphere(name, { diameter: 1, segments: 4 }, scene);
+            mesh.position.x = x;
+            const material = new StandardMaterial(name, scene);
+            for (const [uniformName, priority] of slots) {
+                new SlotPlugin(material, uniformName, priority, uniformName);
+            }
+            mesh.material = material;
+            return mesh;
+        };
+        const meshes = [
+            createCaster("a", -2, [["slotA", 200]]),
+            createCaster("b", 0, [["slotA", 200]]),
+            createCaster("c", 2, [
+                ["slotB", 150],
+                ["slotA", 200],
+            ]),
+            createCaster("d", 4, [
+                ["slotA", 150],
+                ["slotB", 200],
+            ]),
+        ];
+        await vi.waitFor(() => {
+            scene.render();
+            expect(meshes.every((mesh) => mesh.subMeshes[0].effect?.isReady())).toBe(true);
+        });
+
+        // the defines are the same for c and d: only the uniforms tell their layouts apart
+        const [a, b, c, d] = meshes.map((mesh) => mesh.subMeshes[0].effect);
+        expect(b).toBe(a);
+        expect(new Set([a, c, d]).size).toBe(3);
     });
 });

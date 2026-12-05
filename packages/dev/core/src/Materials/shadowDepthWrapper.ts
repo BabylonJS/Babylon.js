@@ -1,4 +1,4 @@
-import { type Observer } from "../Misc/observable";
+import { Observable, type Observer } from "../Misc/observable";
 import { type Nullable } from "../types";
 import { type Scene } from "../scene";
 import { type SubMesh } from "../Meshes/subMesh";
@@ -58,8 +58,8 @@ class MapMap<Ka, Kb, V> {
 }
 
 // the depth effect of a sub mesh in a render pass of a shadow map: its draw wrapper, the effect of the base material it is built from,
-// the shadow map defines it is built with, and the token of its code in the effect cache of the engine
-type DepthPass = { drawWrapper: DrawWrapper; sourceEffect: Effect; depthDefines: string; token: string };
+// and the shadow map defines it is built with
+type DepthPass = { drawWrapper: DrawWrapper; sourceEffect: Effect; depthDefines: string };
 
 /**
  * Class that can be used to wrap a base material to generate accurate shadows when using custom vertex/fragment code in the base material
@@ -88,7 +88,12 @@ export class ShadowDepthWrapper {
     private _materialEffect: Nullable<[Effect, UniformBuffer]> = null;
     // the depth effect of each render pass of a shadow map (the faces of a cube map have their own pass), key is (subMesh + shadowGenerator)
     private _subMeshToDepthWrapper: MapMap<Nullable<SubMesh>, ShadowGenerator, Array<DepthPass | undefined>>;
+    // the token of the code of the depth effects built from an effect of the base material, in the effect cache of the engine
+    private _sourceEffectTokens = new WeakMap<Effect, string>();
+    // the meshes the wrapper keeps something for, watched to release it when they are disposed
     private _meshes: Map<AbstractMesh, Nullable<Observer<Node>>>;
+    // releases the depth effects of a render pass released by the engine (see _releaseRenderPass)
+    private _releaseRenderPassObserver: Nullable<Observer<number>> = null;
 
     /** Gets the standalone status of the wrapper */
     public get standalone(): boolean {
@@ -127,22 +132,8 @@ export class ShadowDepthWrapper {
         // to create the depth effect later on
         this._onEffectCreatedObserver = this._baseMaterial.onEffectCreatedObservable.add((params: { effect: Effect; subMesh: Nullable<SubMesh> }) => {
             const mesh = params.subMesh?.getMesh();
-
-            if (mesh && !this._meshes.has(mesh)) {
-                // Register for mesh onDispose to clean up our internal maps when a mesh is disposed
-                this._meshes.set(
-                    mesh,
-                    mesh.onDisposeObservable.add((mesh: Node) => {
-                        const iterator = this._subMeshToEffect.keys();
-                        for (let key = iterator.next(); key.done !== true; key = iterator.next()) {
-                            const subMesh = key.value;
-                            if (subMesh?.getMesh() === (mesh as AbstractMesh)) {
-                                this._subMeshToEffect.delete(subMesh);
-                                this._deleteDepthWrapperEffect(subMesh);
-                            }
-                        }
-                    })
-                );
+            if (mesh) {
+                this._watchMesh(mesh);
             }
 
             const renderPassId = this._scene.getEngine().currentRenderPassId;
@@ -171,6 +162,87 @@ export class ShadowDepthWrapper {
         });
     }
 
+    // Releases what the wrapper keeps for the sub meshes of a mesh when the mesh is disposed. A mesh is watched as soon as the wrapper
+    // keeps something for one of its sub meshes, a notified effect or a depth effect: a base material that keeps its effect itself
+    // notifies it for the first sub mesh made ready only, the other casters sharing it get their depth effects without a notification
+    private _watchMesh(mesh: AbstractMesh): void {
+        if (this._meshes.has(mesh)) {
+            return;
+        }
+        this._meshes.set(
+            mesh,
+            mesh.onDisposeObservable.add(() => {
+                this._meshes.delete(mesh);
+                for (const subMesh of this._subMeshToEffect.keys()) {
+                    if (subMesh?.getMesh() === mesh) {
+                        this._subMeshToEffect.delete(subMesh);
+                    }
+                }
+                for (const subMesh of this._subMeshToDepthWrapper.mm.keys()) {
+                    if (subMesh?.getMesh() === mesh) {
+                        this._deleteDepthWrapperEffect(subMesh);
+                    }
+                }
+            })
+        );
+    }
+
+    // The engine does not use a released render pass id again: a shadow map that is recreated (after a size change for instance)
+    // releases its passes and gets new ones, a disposed shadow map releases its passes. The depth effects of a released pass are
+    // released the way the engine releases the draw wrappers of the pass (DrawWrapper.dispose): at the end of the next frame, so that
+    // a recreated map takes them again from the effect cache instead of compiling them again. An effect of the base material recorded
+    // for a released pass (a disposed camera) is forgotten: it is created again in a pass of the wrapper when needed (see
+    // _isBaseEffectUpToDate), or recorded again when a camera pass notifies it
+    private _releaseRenderPass(renderPassId: number): void {
+        for (const [subMesh, entries] of this._subMeshToDepthWrapper.mm) {
+            for (const [shadowGenerator, passes] of entries) {
+                const pass = passes[renderPassId];
+                if (pass) {
+                    pass.drawWrapper.dispose();
+                    passes[renderPassId] = undefined;
+                    if (!passes.some((other) => other)) {
+                        entries.delete(shadowGenerator);
+                    }
+                }
+            }
+            if (!entries.size) {
+                this._subMeshToDepthWrapper.mm.delete(subMesh);
+            }
+        }
+        for (const [subMesh, origEffectAndRenderPassId] of this._subMeshToEffect) {
+            if (origEffectAndRenderPassId[1] === renderPassId) {
+                this._subMeshToEffect.delete(subMesh);
+            }
+            if (subMesh) {
+                this._standaloneEffects.get(subMesh)?.delete(renderPassId);
+                this._renderPassUniformBuffers.get(subMesh)?.delete(renderPassId);
+            }
+        }
+        this._stopWatchingRenderPassesIfIdle();
+    }
+
+    // The engine keeps its observers as long as it lives: the wrapper only watches the release of render passes while it keeps depth
+    // effects, so that a wrapper whose meshes are all disposed can be collected without being disposed
+    private _stopWatchingRenderPassesIfIdle(): void {
+        if (!this._subMeshToDepthWrapper.mm.size && this._releaseRenderPassObserver) {
+            this._scene.getEngine()._onReleaseRenderPassObservable?.remove(this._releaseRenderPassObserver);
+            this._releaseRenderPassObserver = null;
+        }
+    }
+
+    // Gets the token of the depth effects built from an effect of the base material: they share their code, and so their compiled
+    // effect when their defines are the same (the passes of a shadow map, a map recreated with new passes). A new source effect gets
+    // a new token, so that a source whose code changes with the same defines does not get the depth effect compiled from the code
+    // of the previous one
+    private _getSourceEffectToken(sourceEffect: Effect): string {
+        let token = this._sourceEffectTokens.get(sourceEffect);
+        if (!token) {
+            token = RandomGUID();
+            this._sourceEffectTokens.set(sourceEffect, token);
+        }
+        return token;
+    }
+
     private _deleteDepthWrapperEffect(subMesh: Nullable<SubMesh>): void {
         const depthWrapperEntries = this._subMeshToDepthWrapper.mm.get(subMesh);
         if (depthWrapperEntries) {
@@ -181,6 +253,7 @@ export class ShadowDepthWrapper {
                 }
             });
             this._subMeshToDepthWrapper.mm.delete(subMesh); // trigger a depth effect recreation
+            this._stopWatchingRenderPassesIfIdle();
         }
     }
 
@@ -425,6 +498,17 @@ export class ShadowDepthWrapper {
 
             mesh.onDisposeObservable.remove(observer);
         }
+        this._meshes.clear();
+
+        this._scene.getEngine()._onReleaseRenderPassObservable?.remove(this._releaseRenderPassObserver);
+        this._releaseRenderPassObserver = null;
+
+        // release the depth effects (each pass holds a reference to its own)
+        for (const subMesh of this._subMeshToDepthWrapper.mm.keys()) {
+            this._deleteDepthWrapperEffect(subMesh);
+        }
+        this._subMeshToEffect.clear();
+        this._materialEffect = null;
 
         if (this._renderPassId !== undefined) {
             this._scene.getEngine().releaseRenderPassId(this._renderPassId);
@@ -440,18 +524,16 @@ export class ShadowDepthWrapper {
         effect: Effect,
         materialDefines: Nullable<MaterialDefines>,
         sourceEffect: Effect,
-        depthDefines: string,
-        token: string
+        depthDefines: string
     ): Effect {
         let pass = passes[passId];
         if (!pass) {
-            pass = passes[passId] = { drawWrapper: new DrawWrapper(this._scene.getEngine()), sourceEffect, depthDefines, token };
+            pass = passes[passId] = { drawWrapper: new DrawWrapper(this._scene.getEngine()), sourceEffect, depthDefines };
         }
         const previousEffect = pass.drawWrapper.effect;
         pass.drawWrapper.setEffect(effect, materialDefines);
         pass.sourceEffect = sourceEffect;
         pass.depthDefines = depthDefines;
-        pass.token = token;
         previousEffect?.dispose();
 
         return effect;
@@ -493,6 +575,9 @@ export class ShadowDepthWrapper {
         if (!passes) {
             passes = [];
             this._subMeshToDepthWrapper.set(subMesh, shadowGenerator, passes);
+            // the depth effects of the sub mesh are released when its mesh is disposed, and the ones of a pass when the pass is released
+            this._watchMesh(subMesh.getMesh());
+            this._releaseRenderPassObserver ??= (engine._onReleaseRenderPassObservable ??= new Observable<number>()).add((renderPassId) => this._releaseRenderPass(renderPassId));
         }
 
         const join = defines.join("\n");
@@ -583,10 +668,8 @@ export class ShadowDepthWrapper {
             uniforms.push("biasAndScaleSM", "depthValuesSM", "lightDataSM", "softTransparentShadowSM");
         }
 
-        // the engine caches the depth effects by token and defines: the passes built from the same source effect share its token (and
-        // their depth effect, when their defines are the same), a new source effect gets a new token, so that a source whose code
-        // changes with the same defines does not get the depth effect compiled from the code of the previous one
-        const token = passes.find((other) => other?.sourceEffect === origEffect)?.token ?? RandomGUID();
+        // the engine caches the depth effects by token and defines (see _getSourceEffectToken)
+        const token = this._getSourceEffectToken(origEffect);
         const effect = engine.createEffect(
             {
                 vertexSource: vertexCode,
@@ -609,6 +692,6 @@ export class ShadowDepthWrapper {
         // the defines of the base material, read when it is bound with the depth effect (kept by the material or by the sub mesh)
         const originalDefines = (this.standalone && !this._baseMaterial._storeEffectOnSubMeshes ? this._baseMaterial._getDrawWrapper() : subMesh._getDrawWrapper(origRenderPassId))
             ?.defines;
-        return this._setDepthEffect(passes, passIdForDrawWrapper, effect, typeof originalDefines === "string" ? null : (originalDefines ?? null), origEffect, join, token);
+        return this._setDepthEffect(passes, passIdForDrawWrapper, effect, typeof originalDefines === "string" ? null : (originalDefines ?? null), origEffect, join);
     }
 }
