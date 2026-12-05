@@ -1211,7 +1211,6 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
     protected _buildUniformLayout(): void {
         this._uniformBuffer.addUniform("world", 16);
         this._uniformBuffer.addUniform("visibility", 1);
-        this._uniformBuffer.create();
     }
 
     /**
@@ -1219,7 +1218,7 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @param world The world matrix associated with the mesh
      */
     public transferToEffect(world: Matrix): void {
-        const ubo = this._uniformBuffer;
+        const ubo = this.getMeshUniformBuffer();
 
         ubo.updateMatrix("world", world);
         ubo.updateFloat("visibility", this._internalAbstractMeshDataInfo._visibility);
@@ -1232,6 +1231,9 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      * @returns the uniform buffer of the mesh.
      */
     public getMeshUniformBuffer(): UniformBuffer {
+        if (!this.isDisposed()) {
+            this._uniformBuffer.create();
+        }
         return this._uniformBuffer;
     }
 
