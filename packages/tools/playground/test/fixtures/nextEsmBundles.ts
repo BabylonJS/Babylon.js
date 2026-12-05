@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { type Page } from "@playwright/test";
@@ -12,7 +12,6 @@ export function IsLocalEsmBundleFile(file: string, bundleFiles: ReadonlySet<stri
 async function GetLocalBundleFilesAsync(): Promise<ReadonlySet<string> | undefined> {
     try {
         const manifestFile = path.join(LocalEsmDirectory, "manifest.json");
-        await access(manifestFile);
         const manifest = JSON.parse(await readFile(manifestFile, "utf8")) as { bundles?: { file?: unknown }[] };
         return new Set(["manifest.json", ...(manifest.bundles ?? []).map(({ file }) => file).filter((file): file is string => typeof file === "string")]);
     } catch {
@@ -53,7 +52,10 @@ export async function MountEsmBundlesAsync(page: Page, routeBaseUrl: string): Pr
             return;
         }
         try {
-            await route.fulfill({ contentType: file === "manifest.json" ? "application/json" : "application/javascript", body: await readFile(path.join(LocalEsmDirectory, file)) });
+            await route.fulfill({
+                contentType: file === "manifest.json" ? "application/json" : "application/javascript",
+                body: await readFile(path.join(LocalEsmDirectory, file)),
+            });
         } catch {
             await route.abort("failed");
         }
