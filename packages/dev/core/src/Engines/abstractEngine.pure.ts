@@ -725,6 +725,11 @@ export abstract class AbstractEngine {
                 continue;
             }
 
+            if (effect._shaderSourceLoadFailed) {
+                // No sources to compile: the effect keeps the error of the shader file that failed to load
+                continue;
+            }
+
             effect._pipelineContext = null; // because _prepareEffect will try to dispose this pipeline before recreating it and that would lead to webgl errors
             effect._prepareEffect();
         }

@@ -675,10 +675,14 @@ export class EffectWrapper {
 
         if (updateId !== this._updateEffectId) {
             // A nested update replaced the previous effect (and gave back its reference) while this one was created: it is the newer
-            // request, so the wrapper keeps its effect and only gives back the reference it got on this one
-            EffectWrapper._ReleaseReplacedEffect(effect, this._drawWrapper.effect!);
-            EffectWrapper._RunCallbacks(callbacksWhileCreating);
-            callbacksWhileCreating = null;
+            // request, so the wrapper keeps its effect and only gives back the reference it got on this one. The callbacks get this
+            // effect, so the reference is given back once they ran.
+            try {
+                EffectWrapper._RunCallbacks(callbacksWhileCreating);
+            } finally {
+                callbacksWhileCreating = null;
+                EffectWrapper._ReleaseReplacedEffect(effect, this._drawWrapper.effect!);
+            }
             return;
         }
 

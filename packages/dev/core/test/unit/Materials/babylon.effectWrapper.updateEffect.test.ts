@@ -302,6 +302,87 @@ describe("EffectWrapper.updateEffect", () => {
         expect(cachedEffects()).toEqual([]);
     });
 
+    // A shader processing hook that updates the wrapper once, while the effect of an outer update is created
+    const updateOnceFromShaderProcessing = (wrapper: EffectWrapper, defines: string) => {
+        let updated = false;
+        EffectWrapper.RegisterShaderCodeProcessing(shaderName, {
+            processFinalCode: (_name, _shaderType, code) => {
+                if (!updated) {
+                    updated = true;
+                    wrapper.updateEffect(defines);
+                }
+                return code;
+            },
+        });
+    };
+
+    it("lets the callbacks of an update superseded by a shader processing hook use their effect before it is released", () => {
+        const wrapper = createWrapper("#define VARIANT_A");
+        const first = wrapper.effect;
+        try {
+            updateOnceFromShaderProcessing(wrapper, "#define VARIANT_C");
+            const compiled: Effect[] = [];
+            const states: { disposed: boolean; ready: boolean; hasPipelineContext: boolean; wrapperEffect: Effect }[] = [];
+            wrapper.updateEffect("#define VARIANT_B", null, null, undefined, (effect: Effect) => {
+                compiled.push(effect);
+                states.push({
+                    disposed: effect.isDisposed,
+                    ready: effect.isReady(),
+                    hasPipelineContext: !!effect.getPipelineContext(),
+                    wrapperEffect: wrapper.effect,
+                });
+            });
+            const last = wrapper.effect;
+
+            // B compiled while C, installed by the hook, became the effect of the wrapper: its callback can still use B
+            expect(compiled.length).toBe(1);
+            expect(compiled[0].defines).toContain("VARIANT_B");
+            expect(states).toEqual([{ disposed: false, ready: true, hasPipelineContext: true, wrapperEffect: last }]);
+            expect(last.defines).toContain("VARIANT_C");
+            // Then B, which nothing else uses, was released
+            expect(compiled[0].isDisposed).toBe(true);
+            expect(first.isDisposed).toBe(true);
+            expect(last._refCount).toBe(1);
+            expect(cachedEffects()).toEqual([last]);
+        } finally {
+            EffectWrapper.RegisterShaderCodeProcessing(shaderName);
+        }
+
+        wrapper.dispose(true);
+        expect(cachedEffects()).toEqual([]);
+    });
+
+    it("keeps the effect a shader processing hook created for the same defines cached for the next requests", () => {
+        const wrapper = createWrapper("#define VARIANT_A");
+        let other: EffectWrapper | undefined;
+        try {
+            updateOnceFromShaderProcessing(wrapper, "#define VARIANT_B");
+            wrapper.updateEffect("#define VARIANT_B");
+            const winner = wrapper.effect;
+
+            expect(winner.defines).toContain("VARIANT_B");
+            expect(winner.isDisposed).toBe(false);
+            expect(winner._refCount).toBe(1);
+            // The effect the hook created stays the cached one for its key
+            expect(cachedEffects()).toEqual([winner]);
+
+            // The next requests with the same defines reuse it instead of compiling the variant again
+            other = createWrapper("#define VARIANT_B");
+            expect(other.effect).toBe(winner);
+            wrapper.updateEffect("#define VARIANT_B");
+            expect(wrapper.effect).toBe(winner);
+            expect(winner._refCount).toBe(2);
+            expect(cachedEffects()).toEqual([winner]);
+        } finally {
+            EffectWrapper.RegisterShaderCodeProcessing(shaderName);
+        }
+
+        wrapper.dispose(true);
+        expect(cachedEffects()).toEqual([other!.effect]);
+        other!.dispose(true);
+        expect(cachedEffects()).toEqual([]);
+    });
+
     it("evicts a replaced effect whose shader file fails to load, without a readiness timeout", async () => {
         vi.useFakeTimers();
         const previousLoadFile = EngineFunctionContext.loadFile;
@@ -374,6 +455,81 @@ describe("EffectWrapper.updateEffect", () => {
 
             wrapper.dispose(true);
             expect(cachedEffects()).toEqual([]);
+        } finally {
+            EngineFunctionContext.loadFile = previousLoadFile;
+            vi.useRealTimers();
+        }
+    });
+
+    it("stops the compilation wait of a shared effect armed before its shader file failed to load", async () => {
+        vi.useFakeTimers();
+        const previousLoadFile = EngineFunctionContext.loadFile;
+        try {
+            vi.spyOn(Logger, "Error").mockImplementation(() => {});
+            const pendingRequests: (() => void)[] = [];
+            const loadFile = vi.fn<NonNullable<typeof EngineFunctionContext.loadFile>>((url, onSuccess, _onProgress, _offline, _useArrayBuffer, onLoadError) => {
+                if (url.endsWith(".vertex.fx")) {
+                    pendingRequests.push(() => onLoadError?.({ status: 404 } as any, new Error("Not Found") as any));
+                } else {
+                    pendingRequests.push(() => onSuccess("void main() { gl_FragColor = vec4(1.); }"));
+                }
+                return {} as any;
+            });
+            EngineFunctionContext.loadFile = loadFile;
+            const createFileWrapper = (defines: string) =>
+                new EffectWrapper({
+                    engine,
+                    name: "effectWrapperSharedShaderFile",
+                    vertexShader: "./effectWrapperSharedShaderFile",
+                    fragmentShader: "./effectWrapperSharedShaderFile",
+                    attributeNames: ["position"],
+                    uniformNames: [],
+                    samplerNames: [],
+                    defines,
+                    useShaderStore: true,
+                });
+            const wrapper = createFileWrapper("#define VARIANT_A");
+            const other = createFileWrapper("#define VARIANT_A");
+            const shared = wrapper.effect;
+            expect(other.effect).toBe(shared);
+            const sharedErrors: string[] = [];
+            engine.onEffectErrorObservable.add(({ effect, errors }) => {
+                if (effect === shared) {
+                    sharedErrors.push(errors);
+                }
+            });
+            for (let i = 0; i < 100 && loadFile.mock.calls.length < 2; i++) {
+                await vi.advanceTimersByTimeAsync(0);
+            }
+            expect(loadFile).toHaveBeenCalledTimes(2);
+
+            // A caller waits for the compilation before the files answer, then the wrapper retires its reference
+            const compiled = vi.fn();
+            void shared.whenCompiledAsync().then(compiled);
+            wrapper.updateEffect("#define VARIANT_B");
+            for (const request of pendingRequests.splice(0)) {
+                request();
+            }
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(sharedErrors.length).toBe(1);
+            expect(sharedErrors[0]).toContain("status 404");
+            expect(shared.isDisposed).toBe(false);
+            expect(shared._refCount).toBe(1);
+
+            // The wait does not keep polling: no timeout error replaces the load failure
+            await vi.advanceTimersByTimeAsync(130000);
+            expect(sharedErrors.length).toBe(1);
+            expect(shared.getCompilationError()).toContain("status 404");
+            expect(shared.getCompilationError()).not.toContain("timeout");
+            expect(compiled).not.toHaveBeenCalled();
+
+            for (const request of pendingRequests.splice(0)) {
+                request();
+            }
+            wrapper.dispose(true);
+            other.dispose(true);
+            expect(shared.isDisposed).toBe(true);
         } finally {
             EngineFunctionContext.loadFile = previousLoadFile;
             vi.useRealTimers();

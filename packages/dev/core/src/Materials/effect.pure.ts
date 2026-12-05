@@ -307,6 +307,12 @@ export class Effect implements IDisposable {
      */
     public _isShaderCodeProcessingPending = false;
 
+    /**
+     * True when a shader file of the effect failed to load: the effect has no sources, it cannot compile nor be rebuilt after a context loss.
+     * @internal
+     */
+    public _shaderSourceLoadFailed = false;
+
     private static _BaseCache: { [key: number]: DataBuffer } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
     /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
@@ -523,6 +529,7 @@ export class Effect implements IDisposable {
                     return;
                 }
                 this._isShaderCodeProcessingPending = false;
+                this._shaderSourceLoadFailed = true;
                 // Define fallbacks cannot recover a shader file that failed to load.
                 this._processCompilationErrors(new Error(message), null, false);
             }
@@ -702,7 +709,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if (!this._pipelineContext || this._pipelineContext.isAsync) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._shaderSourceLoadFailed) {
             this._checkIsReady(null);
         }
     }
@@ -710,7 +717,8 @@ export class Effect implements IDisposable {
     private _checkIsReady(previousPipelineContext: Nullable<IPipelineContext>) {
         _RetryWithInterval(
             () => {
-                return this._isReadyInternal() || this._isDisposed;
+                // A shader file that failed to load already reported its error: the effect will not get ready
+                return this._isReadyInternal() || this._isDisposed || this._shaderSourceLoadFailed;
             },
             () => {
                 // no-op - done in the _isReadyInternal call

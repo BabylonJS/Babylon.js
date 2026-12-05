@@ -107,6 +107,28 @@ describe("Effect shader file loading", () => {
         expect(effect.getCompilationError()).toBe("");
     });
 
+    it("is not compiled from empty sources when the context is restored while the failed effect is still used", async () => {
+        const loadFile = useLoader({ "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }" });
+        const onError = vi.fn();
+
+        const effect = engine.createEffect({ vertex: "./missing", fragment: "./present" }, { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any, engine);
+        effect.onErrorObservable.add(onError);
+        await vi.waitFor(() => expect(loadFile).toHaveBeenCalledTimes(2));
+        settleRequests();
+        await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+        const loadError = effect.getCompilationError();
+        expect(loadError).toContain("status 404");
+
+        const prepareEffect = vi.spyOn(effect, "_prepareEffect");
+        (engine as any)._rebuildEffects();
+
+        expect(prepareEffect).not.toHaveBeenCalled();
+        expect(effect.getPipelineContext()).toBeNull();
+        expect(effect.getCompilationError()).toBe(loadError);
+        expect(onError).toHaveBeenCalledOnce();
+        effect.dispose();
+    });
+
     it("still compiles shaders that load", async () => {
         useLoader({
             "./missing.vertex.fx": "void main() { gl_Position = vec4(0.0); }",
