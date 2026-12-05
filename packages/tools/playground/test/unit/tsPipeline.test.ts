@@ -636,37 +636,141 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }
     });
 
-    it("does not let a .d.ts sidecar shadow a distinct .mjs or .cjs implementation", async () => {
+    it("does not let a .d.ts sidecar shadow a distinct .mjs implementation", async () => {
         const pipeline = new TsPipeline();
         const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-sidecar-mjs-"));
         const files = {
             "flags.js": "export const enabled = true;",
             "flags.d.ts": "export const enum Mode { Fast = 17 }\nexport const enabled: boolean;",
             "flags.mjs": "export const Mode = { Fast: 99 };",
-            "flags.cjs": "module.exports = { Mode: { Fast: 88 } };",
             "index.ts": [
                 'import { Mode as MjsMode } from "./flags.mjs";',
-                'import { Mode as CjsMode } from "./flags.cjs";',
                 'import { Mode as JsMode, enabled } from "./flags.js";',
                 "export const fromMjs = MjsMode.Fast;",
-                "export const fromCjs = CjsMode.Fast;",
                 "export const fromJs = enabled ? JsMode.Fast : 0;",
             ].join("\n"),
         };
         try {
             const outputs = await pipeline.emitFilesAsync(files);
             expect(outputs["index.ts"].js).toContain("./flags.mjs");
-            expect(outputs["index.ts"].js).toContain("./flags.cjs");
             await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
             await fs.writeFile(path.join(tempDir, "flags.js"), files["flags.js"]);
             await fs.writeFile(path.join(tempDir, "flags.d.ts"), files["flags.d.ts"]);
             await fs.writeFile(path.join(tempDir, "flags.mjs"), files["flags.mjs"]);
-            await fs.writeFile(path.join(tempDir, "flags.cjs"), files["flags.cjs"]);
             await fs.writeFile(path.join(tempDir, "index.js"), outputs["index.ts"].js);
             const entry = await import(pathToFileURL(path.join(tempDir, "index.js")).href);
             expect(entry.fromMjs).toBe(99);
+            expect(entry.fromJs).toBe(17);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("does not let a .d.ts sidecar shadow a distinct .cjs implementation", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-sidecar-cjs-"));
+        const files = {
+            "flags.js": "export const enabled = true;",
+            "flags.d.ts": "export const enum Mode { Fast = 17 }\nexport const enabled: boolean;",
+            "flags.cjs": "exports.Mode = { Fast: 88 };",
+            "index.ts": [
+                'import { Mode as CjsMode } from "./flags.cjs";',
+                'import { Mode as JsMode, enabled } from "./flags.js";',
+                "export const fromCjs = CjsMode.Fast;",
+                "export const fromJs = enabled ? JsMode.Fast : 0;",
+            ].join("\n"),
+        };
+        try {
+            const outputs = await pipeline.emitFilesAsync(files);
+            expect(outputs["index.ts"].js).toContain("./flags.cjs");
+            await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tempDir, "flags.js"), files["flags.js"]);
+            await fs.writeFile(path.join(tempDir, "flags.d.ts"), files["flags.d.ts"]);
+            await fs.writeFile(path.join(tempDir, "flags.cjs"), files["flags.cjs"]);
+            await fs.writeFile(path.join(tempDir, "index.js"), outputs["index.ts"].js);
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.js")).href);
             expect(entry.fromCjs).toBe(88);
             expect(entry.fromJs).toBe(17);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("reserves the emitted JS output path for an explicitly imported .jsx file alongside colliding .ts and .js files", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-jsx-collision-"));
+        const files = {
+            "scene.ts": "export const tsValue: number = 10;",
+            "scene.js": "export const jsValue = 20;",
+            "scene.jsx": "export const Mode = { Fast: 77 }; export const jsxValue = 30;",
+            "scene.d.ts": "export const enum Mode { Fast = 17 }\nexport const jsValue: number;",
+            "index.ts": [
+                'import { tsValue } from "./scene.ts";',
+                'import { Mode as JsxMode, jsxValue } from "./scene.jsx";',
+                'import { Mode as JsMode, jsValue } from "./scene.js";',
+                "export const fromTs = tsValue;",
+                "export const fromJsx = JsxMode.Fast + jsxValue;",
+                "export const fromJs = JsMode.Fast + jsValue;",
+            ].join("\n"),
+        };
+        try {
+            const outputs = await pipeline.emitFilesAsync(files);
+            expect(outputs["scene.ts"].js).toContain("tsValue = 10");
+            expect(outputs["index.ts"].js).toContain("./scene.jsx");
+            await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tempDir, "scene-ts.mjs"), outputs["scene.ts"].js);
+            await fs.writeFile(path.join(tempDir, "scene-js.mjs"), files["scene.js"]);
+            await fs.writeFile(path.join(tempDir, "scene-jsx.mjs"), files["scene.jsx"]);
+            const runnableIndex = outputs["index.ts"].js.replace("./scene.ts", "./scene-ts.mjs").replace("./scene.jsx", "./scene-jsx.mjs").replace("./scene.js", "./scene-js.mjs");
+            await fs.writeFile(path.join(tempDir, "index.mjs"), runnableIndex);
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.mjs")).href);
+            expect(entry.fromTs).toBe(10);
+            expect(entry.fromJsx).toBe(107);
+            expect(entry.fromJs).toBe(37);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("does not let a local directory .d.mts file shadow a bare manifest import alias", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-bare-alias-"));
+        try {
+            const runner = await CreateV2Runner(
+                {
+                    v: 2,
+                    language: "TS",
+                    entry: "index.ts",
+                    imports: { flags: "https://cdn.example.com/flags.js" },
+                    files: {
+                        "flags/index.d.mts": "export const enum Mode { Fast = 17 }",
+                        "flags/index.d.ts": "export const enum Mode { Fast = 17 }",
+                        "index.ts": 'import { Mode } from "flags";\nexport const selected = Mode.Fast;',
+                    },
+                },
+                {
+                    monaco: monacoMock as any,
+                    skipDiagnostics: true,
+                },
+                pipeline
+            );
+            const snap = runner.getPackSnapshot();
+            const entrySource = snap.rewritten["index.ts"];
+            expect(entrySource).toContain("https://cdn.example.com/flags.js");
+            expect(entrySource).toContain("Mode.Fast");
+            expect(entrySource).not.toContain("selected = 17");
+
+            await fs.writeFile(path.join(tempDir, "remote-flags.mjs"), "export const Mode = { Fast: 123 };\n", "utf8");
+            await fs.writeFile(
+                path.join(tempDir, "index.mjs"),
+                entrySource.replace("https://cdn.example.com/flags.js", "./remote-flags.mjs").replace(/\/\/# sourceMappingURL=.*$/m, ""),
+                "utf8"
+            );
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.mjs")).href);
+            expect(entry.selected).toBe(123);
         } finally {
             await fs.rm(tempDir, { recursive: true, force: true });
             pipeline.dispose();

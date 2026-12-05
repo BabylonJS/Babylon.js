@@ -76,9 +76,28 @@ function GetTsExtension(ts: typeof tsNs, cleanPath: string): tsNs.Extension {
     return ts.Extension.Js;
 }
 
+function GetEmittedOutputPath(clean: string): string {
+    if (/[.](?:tsx?|jsx)$/i.test(clean)) {
+        return clean.replace(/[.](?:tsx?|jsx)$/i, ".js");
+    }
+    if (/[.]mts$/i.test(clean)) {
+        return clean.replace(/[.]mts$/i, ".mjs");
+    }
+    if (/[.]cts$/i.test(clean)) {
+        return clean.replace(/[.]cts$/i, ".cjs");
+    }
+    return clean;
+}
+
 function ResolveWorkspaceModule(ts: typeof tsNs, spec: string, fromClean: string, virtualUriByClean: ReadonlyMap<string, string>): tsNs.ResolvedModuleFull | undefined {
+    const isAbsoluteUrl = /^(?:https?:)?\/\//i.test(spec) || /^(?:data|blob):/i.test(spec);
     const isRelative = spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/");
-    const base = isRelative ? ResolveRelativeCleanPath(fromClean, spec) : NormalizePath(spec);
+    // Only relative and root-relative specifiers map to workspace files at runtime; bare specifiers
+    // resolve via manifest.imports / local packages / CDN and must never be shadowed by local files.
+    if (isAbsoluteUrl || !isRelative) {
+        return undefined;
+    }
+    const base = ResolveRelativeCleanPath(fromClean, spec);
 
     const candidates: string[] = [];
     const lower = base.toLowerCase();
@@ -125,19 +144,22 @@ function ResolveWorkspaceModule(ts: typeof tsNs, spec: string, fromClean: string
     } else {
         candidates.push(base);
         if (!lower.endsWith(".ts") && !lower.endsWith(".tsx") && !lower.endsWith(".mts") && !lower.endsWith(".cts")) {
-            candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`, `${base}.d.mts`, `${base}.mjs`, `${base}.d.cts`, `${base}.cjs`);
+            candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`);
+            if (virtualUriByClean.has(`${base}.mjs`)) {
+                candidates.push(`${base}.d.mts`, `${base}.mjs`);
+            }
+            if (virtualUriByClean.has(`${base}.cjs`)) {
+                candidates.push(`${base}.d.cts`, `${base}.cjs`);
+            }
         }
     }
-    candidates.push(
-        `${base}/index.ts`,
-        `${base}/index.tsx`,
-        `${base}/index.d.ts`,
-        `${base}/index.js`,
-        `${base}/index.d.mts`,
-        `${base}/index.mjs`,
-        `${base}/index.d.cts`,
-        `${base}/index.cjs`
-    );
+    candidates.push(`${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`, `${base}/index.js`);
+    if (virtualUriByClean.has(`${base}/index.mjs`)) {
+        candidates.push(`${base}/index.d.mts`, `${base}/index.mjs`);
+    }
+    if (virtualUriByClean.has(`${base}/index.cjs`)) {
+        candidates.push(`${base}/index.d.cts`, `${base}/index.cjs`);
+    }
 
     for (const candidate of candidates) {
         const resolvedFileName = virtualUriByClean.get(candidate);
@@ -229,7 +251,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
         const clean = NormalizePath(origPath);
         const isTs = TsFileRegex.test(origPath);
         const isDts = DtsFileRegex.test(origPath);
-        const outputPath = isTs && !isDts ? clean.replace(/[.]tsx?$/i, ".js") : clean;
+        const outputPath = isDts ? clean : GetEmittedOutputPath(clean);
 
         let slotPrefix: string | undefined;
         if (!isDts && claimedOutputPaths.has(outputPath)) {
