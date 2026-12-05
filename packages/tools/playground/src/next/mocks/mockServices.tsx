@@ -124,7 +124,10 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 return isDirty;
             },
             onChanged,
-            newDocument: (runtime) => {
+            newDocument: (runtime, options) => {
+                if (isDirty && !options?.discardUnsavedChanges) {
+                    throw new Error("Confirm before discarding mock edits.");
+                }
                 document = CreateMockDocument(runtime);
                 documentGeneration++;
                 metadata = { ...EmptyMetadata };
@@ -132,8 +135,11 @@ export const MockDocumentServiceDefinition: ServiceDefinition<[IDocumentService]
                 isDirty = false;
                 onChanged.notifyObservers();
             },
-            loadSnippetAsync: async (id) => {
-                const [snippetId, revision = "0"] = id.split("#");
+            loadSnippetAsync: async (id, options) => {
+                if (isDirty && !options?.discardUnsavedChanges) {
+                    throw new Error("Mock edits are not stored. Confirm before discarding them.");
+                }
+                const [snippetId, revision = "0"] = id.replace(/^#/, "").split("#");
                 document = CreateMockDocument("babylon-esm");
                 documentGeneration++;
                 metadata = { ...EmptyMetadata, name: `Mock snippet ${snippetId}` };

@@ -2,6 +2,8 @@ import { type FunctionComponent, useCallback, useState } from "react";
 
 import {
     Body1,
+    Field,
+    Input,
     Caption1,
     Menu,
     MenuItem,
@@ -21,8 +23,10 @@ import {
     FullScreenMinimizeRegular,
     LayoutColumnTwoRegular,
     MoreHorizontalRegular,
+    OpenRegular,
     PlayRegular,
     SaveRegular,
+    ShareRegular,
     StopRegular,
     WindowDevToolsRegular,
 } from "@fluentui/react-icons";
@@ -182,7 +186,16 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
         useCallback(() => actions.canChangeDocument, [actions]),
         actions.onChanged
     );
+    const canShare = useObservableState(() => actions.canShare, actions.onChanged, documentService.onChanged);
+    const isDirty = useObservableState(() => documentService.isDirty, documentService.onChanged);
     const [confirmNew, setConfirmNew] = useState(false);
+    const [opening, setOpening] = useState<"clean" | "kept" | "unpersisted">();
+    const [reference, setReference] = useState("");
+
+    const requestOpen = () => {
+        setReference("");
+        setOpening(!documentService.isDirty ? "clean" : documentService.flushDraft?.() ? "kept" : "unpersisted");
+    };
 
     const requestNewAsync = async () => {
         if (documentService.isDirty) {
@@ -218,6 +231,8 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                     onClick={actions.saveAsync}
                 />
                 <Button className={classes.command} appearance="subtle" icon={AddRegular} label="New" disabled={!canChangeDocument} onClick={requestNewAsync} />
+                <Button className={classes.command} appearance="subtle" icon={OpenRegular} label="Open" disabled={!canChangeDocument} onClick={requestOpen} />
+                <Button className={classes.command} appearance="subtle" icon={ShareRegular} label="Share" disabled={!canShare} onClick={actions.shareAsync} />
             </div>
             <div className={classes.moreActions}>
                 <Menu>
@@ -235,6 +250,12 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                             <MenuItem icon={<AddRegular />} disabled={!canChangeDocument} onClick={requestNewAsync}>
                                 New
                             </MenuItem>
+                            <MenuItem icon={<OpenRegular />} disabled={!canChangeDocument} onClick={requestOpen}>
+                                Open
+                            </MenuItem>
+                            <MenuItem icon={<ShareRegular />} disabled={!canShare} onClick={actions.shareAsync}>
+                                Share
+                            </MenuItem>
                         </MenuList>
                     </MenuPopover>
                 </Menu>
@@ -250,12 +271,35 @@ export const WorkspaceCommandBar: FunctionComponent<WorkspaceCommandBarProps> = 
                         appearance: "primary",
                         onClick: () => {
                             setConfirmNew(false);
-                            void actions.newDocumentAsync();
+                            void actions.newDocumentAsync(true);
                         },
                     },
                 ]}
             >
                 <Body1>Your unsaved changes will be lost.</Body1>
+            </Dialog>
+            <Dialog
+                title="Open a snippet"
+                open={opening !== undefined}
+                onDismiss={() => setOpening(undefined)}
+                actions={[
+                    { label: "Cancel", onClick: () => setOpening(undefined) },
+                    {
+                        label: opening === "unpersisted" ? "Discard edits and open" : "Open snippet",
+                        appearance: "primary",
+                        onClick: () => {
+                            setOpening(undefined);
+                            void actions.openSnippetAsync(reference, opening === "unpersisted");
+                        },
+                    },
+                ]}
+            >
+                {isDirty && opening === "kept" && <Body1>Opening a snippet replaces the current editor contents. Your draft is kept in this browser.</Body1>}
+                {isDirty && opening === "unpersisted" && <Body1>Your latest edits could not be kept in this browser. Opening a snippet will discard them.</Body1>}
+                {/* The shared text input does not associate a plain label or a hint with its input. */}
+                <Field label="Snippet ID" hint="Enter an ID or ID#revision.">
+                    <Input value={reference} onChange={(_, data) => setReference(data.value)} />
+                </Field>
             </Dialog>
         </div>
     );

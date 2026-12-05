@@ -89,7 +89,7 @@ test.describe("Playground next workspace", () => {
 
         const status = page.getByRole("group", { name: "Playground status" });
         await expect(status.getByText("Babylon.js ESM")).toBeVisible();
-        await expect(status.getByText("Version 0.0.0-mock")).toBeVisible();
+        await expect(status.getByText(/^Version /)).toHaveCount(0);
         await expect(page.getByRole("button", { name: "Run", exact: true })).toBeDisabled();
         await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
 
@@ -116,7 +116,6 @@ test.describe("Playground next workspace", () => {
         const profile = status.getByText("Babylon.js ESM");
         const preview = status.getByText("Preview execution unavailable");
         await expect(profile).toBeInViewport({ ratio: 1 });
-        await expect(status.getByText("Version 0.0.0-mock")).toBeInViewport({ ratio: 1 });
         await expect(status.getByText("Not saved", { exact: true })).toBeInViewport({ ratio: 1 });
         await expect(status.getByText("Save unavailable", { exact: true })).toBeInViewport({ ratio: 1 });
         await expect(preview).toBeInViewport({ ratio: 1 });
