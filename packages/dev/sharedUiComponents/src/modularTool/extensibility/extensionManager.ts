@@ -71,6 +71,30 @@ function GetExtensionInstalledKey(name: string): string {
     return `${ExtensionInstalledKeyPrefix}/${name}`;
 }
 
+function GetStoredValue(key: string): Nullable<string> {
+    try {
+        return localStorage.getItem(key);
+    } catch {
+        return null;
+    }
+}
+
+function SetStoredValue(key: string, value: string): void {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // Storage is unavailable in opaque sandboxed frames.
+    }
+}
+
+function RemoveStoredValue(key: string): void {
+    try {
+        localStorage.removeItem(key);
+    } catch {
+        // Storage is unavailable in opaque sandboxed frames.
+    }
+}
+
 /**
  * Represents a query for loaded extensions.
  */
@@ -128,9 +152,9 @@ export class ExtensionManager implements IDisposable {
         const extensionManager = new ExtensionManager(namespace, serviceContainer, feeds, onInstallFailed);
 
         // Rehydrate installed extensions.
-        const installedExtensionNames = JSON.parse(localStorage.getItem(`${namespace}/${InstalledExtensionsKey}`) ?? "[]") as string[];
+        const installedExtensionNames = JSON.parse(GetStoredValue(`${namespace}/${InstalledExtensionsKey}`) ?? "[]") as string[];
         for (const installedExtensionName of installedExtensionNames) {
-            const installedExtensionRaw = localStorage.getItem(`${namespace}/${GetExtensionInstalledKey(installedExtensionName)}`);
+            const installedExtensionRaw = GetStoredValue(`${namespace}/${GetExtensionInstalledKey(installedExtensionName)}`);
             if (installedExtensionRaw) {
                 const installedExtensionData = JSON.parse(installedExtensionRaw) as {
                     feed: string;
@@ -245,7 +269,7 @@ export class ExtensionManager implements IDisposable {
     }
 
     private _updateInstalledExtensionsStorage() {
-        localStorage.setItem(
+        SetStoredValue(
             `${this._namespace}/${InstalledExtensionsKey}`,
             JSON.stringify(Array.from(this._installedExtensions.values()).map((extension) => GetExtensionIdentity(extension.feed.name, extension.metadata.name)))
         );
@@ -270,7 +294,7 @@ export class ExtensionManager implements IDisposable {
             }
 
             // Mark the extension as being installed.
-            localStorage.setItem(
+            SetStoredValue(
                 this._getInstalledExtensionStorageKey(metadata, feed),
                 JSON.stringify({
                     feed: feed.name,
@@ -296,7 +320,7 @@ export class ExtensionManager implements IDisposable {
                 this._installedExtensions.delete(metadata.name);
 
                 // Mark the extension as being uninstalled.
-                localStorage.removeItem(this._getInstalledExtensionStorageKey(metadata, installedExtension.feed));
+                RemoveStoredValue(this._getInstalledExtensionStorageKey(metadata, installedExtension.feed));
                 this._updateInstalledExtensionsStorage();
             } finally {
                 !isNestedStateChange && (installedExtension.isStateChanging = false);

@@ -4,6 +4,16 @@ import { describe, expect, it, vi } from "vitest";
 
 import { CreateBabylonEsmAdapter } from "../../src/next/runtime/adapters/babylon";
 
+function Deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, reject, resolve };
+}
+
 function Setup(options: { webgpuSupported?: boolean; webgpuFails?: boolean } = {}) {
     const events: string[] = [];
     const webglEngine = {
@@ -128,6 +138,123 @@ describe("Babylon.js ESM runtime adapter", () => {
         expect(setup.loadModule).toHaveBeenCalledTimes(2);
         expect(setup.ShowInspector).toHaveBeenCalledTimes(2);
         await handle.dispose();
+    });
+
+    it("uses a custom createEngine export and disposes that engine", async () => {
+        const setup = Setup();
+        const customEngine = {
+            ...setup.webglEngine,
+            webGLVersion: 1,
+            dispose: vi.fn(() => setup.events.push("customEngine.dispose")),
+            stopRenderLoop: vi.fn(() => setup.events.push("customEngine.stopRenderLoop")),
+        };
+        const canvas = document.createElement("canvas");
+        const createEngine = vi.fn(async () => customEngine);
+        const createScene = vi.fn(() => Scene(setup.events));
+        const handle = await setup.adapter.runAsync({
+            canvas,
+            entryModule: { createEngine, createScene },
+            backend: "webgl2",
+            signal: new AbortController().signal,
+        });
+
+        expect(createEngine).toHaveBeenCalledWith(canvas);
+        expect(createScene).toHaveBeenCalledWith(customEngine, canvas);
+        expect(setup.Engine).not.toHaveBeenCalled();
+        expect(handle.backend).toBe("webgl1");
+
+        await handle.dispose();
+        expect(customEngine.stopRenderLoop).toHaveBeenCalledOnce();
+        expect(customEngine.dispose).toHaveBeenCalledOnce();
+    });
+
+    it("shares disposal completion while Inspector is closing", async () => {
+        const setup = Setup();
+        const close = Deferred<void>();
+        setup.inspectorToken.dispose.mockImplementation(async () => {
+            setup.events.push("inspector.dispose");
+            await close.promise;
+        });
+        const handle = await setup.adapter.runAsync({
+            canvas: document.createElement("canvas"),
+            entryModule: { createScene: () => Scene(setup.events) },
+            backend: "auto",
+            signal: new AbortController().signal,
+        });
+        await handle.setInspectorVisible!(true);
+
+        const firstDisposal = handle.dispose();
+        const secondDisposal = handle.dispose();
+        expect(secondDisposal).toBe(firstDisposal);
+        expect(setup.webglEngine.dispose).toHaveBeenCalledOnce();
+
+        let completed = false;
+        void firstDisposal.then(() => {
+            completed = true;
+        });
+        await Promise.resolve();
+        expect(completed).toBe(false);
+        close.resolve();
+        await firstDisposal;
+        expect(completed).toBe(true);
+    });
+
+    it("cleans up when aborted while Inspector loading succeeds or fails", async () => {
+        for (const inspectorLoadSucceeds of [true, false]) {
+            const setup = Setup();
+            const inspectorLoad = Deferred<Record<string, unknown>>();
+            setup.loadModule.mockImplementation(async (specifier: string) => {
+                if (specifier === "@babylonjs/core") {
+                    return { Engine: setup.Engine, WebGPUEngine: setup.WebGPUEngine };
+                }
+                return await inspectorLoad.promise;
+            });
+            const abort = new AbortController();
+            const handle = await setup.adapter.runAsync({
+                canvas: document.createElement("canvas"),
+                entryModule: { createScene: () => Scene(setup.events) },
+                backend: "auto",
+                signal: abort.signal,
+            });
+            const opening = handle.setInspectorVisible!(true);
+            abort.abort();
+            const disposal = handle.dispose();
+
+            expect(setup.webglEngine.stopRenderLoop).toHaveBeenCalledOnce();
+            expect(setup.webglEngine.dispose).toHaveBeenCalledOnce();
+
+            if (inspectorLoadSucceeds) {
+                inspectorLoad.resolve({ ShowInspector: setup.ShowInspector });
+                await opening;
+            } else {
+                inspectorLoad.reject(new Error("Inspector failed to load"));
+                await expect(opening).rejects.toThrow("Inspector failed to load");
+            }
+            await expect(disposal).resolves.toBeUndefined();
+            expect(setup.ShowInspector).not.toHaveBeenCalled();
+        }
+    });
+
+    it("interrupts scene readiness when aborted", async () => {
+        const setup = Setup();
+        const ready = Deferred<void>();
+        const scene = Scene(setup.events);
+        scene.whenReadyAsync.mockImplementation(() => ready.promise);
+        const abort = new AbortController();
+        const running = setup.adapter.runAsync({
+            canvas: document.createElement("canvas"),
+            entryModule: { createScene: () => scene },
+            backend: "auto",
+            signal: abort.signal,
+        });
+
+        await vi.waitFor(() => expect(scene.whenReadyAsync).toHaveBeenCalledOnce());
+        abort.abort();
+
+        await expect(running).rejects.toMatchObject({ phase: "scene" });
+        expect(scene.dispose).toHaveBeenCalledOnce();
+        expect(setup.webglEngine.stopRenderLoop).toHaveBeenCalledOnce();
+        expect(setup.webglEngine.dispose).toHaveBeenCalledOnce();
     });
 
     it("reports capabilities and rejects entries without a scene factory", async () => {

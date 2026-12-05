@@ -1,10 +1,11 @@
 import { type EffectiveBackend, type IRunError, type IRuntimeAdapter, type IRuntimeRunHandle } from "../../../contracts";
-import { type BabylonEsmSceneFactory, type IBabylonEsmEntryModule } from "./entryContract";
+import { type BabylonEsmEngineFactory, type BabylonEsmSceneFactory, type IBabylonEsmEntryModule } from "./entryContract";
 
 const CoreSpecifier = "@babylonjs/core";
 const InspectorSpecifier = "@babylonjs/inspector";
 
 interface IBabylonEngine {
+    readonly isWebGPU?: boolean;
     readonly webGLVersion?: number;
     dispose(): void;
     getFps(): number;
@@ -65,9 +66,46 @@ function GetSceneFactory(entryModule: IBabylonEsmEntryModule): BabylonEsmSceneFa
     return factory;
 }
 
+function GetEngineFactory(entryModule: IBabylonEsmEntryModule): BabylonEsmEngineFactory | undefined {
+    return typeof entryModule.createEngine === "function" ? entryModule.createEngine : undefined;
+}
+
+function IsEngine(value: unknown): value is IBabylonEngine {
+    const engine = value as Partial<IBabylonEngine> | null;
+    return (
+        !!engine &&
+        typeof engine.dispose === "function" &&
+        typeof engine.getFps === "function" &&
+        typeof engine.resize === "function" &&
+        typeof engine.runRenderLoop === "function" &&
+        typeof engine.stopRenderLoop === "function"
+    );
+}
+
 function IsScene(value: unknown): value is IBabylonScene {
     const scene = value as Partial<IBabylonScene> | null;
     return !!scene && typeof scene.render === "function" && typeof scene.dispose === "function";
+}
+
+function GetEffectiveBackend(engine: IBabylonEngine): EffectiveBackend {
+    if (engine.isWebGPU) {
+        return "webgpu";
+    }
+    return engine.webGLVersion === 1 ? "webgl1" : "webgl2";
+}
+
+async function WaitForAbortableAsync(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    let onAbort: (() => void) | undefined;
+    const abort = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+        await Promise.race([promise, abort]);
+    } finally {
+        signal.removeEventListener("abort", onAbort!);
+    }
 }
 
 async function CreateEngineAsync(
@@ -138,34 +176,121 @@ export function CreateBabylonEsmAdapter(
                 throw RunError("engine", "Unable to load the pinned Babylon.js core bundle.", error);
             }
 
-            const { engine, backend } = await CreateEngineAsync(engineConstructor, webGpuEngineConstructor, canvas, requestedBackend, signal);
+            const entry = entryModule as IBabylonEsmEntryModule;
+            const customEngineFactory = GetEngineFactory(entry);
+            let engine: IBabylonEngine;
+            let backend: EffectiveBackend;
+            if (customEngineFactory) {
+                try {
+                    const customEngine = await customEngineFactory(canvas);
+                    if (!IsEngine(customEngine)) {
+                        throw new Error("The createEngine factory did not return a Babylon.js Engine.");
+                    }
+                    if (signal.aborted) {
+                        customEngine.dispose();
+                        signal.throwIfAborted();
+                    }
+                    engine = customEngine;
+                    backend = GetEffectiveBackend(customEngine);
+                } catch (error) {
+                    throw RunError("engine", `Unable to create the custom Babylon.js engine: ${error instanceof Error ? error.message : String(error)}`, error);
+                }
+            } else {
+                ({ engine, backend } = await CreateEngineAsync(engineConstructor, webGpuEngineConstructor, canvas, requestedBackend, signal));
+            }
             let scene: IBabylonScene | undefined;
             let inspectorToken: IInspectorToken | undefined;
             let inspectorModule: Promise<ShowInspector> | undefined;
-            let inspectorOpening: Promise<void> | undefined;
+            let inspectorUpdate: Promise<void> | undefined;
+            let inspectorVisible = false;
             let disposed = false;
+            let disposePromise: Promise<void> | undefined;
 
-            const disposeInspectorAsync = async () => {
-                await inspectorOpening;
-                const token = inspectorToken;
-                inspectorToken = undefined;
-                if (token && !token.isDisposed) {
-                    await token.dispose();
-                }
+            // Returning the cached promise preserves synchronization between concurrent visibility requests.
+            // eslint-disable-next-line @typescript-eslint/promise-function-async
+            const updateInspector = () => {
+                inspectorUpdate ??= (async () => {
+                    while (!disposed) {
+                        if (inspectorVisible) {
+                            if (inspectorToken) {
+                                return;
+                            }
+                            inspectorModule ??= (async () => {
+                                const module = await loadModuleAsync(InspectorSpecifier);
+                                if (typeof module.ShowInspector !== "function") {
+                                    throw new Error("The pinned Inspector bundle does not export ShowInspector.");
+                                }
+                                return module.ShowInspector as ShowInspector;
+                            })();
+                            // eslint-disable-next-line no-await-in-loop
+                            const showInspector = await inspectorModule;
+                            if (disposed || !inspectorVisible) {
+                                continue;
+                            }
+                            inspectorToken = showInspector(scene!, { layoutMode: "overlay" });
+                        } else {
+                            const token = inspectorToken;
+                            inspectorToken = undefined;
+                            if (!token || token.isDisposed) {
+                                return;
+                            }
+                            // eslint-disable-next-line no-await-in-loop
+                            await token.dispose();
+                        }
+                    }
+                })().finally(() => {
+                    inspectorUpdate = undefined;
+                });
+                return inspectorUpdate;
             };
-            const disposeAsync = async () => {
-                if (disposed) {
-                    return;
-                }
-                disposed = true;
-                signal.removeEventListener("abort", onAbort);
-                await disposeInspectorAsync();
-                engine.stopRenderLoop(render);
-                scene?.dispose();
-                engine.dispose();
+            // Returning the cached promise ensures every caller waits for the same disposal completion.
+            // eslint-disable-next-line @typescript-eslint/promise-function-async
+            const disposeRuntime = () => {
+                disposePromise ??= (async () => {
+                    disposed = true;
+                    inspectorVisible = false;
+                    signal.removeEventListener("abort", onAbort);
+
+                    const inspectorOperation = inspectorUpdate;
+                    const token = inspectorToken;
+                    inspectorToken = undefined;
+                    const cleanupErrors: unknown[] = [];
+
+                    try {
+                        engine.stopRenderLoop(render);
+                    } catch (error) {
+                        cleanupErrors.push(error);
+                    }
+                    try {
+                        scene?.dispose();
+                    } catch (error) {
+                        cleanupErrors.push(error);
+                    }
+                    try {
+                        engine.dispose();
+                    } catch (error) {
+                        cleanupErrors.push(error);
+                    }
+
+                    await Promise.allSettled([inspectorOperation, token && !token.isDisposed ? token.dispose() : undefined]);
+
+                    if (cleanupErrors.length === 1) {
+                        throw cleanupErrors[0];
+                    }
+                    if (cleanupErrors.length > 1) {
+                        throw new AggregateError(cleanupErrors, "Multiple errors occurred while disposing the Babylon.js runtime.");
+                    }
+                })();
+                return disposePromise;
             };
             const onAbort = () => {
-                void disposeAsync();
+                void (async () => {
+                    try {
+                        await disposeRuntime();
+                    } catch {
+                        // The runner awaits the shared disposal promise and reports disposal failures.
+                    }
+                })();
             };
             const render = () => {
                 scene?.render();
@@ -173,7 +298,7 @@ export function CreateBabylonEsmAdapter(
             signal.addEventListener("abort", onAbort, { once: true });
 
             try {
-                const createdScene = await GetSceneFactory(entryModule as IBabylonEsmEntryModule)(engine, canvas);
+                const createdScene = await GetSceneFactory(entry)(engine, canvas);
                 if (!IsScene(createdScene)) {
                     throw RunError("scene", "The Babylon.js scene factory did not return a renderable Scene.");
                 }
@@ -182,13 +307,16 @@ export function CreateBabylonEsmAdapter(
                     signal.throwIfAborted();
                 }
                 scene = createdScene;
-                await scene.whenReadyAsync?.();
+                const ready = scene.whenReadyAsync?.();
+                if (ready) {
+                    await WaitForAbortableAsync(ready, signal);
+                }
                 signal.throwIfAborted();
                 engine.resize();
                 scene.render();
                 engine.runRenderLoop(render);
             } catch (error) {
-                await disposeAsync();
+                await disposeRuntime();
                 if ((error as Partial<IRunError> | null)?.phase === "scene") {
                     throw error;
                 }
@@ -202,31 +330,13 @@ export function CreateBabylonEsmAdapter(
                 // The name is fixed by IRuntimeRunHandle.
                 // eslint-disable-next-line @typescript-eslint/naming-convention
                 setInspectorVisible: async (visible) => {
-                    if (!visible) {
-                        await disposeInspectorAsync();
+                    if (disposed) {
                         return;
                     }
-                    if (disposed || inspectorToken) {
-                        return;
-                    }
-                    inspectorOpening ??= (async () => {
-                        inspectorModule ??= (async () => {
-                            const module = await loadModuleAsync(InspectorSpecifier);
-                            if (typeof module.ShowInspector !== "function") {
-                                throw new Error("The pinned Inspector bundle does not export ShowInspector.");
-                            }
-                            return module.ShowInspector as ShowInspector;
-                        })();
-                        const showInspector = await inspectorModule;
-                        if (!disposed && !inspectorToken) {
-                            inspectorToken = showInspector(scene!, { layoutMode: "overlay" });
-                        }
-                    })().finally(() => {
-                        inspectorOpening = undefined;
-                    });
-                    await inspectorOpening;
+                    inspectorVisible = visible;
+                    await updateInspector();
                 },
-                dispose: disposeAsync,
+                dispose: disposeRuntime,
             };
         },
     };

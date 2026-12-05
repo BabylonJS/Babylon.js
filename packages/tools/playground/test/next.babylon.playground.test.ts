@@ -112,8 +112,16 @@ test("Babylon ESM adapter renders with one core instance and lazy Inspector", as
 
     await page.evaluate(async () => await (window as IFixtureWindow).service.setInspectorVisibleAsync(true));
     await expect.poll(() => inspectorRequests.length).toBe(1);
+    await expect(frame.getByRole("tree", { name: "Scene Explorer Tree" })).toBeVisible();
+    await expect
+        .poll(async () => {
+            return await page.evaluate(() => (window as IFixtureWindow).service.errors);
+        })
+        .toEqual([]);
     await page.evaluate(async () => await (window as IFixtureWindow).service.setInspectorVisibleAsync(true));
     expect(inspectorRequests).toHaveLength(1);
+    await page.evaluate(async () => await (window as IFixtureWindow).service.setInspectorVisibleAsync(false));
+    await expect(frame.getByRole("tree", { name: "Scene Explorer Tree" })).toHaveCount(0);
     if (process.env.PLAYGROUND_ESM_SCREENSHOT) {
         await page.screenshot({ path: process.env.PLAYGROUND_ESM_SCREENSHOT });
     }
