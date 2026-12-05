@@ -68,18 +68,17 @@ void main(void) {
 #include<bonesVertex>
 #include<bakedVertexAnimation>
 
-	vec4 worldPos = finalWorld * vec4(position, 1.0);
-
 #ifdef MULTIVIEW
 	if (gl_ViewID_OVR == 0u) {
-		gl_Position = viewProjection * worldPos;
+		gl_Position = viewProjection * finalWorld * vec4(position, 1.0);
 	} else {
-		gl_Position = viewProjectionR * worldPos;
+		gl_Position = viewProjectionR * finalWorld * vec4(position, 1.0);
 	}
 #else
-	gl_Position = viewProjection * worldPos;
+	gl_Position = viewProjection * finalWorld * vec4(position, 1.0);
 #endif
 
+	vec4 worldPos = finalWorld * vec4(position, 1.0);
 	vPositionW = vec3(worldPos);
 
 #ifdef NORMAL

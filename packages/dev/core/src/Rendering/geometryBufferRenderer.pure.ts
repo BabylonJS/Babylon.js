@@ -1208,6 +1208,10 @@ export class GeometryBufferRenderer {
 
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
+        if (material?._usesWorldViewProjectionForGeometryPass?.()) {
+            defines.push("#define PROJECT_WORLD_VIEW_PROJECTION");
+        }
+
         // Get correct effect
         const engine = this._scene.getEngine();
         const drawWrapper = subMesh._getDrawWrapper(undefined, true)!;

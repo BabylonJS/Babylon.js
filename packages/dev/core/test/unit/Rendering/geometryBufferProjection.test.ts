@@ -1,10 +1,21 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { type Engine } from "core/Engines/engine";
+import "core/Engines/Extensions/engine.multiRender";
 import { NullEngine } from "core/Engines/nullEngine";
+import { RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
 import { PreProcess } from "core/Engines/Processors/shaderProcessor";
 import { ShaderStore } from "core/Engines/shaderStore";
+import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial";
+import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { StandardMaterial } from "core/Materials/standardMaterial";
+import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
+import "core/Rendering/geometryBufferRendererSceneComponent";
+import { Scene } from "core/scene";
 
 // Side-effect imports register the vertex shaders and their includes into ShaderStore.
 import "core/Shaders/background.vertex";
@@ -45,13 +56,14 @@ const Variants: [string, string[]][] = [
     ["clip planes", ["CLIPPLANE", "CLIPPLANE2", "CLIPPLANE3", "CLIPPLANE4", "CLIPPLANE5", "CLIPPLANE6"]],
 ];
 
-// The passes the geometry buffer must agree with, and whether their shader supports morph targets.
-const Passes: [string, string, boolean][] = [
-    ["StandardMaterial", "defaultVertexShader", true],
-    ["PBRMaterial", "pbrVertexShader", true],
-    ["OpenPBRMaterial", "openpbrVertexShader", true],
-    ["BackgroundMaterial", "backgroundVertexShader", false],
-    ["DepthRenderer", "depthVertexShader", true],
+// The passes the geometry buffer must agree with, whether their shader supports morph targets,
+// and any extra defines the geometry pass selects for that material's projection order.
+const Passes: [string, string, boolean, string[]][] = [
+    ["StandardMaterial", "defaultVertexShader", true, []],
+    ["PBRMaterial", "pbrVertexShader", true, []],
+    ["OpenPBRMaterial", "openpbrVertexShader", true, []],
+    ["BackgroundMaterial", "backgroundVertexShader", false, ["PROJECT_WORLD_VIEW_PROJECTION"]],
+    ["DepthRenderer", "depthVertexShader", true, []],
 ];
 
 const ProjectionTarget = "OUT_POSITION";
@@ -67,7 +79,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         engine.dispose();
     });
 
-    function preprocess(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string[] {
+    function preprocessRaw(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string {
         const options = {
             defines: defines.map((define) => `#define ${define}`),
             indexParameters: { maxSimultaneousMorphTargets: 1, maxSimultaneousLights: 1, buffersCount: 1 },
@@ -86,11 +98,18 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         let code = "";
         PreProcess(source, options, (processed) => (code = processed), engine);
         expect(code).not.toBe("");
+        return code.slice(code.indexOf("main("));
+    }
+
+    function toStatements(code: string): string[] {
         return code
-            .slice(code.indexOf("main("))
             .split(/[;{}\n]/)
             .map(normalize)
             .filter((statement) => statement.length > 0 && !statement.startsWith("#"));
+    }
+
+    function preprocess(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string[] {
+        return toStatements(preprocessRaw(source, defines, includesShadersStore, platformName));
     }
 
     // Normalizes one statement without changing its value: declarations become plain assignments, the clip-space output of both
@@ -155,14 +174,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
     describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName) => {
         const run = (shader: string, defines: string[]) => preprocess(getShaders()[shader], defines, getIncludes(), platformName);
+        const runRaw = (shader: string, defines: string[]) => preprocessRaw(getShaders()[shader], defines, getIncludes(), platformName);
         const projection = new RegExp(`^${ProjectionTarget}=`);
         const clipDistances = /^fClipDistance\d?=/;
 
-        describe.each(Passes)("%s", (_pass, shader, supportsMorphTargets) => {
+        describe.each(Passes)("%s", (_pass, shader, supportsMorphTargets, geometryDefines) => {
             it.each(Variants.filter(([name]) => supportsMorphTargets || !name.includes("morph")))(
                 "computes the clip-space position and clip distances like the geometry pass for %s",
                 (_variant, defines) => {
-                    const geometry = run("geometryVertexShader", defines);
+                    const geometry = run("geometryVertexShader", [...defines, ...geometryDefines]);
                     const color = run(shader, defines);
 
                     const geometryProjection = outputs(geometry, projection);
@@ -173,14 +193,22 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             );
         });
 
-        // A multiview color pass draws both eyes at once; the geometry buffer draws each eye separately with that eye's matrix.
-        describe.each(Passes.filter(([pass]) => pass !== "DepthRenderer"))("%s with MULTIVIEW", (_pass, shader) => {
-            it.each(Variants.filter(([name]) => !name.includes("morph")))("projects each eye like the geometry pass for %s", (_variant, defines) => {
-                const geometry = outputs(run("geometryVertexShader", defines), projection);
-                const color = outputs(run(shader, [...defines, "MULTIVIEW"]), projection);
+        // A multiview color pass draws both eyes at once; check the actual eye predicate so reversing the branch fails.
+        describe.each(Passes.filter(([pass]) => pass !== "DepthRenderer"))("%s with MULTIVIEW", (_pass, shader, _supportsMorphTargets, geometryDefines) => {
+            it.each(Variants.filter(([name]) => !name.includes("morph")))("projects each eye under the matching ViewID branch for %s", (_variant, defines) => {
+                const geometry = outputs(run("geometryVertexShader", [...defines, ...geometryDefines]), projection);
+                const rawColor = runRaw(shader, [...defines, "MULTIVIEW"]);
+
+                const multiviewBlock = /if\s*\(\s*gl_ViewID_OVR\s*==\s*0u\s*\)\s*\{([^{}]*)\}\s*else\s*\{([^{}]*)\}/.exec(rawColor);
+                expect(multiviewBlock).not.toBeNull();
+
+                const prefix = toStatements(rawColor.slice(0, multiviewBlock!.index));
+                const eye0 = outputs([...prefix, ...toStatements(multiviewBlock![1])], projection);
+                const eye1 = outputs([...prefix, ...toStatements(multiviewBlock![2])], projection);
 
                 expect(geometry).toHaveLength(1);
-                expect(color).toEqual([geometry[0], geometry[0].map((statement) => statement.replace(/\bviewProjection\b/g, "viewProjectionR"))]);
+                expect(eye0).toEqual([geometry[0]]);
+                expect(eye1).toEqual([geometry[0].map((statement) => statement.replace(/\bviewProjection\b/g, "viewProjectionR"))]);
             });
         });
 
@@ -193,6 +221,56 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(geometry).toHaveLength(2);
             expect(color).toEqual(geometry);
         });
+    });
+
+    it("selects PROJECT_WORLD_VIEW_PROJECTION in GeometryBufferRenderer according to the material's color projection", async () => {
+        const gbrEngine = new NullEngine();
+        gbrEngine.getCaps().maxDrawBuffers = 8;
+        gbrEngine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(gbrEngine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(gbrEngine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, gbrEngine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(gbrEngine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(gbrEngine);
+        const renderer = new GeometryBufferRenderer(scene);
+        const mesh = CreatePlane("plane", { size: 1 }, scene);
+        const subMesh = mesh.subMeshes[0];
+
+        const waitForReady = async () => {
+            await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+            return subMesh._getDrawWrapper()?.defines ?? "";
+        };
+
+        try {
+            mesh.material = new StandardMaterial("std", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new PBRMaterial("pbr", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new OpenPBRMaterial("openpbr", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            mesh.material = new BackgroundMaterial("bg", scene);
+            expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // Switching back to a worldPos-projected material clears the define.
+            mesh.material = new StandardMaterial("std2", scene);
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+        } finally {
+            vi.restoreAllMocks();
+            renderer.dispose();
+            scene.dispose();
+            gbrEngine.dispose();
+        }
     });
 });
 

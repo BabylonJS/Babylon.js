@@ -506,6 +506,11 @@ export class SkyMaterial extends PushMaterial {
         return "SkyMaterial";
     }
 
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return true;
+    }
+
     /**
      * Creates a sky material from parsed material data
      * @param source defines the JSON representation of the material

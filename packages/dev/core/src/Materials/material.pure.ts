@@ -1315,6 +1315,16 @@ export class Material implements IAnimatable, IClipPlanesHolder {
         return "Material";
     }
 
+    /**
+     * @internal
+     * Indicates whether the material's color vertex shader associates its clip-space projection as
+     * `(viewProjection * finalWorld) * position` instead of `viewProjection * (finalWorld * position)`,
+     * so `GeometryBufferRenderer` selects the matching projection order.
+     */
+    public _usesWorldViewProjectionForGeometryPass(): boolean {
+        return false;
+    }
+
     /** @internal */
     public get _isMaterial() {
         return true;

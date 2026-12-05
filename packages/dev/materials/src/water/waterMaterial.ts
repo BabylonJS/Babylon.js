@@ -889,6 +889,11 @@ export class WaterMaterial extends PushMaterial {
         return "WaterMaterial";
     }
 
+    /** @internal */
+    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+        return !this._useWorldCoordinatesForWaveDeformation;
+    }
+
     // Statics
     public static override Parse(source: any, scene: Scene, rootUrl: string): WaterMaterial {
         const mat = SerializationHelper.Parse(() => new WaterMaterial(source.name, scene), source, scene, rootUrl);
