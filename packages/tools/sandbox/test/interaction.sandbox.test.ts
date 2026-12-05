@@ -604,3 +604,112 @@ test("inspector is opened when clicking on the button", async ({ page }) => {
     // check snapshot of the page
     await expect(page).toHaveScreenshot({ maxDiffPixels: 15000 });
 });
+
+test("inspector adapts to narrow, short, and fractional container sizes without collapsing content-sized hosts", async ({ page }) => {
+    await page.goto(url + (snapshot ? "&" : "?") + "assetUrl=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/main/2.0/Box/glTF-Binary/Box.glb", {
+        waitUntil: "load",
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await waitForSandboxLoad(page);
+    await page.waitForLoadState("networkidle");
+
+    await page.getByTitle("Display inspector").click();
+    await expect(page.locator("#babylon-inspector-container")).toBeVisible();
+
+    const result = await page.evaluate(() => {
+        const root = document.getElementById("babylon-inspector-container")!;
+        const mainView = root.querySelector(".fui-FluentProvider > div") as HTMLElement;
+        const vcc = mainView.children[0] as HTMLElement;
+        const [left, center, right] = Array.from(vcc.children) as HTMLElement[];
+        const leftResizer = left.querySelector("[style*='pointer-events']") as HTMLElement;
+
+        const desktop = {
+            rootContainerType: getComputedStyle(root).containerType,
+            rootContainerName: getComputedStyle(root).containerName,
+            mainViewContainerType: getComputedStyle(mainView).containerType,
+            leftW: Math.round(left.getBoundingClientRect().width),
+            centerW: Math.round(center.getBoundingClientRect().width),
+            rightW: Math.round(right.getBoundingClientRect().width),
+            resizerDisplay: getComputedStyle(leftResizer).display,
+        };
+
+        // Measure fractional and responsive container dimensions directly on the sized Inspector host.
+        const orig = { inset: root.style.inset, width: root.style.width, height: root.style.height, position: root.style.position, containerType: root.style.containerType };
+        const measureBox = (w: number, h: number) => {
+            root.style.inset = "auto";
+            root.style.top = "0";
+            root.style.left = "0";
+            root.style.width = `${w}px`;
+            root.style.height = `${h}px`;
+            return {
+                vccDir: getComputedStyle(vcc).flexDirection,
+                leftW: Math.round(left.getBoundingClientRect().width),
+                centerW: Math.round(center.getBoundingClientRect().width),
+                centerH: Math.round(center.getBoundingClientRect().height),
+                rightW: Math.round(right.getBoundingClientRect().width),
+                resizerDisplay: getComputedStyle(leftResizer).display,
+            };
+        };
+
+        const fracWidth = measureBox(560.5, 600);
+        const fracHeight = measureBox(400, 419.5);
+        const portrait = measureBox(560, 600);
+        const shortNarrow = measureBox(390, 252);
+
+        const leftInner = left.querySelector("[style*='--shell-pane-width']") as HTMLElement;
+        const leftTopBarDiv = leftInner.children[0] as HTMLElement;
+        const leftBar = Array.from(leftTopBarDiv.children).find((el) => getComputedStyle(el).overflowX === "auto") as HTMLElement | undefined;
+        const leftCollapseBtn = leftTopBarDiv.querySelector("button") as HTMLElement;
+        const leftCollapseRect = leftCollapseBtn.getBoundingClientRect();
+        const shortToolbar = {
+            collapseVisible: leftCollapseRect.width > 0 && leftCollapseRect.right <= left.getBoundingClientRect().right + 1,
+            barScrollable: leftBar ? leftBar.scrollWidth > leftBar.clientWidth : false,
+        };
+
+        // Verify a content-sized auto-height host (no size containment on the host) preserves intrinsic height.
+        root.style.position = "static";
+        root.style.height = "auto";
+        root.style.width = "600px";
+        root.style.containerType = "normal";
+        const autoHeight = Math.round(mainView.getBoundingClientRect().height);
+
+        // Restore host styles.
+        root.style.position = orig.position;
+        root.style.inset = orig.inset;
+        root.style.width = orig.width;
+        root.style.height = orig.height;
+        root.style.containerType = orig.containerType;
+
+        return { desktop, fracWidth, fracHeight, portrait, shortNarrow, shortToolbar, autoHeight };
+    });
+
+    expect(result.desktop.rootContainerType).toBe("size");
+    expect(result.desktop.rootContainerName).toBe("babylon-shell");
+    expect(result.desktop.mainViewContainerType).toBe("normal");
+    expect(result.desktop.leftW).toBe(350);
+    expect(result.desktop.rightW).toBe(350);
+    expect(result.desktop.resizerDisplay).not.toBe("none");
+
+    // Fractional sizes must not fall into any breakpoint gap.
+    expect(result.fracWidth.vccDir).toBe("row");
+    expect(result.fracWidth.centerW).toBeGreaterThan(150);
+    expect(result.fracWidth.resizerDisplay).toBe("none");
+
+    expect(result.fracHeight.vccDir).toBe("row");
+    expect(result.fracHeight.centerW).toBeGreaterThan(100);
+    expect(result.fracHeight.resizerDisplay).toBe("none");
+
+    // Portrait stacks vertically with canvas on top and panes full width.
+    expect(result.portrait.vccDir).toBe("column");
+    expect(result.portrait.centerH).toBeGreaterThanOrEqual(250);
+    expect(result.portrait.leftW).toBe(560);
+    expect(result.portrait.resizerDisplay).toBe("none");
+
+    // Short narrow embed keeps collapse reachable and toolbar actions scrollable.
+    expect(result.shortNarrow.centerW).toBeGreaterThan(100);
+    expect(result.shortToolbar.collapseVisible).toBe(true);
+    expect(result.shortToolbar.barScrollable).toBe(true);
+
+    // Content-sized host must keep non-zero intrinsic height.
+    expect(result.autoHeight).toBeGreaterThan(50);
+});

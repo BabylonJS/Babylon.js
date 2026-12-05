@@ -13,7 +13,7 @@ vi.hoisted(() => {
 import { Observable } from "core/Misc/observable";
 import { SettingsStoreContext } from "shared-ui-components/modularTool/contexts/settingsContext";
 import { type ISettingsStore, type SettingDescriptor } from "shared-ui-components/modularTool/services/settingsStore";
-import { MakeShellServiceDefinition } from "shared-ui-components/modularTool/services/shellService";
+import { MakeShellServiceDefinition, ShellContainerName } from "shared-ui-components/modularTool/services/shellService";
 
 class TestSettingsStore implements ISettingsStore {
     private readonly _onChanged = new Observable<string>();
@@ -82,5 +82,31 @@ describe("ShellService", () => {
         const dualPaneMarkup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
 
         expect(dualPaneMarkup).toContain("--shell-compact-pane-max-width:33cqw");
+        expect(ShellContainerName).toBe("babylon-shell");
+    });
+
+    it("renders vertically split top and bottom panes with bottom height custom property", () => {
+        const shellService = MakeShellServiceDefinition({ toolbarMode: "compact" }).factory();
+        shellService.addSidePane({
+            key: "Properties",
+            title: "Properties",
+            icon: () => null,
+            content: () => null,
+            horizontalLocation: "right",
+            verticalLocation: "top",
+        });
+        shellService.addSidePane({
+            key: "Statistics",
+            title: "Statistics",
+            icon: () => null,
+            content: () => null,
+            horizontalLocation: "right",
+            verticalLocation: "bottom",
+        });
+
+        const markup = renderToStaticMarkup(createElement(SettingsStoreContext.Provider, { value: new TestSettingsStore() }, createElement(shellService.rootComponent)));
+
+        expect(markup).toContain("--shell-bottom-pane-height:clamp(");
+        expect(markup).toContain("fui-Divider");
     });
 });

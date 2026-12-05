@@ -359,17 +359,27 @@ export type ShellServiceOptions = {
     sidePaneRemapper?: (sidePane: Readonly<SidePaneDefinition>) => Nullable<{ horizontalLocation: HorizontalLocation; verticalLocation: VerticalLocation }>;
 };
 
+/**
+ * Named CSS container used by responsive shell container queries.
+ * Hosts with a definite width and height (such as Inspector) opt into responsive
+ * breakpoints by setting `container-type: size; container-name: babylon-shell;`
+ * on their sized host container, leaving content-sized ModularTool hosts unaffected.
+ */
+export const ShellContainerName = "babylon-shell";
+
 const PaneWidthCssVar = "--shell-pane-width";
 const CompactPaneMaxWidthCssVar = "--shell-compact-pane-max-width";
 const BottomPaneHeightCssVar = "--shell-bottom-pane-height";
 
-// Disjoint container query breakpoints partitioning all container sizes without overlap:
+// Complementary CSS Container Queries Level 4 ranges partitioning all container sizes
+// cleanly at exact boundaries (no gaps or overlaps, including fractional dimensions):
+const ResponsiveLayoutQuery = `@container ${ShellContainerName} (width <= 960px)`;
 // 1. Narrow & tall (e.g. phone portrait): stack panes below the central canvas at full width.
-const StackedLayoutQuery = "@container (max-width: 560px) and (min-height: 420px)";
+const StackedLayoutQuery = `@container ${ShellContainerName} (width <= 560px) and (height >= 420px)`;
 // 2. Medium width & tall (e.g. tablet / split editor): keep side-by-side with clamped pane widths.
-const CompactHorizontalQuery = "@container (min-width: 561px) and (max-width: 960px) and (min-height: 420px)";
+const CompactHorizontalQuery = `@container ${ShellContainerName} (width > 560px) and (width <= 960px) and (height >= 420px)`;
 // 3. Short landscape (e.g. phone landscape): keep side-by-side with clamped pane widths rather than stacking into thin strips.
-const ShortLandscapeQuery = "@container (max-width: 960px) and (max-height: 419px)";
+const ShortLandscapeQuery = `@container ${ShellContainerName} (width <= 960px) and (height < 420px)`;
 
 const useStyles = makeStyles({
     mainView: {
@@ -379,7 +389,6 @@ const useStyles = makeStyles({
         overflow: "hidden",
         minWidth: 0,
         minHeight: 0,
-        containerType: "size",
         backgroundColor: tokens.colorTransparentBackground,
     },
     verticallyCentralContent: {
@@ -397,23 +406,40 @@ const useStyles = makeStyles({
         display: "flex",
         flexDirection: "row",
         flex: "0 0 auto",
-        minWidth: 0,
-        overflow: "hidden",
         height: "36px",
         backgroundColor: tokens.colorNeutralBackground2,
         pointerEvents: "auto",
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            overflow: "hidden",
+        },
+        [StackedLayoutQuery]: {
+            height: "32px",
+        },
         [ShortLandscapeQuery]: {
             height: "28px",
         },
     },
     bar: {
         display: "flex",
-        flex: "1 1 0",
-        minWidth: 0,
-        overflow: "hidden",
+        flex: "1",
+        overflowX: "hidden",
+        overflowY: "hidden",
         padding: `${tokens.spacingVerticalXXS} ${tokens.spacingHorizontalXXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
         backgroundColor: tokens.colorNeutralBackground2,
+        [ResponsiveLayoutQuery]: {
+            flex: "1 1 0",
+            minWidth: 0,
+            overflowX: "auto",
+            overflowY: "hidden",
+            scrollbarWidth: "none",
+        },
+    },
+    barWithItems: {
+        [ResponsiveLayoutQuery]: {
+            minWidth: "40px",
+        },
     },
     barTop: {
         borderTopWidth: 0,
@@ -427,6 +453,9 @@ const useStyles = makeStyles({
         alignItems: "center",
         flexDirection: "row",
         columnGap: tokens.spacingHorizontalSNudge,
+        [ResponsiveLayoutQuery]: {
+            flexShrink: 0,
+        },
     },
     barRight: {
         marginLeft: "auto",
@@ -434,16 +463,22 @@ const useStyles = makeStyles({
         alignItems: "center",
         flexDirection: "row-reverse",
         columnGap: tokens.spacingHorizontalSNudge,
+        [ResponsiveLayoutQuery]: {
+            flexShrink: 0,
+        },
     },
     barItem: {
         display: "flex",
     },
     paneTabListDiv: {
         backgroundColor: tokens.colorNeutralBackground1,
-        flex: "0 1 auto",
-        minWidth: 0,
-        overflow: "hidden",
+        flex: "0 0 auto",
         display: "flex",
+        [ResponsiveLayoutQuery]: {
+            flex: "0 1 auto",
+            minWidth: 0,
+            overflow: "hidden",
+        },
     },
     paneTabListDivLeft: {
         flexDirection: "row-reverse",
@@ -452,10 +487,12 @@ const useStyles = makeStyles({
         flexDirection: "row",
     },
     paneCollapseButton: {
-        flexShrink: 0,
         padding: `0 0 0 ${tokens.spacingHorizontalXS}`,
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
         backgroundColor: tokens.colorNeutralBackground2,
+        [ResponsiveLayoutQuery]: {
+            flexShrink: 0,
+        },
     },
     paneCollapseButtonWithLeftBorder: {
         borderLeft: `1px solid ${tokens.colorNeutralStroke2}`,
@@ -539,11 +576,13 @@ const useStyles = makeStyles({
         },
         [ShortLandscapeQuery]: {
             width: `min(var(${PaneWidthCssVar}), var(${CompactPaneMaxWidthCssVar}))`,
+            overflowY: "auto",
         },
         [StackedLayoutQuery]: {
             flex: 1,
             width: "100%",
             maxWidth: "100%",
+            overflowY: "auto",
         },
     },
     paneContent: {
@@ -553,30 +592,26 @@ const useStyles = makeStyles({
         overflow: "hidden",
         minWidth: 0,
         minHeight: 0,
-        [ShortLandscapeQuery]: {
-            flexBasis: 0,
-        },
+    },
+    splitPaneSection: {
         [StackedLayoutQuery]: {
-            flexBasis: 0,
+            flexGrow: 1,
+            flexShrink: 0,
+            flexBasis: "148px",
+            minHeight: "112px",
+            height: "148px",
+        },
+        [ShortLandscapeQuery]: {
+            flexGrow: 1,
+            flexShrink: 0,
+            flexBasis: "112px",
+            minHeight: "96px",
+            height: "112px",
         },
     },
     bottomPaneResizable: {
         height: `var(${BottomPaneHeightCssVar})`,
         flex: "0 0 auto",
-        [ShortLandscapeQuery]: {
-            flexGrow: 1,
-            flexShrink: 1,
-            flexBasis: 0,
-            height: "auto",
-            minHeight: 0,
-        },
-        [StackedLayoutQuery]: {
-            flexGrow: 1,
-            flexShrink: 1,
-            flexBasis: 0,
-            height: "auto",
-            minHeight: 0,
-        },
     },
     unselectedPane: {
         display: "none",
@@ -589,6 +624,9 @@ const useStyles = makeStyles({
         height: "36px",
         backgroundColor: tokens.colorNeutralBackground1,
         color: tokens.colorNeutralForeground1,
+        [StackedLayoutQuery]: {
+            height: "32px",
+        },
         [ShortLandscapeQuery]: {
             height: "28px",
         },
@@ -621,14 +659,24 @@ const useStyles = makeStyles({
         minHeight: tokens.spacingVerticalM,
         cursor: "ns-resize",
         alignItems: "end",
+        [StackedLayoutQuery]: {
+            cursor: "default",
+            pointerEvents: "none",
+        },
+        [ShortLandscapeQuery]: {
+            cursor: "default",
+            pointerEvents: "none",
+        },
     },
     tabToolbar: {
         padding: 0,
-        minWidth: 0,
-        overflowX: "auto",
-        scrollbarWidth: "none",
         borderLeft: `1px solid ${tokens.colorNeutralStroke2}`,
         borderRight: `1px solid ${tokens.colorNeutralStroke2}`,
+        [ResponsiveLayoutQuery]: {
+            minWidth: 0,
+            overflowX: "auto",
+            scrollbarWidth: "none",
+        },
     },
     tab: {
         display: "flex",
@@ -659,7 +707,7 @@ const useStyles = makeStyles({
         width: "8px",
         cursor: "ew-resize",
         zIndex: 1000,
-        [StackedLayoutQuery]: {
+        [ResponsiveLayoutQuery]: {
             display: "none",
         },
     },
@@ -816,7 +864,7 @@ const Toolbar: FunctionComponent<{ location: VerticalLocation; components: Reado
     const rightComponents = useMemo(() => components.filter((entry) => entry.horizontalLocation === "right"), [components]);
 
     return (
-        <div className={`${classes.bar} ${location === "top" ? classes.barTop : classes.barBottom}`}>
+        <div className={mergeClasses(classes.bar, components.length > 0 && classes.barWithItems, location === "top" ? classes.barTop : classes.barBottom)}>
             <div className={classes.barLeft}>
                 {leftComponents.map((entry) => (
                     <ToolbarItem
@@ -1257,7 +1305,7 @@ function usePane(
 
                 {/* Render the top pane content. */}
                 {topPanes.length > 0 && (
-                    <div className={classes.paneContent}>
+                    <div className={mergeClasses(classes.paneContent, bottomPanes.length > 0 && classes.splitPaneSection)}>
                         {topSelectedTab && (
                             <>
                                 <PaneHeader
@@ -1295,7 +1343,7 @@ function usePane(
                 {bottomPanes.length > 0 && (
                     <div
                         ref={composedVerticalElementRef}
-                        className={mergeClasses(classes.paneContent, classes.bottomPaneResizable)}
+                        className={mergeClasses(classes.paneContent, classes.bottomPaneResizable, topPanes.length > 0 && classes.splitPaneSection)}
                         style={{ [BottomPaneHeightCssVar]: `clamp(200px, calc(45% + var(${paneHeightAdjustCSSVar}, 0px)), 100% - 300px)` } as CSSProperties}
                     >
                         {bottomSelectedTab && (
