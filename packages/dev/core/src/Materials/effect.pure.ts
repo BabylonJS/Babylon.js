@@ -540,7 +540,7 @@ export class Effect implements IDisposable {
             this._shaderLanguage,
             this._engine,
             this,
-            (error) => {
+            (error, text) => {
                 if (this.isDisposed) {
                     return;
                 }
@@ -551,8 +551,9 @@ export class Effect implements IDisposable {
                 // (a rejection runs its handlers asynchronously, so the list cannot change during the loop)
                 this._loadWaiters?.forEach((settle) => settle(error));
                 this._loadWaiters = null;
-                // Define fallbacks cannot recover a shader file that failed to load.
-                this._processCompilationErrors(error, null, false);
+                // Define fallbacks cannot recover a shader file that failed to load. The diagnostic gets the text already
+                // read from the error, which is not read again.
+                this._processCompilationErrors(text, null, false);
             }
         );
     }

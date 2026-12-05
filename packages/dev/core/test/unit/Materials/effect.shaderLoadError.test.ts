@@ -366,6 +366,55 @@ describe("Effect shader file loading", () => {
             expect(error).not.toContain("status 200");
         });
 
+        it("reads the diagnostic of a kept stackless Error once (a message getter that throws on the next read)", async () => {
+            const thrown = new TypeError("unused", { cause: "the cause" });
+            delete thrown.stack;
+            let reads = 0;
+            Object.defineProperty(thrown, "message", {
+                get() {
+                    reads++;
+                    if (reads > 1) {
+                        throw new Error("message read again");
+                    }
+                    return "processFinalCode got a bad uniform";
+                },
+            });
+            const onError = vi.fn();
+            const onErrorCallback = vi.fn();
+
+            const effect = new Effect(
+                { vertex: "./loaded", fragment: "./alsoLoaded" },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "",
+                    onError: onErrorCallback,
+                    processFinalCode: (type: string, code: string) => {
+                        if (type === "vertex") {
+                            throw thrown;
+                        }
+                        return code;
+                    },
+                } as any,
+                engine
+            );
+            effect.onErrorObservable.add(onError);
+            const result = effect.whenCompiledAsync().catch((error: unknown) => error);
+            await vi.waitFor(() => expect(FakeXhr.Requests).toHaveLength(2));
+            FakeXhr.Requests[0].respond(200, "void main() { gl_Position = vec4(0.0); }");
+            FakeXhr.Requests[1].respond(200, "void main() { gl_FragColor = vec4(1.0); }");
+
+            await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+            // The rejection is the thrown error itself; its message is not read here
+            expect(await result).toBe(thrown);
+            const error = effect.getCompilationError();
+            expect(error).toContain("processFinalCode got a bad uniform");
+            expect(effect.isSupported).toBe(false);
+            expect(onErrorCallback).toHaveBeenCalledExactlyOnceWith(effect, error);
+            expect(reads).toBe(1);
+        });
+
         it.each([
             ["a shader file that fails to load", undefined, 'Unable to load vertex shader "/missing.vertex.fx" (status 404)'],
             ["a thrown string", "processFinalCode failed", "processFinalCode failed"],

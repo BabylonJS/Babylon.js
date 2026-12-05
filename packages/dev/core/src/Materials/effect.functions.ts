@@ -126,7 +126,7 @@ export function _ProcessShaderCode(
     shaderLanguage?: ShaderLanguage,
     engine?: AbstractEngine,
     effectContext?: Effect,
-    onLoadError?: (error: Error) => void
+    onLoadError?: (error: Error, text: string) => void
 ) {
     let vertexSource: string | HTMLElement | IShaderPath;
     let fragmentSource: string | HTMLElement | IShaderPath;
@@ -164,10 +164,10 @@ export function _ProcessShaderCode(
     let loadFailed = false;
     const shaderLoadFailed =
         onLoadError &&
-        ((error: Error) => {
+        ((error: Error, text: string) => {
             if (!loadFailed) {
                 loadFailed = true;
-                onLoadError(error);
+                onLoadError(error, text);
             }
         });
     const shadersLoaded = () => {
@@ -246,7 +246,7 @@ function LoadShader(
     callback: (data: any) => void,
     shaderLanguage?: ShaderLanguage,
     _loadFileInjection?: typeof _LoadFile,
-    onError?: (error: Error) => void
+    onError?: (error: Error, text: string) => void
 ) {
     if (typeof HTMLElement !== "undefined") {
         // DOM element ?
@@ -304,29 +304,36 @@ function LoadShader(
     // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
     // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
     let loaded = false;
-    // Returns a thrown Error as is when the text the effect diagnostic reads from it (its stack, else its message) is a
-    // nonempty string, keeping its type and cause. Builds an error from a message, or from any other thrown value with its message
-    // converted to a string; a fixed message is used if that message is empty (an empty message would read as no compilation
-    // error) or if the checks throw (a revoked Proxy, an object without a prototype, a throwing getter...). It carries its
-    // message as its stack: the effect diagnostic prefers the stack, which some browsers (Firefox) give without the message,
-    // and its frames would only point to this function
-    const toError = (value: any) => {
-        let message = "";
+    // Reports a thrown Error as is when the text the effect diagnostic reads from it (its stack, else its message) is a
+    // nonempty string, keeping its type and cause; that text is read once and passed along, so the diagnostic does not read
+    // it again (a getter could give another value or throw). Builds an error from a message, or from any other thrown value
+    // with its message converted to a string; a fixed message is used if that message is empty (an empty message would read
+    // as no compilation error) or if the checks throw (a revoked Proxy, an object without a prototype, a throwing getter...).
+    // It carries its message as its stack: some browsers (Firefox) give a stack without the message, and its frames would
+    // only point to this function
+    const report = (value: any) => {
+        let text: any = "";
+        let keep = false;
         try {
             if (value instanceof Error) {
-                const text = typeof value.stack == "string" ? value.stack : value.message;
-                if (typeof text == "string" && text) {
-                    return value;
-                }
+                text = typeof value.stack == "string" ? value.stack : value.message;
+                keep = typeof text == "string" && !!text;
             }
-            message = String(value?.message ?? value);
+            if (!keep) {
+                text = String(value?.message ?? value);
+            }
         } catch {
-            // The fixed message
+            keep = false;
+            text = "";
         }
-        message = message || "Shader processing failed";
-        const error = new Error(message);
-        error.stack = message;
-        return error;
+        if (keep) {
+            onError(value, text);
+            return;
+        }
+        text = text || "Shader processing failed";
+        const error = new Error(text);
+        error.stack = text;
+        onError(error, text);
     };
     _loadFileInjection(
         url,
@@ -335,7 +342,7 @@ function LoadShader(
             try {
                 callback(data);
             } catch (e: any) {
-                onError(toError(e));
+                report(e);
             }
         },
         undefined,
@@ -354,7 +361,7 @@ function LoadShader(
             } catch {
                 // No path
             }
-            onError(toError(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`));
+            report(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`);
         }
     );
 }
