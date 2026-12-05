@@ -1192,21 +1192,28 @@ export class GLTFMaterialExporter {
             // A NullEngine cannot read texels back, and may never finish loading a texture, so only its cached image file is exported
             image = await this._exportVerifiedFileImageAsync(babylonTexture, asSRGB, undefined);
         } else {
-            try {
-                // A texture that has no internal texture once its delayed load has started is not waited for, since it may never load,
-                // such as an empty CubeTexture. The export as stored then fails for it, as it does in any slot.
-                if (!internalTexture) {
-                    throw new Error("it has no internal texture");
+            // A texture that glTF does not read as sRGB color data, such as the specular weight, which is read from alpha, is
+            // exported as stored whatever its color space, so its cached image file is exported without waiting for it to load
+            const imageFile = !asSRGB && internalTexture ? await this._exportCachedImageFileAsync(babylonTexture, true) : null;
+            if (imageFile !== null) {
+                image = imageFile === "changed" ? "changed" : { index: imageFile, asStored: true };
+            } else {
+                try {
+                    // A texture that has no internal texture once its delayed load has started is not waited for, since it may never load,
+                    // such as an empty CubeTexture. The export as stored then fails for it, as it does in any slot.
+                    if (!internalTexture) {
+                        throw new Error("it has no internal texture");
+                    }
+                    // A loader can set the color space of a texture once it has loaded
+                    await WhenTextureReadyAsync(babylonTexture);
+                } catch (error) {
+                    if (asSRGB && !StoresSRGB(babylonTexture)) {
+                        this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
+                    }
+                    return "asStored";
                 }
-                // A loader can set the color space of a texture once it has loaded
-                await WhenTextureReadyAsync(babylonTexture);
-            } catch (error) {
-                if (asSRGB && !StoresSRGB(babylonTexture)) {
-                    this._warnExportedAsStored(babylonTexture, error ?? "unknown error");
-                }
-                return "asStored";
+                image = await this._exportReadImageAsync(babylonTexture, asSRGB);
             }
-            image = await this._exportReadImageAsync(babylonTexture, asSRGB);
         }
         if (image !== "changed") {
             return image;

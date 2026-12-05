@@ -884,4 +884,27 @@ describe("glTF Exporter - sRGB-encoded specular color texture", () => {
 
         expect(await imageTexelsAsync(specular(material).color)).toEqual(encodedTexels);
     });
+
+    it("exports the cached image file of a specular weight texture without waiting for its WebGL load", async () => {
+        const material = createMaterial("specular", createTexture("color", linearTexels, true));
+        const weight = createCachedTexture("weight");
+        // The NullEngine finishes its load of the texture, which would also end the wait for the WebGL one.
+        await new Promise<void>((resolve) => weight.onLoadObservable.addOnce(() => resolve()));
+        let loading!: InternalTexture;
+        // The texture's WebGL load is held until the export has finished, or has waited a while for it.
+        uploadOnWebGL(weight, (_, internal) => {
+            internal.isReady = false;
+            loading = internal;
+        });
+        material.metallicReflectanceTexture = weight;
+        const exported = exportAsync();
+        const finishedWhileLoading = await Promise.race([exported.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000))]);
+        loading.isReady = true;
+        weight.onLoadObservable.notifyObservers(weight);
+        const { gltf, specular, imageTexelsAsync } = await exported;
+
+        expect(finishedWhileLoading).toBe(true);
+        expect(gltf.images).toHaveLength(2);
+        expect(await imageTexelsAsync(specular(material).weight)).toEqual(Array.from(OnePixelRedPng));
+    });
 });
