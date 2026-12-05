@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Buffer, VertexBuffer } from "core/Buffers/buffer";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { CreateSphere } from "core/Meshes/Builders/sphereBuilder";
@@ -108,5 +109,24 @@ describe("glTF Exporter - bug report regressions", () => {
         const afterNormals = ReadAccessor(after.gltf, after.bin, afterPrimitive.attributes.NORMAL);
         expect(afterNormals).toHaveLength(beforeNormals.length);
         afterNormals.forEach((value, index) => expect(value).toBeCloseTo(beforeNormals[index], 5));
+    });
+
+    it("preserves multiple remapped float joint-index vertex buffers sharing one interleaved Buffer", async () => {
+        const mesh = new Mesh("skinned", testScene.scene);
+        const stride = 11; // 3 pos + 4 MatricesIndices + 4 MatricesIndicesExtra
+        const data = new Float32Array([0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10]);
+        const buffer = new Buffer(testScene.engine, data, false, stride, false, false);
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.PositionKind, 0, 3, stride, false, false));
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesKind, 3, 4, stride, false, false));
+        mesh.setVerticesBuffer(buffer.createVertexBuffer(VertexBuffer.MatricesIndicesExtraKind, 7, 4, stride, false, false));
+        mesh.setIndices([0, 1, 2]);
+
+        const { gltf, bin } = await ExportGltfWithBinaryAsync(testScene.scene);
+        const primitive = gltf.meshes[0].primitives[0];
+
+        expect(primitive.attributes.JOINTS_0).toBeDefined();
+        expect(primitive.attributes.JOINTS_1).toBeDefined();
+        expect(ReadAccessor(gltf, bin, primitive.attributes.JOINTS_0)).toEqual([1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6]);
+        expect(ReadAccessor(gltf, bin, primitive.attributes.JOINTS_1)).toEqual([5, 6, 7, 8, 6, 7, 8, 9, 7, 8, 9, 10]);
     });
 });
