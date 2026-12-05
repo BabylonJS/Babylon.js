@@ -40,7 +40,9 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
     const modules = new RunnerModules();
     let startup: Promise<void> | undefined;
     let handle: IRuntimeRunHandle | undefined;
+    let handleDisposal: Promise<void> | undefined;
     let restoreConsole: (() => void) | undefined;
+    let assetBase: HTMLBaseElement | undefined;
     let statsTimer: ReturnType<typeof setInterval> | undefined;
     let stopping = false;
 
@@ -63,6 +65,11 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
             await handle?.setInspectorVisible?.(visible);
         } catch (error) {
             postError("runtime", error);
+        }
+    };
+    const disposeHandleAsync = async () => {
+        if (handle) {
+            await (handleDisposal ??= handle.dispose());
         }
     };
     const onPageHide = (event: PageTransitionEvent) => {
@@ -100,24 +107,30 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
             window.addEventListener("error", onError);
             window.addEventListener("unhandledrejection", onRejection);
             window.addEventListener("resize", resize);
+            assetBase = document.createElement("base");
+            assetBase.href = snapshot.assetBase ?? "https://playground.babylonjs.com/";
+            document.head.appendChild(assetBase);
             const entryModule = await modules.loadAsync(snapshot, signal);
             signal.throwIfAborted();
             phase = "engine";
-            handle = await adapter.runAsync({ canvas, entryModule, backend: snapshot.backend, signal });
-            if (!signal.aborted) {
-                bridge.post({ type: "state", state: "running", ...(handle.backend === undefined ? {} : { backend: handle.backend }) });
-                statsTimer = setInterval(() => {
-                    try {
-                        const fps = handle?.getFps();
-                        if (fps !== undefined && Number.isFinite(fps) && fps >= 0) {
-                            bridge.post({ type: "stats", fps });
-                        }
-                    } catch (error) {
-                        clearInterval(statsTimer);
-                        postError("runtime", error);
-                    }
-                }, 250);
+            const startedHandle = await adapter.runAsync({ canvas, entryModule, backend: snapshot.backend, signal });
+            handle = startedHandle;
+            if (signal.aborted) {
+                await disposeHandleAsync();
+                return;
             }
+            bridge.post({ type: "state", state: "running", ...(handle.backend === undefined ? {} : { backend: handle.backend }) });
+            statsTimer = setInterval(() => {
+                try {
+                    const fps = handle?.getFps();
+                    if (fps !== undefined && Number.isFinite(fps) && fps >= 0) {
+                        bridge.post({ type: "stats", fps });
+                    }
+                } catch (error) {
+                    clearInterval(statsTimer);
+                    postError("runtime", error);
+                }
+            }, 250);
         } catch (error) {
             if (!signal.aborted) {
                 postError(phase, error);
@@ -140,11 +153,12 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
         restoreConsole?.();
         let error: IRunError | undefined;
         try {
-            await startup;
-            await handle?.dispose();
+            await Promise.race([startup, new Promise<void>((resolve) => setTimeout(resolve, 0))]);
+            await disposeHandleAsync();
         } catch (reason) {
             error = ToRunError("dispose", reason);
         } finally {
+            assetBase?.remove();
             modules.dispose();
         }
 

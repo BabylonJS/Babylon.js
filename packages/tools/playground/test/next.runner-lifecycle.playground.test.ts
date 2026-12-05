@@ -14,6 +14,7 @@ const Snapshot: IExecutionSnapshot = {
     entry: "index.js",
     modules: {
         "index.js": `import { count } from "./nested/a.js"; import { base } from "fixture-package";
+            document.body.dataset.assetUrl = new URL("textures/test.png", document.baseURI).href;
             export const result = count() + base + (await import("./nested/lazy.js")).extra;
             export function delta() { return 2; }`,
         "nested/a.js": `import { delta } from "../index.js"; export const count = () => delta();`,
@@ -111,7 +112,7 @@ async function SetUpAsync(page: Page, runnerOrigin: string): Promise<string> {
         context.retired = [];
         if (window.parent === window) {
             add.call(window, "message", (event: MessageEvent<{ retired?: ICounts }>) => {
-                if (event.data?.retired) {
+                if (event.origin === "null" && event.source !== null && event.source !== window && event.data?.retired) {
                     context.retired.push(event.data.retired);
                 }
             });
@@ -146,6 +147,7 @@ test("Playground runner stays at steady state for 50 authenticated run-stop cycl
         const frame = page.frames().find((frame) => frame.url().startsWith(`${runnerUrl}#`))!;
         expect(await frame.evaluate(() => (window as IFixtureWindow).counts())).toEqual({ listeners: 5, urls: 3 });
         await expect(frame.locator("canvas")).toHaveAttribute("data-run", "7");
+        await expect(frame.locator("body")).toHaveAttribute("data-asset-url", "https://playground.babylonjs.com/textures/test.png");
 
         if (cycle === 0) {
             const { runId, nonce } = Object.fromEntries(new URLSearchParams(new URL(frame.url()).hash.slice(1)));
@@ -188,6 +190,7 @@ test("Playground runner stays at steady state for 50 authenticated run-stop cycl
                 disposeErrors: context.service.errors.filter(({ phase }) => phase === "dispose"),
             };
         });
+
         expect(stopped, `stop ${cycle}`).toEqual({
             host: baseline,
             runner: { listeners: 0, urls: 0 },
@@ -199,6 +202,16 @@ test("Playground runner stays at steady state for 50 authenticated run-stop cycl
         });
         await expect(page.locator("iframe")).toHaveCount(0);
     }
+});
+
+test("Playground runner applies an explicit asset base before evaluating the ESM entry", async ({ page }) => {
+    await SetUpAsync(page, HostOrigin);
+    await page.evaluate(async (snapshot) => (window as IFixtureWindow).service.runAsync(snapshot), {
+        ...Snapshot,
+        assetBase: "https://assets.example/scenes/",
+    });
+    await expect(page.frameLocator("main iframe").locator("body")).toHaveAttribute("data-asset-url", "https://assets.example/scenes/textures/test.png");
+    await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
 });
 
 test("Playground runner starts a non-rendering entry without reporting a backend", async ({ page }) => {

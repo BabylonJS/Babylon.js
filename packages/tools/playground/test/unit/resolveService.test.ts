@@ -366,6 +366,28 @@ describe("Playground resolver", () => {
         });
     });
 
+    it.each([
+        {
+            name: "a sibling import",
+            modules: { "index.ts": 'import "./helper.js";', "helper.ts": "export const value = 1;" },
+        },
+        {
+            name: "an exported Playground class",
+            modules: { "index.ts": "export class Playground {}" },
+        },
+    ])("rejects classic execution with $name instead of silently discarding module semantics", async ({ modules }) => {
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic", files: modules }))).rejects.toMatchObject({
+            phase: "compile",
+            file: "index.ts",
+            message: expect.stringContaining("does not support module imports or exports"),
+        });
+    });
+
     it("rejects cancellation after compilation without resolving dependencies", async () => {
         const controller = new AbortController();
         const source = 'import "example-package";';

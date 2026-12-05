@@ -2,6 +2,7 @@ import { type DeepReadonly, type IExecutionSnapshot, type IFrameworkPin, type IP
 
 const StableVersion = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SnapshotRoot = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/";
+const HistoricalAssetBaseUrl = "https://playground.babylonjs.com/";
 const FrameworkScripts = [
     "babylon.js",
     "gui/babylon.gui.min.js",
@@ -64,7 +65,7 @@ export function CreateClassicSnapshot(document: DeepReadonly<IPlaygroundDocument
         source: compiledSource,
         scripts,
         scriptBaseUrl: framework.url,
-        assetBaseUrl: new URL(document.assetBase ?? "/", globalThis.location?.href ?? "https://playground.babylonjs.com/").href,
+        assetBaseUrl: new URL(document.assetBase ?? HistoricalAssetBaseUrl, globalThis.location?.href ?? HistoricalAssetBaseUrl).href,
     };
     const dependencies = Object.fromEntries(
         scripts.map((url, index) => {
@@ -87,6 +88,6 @@ export function CreateClassicSnapshot(document: DeepReadonly<IPlaygroundDocument
         modules: { [document.entry]: `export const classicRuntime = ${JSON.stringify(classicRuntime)};` },
         importMap: {},
         resolution: { policyVersion: 1, dependencies },
-        assetBase: document.assetBase,
+        assetBase: new URL(document.assetBase ?? HistoricalAssetBaseUrl, globalThis.location?.href ?? HistoricalAssetBaseUrl).href,
     };
 }

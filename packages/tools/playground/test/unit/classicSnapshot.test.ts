@@ -45,4 +45,9 @@ describe("classic Playground snapshot", () => {
     it("rejects non-exact stable framework versions", () => {
         expect(() => CreateClassicSnapshot(Document({ framework: { channel: "stable", version: "latest" } }), "source")).toThrow("requires an exact framework version");
     });
+
+    it("uses the historical Playground asset base unless the document overrides it", () => {
+        expect(CreateClassicSnapshot(Document(), "source").assetBase).toBe("https://playground.babylonjs.com/");
+        expect(CreateClassicSnapshot(Document({ assetBase: "https://assets.example/scenes/" }), "source").assetBase).toBe("https://assets.example/scenes/");
+    });
 });

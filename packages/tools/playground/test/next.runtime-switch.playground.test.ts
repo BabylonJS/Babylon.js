@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
 import { buildSync } from "esbuild";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { type IExecutionSnapshot } from "../src/next/contracts/runner";
 import { type RunService } from "../src/next/runtime/runService";
+import { MountEsmBundlesAsync } from "./fixtures/nextEsmBundles";
 
 const nextUrl = process.env.PLAYGROUND_NEXT_URL ?? (process.env.PLAYGROUND_BASE_URL ? process.env.PLAYGROUND_BASE_URL.replace(/\/?$/, "/") + "next/index.html" : undefined);
 
@@ -56,11 +56,12 @@ test("Playground replaces a classic run with a Babylon ESM run in the same sessi
     const hostUrl = `${origin}/__runtime-switch-host.html`;
     const runnerUrl = `${origin}/__runtime-switch-runner.html`;
     const classicUrl = `${origin}/__runtime-switch-classic.js`;
-    const esmUrl = `${origin}/__runtime-switch-esm.js`;
+    const esmBundleBaseUrl = await MountEsmBundlesAsync(page, `${origin}/__runtime-switch-esm/`);
+    test.skip(!esmBundleBaseUrl, "The runtime-switch browser test requires deployed or local snapshot ESM bundles.");
+    const esmUrl = `${esmBundleBaseUrl}babylon.esm.js`;
     const hostCode = Bundle("fixtures/nextRunHost.ts", runnerUrl);
     const runnerCode = Bundle("../src/next/runtime/runner/main.ts", runnerUrl);
     const classicCode = BundleClassicRuntime();
-    const esmCode = await readFile(path.resolve(__dirname, "../../../..", ".snapshot/esm/babylon.esm.js"));
 
     await page.route(hostUrl, (route) => route.fulfill({ contentType: "text/html", body: `<main></main><script type="module" src="/__runtime-switch-host.js"></script>` }));
     await page.route(`${origin}/__runtime-switch-host.js`, (route) => route.fulfill({ contentType: "application/javascript", body: hostCode }));
@@ -72,7 +73,6 @@ test("Playground replaces a classic run with a Babylon ESM run in the same sessi
     );
     await page.route(`${origin}/__runtime-switch-runner.js`, (route) => route.fulfill({ contentType: "application/javascript", body: runnerCode }));
     await page.route(classicUrl, (route) => route.fulfill({ contentType: "application/javascript", body: classicCode }));
-    await page.route(esmUrl, (route) => route.fulfill({ contentType: "application/javascript", body: esmCode }));
 
     const classicSnapshot: IExecutionSnapshot = {
         runtime: "classic",
