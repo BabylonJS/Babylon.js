@@ -270,7 +270,7 @@ export class PrePassTextureBlock extends NodeMaterialBlock {
             return;
         }
 
-        const sceneRT = prePassRenderer.defaultRT;
+        const sceneRT = prePassRenderer._sceneRT;
         if (!sceneRT.textures) {
             return;
         }

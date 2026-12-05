@@ -56,6 +56,33 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      */
     public renderTargetTexture: Nullable<RenderTargetTexture> = null;
 
+    /**
+     * The output of the camera that last rendered the scene through this target (null: the canvas). The target has its size.
+     * Set by the prepass renderer on the targets of the scene, which have no `renderTargetTexture`.
+     * @internal
+     */
+    public _output: Nullable<RenderTargetTexture> = null;
+
+    /**
+     * The outputs (null: the canvas) of the cameras that rendered the scene through this target since it was last given to an output of
+     * another size. When they are all resized away from its size, it follows them (instead of a new target being created for them).
+     * @internal
+     */
+    public readonly _outputs: Nullable<RenderTargetTexture>[] = [];
+
+    /**
+     * The last render of the scene (counted by the prepass renderer) this target is used in (-1: none yet): a camera rendered the scene
+     * through it, or the scene or a camera schedules its `renderTargetTexture` (see prePassTexturePlan)
+     * @internal
+     */
+    public _renderId = -1;
+
+    /**
+     * The first entry of the plan of the prepass renderer for the `renderTargetTexture` of this target (-1: none, see prePassTexturePlan)
+     * @internal
+     */
+    public _planIndex = -1;
+
     public constructor(name: string, renderTargetTexture: Nullable<RenderTargetTexture>, size: any, count: number, scene?: Scene, options?: IMultiRenderTargetOptions) {
         super(name, size, count, scene, options);
 
@@ -76,8 +103,13 @@ export class PrePassRenderTarget extends MultiRenderTarget {
      * @internal
      */
     public _checkSize() {
-        const requiredWidth = this._engine.getRenderWidth(true);
-        const requiredHeight = this._engine.getRenderHeight(true);
+        // An independent render target sizes its prepass, unless its prepass must keep the size of the canvas (renderers sharing textures of
+        // the prepass, post-processes keeping state sized from their input). A target of the scene has the size of the output it renders
+        // for: the prepass renderer selects it by that size, so this only resizes it when that output itself (or the canvas) was resized.
+        const rtt = this.renderTargetTexture && !this._scene?.prePassRenderer?._keepsCanvasSizeFor(this) ? this.renderTargetTexture : null;
+        const output = (rtt ?? this._output)?.renderTarget;
+        const requiredWidth = output?.width ?? this._engine.getRenderWidth(true);
+        const requiredHeight = output?.height ?? this._engine.getRenderHeight(true);
 
         const width = this.getRenderWidth();
         const height = this.getRenderHeight();
@@ -123,6 +155,14 @@ export class PrePassRenderTarget extends MultiRenderTarget {
             if (index !== -1) {
                 scene.prePassRenderer.renderTargets.splice(index, 1);
             }
+
+            scene.prePassRenderer._onRenderTargetDisposed(this);
+        }
+
+        this._output = null;
+        // (undefined when the base constructor disposes an unsupported target)
+        if (this._outputs) {
+            this._outputs.length = 0;
         }
 
         if (this.imageProcessingPostProcess) {
@@ -136,6 +176,7 @@ export class PrePassRenderTarget extends MultiRenderTarget {
         if (this._outputPostProcess) {
             this._outputPostProcess.autoClear = true;
             this._outputPostProcess.restoreDefaultInputTexture();
+            this._outputPostProcess._prePassLink = null;
         }
     }
 }

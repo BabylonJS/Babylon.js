@@ -294,9 +294,12 @@ export class ObjectRenderer {
     public _waitingRenderList?: string[];
     protected _currentRefreshId = -1;
     protected _refreshRate = 1;
-    // from a shouldRender() that returned true to the end of that rendering (finishRender): a rendering its scheduler asked for (the
-    // scene's frame, the frame graph), which asks again in the next frames
-    private _renderScheduled = false;
+    /**
+     * From a shouldRender() that returned true to the end of that rendering (finishRender): a rendering its scheduler asked for (the
+     * scene's frame, the frame graph), which asks again in the next frames
+     * @internal
+     */
+    public _renderScheduled = false;
     protected _currentApplyByPostProcessSetting = false;
     protected _activeMeshes = new SmartArray<AbstractMesh>(256);
     protected _activeBoundingBoxes = new SmartArray<BoundingBox>(32);
