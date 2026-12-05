@@ -1,4 +1,5 @@
 import { NullEngine } from "core/Engines/nullEngine";
+import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
 import { Effect } from "core/Materials/effect";
 import { EffectWrapper } from "core/Materials/effectRenderer";
 import { Logger } from "core/Misc/logger";
@@ -132,6 +133,8 @@ describe("EffectWrapper.updateEffect", () => {
 
         const created: Effect[] = [];
         wrapper.onEffectCreatedObservable.add((effect) => created.push(effect));
+        // The observable notifies a new observer with the current effect
+        created.length = 0;
         // The observable gives a new observer the last effect it notified
         created.length = 0;
         const compiled: Effect[] = [];
@@ -242,6 +245,139 @@ describe("EffectWrapper.updateEffect", () => {
         wrapper.dispose(true);
         other.dispose(true);
         expect(cachedEffects()).toEqual([]);
+    });
+
+    it("keeps the update an engine error observer makes while the failed effect is created", () => {
+        // Variants defining FAIL fail synchronously while the effect is created
+        const prepare = engine._preparePipelineContextAsync.bind(engine);
+        vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation((...args: Parameters<typeof prepare>) => {
+            if (args[7]?.includes("FAIL")) {
+                throw new Error("synchronous compilation failure");
+            }
+            return prepare(...args);
+        });
+        vi.spyOn(Logger, "Error").mockImplementation(() => {});
+
+        const wrapper = createWrapper("#define VARIANT_A");
+        const other = createWrapper("#define VARIANT_A");
+        const shared = wrapper.effect;
+
+        // The engine-wide observer runs before the deferred local handler, and installs C when the failure was not handled locally
+        let handled = false;
+        const observerWrapperEffects: Effect[] = [];
+        engine.onEffectErrorObservable.add(({ effect }) => {
+            if (effect.defines.includes("FAIL") && !handled) {
+                observerWrapperEffects.push(wrapper.effect);
+                wrapper.updateEffect("#define VARIANT_C");
+            }
+        });
+        const failed: Effect[] = [];
+        const created: Effect[] = [];
+        wrapper.onEffectCreatedObservable.add((effect) => created.push(effect));
+        // The observable notifies a new observer with the current effect
+        created.length = 0;
+        wrapper.updateEffect("#define FAIL", null, null, undefined, undefined, (effect: Effect) => {
+            handled = true;
+            failed.push(effect);
+        });
+        const last = wrapper.effect;
+
+        // The observer reentered while the wrapper still had the shared effect, and its update stands
+        expect(observerWrapperEffects).toEqual([shared]);
+        expect(failed.length).toBe(1);
+        expect(failed[0].getCompilationError()).toContain("synchronous compilation failure");
+        expect(last.defines).toContain("VARIANT_C");
+        expect(last.isReady()).toBe(true);
+        expect(created).toEqual([last]);
+        expect(failed[0].isDisposed).toBe(true);
+        // The shared effect was given back once: the other wrapper keeps it
+        expect(other.effect).toBe(shared);
+        expect(shared.isDisposed).toBe(false);
+        expect(shared._refCount).toBe(1);
+        expect(last._refCount).toBe(1);
+        expect(new Set(cachedEffects())).toEqual(new Set([shared, last]));
+
+        wrapper.dispose(true);
+        other.dispose(true);
+        expect(cachedEffects()).toEqual([]);
+    });
+
+    it("evicts a replaced effect whose shader file fails to load, without a readiness timeout", async () => {
+        vi.useFakeTimers();
+        const previousLoadFile = EngineFunctionContext.loadFile;
+        try {
+            vi.spyOn(Logger, "Error").mockImplementation(() => {});
+            // The vertex shader file is missing for the requests made while failVertex is set; requests complete when the test says so
+            let failVertex = true;
+            const pendingRequests: (() => void)[] = [];
+            const loadFile = vi.fn<NonNullable<typeof EngineFunctionContext.loadFile>>((url, onSuccess, _onProgress, _offline, _useArrayBuffer, onLoadError) => {
+                if (url.endsWith(".vertex.fx") && failVertex) {
+                    pendingRequests.push(() => onLoadError?.({ status: 404 } as any, new Error("Not Found") as any));
+                } else if (url.endsWith(".vertex.fx")) {
+                    pendingRequests.push(() => onSuccess("attribute vec2 position; void main() { gl_Position = vec4(position, 0., 1.); }"));
+                } else {
+                    pendingRequests.push(() => onSuccess("void main() { gl_FragColor = vec4(1.); }"));
+                }
+                return {} as any;
+            });
+            EngineFunctionContext.loadFile = loadFile;
+            const settleRequests = () => {
+                for (const request of pendingRequests.splice(0)) {
+                    request();
+                }
+            };
+            const waitForRequests = async (count: number) => {
+                for (let i = 0; i < 100 && loadFile.mock.calls.length < count; i++) {
+                    await vi.advanceTimersByTimeAsync(0);
+                }
+                expect(loadFile).toHaveBeenCalledTimes(count);
+            };
+
+            const wrapper = new EffectWrapper({
+                engine,
+                name: "effectWrapperShaderFile",
+                vertexShader: "./effectWrapperShaderFile",
+                fragmentShader: "./effectWrapperShaderFile",
+                attributeNames: ["position"],
+                uniformNames: [],
+                samplerNames: [],
+                defines: "#define VARIANT_A",
+                useShaderStore: true,
+            });
+            const first = wrapper.effect;
+            const firstErrors: string[] = [];
+            engine.onEffectErrorObservable.add(({ effect, errors }) => {
+                if (effect === first) {
+                    firstErrors.push(errors);
+                }
+            });
+            await waitForRequests(2);
+
+            // Replaced while its shader files load: the reference goes back once its compilation settles
+            failVertex = false;
+            wrapper.updateEffect("#define VARIANT_B");
+            await waitForRequests(4);
+            expect(first.isDisposed).toBe(false);
+            settleRequests();
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(firstErrors.length).toBe(1);
+            expect(firstErrors[0]).toContain("status 404");
+            expect(first.isDisposed).toBe(true);
+            await wrapper.effect.whenCompiledAsync();
+            expect(wrapper.effect.isReady()).toBe(true);
+            expect(cachedEffects()).toEqual([wrapper.effect]);
+
+            // No readiness watchdog left to report a timeout for the failed effect
+            await vi.advanceTimersByTimeAsync(130000);
+            expect(firstErrors.length).toBe(1);
+
+            wrapper.dispose(true);
+            expect(cachedEffects()).toEqual([]);
+        } finally {
+            EngineFunctionContext.loadFile = previousLoadFile;
+            vi.useRealTimers();
+        }
     });
 
     it("does not report a second error for a shared effect that failed after a wrapper replaced it", async () => {

@@ -596,6 +596,9 @@ export class EffectWrapper {
 
         // The wrapper holds one reference to its current effect (createEffect counts every caller that gets a cached effect)
         const previousEffect = this._drawWrapper.effect;
+        // An observer notified while the effect is created (engine.onEffectErrorObservable on a synchronous failure, for example)
+        // can call updateEffect() again: that nested update then owns the wrapper, see below
+        const updateId = ++this._updateEffectId;
 
         // The new effect can call onCompiled or onError before it is returned (shaders prepared synchronously, a cached WebGL2
         // pipeline, a synchronous compilation failure). Such a callback then runs once the new effect is committed and the previous
@@ -604,11 +607,12 @@ export class EffectWrapper {
         const userOnCompiled = this.options.useShaderStore ? (onCompiled ?? this.options.onCompiled) : onCompiled || this.options.onCompiled;
         const userOnError = onError ?? this.options.onError;
         let isCreatingEffect = true;
-        const callbacksWhileCreating: (() => void)[] = [];
+        // Only allocated when a callback actually runs while the effect is created
+        let callbacksWhileCreating: Nullable<(() => void)[]> = null;
         const onEffectCompiled = userOnCompiled
             ? function (this: unknown, effect: Effect) {
                   if (isCreatingEffect) {
-                      callbacksWhileCreating.push(() => userOnCompiled.call(this, effect));
+                      (callbacksWhileCreating ??= []).push(() => userOnCompiled.call(this, effect));
                   } else {
                       userOnCompiled.call(this, effect);
                   }
@@ -617,7 +621,7 @@ export class EffectWrapper {
         const onEffectError = userOnError
             ? function (this: unknown, effect: Effect, errors: string) {
                   if (isCreatingEffect) {
-                      callbacksWhileCreating.push(() => userOnError.call(this, effect, errors));
+                      (callbacksWhileCreating ??= []).push(() => userOnError.call(this, effect, errors));
                   } else {
                       userOnError.call(this, effect, errors);
                   }
@@ -668,6 +672,16 @@ export class EffectWrapper {
         }
 
         isCreatingEffect = false;
+
+        if (updateId !== this._updateEffectId) {
+            // A nested update replaced the previous effect (and gave back its reference) while this one was created: it is the newer
+            // request, so the wrapper keeps its effect and only gives back the reference it got on this one
+            EffectWrapper._ReleaseReplacedEffect(effect, this._drawWrapper.effect!);
+            EffectWrapper._RunCallbacks(callbacksWhileCreating);
+            callbacksWhileCreating = null;
+            return;
+        }
+
         this._drawWrapper.effect = effect;
 
         // Release the replaced effect, else it stays in the engine's compiled effects for good. When the defines did not change,
@@ -676,13 +690,22 @@ export class EffectWrapper {
             EffectWrapper._ReleaseReplacedEffect(previousEffect, effect);
         }
 
-        for (const callback of callbacksWhileCreating) {
-            callback();
-        }
+        EffectWrapper._RunCallbacks(callbacksWhileCreating);
+        // The effect keeps the wrapped callbacks: they must not retain the processed entries
+        callbacksWhileCreating = null;
 
         // An updateEffect() call from onCompiled already notified the observers with the effect that replaced this one
         if (this._drawWrapper.effect === effect) {
             this.onEffectCreatedObservable.notifyObservers(effect);
+        }
+    }
+
+    private static _RunCallbacks(callbacks: Nullable<(() => void)[]>) {
+        if (!callbacks) {
+            return;
+        }
+        for (const callback of callbacks) {
+            callback();
         }
     }
 
@@ -726,6 +749,8 @@ export class EffectWrapper {
     }
 
     private static _PendingReleases = /*#__PURE__*/ new WeakMap<Effect, number>();
+
+    private _updateEffectId = 0;
 
     /**
      * Binds the data to the effect.
