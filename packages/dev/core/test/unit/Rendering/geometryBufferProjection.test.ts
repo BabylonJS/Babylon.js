@@ -1,0 +1,219 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { type Engine } from "core/Engines/engine";
+import { NullEngine } from "core/Engines/nullEngine";
+import { type _IProcessingOptions } from "core/Engines/Processors/shaderProcessingOptions";
+import { PreProcess } from "core/Engines/Processors/shaderProcessor";
+import { ShaderStore } from "core/Engines/shaderStore";
+
+// Side-effect imports register the vertex shaders and their includes into ShaderStore.
+import "core/Shaders/background.vertex";
+import "core/Shaders/default.vertex";
+import "core/Shaders/depth.vertex";
+import "core/Shaders/geometry.vertex";
+import "core/Shaders/openpbr.vertex";
+import "core/Shaders/pbr.vertex";
+import "core/ShadersWGSL/background.vertex";
+import "core/ShadersWGSL/default.vertex";
+import "core/ShadersWGSL/depth.vertex";
+import "core/ShadersWGSL/geometry.vertex";
+import "core/ShadersWGSL/openpbr.vertex";
+import "core/ShadersWGSL/pbr.vertex";
+
+// The GeometryBufferRenderer draws every mesh with its own "geometry" vertex shader, and depth-based effects compare what it
+// rasterized with what the mesh's material rasterized. GPUs evaluate each program's floating-point expressions separately, so
+// both programs must reach the clip-space position (and the clip distances) through the same operations: at large world
+// coordinates `viewProjection * finalWorld * p` and `viewProjection * (finalWorld * p)` can fall on different sides of a pixel
+// center. These tests compare, statement by statement, everything each output depends on.
+
+const Languages = [
+    ["GLSL", () => ShaderStore.ShadersStore, () => ShaderStore.IncludesShadersStore, "WEBGL2"],
+    ["WGSL", () => ShaderStore.ShadersStoreWGSL, () => ShaderStore.IncludesShadersStoreWGSL, "WEBGPU"],
+] as const;
+
+const Bones = ["NUM_BONE_INFLUENCERS 4", "BonesPerMesh 2"];
+const Variants: [string, string[]][] = [
+    ["a plain mesh", []],
+    ["instances", ["INSTANCES"]],
+    ["thin instances", ["INSTANCES", "THIN_INSTANCES"]],
+    ["bones", Bones],
+    ["bones with extra influences", ["NUM_BONE_INFLUENCERS 8", "BonesPerMesh 2"]],
+    ["baked vertex animation", [...Bones, "BAKED_VERTEX_ANIMATION_TEXTURE"]],
+    ["instanced baked vertex animation", [...Bones, "BAKED_VERTEX_ANIMATION_TEXTURE", "INSTANCES"]],
+    ["morph targets", ["MORPHTARGETS", "MORPHTARGETS_POSITION", "NUM_MORPH_INFLUENCERS 1"]],
+    ["texture morph targets", ["MORPHTARGETS", "MORPHTARGETS_TEXTURE", "MORPHTARGETS_POSITION", "MORPHTARGETTEXTURE_HASPOSITIONS", "NUM_MORPH_INFLUENCERS 1"]],
+    ["clip planes", ["CLIPPLANE", "CLIPPLANE2", "CLIPPLANE3", "CLIPPLANE4", "CLIPPLANE5", "CLIPPLANE6"]],
+];
+
+// The passes the geometry buffer must agree with, and whether their shader supports morph targets.
+const Passes: [string, string, boolean][] = [
+    ["StandardMaterial", "defaultVertexShader", true],
+    ["PBRMaterial", "pbrVertexShader", true],
+    ["OpenPBRMaterial", "openpbrVertexShader", true],
+    ["BackgroundMaterial", "backgroundVertexShader", false],
+    ["DepthRenderer", "depthVertexShader", true],
+];
+
+const ProjectionTarget = "OUT_POSITION";
+
+describe("GeometryBufferRenderer rasterizes the same coverage as the color pass", () => {
+    let engine: Engine;
+
+    beforeAll(() => {
+        engine = new NullEngine();
+    });
+
+    afterAll(() => {
+        engine.dispose();
+    });
+
+    function preprocess(source: string, defines: string[], includesShadersStore: Record<string, string>, platformName: string): string[] {
+        const options = {
+            defines: defines.map((define) => `#define ${define}`),
+            indexParameters: { maxSimultaneousMorphTargets: 1, maxSimultaneousLights: 1, buffersCount: 1 },
+            isFragment: false,
+            shouldUseHighPrecisionShader: true,
+            supportsUniformBuffers: true,
+            shadersRepository: "",
+            includesShadersStore,
+            processor: null,
+            version: "300",
+            platformName,
+            processingContext: null,
+            isNDCHalfZRange: false,
+            useReverseDepthBuffer: false,
+        } as unknown as _IProcessingOptions;
+        let code = "";
+        PreProcess(source, options, (processed) => (code = processed), engine);
+        expect(code).not.toBe("");
+        return code
+            .slice(code.indexOf("main("))
+            .split(/[;{}\n]/)
+            .map(normalize)
+            .filter((statement) => statement.length > 0 && !statement.startsWith("#"));
+    }
+
+    // Normalizes one statement without changing its value: declarations become plain assignments, the clip-space output of both
+    // languages becomes OUT_POSITION, uniform and attribute structure prefixes and whitespace are dropped, and an identity vec4 constructor around a vec4
+    // expression (the geometry shader writes `vec4 worldPos = vec4(finalWorld * vec4(p, 1.0))`) is removed.
+    function normalize(statement: string): string {
+        let s = statement
+            .trim()
+            .replace(/^(?:var|let)\s+(\w+)\s*(?::\s*[\w<>,]+)?\s*=/, "$1=")
+            .replace(/^(?:(?:highp|mediump|lowp)\s+)?(?:float|int|vec[234]|mat[234])\s+(\w+)\s*=/, "$1=")
+            .replace(/^(?:gl_Position|vertexOutputs\.position)\s*=/, `${ProjectionTarget}=`)
+            .replace(/\s+/g, "")
+            .replace(/\b(?:vertexInputs|vertexOutputs|uniforms|scene|mesh)\./g, "");
+        const identity = /^(worldPos=)vec4f?\((.*)\)$/.exec(s);
+        if (identity && IsBalanced(identity[2]) && !HasTopLevelComma(identity[2])) {
+            s = identity[1] + identity[2];
+        }
+        return s;
+    }
+
+    // The statements an output depends on, in program order, with plain copies (`positionUpdated = position`) propagated.
+    function dependencies(statements: string[], target: number): string[] {
+        const assignment = /^(\w+)(\+)?=(.*)$/;
+        const identifiers = (expression: string) => expression.match(/[A-Za-z_]\w*/g) ?? [];
+        const needed = new Set(identifiers(statements[target].slice(statements[target].indexOf("=") + 1)));
+        const slice = [statements[target]];
+        for (let i = target - 1; i >= 0; i--) {
+            const match = assignment.exec(statements[i]);
+            if (!match || !needed.has(match[1])) {
+                continue;
+            }
+            slice.unshift(statements[i]);
+            if (!match[2]) {
+                needed.delete(match[1]);
+            }
+            for (const id of identifiers(match[3])) {
+                needed.add(id);
+            }
+        }
+        for (let i = 0; i < slice.length - 1; i++) {
+            const copy = /^(\w+)=(\w+)$/.exec(slice[i]);
+            if (copy && slice.every((statement, j) => j === i || (!statement.startsWith(`${copy[1]}=`) && !statement.startsWith(`${copy[1]}+=`)))) {
+                const use = new RegExp(`\\b${copy[1]}\\b`, "g");
+                slice.splice(i--, 1);
+                for (let j = i + 1; j < slice.length; j++) {
+                    slice[j] = slice[j].replace(use, copy[2]);
+                }
+            }
+        }
+        return slice;
+    }
+
+    function outputs(statements: string[], target: RegExp): string[][] {
+        const found: string[][] = [];
+        statements.forEach((statement, index) => {
+            if (target.test(statement)) {
+                found.push(dependencies(statements, index));
+            }
+        });
+        return found;
+    }
+
+    describe.each(Languages)("%s", (_language, getShaders, getIncludes, platformName) => {
+        const run = (shader: string, defines: string[]) => preprocess(getShaders()[shader], defines, getIncludes(), platformName);
+        const projection = new RegExp(`^${ProjectionTarget}=`);
+        const clipDistances = /^fClipDistance\d?=/;
+
+        describe.each(Passes)("%s", (_pass, shader, supportsMorphTargets) => {
+            it.each(Variants.filter(([name]) => supportsMorphTargets || !name.includes("morph")))(
+                "computes the clip-space position and clip distances like the geometry pass for %s",
+                (_variant, defines) => {
+                    const geometry = run("geometryVertexShader", defines);
+                    const color = run(shader, defines);
+
+                    const geometryProjection = outputs(geometry, projection);
+                    expect(geometryProjection).toHaveLength(1);
+                    expect(outputs(color, projection)).toEqual(geometryProjection);
+                    expect(outputs(color, clipDistances)).toEqual(outputs(geometry, clipDistances));
+                }
+            );
+        });
+
+        // A multiview color pass draws both eyes at once; the geometry buffer draws each eye separately with that eye's matrix.
+        describe.each(Passes.filter(([pass]) => pass !== "DepthRenderer"))("%s with MULTIVIEW", (_pass, shader) => {
+            it.each(Variants.filter(([name]) => !name.includes("morph")))("projects each eye like the geometry pass for %s", (_variant, defines) => {
+                const geometry = outputs(run("geometryVertexShader", defines), projection);
+                const color = outputs(run(shader, [...defines, "MULTIVIEW"]), projection);
+
+                expect(geometry).toHaveLength(1);
+                expect(color).toEqual([geometry[0], geometry[0].map((statement) => statement.replace(/\bviewProjection\b/g, "viewProjectionR"))]);
+            });
+        });
+
+        // The geometry pass's velocity is unchanged and still matches the color pass's prepass velocity.
+        it.each(Variants.filter(([name]) => !name.includes("bones") && !name.includes("baked")))("computes velocity like the PBR prepass for %s", (_variant, defines) => {
+            const velocity = /^v(?:Current|Previous)Position=/;
+            const geometry = outputs(run("geometryVertexShader", [...defines, "VELOCITY"]), velocity);
+            const color = outputs(run("pbrVertexShader", [...defines, "PREPASS", "PREPASS_VELOCITY"]), velocity);
+
+            expect(geometry).toHaveLength(2);
+            expect(color).toEqual(geometry);
+        });
+    });
+});
+
+function IsBalanced(expression: string): boolean {
+    let depth = 0;
+    for (const c of expression) {
+        depth += c === "(" ? 1 : c === ")" ? -1 : 0;
+        if (depth < 0) {
+            return false;
+        }
+    }
+    return depth === 0;
+}
+
+function HasTopLevelComma(expression: string): boolean {
+    let depth = 0;
+    for (const c of expression) {
+        depth += c === "(" ? 1 : c === ")" ? -1 : 0;
+        if (c === "," && depth === 0) {
+            return true;
+        }
+    }
+    return false;
+}

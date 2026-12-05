@@ -66,17 +66,18 @@ fn main(input : VertexInputs) -> FragmentInputs {
 #include<bonesVertex>
 #include<bakedVertexAnimation>
 
+	var worldPos: vec4f = finalWorld *  vec4f(vertexInputs.position, 1.0);
+
 #ifdef MULTIVIEW
 	if (gl_ViewID_OVR == 0u) {
-		vertexOutputs.position = scene.viewProjection * finalWorld *  vec4f(vertexInputs.position, 1.0);
+		vertexOutputs.position = scene.viewProjection * worldPos;
 	} else {
-		vertexOutputs.position = scene.viewProjectionR * finalWorld *  vec4f(vertexInputs.position, 1.0);
+		vertexOutputs.position = scene.viewProjectionR * worldPos;
 	}
 #else
-	vertexOutputs.position = scene.viewProjection * finalWorld *  vec4f(vertexInputs.position, 1.0);
+	vertexOutputs.position = scene.viewProjection * worldPos;
 #endif
 
-	var worldPos: vec4f = finalWorld *  vec4f(vertexInputs.position, 1.0);
 	vertexOutputs.vPositionW =  worldPos.xyz;
 
 #ifdef NORMAL
