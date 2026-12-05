@@ -307,6 +307,8 @@ describe("WebXRLayers", () => {
             [1.5, TextureUsage.RenderAttachment | TextureUsage.TextureBinding, 0x14],
             [undefined, 0, 0x10],
             [undefined, TextureUsage.TextureBinding, 0x14],
+            [undefined, TextureUsage.CopySrc + 0.5, 0x11],
+            [undefined, 2 ** 31, 0x80000010],
         ])("uses the requested scale (%s) and usage (%s) without passing WebGL formats to XRGPUBinding", (scaleFactor, textureUsage, expectedUsage) => {
             const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
             testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
@@ -324,6 +326,20 @@ describe("WebXRLayers", () => {
                 textureUsage: expectedUsage,
                 scaleFactor: scaleFactor ?? 1,
             });
+        });
+
+        it.each([NaN, Infinity, -1, 2 ** 32])("rejects textureUsage %s before calling the projection binding", (textureUsage) => {
+            const createProjectionLayer = vi.fn();
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage } });
+
+            expect(() => feature.attach()).toThrow(TypeError);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
         });
     });
 
@@ -571,7 +587,7 @@ describe("WebXRLayers", () => {
                 gpuLayerInit: { depthStencilFormat: "depth24plus", space: gpuSpace, viewPixelWidth: 256 },
             });
             feature.createEquirectLayer({ layerInit: { radius: 4, centralHorizontalAngle: Math.PI }, gpuLayerInit: { textureUsage: TextureUsage.TextureBinding } });
-            feature.createCubeLayer({ gpuLayerInit: { textureUsage: TextureUsage.RenderAttachment | TextureUsage.CopySrc } });
+            feature.createCubeLayer({ gpuLayerInit: { textureUsage: TextureUsage.CopyDst } });
 
             expect(binding.createCylinderLayer).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -591,7 +607,9 @@ describe("WebXRLayers", () => {
             expect(cylinderLayer.space).toBe(gpuSpace);
             // An overriding mask keeps RENDER_ATTACHMENT (0x10): Babylon renders into the layer.
             expect(binding.createEquirectLayer).toHaveBeenCalledWith(expect.objectContaining({ radius: 4, centralHorizontalAngle: Math.PI, textureUsage: 0x14 }));
-            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace, textureUsage: 0x11 }));
+            expect(binding.createCubeLayer).toHaveBeenCalledWith(expect.objectContaining({ colorFormat: "rgba8unorm", space: sessionManager.referenceSpace, textureUsage: 0x02 }));
+            expect(() => feature.createEquirectLayer({ gpuLayerInit: { textureUsage: 2 ** 32 } })).toThrow(TypeError);
+            expect(binding.createEquirectLayer).toHaveBeenCalledTimes(1);
             expect(() => feature.createCubeLayer({ gpuLayerInit: { viewPixelWidth: 256, viewPixelHeight: 128 } })).toThrow(
                 "WebXR cube layer faces must have equal pixel width and height."
             );
