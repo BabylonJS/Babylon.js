@@ -125,7 +125,8 @@ export function _ProcessShaderCode(
     onFinalCodeReady?: (vertexCode: string, fragmentCode: string) => void,
     shaderLanguage?: ShaderLanguage,
     engine?: AbstractEngine,
-    effectContext?: Effect
+    effectContext?: Effect,
+    onLoadError?: (message: string) => void
 ) {
     let vertexSource: string | HTMLElement | IShaderPath;
     let fragmentSource: string | HTMLElement | IShaderPath;
@@ -159,6 +160,16 @@ export function _ProcessShaderCode(
     // This means that the shaders must be processed in sequence and synchronously, but the loading of the shader code can be done in parallel
     // as long as we wait for both shaders to be loaded before starting the processing.
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
+    // Report a failed shader file load once, even if both stages fail.
+    let loadFailed = false;
+    const shaderLoadFailed = onLoadError
+        ? (message: string) => {
+              if (!loadFailed) {
+                  loadFailed = true;
+                  onLoadError(message);
+              }
+          }
+        : undefined;
     const shadersLoaded = () => {
         if (shaderCodes[0] && shaderCodes[1]) {
             const [vertexCode, fragmentCode] = shaderCodes;
@@ -207,7 +218,9 @@ export function _ProcessShaderCode(
             shaderCodes[0] = vertexCode;
             shadersLoaded();
         },
-        shaderLanguage
+        shaderLanguage,
+        undefined,
+        shaderLoadFailed
     );
     LoadShader(
         fragmentSource,
@@ -220,11 +233,21 @@ export function _ProcessShaderCode(
             shaderCodes[1] = fragmentCode;
             shadersLoaded();
         },
-        shaderLanguage
+        shaderLanguage,
+        undefined,
+        shaderLoadFailed
     );
 }
 
-function LoadShader(shader: any, key: string, optionalKey: string, callback: (data: any) => void, shaderLanguage?: ShaderLanguage, _loadFileInjection?: typeof _LoadFile) {
+function LoadShader(
+    shader: any,
+    key: string,
+    optionalKey: string,
+    callback: (data: any) => void,
+    shaderLanguage?: ShaderLanguage,
+    _loadFileInjection?: typeof _LoadFile,
+    onError?: (message: string) => void
+) {
     if (typeof HTMLElement !== "undefined") {
         // DOM element ?
         if (shader instanceof HTMLElement) {
@@ -272,8 +295,21 @@ function LoadShader(shader: any, key: string, optionalKey: string, callback: (da
         // we got to this point and loadFile was not injected - throw an error
         throw new Error("loadFileInjection is not defined");
     }
-    // Vertex shader
-    _loadFileInjection(shaderUrl + "." + key.toLowerCase() + ".fx", callback);
+    const url = shaderUrl + "." + key.toLowerCase() + ".fx";
+    _loadFileInjection(
+        url,
+        callback,
+        undefined,
+        undefined,
+        undefined,
+        onError
+            ? (request, exception) => {
+                  const status = request?.status ? ` (status ${request.status})` : "";
+                  const reason = exception?.message ? `: ${exception.message}` : "";
+                  onError(`Unable to load ${key.toLowerCase()} shader "${url}"${status}${reason}`);
+              }
+            : undefined
+    );
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {

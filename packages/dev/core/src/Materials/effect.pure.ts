@@ -517,7 +517,15 @@ export class Effect implements IDisposable {
             },
             this._shaderLanguage,
             this._engine,
-            this
+            this,
+            (message) => {
+                if (this.isDisposed) {
+                    return;
+                }
+                this._isShaderCodeProcessingPending = false;
+                // Define fallbacks cannot recover a shader file that failed to load.
+                this._processCompilationErrors(new Error(message), null, false);
+            }
         );
     }
 
