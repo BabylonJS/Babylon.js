@@ -767,6 +767,9 @@ export abstract class AbstractEngine {
         // Adding a timeout to avoid race condition at browser level
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
+            if (this._isDisposed) {
+                return;
+            }
             this._clearEmptyResources();
 
             const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
@@ -779,6 +782,9 @@ export abstract class AbstractEngine {
                 await initEngine();
             } catch (error) {
                 Logger.Error(`${this.name}: context restoration failed: ${String(error)}`);
+                return;
+            }
+            if (this._isDisposed) {
                 return;
             }
             this._rebuildGraphicsResources();
@@ -1961,7 +1967,7 @@ export abstract class AbstractEngine {
             // According to the WebGL spec section 6.10, ImageBitmaps must be inverted on creation.
             // So, we pass imageOrientation to _FileToolsLoadImage() as it may create an ImageBitmap.
 
-            const effectiveFormat = texture.format !== -1 ? texture.format : format;
+            const effectiveFormat = (texture.format !== -1 ? texture.format : format) ?? undefined;
             const effectiveType = texture.type !== -1 ? texture.type : Constants.TEXTURETYPE_UNSIGNED_BYTE;
 
             if (this._isUploadableDecodedPixels(buffer)) {
@@ -3033,6 +3039,16 @@ export abstract class AbstractEngine {
             }
         });
         return request;
+    }
+
+    /**
+     * Applies the shared image URL cleaning and preprocessing steps if FileTools is registered.
+     * @param url Raw image URL
+     * @returns Cleaned and preprocessed image URL
+     * @internal
+     */
+    public static _FileToolsPrepareImageUrl(url: string): string {
+        return EngineFunctionContext.prepareImageUrl ? EngineFunctionContext.prepareImageUrl(url) : url;
     }
 
     /**

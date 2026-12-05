@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "core/Misc/fileTools";
+import { FileToolsOptions } from "core/Misc/fileTools.pure";
+import { FilesInputStore } from "core/Misc/filesInputStore";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
@@ -186,6 +188,17 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         const mockGl = createMockWebGLContext({ pixelBytes: [238, 51, 0, 0] });
         const env = installBrowserImageGlobals({ imageOutcome: "load", glContext: mockGl.gl });
         const { engine } = createMinimalEngineForLoadImage(true);
+        const callOrder: string[] = [];
+        const origTexImage2D = mockGl.gl.texImage2D;
+        mockGl.gl.texImage2D = vi.fn((...args: unknown[]) => {
+            if (args.length === 6) {
+                callOrder.push("texImage2D");
+            }
+            return origTexImage2D(...args);
+        });
+        env.revokeObjectURL.mockImplementation(() => {
+            callOrder.push("revokeObjectURL");
+        });
 
         const loaded = await new Promise<IDecodedPixels>((resolve, reject) => {
             engine._loadTextureImage(
@@ -206,6 +219,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(Array.from(new Uint8Array(loaded.data.buffer, loaded.data.byteOffset, loaded.data.byteLength))).toEqual([238, 51, 0, 0]);
         expect(engine.createImageBitmap).not.toHaveBeenCalled();
         expect(env.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
+        // Blob URL must remain valid through WebGL texImage2D upload and only be revoked afterward.
+        expect(callOrder).toEqual(["texImage2D", "revokeObjectURL"]);
         expect(mockGl.pixelStoreCalls).toContainEqual([mockGl.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0]);
         expect(mockGl.pixelStoreCalls).toContainEqual([mockGl.gl.UNPACK_FLIP_Y_WEBGL, 0]);
         // Scratch texture must be shrunk back to 1x1 null in finally.
@@ -240,10 +255,207 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         manager._device = fakeDevice;
         manager._bufferManager = fakeBufferManager;
         manager._enabledExtensions = [];
+        manager._deferredReleaseTextures = [];
         manager.updateTexture(loaded, { label: "orm" } as any, 1, 1, 1, WebGPUConstants.TextureFormat.RGBA8Unorm, 0, 0, false, false, 0, 0);
 
         expect(copyExternalSpy).not.toHaveBeenCalled();
         expect(Array.from(uploadedBytes!)).toEqual([238, 51, 0, 0]);
+    });
+
+    it("preserves alpha-zero RGB for byte-backed textures loaded through createTexture without an explicit format", async () => {
+        const mockGl = createMockWebGLContext({ pixelBytes: [238, 51, 0, 0] });
+        installBrowserImageGlobals({ imageOutcome: "load", glContext: mockGl.gl });
+
+        const fakeCanvas = {
+            width: 300,
+            height: 150,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+        } as unknown as HTMLCanvasElement;
+        const engine = new WebGPUEngine(fakeCanvas, { doNotHandleContextLost: true }) as any;
+        engine._hasUnpremultipliedImageBitmapBug = true;
+        engine._features = { ...engine._features, forceBitmapOverHTMLImageElement: true, needsInvertingBitmap: false };
+        engine._caps = { ...engine._caps, maxTextureSize: 4096 };
+        engine.createImageBitmap = vi.fn(async () => createFakeBitmap("should-not-be-used"));
+
+        let uploadedBytes: Uint8Array | null = null;
+        const copyExternalSpy = vi.fn();
+        const fakeDevice = {
+            queue: {
+                copyExternalImageToTexture: copyExternalSpy,
+                writeTexture: vi.fn((_dest: unknown, data: ArrayBufferView) => {
+                    uploadedBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+                }),
+                submit: vi.fn(),
+            },
+            createCommandEncoder: vi.fn(() => ({
+                copyBufferToTexture: vi.fn(),
+                finish: vi.fn(() => ({})),
+            })),
+        };
+        const fakeBufferManager = {
+            createRawBuffer: vi.fn(() => ({
+                getMappedRange: () => new ArrayBuffer(256),
+                unmap: vi.fn(),
+            })),
+            releaseBuffer: vi.fn(),
+        };
+        const manager = Object.create(WebGPUTextureManager.prototype) as any;
+        manager._device = fakeDevice;
+        manager._bufferManager = fakeBufferManager;
+        manager._enabledExtensions = [];
+        manager._deferredReleaseTextures = [];
+        manager.createTexture = vi.fn(() => ({ label: "orm" }));
+        manager.createGPUTextureForInternalTexture = vi.fn((tex: any) => {
+            const wrapper = {
+                format: WebGPUConstants.TextureFormat.RGBA8Unorm,
+                underlyingResource: { label: "orm" },
+                set: vi.fn(),
+                reset: vi.fn(),
+                release: vi.fn(),
+            };
+            tex._hardwareTexture = wrapper;
+            return wrapper;
+        });
+        manager.releaseHardwareTexture = vi.fn();
+        engine._textureHelper = manager;
+        engine._uploadEncoder = { copyBufferToTexture: vi.fn() };
+        engine._prepareWorkingCanvas = vi.fn();
+        engine.updateTextureSamplingMode = vi.fn();
+        engine._internalTexturesCache = [];
+
+        await new Promise<void>((resolve, reject) => {
+            // Omit `format` (defaults to null, matching glTF embedded textures) and supply encoded RGBA PNG bytes.
+            engine.createTexture(
+                "data:orm",
+                true,
+                false,
+                null,
+                Constants.TEXTURE_TRILINEAR_SAMPLINGMODE,
+                () => resolve(),
+                (msg: string, err: unknown) => reject(err ?? new Error(msg)),
+                RgbaPngBytes,
+                undefined,
+                null,
+                undefined,
+                undefined,
+                undefined,
+                "image/png"
+            );
+        });
+
+        expect(engine.createImageBitmap).not.toHaveBeenCalled();
+        expect(copyExternalSpy).not.toHaveBeenCalled();
+        expect(Array.from(uploadedBytes!)).toEqual([238, 51, 0, 0]);
+        engine.dispose();
+    });
+
+    it("applies shared PreprocessUrl resolution before LoadFile so rewritten file: URLs load from FilesInputStore", async () => {
+        const mockGl = createMockWebGLContext({ pixelBytes: [238, 51, 0, 0] });
+        installBrowserImageGlobals({ imageOutcome: "load", glContext: mockGl.gl });
+        class FakeFileReader {
+            public onload: ((ev: { target: { result: ArrayBuffer } }) => void) | null = null;
+            public onerror: ((ev: unknown) => void) | null = null;
+            public readAsArrayBuffer(blob: Blob): void {
+                void blob.arrayBuffer().then((buf) => {
+                    this.onload?.({ target: { result: buf } });
+                });
+            }
+        }
+        vi.stubGlobal("FileReader", FakeFileReader);
+        const { engine } = createMinimalEngineForLoadImage(true);
+
+        const prevPreprocess = FileToolsOptions.PreprocessUrl;
+        const localFile = new File([RgbaPngBytes], "rewritten-orm.png", { type: "image/png" });
+        FilesInputStore.FilesToLoad["rewritten-orm.png"] = localFile;
+        FileToolsOptions.PreprocessUrl = (url: string) => (url === "https://virtual.invalid/orm.png" ? "file:rewritten-orm.png" : prevPreprocess(url));
+        try {
+            const loaded = await new Promise<IDecodedPixels>((resolve, reject) => {
+                engine._loadTextureImage(
+                    "https://virtual.invalid/orm.png",
+                    (img: any) => resolve(img),
+                    (msg: string, err: unknown) => reject(err ?? new Error(msg)),
+                    null,
+                    "image/png",
+                    undefined,
+                    Constants.TEXTUREFORMAT_RGBA,
+                    Constants.TEXTURETYPE_UNSIGNED_BYTE
+                );
+            });
+
+            expect(loaded.width).toBe(1);
+            expect(loaded.height).toBe(1);
+            expect(Array.from(new Uint8Array(loaded.data.buffer, loaded.data.byteOffset, loaded.data.byteLength))).toEqual([238, 51, 0, 0]);
+        } finally {
+            FileToolsOptions.PreprocessUrl = prevPreprocess;
+            delete FilesInputStore.FilesToLoad["rewritten-orm.png"];
+        }
+    });
+
+    it("bounds bytes read when classifying Blobs by reading only header and chunk-header slices", async () => {
+        const makePngWithChunk = (colorType: number, extraChunks: Array<{ type: string; length: number }>, endChunk: "IDAT" | "IEND" | null) => {
+            const chunks = [{ type: "IHDR", length: 13 }, ...extraChunks, ...(endChunk ? [{ type: endChunk, length: 0 }] : [])];
+            const totalSize = 8 + chunks.reduce((sum, c) => sum + 12 + c.length, 0);
+            const buf = new Uint8Array(totalSize);
+            // PNG signature
+            buf.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+            const view = new DataView(buf.buffer);
+            let offset = 8;
+            for (const c of chunks) {
+                view.setUint32(offset, c.length, false);
+                for (let i = 0; i < 4; i++) {
+                    buf[offset + 4 + i] = c.type.charCodeAt(i);
+                }
+                if (c.type === "IHDR") {
+                    view.setUint32(offset + 8, 1, false);
+                    view.setUint32(offset + 12, 1, false);
+                    buf[offset + 16] = 8;
+                    buf[offset + 17] = colorType;
+                }
+                offset += 12 + c.length;
+            }
+            return buf;
+        };
+
+        const spyOnBlob = (bytes: Uint8Array) => {
+            const blob = new Blob([bytes], { type: "image/png" });
+            const arrayBufferSpy = vi.spyOn(blob, "arrayBuffer");
+            let totalSlicedBytes = 0;
+            const origSlice = blob.slice.bind(blob);
+            vi.spyOn(blob, "slice").mockImplementation((start?: number, end?: number, contentType?: string) => {
+                const sliced = origSlice(start, end, contentType);
+                totalSlicedBytes += sliced.size;
+                return sliced;
+            });
+            return { blob, arrayBufferSpy, getTotalSlicedBytes: () => totalSlicedBytes };
+        };
+
+        // 1. Large opaque RGB PNG with a 100 KB tEXt metadata chunk before IDAT: skips payload, returns false.
+        const opaqueLarge = spyOnBlob(makePngWithChunk(2, [{ type: "tEXt", length: 100_000 }], "IDAT"));
+        expect(await (WebGPUEngine as any)._BlobMayHaveZeroAlphaAsync(opaqueLarge.blob)).toBe(false);
+        expect(opaqueLarge.arrayBufferSpy).not.toHaveBeenCalled();
+        expect(opaqueLarge.getTotalSlicedBytes()).toBeLessThan(128);
+
+        // 2. Large palette PNG with a 100 KB tEXt chunk followed by tRNS: detects tRNS without copying payload.
+        const trnsLarge = spyOnBlob(
+            makePngWithChunk(
+                3,
+                [
+                    { type: "tEXt", length: 100_000 },
+                    { type: "tRNS", length: 4 },
+                ],
+                "IDAT"
+            )
+        );
+        expect(await (WebGPUEngine as any)._BlobMayHaveZeroAlphaAsync(trnsLarge.blob)).toBe(true);
+        expect(trnsLarge.arrayBufferSpy).not.toHaveBeenCalled();
+        expect(trnsLarge.getTotalSlicedBytes()).toBeLessThan(128);
+
+        // 3. Inconclusive scan (>64 ancillary chunks before IDAT): conservatively returns true.
+        const manyChunks = Array.from({ length: 70 }, () => ({ type: "tEXt", length: 0 }));
+        const inconclusive = spyOnBlob(makePngWithChunk(2, manyChunks, "IDAT"));
+        expect(await (WebGPUEngine as any)._BlobMayHaveZeroAlphaAsync(inconclusive.blob)).toBe(true);
+        expect(inconclusive.arrayBufferSpy).not.toHaveBeenCalled();
     });
 
     it("keeps opaque byte-backed textures on createImageBitmap without blob: URLs, and falls back to createImageBitmap when img-src CSP blocks blob:", async () => {
@@ -512,16 +724,12 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         vi.spyOn(engine, "resize").mockImplementation(() => {});
         vi.spyOn(engine, "createDrawContext").mockReturnValue({} as any);
         vi.spyOn(engine, "createMaterialContext").mockReturnValue({} as any);
+        vi.spyOn(engine as any, "_rebuildGraphicsResources").mockImplementation(() => {});
         vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue(undefined);
 
-        let restorePromise: Promise<void> | null = null;
-        let restoreError: unknown = null;
-        vi.spyOn(engine as any, "_restoreEngineAfterContextLost").mockImplementation((fn: any) => {
-            restorePromise = Promise.resolve()
-                .then(() => (fn as () => Promise<void>)())
-                .catch((err) => {
-                    restoreError = err;
-                });
+        let restoredCount = 0;
+        engine.onContextRestoredObservable.add(() => {
+            restoredCount++;
         });
 
         let probeCall = 0;
@@ -539,12 +747,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         await vi.waitFor(() => expect(probeCall).toBe(1));
 
         // Trigger device loss while the first probe is still suspended.
-        // snapshotRenderingMode and all loss-handler dependencies must already be initialized!
+        // Uses the real unmocked AbstractEngine._restoreEngineAfterContextLost routine.
         resolveFirstDeviceLost({ reason: "destroyed", message: "lost during probe" } as GPUDeviceLostInfo);
 
-        await vi.waitFor(() => expect(restorePromise).not.toBeNull());
-        await restorePromise;
-        expect(restoreError).toBeNull();
+        await vi.waitFor(() => expect(restoredCount).toBe(1));
         expect((engine as any)._device).toBe(device2);
         expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
 
@@ -557,6 +763,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(device1.createTexture).not.toHaveBeenCalled();
         expect((engine as any)._device).toBe(device2);
         expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+        engine.dispose();
     });
 
     it("discards a deferred probe result cleanly when the engine is disposed while awaiting the probe", async () => {
@@ -735,7 +942,17 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 removeEventListener: vi.fn(),
             }) as unknown as HTMLCanvasElement;
 
-        // 1. With context-loss handling enabled, initAsync() waits for restoration and completes on device2.
+        const stubEngineHooks = (eng: WebGPUEngine) => {
+            vi.spyOn(eng as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+            vi.spyOn(eng as any, "_initializeMainAttachments").mockImplementation(() => {});
+            vi.spyOn(eng, "resize").mockImplementation(() => {});
+            vi.spyOn(eng, "createDrawContext").mockReturnValue({} as any);
+            vi.spyOn(eng, "createMaterialContext").mockReturnValue({} as any);
+            vi.spyOn(eng, "createImageBitmap").mockResolvedValue(createFakeBitmap("recoveredProbe"));
+            return vi.spyOn(eng as any, "_rebuildGraphicsResources").mockImplementation(() => {});
+        };
+
+        // 1. With real unmocked _restoreEngineAfterContextLost, an already-lost initial device waits for recovery onto device2.
         const lostDevice1 = makeMockDevice("lostDev1", Promise.resolve({ reason: "destroyed", message: "already lost" } as GPUDeviceLostInfo), 0);
         const healthyDevice2 = makeMockDevice("healthyDev2", new Promise(() => {}), 200);
         let requestCount = 0;
@@ -757,43 +974,108 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue(undefined);
 
         const engine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-        vi.spyOn(engine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
-        vi.spyOn(engine as any, "_initializeMainAttachments").mockImplementation(() => {});
-        vi.spyOn(engine, "resize").mockImplementation(() => {});
-        vi.spyOn(engine, "createDrawContext").mockReturnValue({} as any);
-        vi.spyOn(engine, "createMaterialContext").mockReturnValue({} as any);
-        vi.spyOn(engine, "createImageBitmap").mockResolvedValue(createFakeBitmap("recoveredProbe"));
-
-        let runDeferredRestore!: () => Promise<void>;
-        let restoreScheduled = false;
-        vi.spyOn(engine as any, "_restoreEngineAfterContextLost").mockImplementation((fn: any) => {
-            restoreScheduled = true;
-            runDeferredRestore = fn as () => Promise<void>;
+        const rebuildSpy = stubEngineHooks(engine);
+        let restoredCount = 0;
+        engine.onContextRestoredObservable.add(() => {
+            restoredCount++;
         });
 
-        let initSettled = false;
-        const initPromise = engine.initAsync().then(() => {
-            initSettled = true;
-        });
-
-        await vi.waitFor(() => expect(restoreScheduled).toBe(true));
-        // Flush microtasks: initAsync() must NOT fulfill before recovery runs!
-        await Promise.resolve();
-        await Promise.resolve();
-        expect(initSettled).toBe(false);
-        expect((engine as any)._snapshotRendering).toBeUndefined();
-
-        // Running restoration reads snapshotRenderingMode without throwing and brings up healthyDevice2.
-        await runDeferredRestore();
-        await initPromise;
-
-        expect(initSettled).toBe(true);
+        await engine.initAsync();
         expect((engine as any)._device).toBe(healthyDevice2);
         expect((engine as any)._snapshotRendering).toBeDefined();
         expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
         expect(engine._depthCullingState.depthFunc).toBe(Constants.LEQUAL);
+        expect(rebuildSpy).toHaveBeenCalledTimes(1);
+        expect(restoredCount).toBe(1);
+        engine.dispose();
 
-        // 2. With doNotHandleContextLost: true, an already-lost initial device rejects initAsync() instead of fulfilling.
+        // 2. Chained losses (deviceA lost -> replacement deviceB lost -> deviceC healthy) run one rebuild and one notification on deviceC.
+        const chainA = makeMockDevice("chainA", Promise.resolve({ reason: "destroyed", message: "lost A" } as GPUDeviceLostInfo), 0);
+        const chainB = makeMockDevice("chainB", Promise.resolve({ reason: "destroyed", message: "lost B" } as GPUDeviceLostInfo), 0);
+        const chainC = makeMockDevice("chainC", new Promise(() => {}), 200);
+        const chainDevices = [chainA, chainB, chainC];
+        let chainIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: chainA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => chainDevices[chainIdx++]),
+                })),
+            },
+        });
+        const chainEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const chainRebuildSpy = stubEngineHooks(chainEngine);
+        const restoredDevices: unknown[] = [];
+        chainEngine.onContextRestoredObservable.add(() => {
+            restoredDevices.push((chainEngine as any)._device);
+        });
+
+        await chainEngine.initAsync();
+        // Wait an extra macrotask to ensure no second delayed rebuild or notification fires.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect((chainEngine as any)._device).toBe(chainC);
+        expect(chainRebuildSpy).toHaveBeenCalledTimes(1);
+        expect(restoredDevices).toEqual([chainC]);
+        chainEngine.dispose();
+
+        // 3. Disposing after recovery is scheduled settles initAsync() cleanly and prevents the shared restore routine from rebuilding.
+        const lostThenDisposeDev = makeMockDevice("lostDispose", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
+        const unusedReplacement = makeMockDevice("unusedRepl", new Promise(() => {}), 200);
+        let disposeReq = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: lostThenDisposeDev.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => (++disposeReq === 1 ? lostThenDisposeDev : unusedReplacement)),
+                })),
+            },
+        });
+        const disposeEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const disposeRebuildSpy = stubEngineHooks(disposeEngine);
+        let disposeRestoredCount = 0;
+        disposeEngine.onContextRestoredObservable.add(() => {
+            disposeRestoredCount++;
+        });
+        disposeEngine.onContextLostObservable.add(() => {
+            // Schedule disposal immediately after _restoreEngineAfterContextLost queues its timer.
+            queueMicrotask(() => disposeEngine.dispose());
+        });
+
+        await disposeEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(disposeRebuildSpy).not.toHaveBeenCalled();
+        expect(disposeRestoredCount).toBe(0);
+
+        // 4. A throwing onContextLostObservable observer rejects initAsync() without stranding it or running a rebuild.
+        const lostThrowObsDev = makeMockDevice("lostThrowObs", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: lostThrowObsDev.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => lostThrowObsDev),
+                })),
+            },
+        });
+        const throwObsEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const throwObsRebuildSpy = stubEngineHooks(throwObsEngine);
+        throwObsEngine.onContextLostObservable.add(() => {
+            throw new Error("loss observer boom");
+        });
+        await expect(throwObsEngine.initAsync()).rejects.toThrow("loss observer boom");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(throwObsRebuildSpy).not.toHaveBeenCalled();
+        throwObsEngine.dispose();
+
+        // 5. With doNotHandleContextLost: true, an already-lost initial device rejects initAsync() instead of fulfilling.
         const lostDeviceNoRecover = makeMockDevice("lostNoRecover", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
         vi.stubGlobal("navigator", {
             gpu: {
@@ -808,8 +1090,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         });
         const engineNoRecover = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: true });
         await expect(engineNoRecover.initAsync()).rejects.toThrow("WebGPU device was lost during initialization.");
+        engineNoRecover.dispose();
 
-        // 3. When recovery itself fails (e.g., adapter unavailable on retry), initAsync() rejects with the failure.
+        // 6. When real recovery fails (adapter unavailable on retry), initAsync() rejects with the failure and does not rebuild.
         const lostDeviceFailRecover = makeMockDevice("lostFailRecover", Promise.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo), 0);
         let adapterCall = 0;
         vi.stubGlobal("navigator", {
@@ -828,11 +1111,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             },
         });
         const engineFailRecover = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-        vi.spyOn(engineFailRecover as any, "_restoreEngineAfterContextLost").mockImplementation((fn: any) => {
-            void Promise.resolve()
-                .then(() => (fn as () => Promise<void>)())
-                .catch(() => {});
-        });
+        const failRebuildSpy = stubEngineHooks(engineFailRecover);
         await expect(engineFailRecover.initAsync()).rejects.toContain("Could not retrieve a WebGPU adapter");
+        expect(failRebuildSpy).not.toHaveBeenCalled();
+        engineFailRecover.dispose();
     });
 });

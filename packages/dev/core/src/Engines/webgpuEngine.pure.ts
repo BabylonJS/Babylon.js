@@ -888,6 +888,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     //------------------------------------------------------------------------------
     private _workingGlslangAndTintPromise: Nullable<Promise<void>> = null;
     private _initGeneration = 0;
+    private _contextLostRecovery: Nullable<{
+        promise: Promise<void>;
+        resolve: () => void;
+        reject: (reason?: unknown) => void;
+        settled: boolean;
+    }> = null;
     private _hasUnpremultipliedImageBitmapBug = false;
     private _webglUnpacker: Nullable<{
         canvas: HTMLCanvasElement;
@@ -896,6 +902,54 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         fb: WebGLFramebuffer;
         maxTextureSize: number;
     }> = null;
+
+    private _createContextLostRecovery() {
+        let resolve!: () => void;
+        let reject!: (reason?: unknown) => void;
+        const promise = new Promise<void>((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        // Prevent unhandled rejections if a later context-loss restoration fails after initAsync() has already settled.
+        // eslint-disable-next-line github/no-then
+        promise.catch(() => {});
+        return { promise, resolve, reject, settled: false };
+    }
+
+    private _settleContextLostRecovery(
+        recovery: Nullable<{
+            promise: Promise<void>;
+            resolve: () => void;
+            reject: (reason?: unknown) => void;
+            settled: boolean;
+        }>,
+        error?: unknown
+    ): void {
+        if (!recovery) {
+            return;
+        }
+        if (this._contextLostRecovery === recovery) {
+            this._contextLostRecovery = null;
+        }
+        if (recovery.settled) {
+            return;
+        }
+        recovery.settled = true;
+        if (error !== undefined) {
+            recovery.reject(error);
+        } else {
+            recovery.resolve();
+        }
+    }
+
+    protected override _flagContextRestored(): void {
+        const recovery = this._contextLostRecovery;
+        try {
+            super._flagContextRestored();
+        } finally {
+            this._settleContextLostRecovery(recovery);
+        }
+    }
 
     /**
      * Load the glslang and tintWASM libraries and prepare them for use.
@@ -927,255 +981,286 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @param twgslOptions Defines the Twgsl compiler options if necessary
      * @returns a promise notifying the readiness of the engine.
      */
-    // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
-    public initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+    public async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        await this._initOnceAsync(glslangOptions, twgslOptions, false);
+    }
+
+    private async _initWithRecoveryRetryAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            // eslint-disable-next-line no-await-in-loop
+            const outcome = await this._initOnceAsync(glslangOptions, twgslOptions, true);
+            if (outcome !== "lost") {
+                return;
+            }
+            if (this._isDisposed) {
+                return;
+            }
+        }
+        throw new Error("WebGPU device was lost repeatedly during initialization.");
+    }
+
+    private async _initOnceAsync(
+        glslangOptions: GlslangOptions | undefined,
+        twgslOptions: TwgslOptions | undefined,
+        insideRecovery: boolean
+    ): Promise<"ready" | "lost" | "superseded"> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         const initGen = ++this._initGeneration;
         let acquiredDevice: Nullable<GPUDevice> = null;
         let isAcquiredDeviceLost = false;
-        let recoveryPromise: Nullable<Promise<void>> = null;
-        let resolveRecovery: (() => void) | null = null;
-        let rejectRecovery: ((reason?: unknown) => void) | null = null;
+        let deviceRecovery: Nullable<{
+            promise: Promise<void>;
+            resolve: () => void;
+            reject: (reason?: unknown) => void;
+            settled: boolean;
+        }> = null;
         const isCurrentInitActive = () => !this._isDisposed && !isAcquiredDeviceLost && this._initGeneration === initGen && this._device === acquiredDevice;
-        const awaitRecoveryOrRejectIfLostAsync = async (): Promise<boolean> => {
+        const finishInactiveAsync = async (): Promise<"ready" | "lost" | "superseded"> => {
             if (this._isDisposed) {
-                return true;
+                return "superseded";
             }
             if (isAcquiredDeviceLost) {
-                if (recoveryPromise) {
-                    await recoveryPromise;
-                    return true;
+                if (insideRecovery) {
+                    return "lost";
+                }
+                const recovery = deviceRecovery ?? this._contextLostRecovery;
+                if (recovery) {
+                    await recovery.promise;
+                    return "ready";
                 }
                 throw new Error("WebGPU device was lost during initialization.");
             }
-            return !isCurrentInitActive();
+            return "superseded";
         };
-        return (
+        try {
             // The pure import path does not register the clear shaders until they are explicitly loaded.
-            Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()])
-                // eslint-disable-next-line github/no-then
-                .then(async ([adapter]) => {
-                    if (!adapter) {
-                        // eslint-disable-next-line no-throw-literal
-                        throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
-                    } else {
-                        this._adapter = adapter!;
-                        this._adapterSupportedExtensions = [];
-                        this._adapter.features?.forEach((feature) => {
-                            this._adapterSupportedExtensions.push(feature as GPUFeatureName);
-                        });
-                        this._adapterSupportedLimits = this._adapter.limits;
-                        this._adapterInfo = this._adapter.info;
+            const [adapter] = await Promise.all([navigator.gpu!.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()]);
+            if (this._isDisposed || this._initGeneration !== initGen) {
+                return "superseded";
+            }
+            if (!adapter) {
+                // eslint-disable-next-line no-throw-literal
+                throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
+            }
 
-                        const deviceDescriptor = this._options.deviceDescriptor ?? {};
-                        const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
+            this._adapter = adapter;
+            this._adapterSupportedExtensions = [];
+            this._adapter.features?.forEach((feature) => {
+                this._adapterSupportedExtensions.push(feature as GPUFeatureName);
+            });
+            this._adapterSupportedLimits = this._adapter.limits;
+            this._adapterInfo = this._adapter.info;
 
-                        if (requiredFeatures) {
-                            const requestedExtensions = requiredFeatures;
-                            const validExtensions: GPUFeatureName[] = [];
+            const deviceDescriptor = this._options.deviceDescriptor ?? {};
+            const requiredFeatures = deviceDescriptor?.requiredFeatures ?? (this._options.enableAllFeatures ? this._adapterSupportedExtensions : undefined);
 
-                            for (const extension of requestedExtensions) {
-                                if (this._adapterSupportedExtensions.indexOf(extension) !== -1) {
-                                    validExtensions.push(extension);
-                                }
-                            }
+            if (requiredFeatures) {
+                const requestedExtensions = requiredFeatures;
+                const validExtensions: GPUFeatureName[] = [];
 
-                            deviceDescriptor.requiredFeatures = validExtensions;
-                        }
-
-                        if (this._options.setMaximumLimits && !deviceDescriptor.requiredLimits) {
-                            deviceDescriptor.requiredLimits = {};
-                            for (const name in this._adapterSupportedLimits) {
-                                if (name === "minSubgroupSize" || name === "maxSubgroupSize") {
-                                    // Chrome exposes these limits in "webgpu developer" mode, but these can't be set on the device.
-                                    continue;
-                                }
-                                deviceDescriptor.requiredLimits[name] = this._adapterSupportedLimits[name];
-                            }
-                        }
-
-                        deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
-
-                        return await this._adapter.requestDevice(deviceDescriptor);
+                for (const extension of requestedExtensions) {
+                    if (this._adapterSupportedExtensions.indexOf(extension) !== -1) {
+                        validExtensions.push(extension);
                     }
-                })
-                // eslint-disable-next-line github/no-then
-                .then((device: GPUDevice) => {
-                    if (this._isDisposed || this._initGeneration !== initGen) {
-                        device.destroy?.();
+                }
+
+                deviceDescriptor.requiredFeatures = validExtensions;
+            }
+
+            if (this._options.setMaximumLimits && !deviceDescriptor.requiredLimits) {
+                deviceDescriptor.requiredLimits = {};
+                for (const name in this._adapterSupportedLimits) {
+                    if (name === "minSubgroupSize" || name === "maxSubgroupSize") {
+                        // Chrome exposes these limits in "webgpu developer" mode, but these can't be set on the device.
+                        continue;
+                    }
+                    deviceDescriptor.requiredLimits[name] = this._adapterSupportedLimits[name];
+                }
+            }
+
+            deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
+
+            const device = await this._adapter.requestDevice(deviceDescriptor);
+            if (this._isDisposed || this._initGeneration !== initGen) {
+                device.destroy?.();
+                return "superseded";
+            }
+
+            acquiredDevice = device;
+            this._device = device;
+            this._deviceEnabledExtensions = [];
+            device.features?.forEach((feature) => {
+                this._deviceEnabledExtensions.push(feature as GPUFeatureName);
+            });
+            this._deviceLimits = device.limits;
+
+            let numUncapturedErrors = -1;
+            device.addEventListener("uncapturederror", (event) => {
+                if (++numUncapturedErrors < this.numMaxUncapturedErrors) {
+                    Logger.Warn(
+                        `[Frame ${this._frameId}] WebGPU uncaptured error (${numUncapturedErrors + 1}): ${(<GPUUncapturedErrorEvent>event).error} - ${(<any>event).error.message}`
+                    );
+                } else if (numUncapturedErrors++ === this.numMaxUncapturedErrors) {
+                    Logger.Warn(
+                        `[Frame ${this._frameId}] WebGPU uncaptured error: too many warnings (${this.numMaxUncapturedErrors}), no more warnings will be reported to the console for this engine.`
+                    );
+                }
+            });
+
+            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+            device.lost?.then((info) => {
+                isAcquiredDeviceLost = true;
+                if (this._isDisposed) {
+                    this._settleContextLostRecovery(this._contextLostRecovery);
+                    return;
+                }
+                if (this._doNotHandleContextLost) {
+                    return;
+                }
+                this._contextWasLost = true;
+                // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
+                this._notifySubmitted();
+                Logger.Warn("WebGPU context lost. " + info);
+                // If a recovery operation is already active (e.g. a replacement device was lost during init),
+                // let that single recovery operation retry acquisition and own the single rebuild/notification.
+                if (this._contextLostRecovery) {
+                    deviceRecovery = this._contextLostRecovery;
+                    return;
+                }
+                const recovery = this._createContextLostRecovery();
+                this._contextLostRecovery = recovery;
+                deviceRecovery = recovery;
+                try {
+                    this.onContextLostObservable.notifyObservers(this);
+                    if (this._isDisposed) {
+                        this._settleContextLostRecovery(recovery);
                         return;
                     }
-                    acquiredDevice = device;
-                    if (!this._doNotHandleContextLost) {
-                        recoveryPromise = new Promise<void>((resolve, reject) => {
-                            resolveRecovery = resolve;
-                            rejectRecovery = reject;
-                        });
-                        // Prevent unhandled rejections if a later context-loss restoration fails after initAsync() has already settled.
-                        // eslint-disable-next-line github/no-then
-                        recoveryPromise.catch(() => {});
-                    }
-                    this._device = device;
-                    this._deviceEnabledExtensions = [];
-                    this._device.features?.forEach((feature) => {
-                        this._deviceEnabledExtensions.push(feature as GPUFeatureName);
-                    });
-                    this._deviceLimits = device.limits;
-
-                    let numUncapturedErrors = -1;
-                    this._device.addEventListener("uncapturederror", (event) => {
-                        if (++numUncapturedErrors < this.numMaxUncapturedErrors) {
-                            Logger.Warn(
-                                `[Frame ${this._frameId}] WebGPU uncaptured error (${numUncapturedErrors + 1}): ${(<GPUUncapturedErrorEvent>event).error} - ${(<any>event).error.message}`
-                            );
-                        } else if (numUncapturedErrors++ === this.numMaxUncapturedErrors) {
-                            Logger.Warn(
-                                `[Frame ${this._frameId}] WebGPU uncaptured error: too many warnings (${this.numMaxUncapturedErrors}), no more warnings will be reported to the console for this engine.`
-                            );
-                        }
-                    });
-
-                    // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
-                    device.lost?.then((info) => {
-                        isAcquiredDeviceLost = true;
+                    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+                    this._restoreEngineAfterContextLost(async () => {
                         if (this._isDisposed) {
-                            resolveRecovery?.();
+                            this._settleContextLostRecovery(recovery);
                             return;
                         }
-                        if (this._doNotHandleContextLost) {
-                            return;
-                        }
-                        this._contextWasLost = true;
-                        // the commands of the lost device will not be submitted: their readbacks go on, and fail as lost
-                        this._notifySubmitted();
-                        Logger.Warn("WebGPU context lost. " + info);
-                        this.onContextLostObservable.notifyObservers(this);
-                        // eslint-disable-next-line @typescript-eslint/no-misused-promises
-                        this._restoreEngineAfterContextLost(async () => {
+                        try {
+                            const snapshotRenderingMode = this.snapshotRenderingMode;
+                            const snapshotRendering = this.snapshotRendering;
+                            const disableCacheSamplers = this.disableCacheSamplers;
+                            const disableCacheRenderPipelines = this.disableCacheRenderPipelines;
+                            const disableCacheBindGroups = this.disableCacheBindGroups;
+                            const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
+
+                            await this._initWithRecoveryRetryAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
+
                             if (this._isDisposed) {
-                                resolveRecovery?.();
+                                this._settleContextLostRecovery(recovery);
                                 return;
                             }
-                            try {
-                                const snapshotRenderingMode = this.snapshotRenderingMode;
-                                const snapshotRendering = this.snapshotRendering;
-                                const disableCacheSamplers = this.disableCacheSamplers;
-                                const disableCacheRenderPipelines = this.disableCacheRenderPipelines;
-                                const disableCacheBindGroups = this.disableCacheBindGroups;
-                                const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
-
-                                await this.initAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
-
-                                if (this._isDisposed) {
-                                    resolveRecovery?.();
-                                    return;
-                                }
-                                this.snapshotRenderingMode = snapshotRenderingMode;
-                                this.snapshotRendering = snapshotRendering;
-                                this.disableCacheSamplers = disableCacheSamplers;
-                                this.disableCacheRenderPipelines = disableCacheRenderPipelines;
-                                this.disableCacheBindGroups = disableCacheBindGroups;
-                                if (this._timestampQuery) {
-                                    this.enableGPUTimingMeasurements = enableGPUTimingMeasurements;
-                                }
-                                this._currentRenderPass = null;
-                                resolveRecovery?.();
-                            } catch (err) {
-                                rejectRecovery?.(err);
-                                throw err;
+                            this.snapshotRenderingMode = snapshotRenderingMode;
+                            this.snapshotRendering = snapshotRendering;
+                            this.disableCacheSamplers = disableCacheSamplers;
+                            this.disableCacheRenderPipelines = disableCacheRenderPipelines;
+                            this.disableCacheBindGroups = disableCacheBindGroups;
+                            if (this._timestampQuery) {
+                                this.enableGPUTimingMeasurements = enableGPUTimingMeasurements;
                             }
-                        });
+                            this._currentRenderPass = null;
+                        } catch (err) {
+                            this._settleContextLostRecovery(recovery, err);
+                            throw err;
+                        }
                     });
-                })
-                // eslint-disable-next-line github/no-then
-                .then(async () => {
-                    if (!acquiredDevice || (await awaitRecoveryOrRejectIfLostAsync())) {
-                        return;
-                    }
-                    this._initializeLimits();
+                } catch (err) {
+                    this._settleContextLostRecovery(recovery, err);
+                }
+            });
 
-                    this._bufferManager = new WebGPUBufferManager(this, this._device);
-                    this._textureHelper = new WebGPUTextureManager(this, this._device, this._bufferManager, this._deviceEnabledExtensions);
-                    this._cacheSampler = new WebGPUCacheSampler(this._device);
-                    this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
-                    this._cacheTextureViews = new WebGPUCacheTextureView();
-                    this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager);
-                    this._occlusionQuery = (this._device as any).createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : (undefined as any);
-                    this._bundleList = new WebGPUBundleList(this._device);
-                    this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
+            // Yield one microtask so an already-resolved `device.lost` promise runs before subsystem allocation,
+            // then check `isCurrentInitActive()` synchronously right before mutating engine state.
+            await Promise.resolve();
+            if (!isCurrentInitActive()) {
+                return await finishInactiveAsync();
+            }
 
-                    this._ubInvertY = this._bufferManager.createBuffer(
-                        new Float32Array([-1, 0]),
-                        WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
-                        "UBInvertY"
-                    );
-                    this._ubDontInvertY = this._bufferManager.createBuffer(
-                        new Float32Array([1, 0]),
-                        WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
-                        "UBDontInvertY"
-                    );
+            this._initializeLimits();
 
-                    const frameCounter = this._internalFrameCounter++;
+            this._bufferManager = new WebGPUBufferManager(this, acquiredDevice);
+            this._textureHelper = new WebGPUTextureManager(this, acquiredDevice, this._bufferManager, this._deviceEnabledExtensions);
+            this._cacheSampler = new WebGPUCacheSampler(acquiredDevice);
+            this._cacheBindGroups = new WebGPUCacheBindGroups(acquiredDevice, this._cacheSampler, this);
+            this._cacheTextureViews = new WebGPUCacheTextureView();
+            this._timestampQuery = new WebGPUTimestampQuery(this, acquiredDevice, this._bufferManager);
+            this._occlusionQuery = (acquiredDevice as any).createQuerySet ? new WebGPUOcclusionQuery(this, acquiredDevice, this._bufferManager) : (undefined as any);
+            this._bundleList = new WebGPUBundleList(acquiredDevice);
+            this._snapshotRendering = new WebGPUSnapshotRendering(this, this._snapshotRenderingMode, this._bundleList);
 
-                    this._uploadEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - UploadEncoder`;
-                    this._renderEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - RenderEncoder`;
+            this._ubInvertY = this._bufferManager.createBuffer(new Float32Array([-1, 0]), WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst, "UBInvertY");
+            this._ubDontInvertY = this._bufferManager.createBuffer(
+                new Float32Array([1, 0]),
+                WebGPUConstants.BufferUsage.Uniform | WebGPUConstants.BufferUsage.CopyDst,
+                "UBDontInvertY"
+            );
 
-                    this._uploadEncoder = this._device.createCommandEncoder(this._uploadEncoderDescriptor);
-                    this._renderEncoder = this._device.createCommandEncoder(this._renderEncoderDescriptor);
+            const frameCounter = this._internalFrameCounter++;
 
-                    this._emptyVertexBuffer = new VertexBuffer(this, [0], "", {
-                        stride: 1,
-                        offset: 0,
-                        size: 1,
-                        label: "EmptyVertexBuffer",
-                    });
+            this._uploadEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - UploadEncoder`;
+            this._renderEncoderDescriptor.label = `[${this.frameId}|${frameCounter}] - RenderEncoder`;
 
-                    this._dummyIndexBuffer = this._bufferManager.createBuffer(
-                        new Uint16Array([0, 0, 0, 0]),
-                        WebGPUConstants.BufferUsage.Storage | WebGPUConstants.BufferUsage.CopyDst,
-                        "DummyIndices"
-                    );
+            this._uploadEncoder = acquiredDevice.createCommandEncoder(this._uploadEncoderDescriptor);
+            this._renderEncoder = acquiredDevice.createCommandEncoder(this._renderEncoderDescriptor);
 
-                    this._cacheRenderPipeline = new WebGPUCacheRenderPipelineTree(this._device, this._emptyVertexBuffer);
+            this._emptyVertexBuffer = new VertexBuffer(this, [0], "", {
+                stride: 1,
+                offset: 0,
+                size: 1,
+                label: "EmptyVertexBuffer",
+            });
 
-                    this._depthCullingState = new WebGPUDepthCullingState(this._cacheRenderPipeline);
-                    this._stencilStateComposer = new WebGPUStencilStateComposer(this._cacheRenderPipeline);
-                    this._stencilStateComposer.stencilGlobal = this._stencilState;
+            this._dummyIndexBuffer = this._bufferManager.createBuffer(
+                new Uint16Array([0, 0, 0, 0]),
+                WebGPUConstants.BufferUsage.Storage | WebGPUConstants.BufferUsage.CopyDst,
+                "DummyIndices"
+            );
 
-                    this._depthCullingState.depthTest = true;
-                    this._depthCullingState.depthFunc = Constants.LEQUAL;
-                    this._depthCullingState.depthMask = true;
+            this._cacheRenderPipeline = new WebGPUCacheRenderPipelineTree(acquiredDevice, this._emptyVertexBuffer);
 
-                    this._textureHelper.setCommandEncoder(this._uploadEncoder);
+            this._depthCullingState = new WebGPUDepthCullingState(this._cacheRenderPipeline);
+            this._stencilStateComposer = new WebGPUStencilStateComposer(this._cacheRenderPipeline);
+            this._stencilStateComposer.stencilGlobal = this._stencilState;
 
-                    this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
-                    await this._clearQuad.whenReadyAsync();
-                    if (await awaitRecoveryOrRejectIfLostAsync()) {
-                        return;
-                    }
-                    this._defaultDrawContext = this.createDrawContext()!;
-                    this._currentDrawContext = this._defaultDrawContext;
-                    this._defaultMaterialContext = this.createMaterialContext()!;
-                    this._currentMaterialContext = this._defaultMaterialContext;
+            this._depthCullingState.depthTest = true;
+            this._depthCullingState.depthFunc = Constants.LEQUAL;
+            this._depthCullingState.depthMask = true;
 
-                    this._initializeContextAndSwapChain();
-                    this._initializeMainAttachments();
-                    this.resize();
+            this._textureHelper.setCommandEncoder(this._uploadEncoder);
 
-                    const hasUnpremultipliedBug = await this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive);
-                    if (await awaitRecoveryOrRejectIfLostAsync()) {
-                        return;
-                    }
-                    this._hasUnpremultipliedImageBitmapBug = hasUnpremultipliedBug;
-                })
-                // eslint-disable-next-line github/no-then
-                .catch((e: any) => {
-                    Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
-                    throw e;
-                })
-        );
+            this._clearQuad = new WebGPUClearQuad(acquiredDevice, this, this._emptyVertexBuffer);
+            await this._clearQuad.whenReadyAsync();
+            if (!isCurrentInitActive()) {
+                return await finishInactiveAsync();
+            }
+            this._defaultDrawContext = this.createDrawContext()!;
+            this._currentDrawContext = this._defaultDrawContext;
+            this._defaultMaterialContext = this.createMaterialContext()!;
+            this._currentMaterialContext = this._defaultMaterialContext;
+
+            this._initializeContextAndSwapChain();
+            this._initializeMainAttachments();
+            this.resize();
+
+            const hasUnpremultipliedBug = await this._detectUnpremultipliedImageBitmapBugAsync(acquiredDevice, isCurrentInitActive);
+            if (!isCurrentInitActive()) {
+                return await finishInactiveAsync();
+            }
+            this._hasUnpremultipliedImageBitmapBug = hasUnpremultipliedBug;
+            return "ready";
+        } catch (e: any) {
+            Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
+            throw e;
+        }
     }
 
     // eslint-disable-next-line @typescript-eslint/promise-function-async, no-restricted-syntax
@@ -1282,46 +1367,62 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return false;
         }
         try {
-            const buffer = await blob.arrayBuffer();
-            const bytes = new Uint8Array(buffer);
-            if (bytes.length < 2) {
+            const totalSize = blob.size;
+            if (totalSize < 2) {
+                return false;
+            }
+            // Read only a small fixed header slice rather than copying the entire encoded Blob.
+            const headerLen = Math.min(totalSize, 32);
+            const headerBuf = await blob.slice(0, headerLen).arrayBuffer();
+            const header = new Uint8Array(headerBuf);
+            if (header.length < 2) {
                 return false;
             }
             // JPEG (FF D8) and BMP (42 4D) are opaque formats.
-            if ((bytes[0] === 0xff && bytes[1] === 0xd8) || (bytes[0] === 0x42 && bytes[1] === 0x4d)) {
+            if ((header[0] === 0xff && header[1] === 0xd8) || (header[0] === 0x42 && header[1] === 0x4d)) {
                 return false;
             }
             // PNG signature: 89 50 4E 47 0D 0A 1A 0A, IHDR at byte 12..15, colorType at byte 25.
             if (
-                bytes.length >= 26 &&
-                bytes[0] === 0x89 &&
-                bytes[1] === 0x50 &&
-                bytes[2] === 0x4e &&
-                bytes[3] === 0x47 &&
-                bytes[4] === 0x0d &&
-                bytes[5] === 0x0a &&
-                bytes[6] === 0x1a &&
-                bytes[7] === 0x0a &&
-                bytes[12] === 0x49 &&
-                bytes[13] === 0x48 &&
-                bytes[14] === 0x44 &&
-                bytes[15] === 0x52
+                header.length >= 26 &&
+                header[0] === 0x89 &&
+                header[1] === 0x50 &&
+                header[2] === 0x4e &&
+                header[3] === 0x47 &&
+                header[4] === 0x0d &&
+                header[5] === 0x0a &&
+                header[6] === 0x1a &&
+                header[7] === 0x0a &&
+                header[12] === 0x49 &&
+                header[13] === 0x48 &&
+                header[14] === 0x44 &&
+                header[15] === 0x52
             ) {
-                const colorType = bytes[25];
+                const colorType = header[25];
                 // Color types 4 (grayscale+alpha) and 6 (RGBA) carry an alpha channel.
                 if (colorType === 4 || colorType === 6) {
                     return true;
                 }
                 // Color types 0, 2, 3 can only have transparency if a `tRNS` chunk precedes `IDAT`.
                 if (colorType === 0 || colorType === 2 || colorType === 3) {
-                    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-                    let offset = 8;
-                    while (offset + 12 <= bytes.length) {
-                        const chunkLen = view.getUint32(offset, false);
-                        const c0 = bytes[offset + 4];
-                        const c1 = bytes[offset + 5];
-                        const c2 = bytes[offset + 6];
-                        const c3 = bytes[offset + 7];
+                    const ihdrLen = new DataView(headerBuf).getUint32(8, false);
+                    let offset = 8 + 12 + ihdrLen;
+                    if (offset <= 8 || offset > totalSize) {
+                        return true;
+                    }
+                    const maxChunks = 64;
+                    for (let chunks = 0; chunks < maxChunks && offset + 12 <= totalSize; chunks++) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const chunkHeaderBuf = await blob.slice(offset, offset + 8).arrayBuffer();
+                        if (chunkHeaderBuf.byteLength < 8) {
+                            return true;
+                        }
+                        const chunkHeader = new Uint8Array(chunkHeaderBuf);
+                        const chunkLen = new DataView(chunkHeaderBuf).getUint32(0, false);
+                        const c0 = chunkHeader[4];
+                        const c1 = chunkHeader[5];
+                        const c2 = chunkHeader[6];
+                        const c3 = chunkHeader[7];
                         // "tRNS"
                         if (c0 === 0x74 && c1 === 0x52 && c2 === 0x4e && c3 === 0x53) {
                             return true;
@@ -1331,12 +1432,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             return false;
                         }
                         const nextOffset = offset + 12 + chunkLen;
-                        if (nextOffset <= offset || nextOffset > bytes.length) {
-                            break;
+                        if (nextOffset <= offset || nextOffset > totalSize) {
+                            // Truncated or malformed chunk length: conservatively treat as possibly transparent.
+                            return true;
                         }
                         offset = nextOffset;
                     }
-                    return false;
+                    // Inconclusive scan (chunk limit reached or unexpected EOF before IDAT/IEND).
+                    return true;
                 }
             }
             return true;
@@ -1345,35 +1448,39 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
-    private static async _LoadBlobIntoHTMLImageElementAsync(blob: Blob): Promise<Nullable<HTMLImageElement>> {
+    private static async _LoadBlobIntoHTMLImageElementAsync(blob: Blob): Promise<Nullable<{ img: HTMLImageElement; objectUrl: string }>> {
         if (typeof HTMLImageElement === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
             return null;
         }
         let objectUrl = "";
         try {
             objectUrl = URL.createObjectURL(blob);
-            return await new Promise<Nullable<HTMLImageElement>>((resolve) => {
-                const img = new Image();
+            const img = await new Promise<Nullable<HTMLImageElement>>((resolve) => {
+                const element = new Image();
                 const cleanup = () => {
-                    img.onload = null;
-                    img.onerror = null;
+                    element.onload = null;
+                    element.onerror = null;
                 };
-                img.onload = () => {
+                element.onload = () => {
                     cleanup();
-                    resolve(img);
+                    resolve(element);
                 };
-                img.onerror = () => {
+                element.onerror = () => {
                     cleanup();
                     resolve(null);
                 };
-                img.src = objectUrl;
+                element.src = objectUrl;
             });
+            if (!img) {
+                URL.revokeObjectURL(objectUrl);
+                return null;
+            }
+            return { img, objectUrl };
         } catch {
-            return null;
-        } finally {
             if (objectUrl) {
                 URL.revokeObjectURL(objectUrl);
             }
+            return null;
         }
     }
 
@@ -1599,9 +1706,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             let pixels: Nullable<IDecodedPixels> = null;
             try {
                 if (await WebGPUEngine._BlobMayHaveZeroAlphaAsync(blob)) {
-                    const img = await WebGPUEngine._LoadBlobIntoHTMLImageElementAsync(blob);
-                    if (img && !this._isDisposed) {
-                        pixels = this._unpackHTMLImageElementUnpremultiplied(img);
+                    const loaded = await WebGPUEngine._LoadBlobIntoHTMLImageElementAsync(blob);
+                    if (loaded) {
+                        try {
+                            if (!this._isDisposed) {
+                                pixels = this._unpackHTMLImageElementUnpremultiplied(loaded.img);
+                            }
+                        } finally {
+                            URL.revokeObjectURL(loaded.objectUrl);
+                        }
                     }
                 }
             } catch {
@@ -1627,8 +1740,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
 
+        const resolvedUrl = AbstractEngine._FileToolsPrepareImageUrl(input);
         AbstractEngine._FileToolsLoadFile(
-            input,
+            resolvedUrl,
             (data) => {
                 void decodeBlobAsync(new Blob([data], { type: mimeType }));
             },
@@ -1636,7 +1750,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             offlineProvider || undefined,
             true,
             (_request, exception) => {
-                onError(`Error while trying to load image: ${input.indexOf("http") === 0 || input.length <= 128 ? input : input.slice(0, 128) + "..."}`, exception);
+                onError(
+                    `Error while trying to load image: ${resolvedUrl.indexOf("http") === 0 || resolvedUrl.length <= 128 ? resolvedUrl : resolvedUrl.slice(0, 128) + "..."}`,
+                    exception
+                );
             }
         );
     }
@@ -5663,6 +5780,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     public override dispose(): void {
         this._isDisposed = true;
         this._initGeneration++;
+        this._settleContextLostRecovery?.(this._contextLostRecovery);
         this._disposeWebGLUnpacker?.();
         // the commands not submitted yet never will be: their readbacks go on, and return nothing
         this._resolveSubmitted?.();
