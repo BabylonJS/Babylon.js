@@ -4,6 +4,7 @@ import { EngineFunctionContext } from "core/Engines/abstractEngine.functions";
 import { Effect } from "core/Materials/effect";
 import { EffectFallbacks } from "core/Materials/effectFallbacks";
 import { Logger } from "core/Misc/logger";
+import { FileToolsOptions, LoadFile } from "core/Misc/fileTools.pure";
 
 type LoadFile = NonNullable<typeof EngineFunctionContext.loadFile>;
 
@@ -121,5 +122,168 @@ describe("Effect shader file loading", () => {
 
         await vi.waitFor(() => expect(effect.isReady()).toBe(true));
         expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("rejects pending and later whenCompiledAsync calls with the load error, without a timeout or fallback", async () => {
+        vi.useFakeTimers();
+        try {
+            const loadFile = useLoader({ "./present.fragment.fx": "void main() { gl_FragColor = vec4(1.0); }" });
+            const fallbacks = new EffectFallbacks();
+            fallbacks.addFallback(0, "OPTIONAL");
+            const reduce = vi.spyOn(fallbacks, "reduce");
+            const onError = vi.fn();
+            const compiled = vi.fn();
+
+            const effect = createEffect(fallbacks);
+            effect.onErrorObservable.add(onError);
+            const pending = effect.whenCompiledAsync();
+            const pendingResult = pending.then(
+                () => "resolved",
+                (error: Error) => error
+            );
+            effect.executeWhenCompiled(compiled);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(loadFile).toHaveBeenCalledTimes(2);
+            settleRequests();
+
+            const pendingError = await pendingResult;
+            expect(pendingError).toBeInstanceOf(Error);
+            expect((pendingError as Error).message).toContain('Unable to load vertex shader "./missing.vertex.fx" (status 404)');
+            await expect(effect.whenCompiledAsync()).rejects.toBe(pendingError);
+
+            // Past the 120 s readiness timeout: no second error, no fallback, the load error is kept
+            await vi.advanceTimersByTimeAsync(130000);
+            expect(onError).toHaveBeenCalledOnce();
+            expect(reduce).not.toHaveBeenCalled();
+            expect(compiled).not.toHaveBeenCalled();
+            expect(effect.getCompilationError()).toContain("Unable to load vertex shader");
+            expect(effect.onErrorObservable.observers).toHaveLength(1);
+            expect(effect.onCompileObservable.observers).toHaveLength(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    describe("through the file loader", () => {
+        // A minimal XMLHttpRequest answering each request when the test says so
+        class FakeXhr {
+            public static readonly DONE = 4;
+            public static Requests: FakeXhr[] = [];
+            public readyState = 0;
+            public status = 0;
+            public statusText = "";
+            public responseText = "";
+            public response: unknown = null;
+            public responseURL = "";
+            public responseType = "";
+            public url = "";
+            private _listeners: Record<string, Array<() => void>> = {};
+            public open(_method: string, url: string) {
+                this.url = url;
+            }
+            public send() {
+                FakeXhr.Requests.push(this);
+            }
+            public setRequestHeader() {}
+            public getResponseHeader() {
+                return null;
+            }
+            public abort() {}
+            public addEventListener(type: string, listener: () => void) {
+                (this._listeners[type] ??= []).push(listener);
+            }
+            public removeEventListener(type: string, listener: () => void) {
+                this._listeners[type] = (this._listeners[type] ?? []).filter((l) => l !== listener);
+            }
+            public respond(status: number, text: string) {
+                this.status = status;
+                this.statusText = status === 200 ? "OK" : "Not Found";
+                this.responseText = this.response = text;
+                this.responseURL = this.url;
+                this.readyState = 4;
+                for (const type of ["readystatechange", "loadend"]) {
+                    for (const listener of [...(this._listeners[type] ?? [])]) {
+                        listener();
+                    }
+                }
+            }
+        }
+
+        let previousPreprocessUrl: typeof FileToolsOptions.PreprocessUrl;
+
+        beforeEach(() => {
+            FakeXhr.Requests = [];
+            vi.stubGlobal("XMLHttpRequest", FakeXhr);
+            previousPreprocessUrl = FileToolsOptions.PreprocessUrl;
+            EngineFunctionContext.loadFile = LoadFile as LoadFile;
+        });
+
+        afterEach(() => {
+            FileToolsOptions.PreprocessUrl = previousPreprocessUrl;
+            vi.unstubAllGlobals();
+        });
+
+        it("does not report the signature that PreprocessUrl adds to a shader URL", async () => {
+            FileToolsOptions.PreprocessUrl = (url) => url + "?sig=DUMMY-SECRET&expires=1";
+            const onError = vi.fn();
+
+            const effect = new Effect(
+                { vertex: "https://user:password@cdn.example.com/shaders/missing", fragment: "https://cdn.example.com/shaders/present" },
+                { attributes: [], uniformsNames: [], samplers: [], defines: "" } as any,
+                engine
+            );
+            effect.onErrorObservable.add(onError);
+            await vi.waitFor(() => expect(FakeXhr.Requests).toHaveLength(2));
+            expect(FakeXhr.Requests[0].url).toContain("sig=DUMMY-SECRET");
+            FakeXhr.Requests[0].respond(404, "");
+
+            await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+            const error = effect.getCompilationError();
+            expect(error).toContain('Unable to load vertex shader "https://cdn.example.com/shaders/missing.vertex.fx" (status 404)');
+            expect(error).not.toContain("DUMMY-SECRET");
+            expect(error).not.toContain("password");
+            const logged = vi
+                .mocked(Logger.Error)
+                .mock.calls.map((call) => String(call[0]))
+                .join("\n");
+            expect(logged).toContain("missing.vertex.fx");
+            expect(logged).not.toContain("DUMMY-SECRET");
+            expect(logged).not.toContain("password");
+        });
+
+        it("reports a processing error of loaded files as it is, not as a failed file load", async () => {
+            const processingError = new Error("processFinalCode failed on the vertex stage");
+            const onError = vi.fn();
+
+            const effect = new Effect(
+                { vertex: "./loaded", fragment: "./alsoLoaded" },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "",
+                    processFinalCode: (type: string, code: string) => {
+                        if (type === "vertex") {
+                            throw processingError;
+                        }
+                        return code;
+                    },
+                } as any,
+                engine
+            );
+            effect.onErrorObservable.add(onError);
+            const result = effect.whenCompiledAsync().catch((error: Error) => error);
+            await vi.waitFor(() => expect(FakeXhr.Requests).toHaveLength(2));
+            FakeXhr.Requests[0].respond(200, "void main() { gl_Position = vec4(0.0); }");
+            // The fragment file arrives last: the processing runs (and throws) in its success callback
+            FakeXhr.Requests[1].respond(200, "void main() { gl_FragColor = vec4(1.0); }");
+
+            await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+            expect(await result).toBe(processingError);
+            const error = effect.getCompilationError();
+            expect(error).toContain("processFinalCode failed on the vertex stage");
+            expect(error).not.toContain("Unable to load");
+            expect(error).not.toContain("status 200");
+        });
     });
 });

@@ -126,7 +126,7 @@ export function _ProcessShaderCode(
     shaderLanguage?: ShaderLanguage,
     engine?: AbstractEngine,
     effectContext?: Effect,
-    onLoadError?: (message: string) => void
+    onLoadError?: (error: Error) => void
 ) {
     let vertexSource: string | HTMLElement | IShaderPath;
     let fragmentSource: string | HTMLElement | IShaderPath;
@@ -160,13 +160,13 @@ export function _ProcessShaderCode(
     // This means that the shaders must be processed in sequence and synchronously, but the loading of the shader code can be done in parallel
     // as long as we wait for both shaders to be loaded before starting the processing.
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
-    // Report a failed shader file load once, even if both stages fail.
+    // Report a shader file that failed to load, or loaded shader code whose processing threw, once even if both stages fail.
     let loadFailed = false;
     const shaderLoadFailed = onLoadError
-        ? (message: string) => {
+        ? (error: Error) => {
               if (!loadFailed) {
                   loadFailed = true;
-                  onLoadError(message);
+                  onLoadError(error);
               }
           }
         : undefined;
@@ -246,7 +246,7 @@ function LoadShader(
     callback: (data: any) => void,
     shaderLanguage?: ShaderLanguage,
     _loadFileInjection?: typeof _LoadFile,
-    onError?: (message: string) => void
+    onError?: (error: Error) => void
 ) {
     if (typeof HTMLElement !== "undefined") {
         // DOM element ?
@@ -296,20 +296,46 @@ function LoadShader(
         throw new Error("loadFileInjection is not defined");
     }
     const url = shaderUrl + "." + key.toLowerCase() + ".fx";
+    if (!onError) {
+        _loadFileInjection(url, callback);
+        return;
+    }
+    // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
+    // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
+    let loaded = false;
     _loadFileInjection(
         url,
-        callback,
+        (data) => {
+            loaded = true;
+            try {
+                callback(data);
+            } catch (e) {
+                onError(e instanceof Error ? e : new Error(String(e)));
+            }
+        },
         undefined,
         undefined,
         undefined,
-        onError
-            ? (request, exception) => {
-                  const status = request?.status ? ` (status ${request.status})` : "";
-                  const reason = exception?.message ? `: ${exception.message}` : "";
-                  onError(`Unable to load ${key.toLowerCase()} shader "${url}"${status}${reason}`);
-              }
-            : undefined
+        (request, exception) => {
+            if (loaded) {
+                return;
+            }
+            // Shown and logged without the query, fragment and credentials of the URL, which can hold a signature (Tools.PreprocessUrl)
+            const status = request?.status ? ` (status ${request.status})` : "";
+            const reason = exception?.message ? `: ${_RemoveUrlSecrets(exception.message)}` : "";
+            onError(new Error(`Unable to load ${key.toLowerCase()} shader "${_RemoveUrlSecrets(url)}"${status}${reason}`));
+        }
     );
+}
+
+/**
+ * Removes the credentials, query and fragment of the URLs in a text
+ * @param text the text (a URL or a message containing URLs)
+ * @returns the text with the URLs reduced to their scheme, host and path
+ * @internal
+ */
+export function _RemoveUrlSecrets(text: string): string {
+    return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"']*@/gi, "$1").replace(/[?#][^\s"']*/g, "");
 }
 
 function UseFinalCode(migratedVertexCode: string, migratedFragmentCode: string, baseName: any, shaderLanguage?: ShaderLanguage) {

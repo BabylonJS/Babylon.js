@@ -307,6 +307,25 @@ export class Effect implements IDisposable {
      */
     public _isShaderCodeProcessingPending = false;
 
+    /**
+     * True when the last loading of the shader code of the effect failed (a shader file failed to load or its processing threw).
+     * The effect cannot get ready from it: it is cleared when a later processing of the shader code succeeds.
+     * @internal
+     */
+    public _shaderSourceLoadFailed = false;
+
+    /** The error of the failed loading, for whenCompiledAsync callers */
+    private _shaderSourceLoadError: Nullable<Error> = null;
+
+    /**
+     * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
+     * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
+     * @internal
+     */
+    public get _hasUsableSources(): boolean {
+        return !!(this._vertexSourceCode && this._fragmentSourceCode) || !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
+    }
+
     private static _BaseCache: { [key: number]: DataBuffer } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
     /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
@@ -511,18 +530,24 @@ export class Effect implements IDisposable {
                 // Only sources whose conditionals Babylon evaluated are prepared again for a define fallback.
                 this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
+                // Sources loaded again (a reprocessing after a failed one): the effect is no longer in the failed state
+                this._shaderSourceLoadFailed = false;
+                this._shaderSourceLoadError = null;
                 this._prepareEffect(keepExistingPipelineContext);
             },
             this._shaderLanguage,
             this._engine,
             this,
-            (message) => {
+            (error) => {
                 if (this.isDisposed) {
                     return;
                 }
                 this._isShaderCodeProcessingPending = false;
+                // Recorded before the notification: whenCompiledAsync callers reject with it and the readiness poll stops
+                this._shaderSourceLoadFailed = true;
+                this._shaderSourceLoadError = error;
                 // Define fallbacks cannot recover a shader file that failed to load.
-                this._processCompilationErrors(new Error(message), null, false);
+                this._processCompilationErrors(error, null, false);
             }
         );
     }
@@ -681,8 +706,32 @@ export class Effect implements IDisposable {
      * @returns a promise to wait for completion.
      */
     public async whenCompiledAsync(): Promise<Effect> {
-        return await new Promise((resolve) => {
-            this.executeWhenCompiled(resolve);
+        return await new Promise((resolve, reject) => {
+            if (this.isReady()) {
+                resolve(this);
+                return;
+            }
+            // A shader file that failed to load will not compile: reject with its error instead of waiting forever
+            if (this._shaderSourceLoadFailed) {
+                reject(this._shaderSourceLoadError ?? new Error(this._compilationError));
+                return;
+            }
+            let errorObserver: Nullable<Observer<Effect>> = null;
+            const compileObserver = this.onCompileObservable.add((effect) => {
+                this.onErrorObservable.remove(errorObserver);
+                resolve(effect);
+            });
+            errorObserver = this.onErrorObservable.add(() => {
+                // Other errors keep the wait: a define fallback can still compile the effect
+                if (this._shaderSourceLoadFailed) {
+                    this.onCompileObservable.remove(compileObserver);
+                    this.onErrorObservable.remove(errorObserver);
+                    reject(this._shaderSourceLoadError ?? new Error(this._compilationError));
+                }
+            });
+            if (!this._pipelineContext || this._pipelineContext.isAsync) {
+                this._checkIsReady(null);
+            }
         });
     }
 
@@ -700,7 +749,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if (!this._pipelineContext || this._pipelineContext.isAsync) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._shaderSourceLoadFailed) {
             this._checkIsReady(null);
         }
     }
@@ -708,7 +757,8 @@ export class Effect implements IDisposable {
     private _checkIsReady(previousPipelineContext: Nullable<IPipelineContext>) {
         _RetryWithInterval(
             () => {
-                return this._isReadyInternal() || this._isDisposed;
+                // A shader file that failed to load already reported its error: the effect will not get ready
+                return this._isReadyInternal() || this._isDisposed || this._shaderSourceLoadFailed;
             },
             () => {
                 // no-op - done in the _isReadyInternal call
