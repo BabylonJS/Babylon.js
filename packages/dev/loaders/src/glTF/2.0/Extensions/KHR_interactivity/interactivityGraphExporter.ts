@@ -15,7 +15,8 @@ import { FlowGraphExecutionBlock } from "core/FlowGraph/flowGraphExecutionBlock"
 import { type FlowGraphSignalConnection } from "core/FlowGraph/flowGraphSignalConnection.pure";
 import { FlowGraphTypes } from "core/FlowGraph/flowGraphRichTypes.pure";
 import { defaultValueParseFunction } from "core/FlowGraph/serialization";
-import { type Material } from "core/Materials/material";
+import { Material } from "core/Materials/material.pure";
+import { BaseTexture } from "core/Materials/Textures/baseTexture.pure";
 import { type Node } from "core/node";
 import { type Camera } from "core/Cameras/camera";
 import { Matrix } from "core/Maths/math.vector.pure";
@@ -193,6 +194,21 @@ export interface IKHRInteractivityExportProvider {
      * @returns KHR_interactivity extension payload
      */
     build(context: IKHRInteractivitySerializerContext): IKHRInteractivity;
+    /**
+     * Gets the materials the graphs reference, before glTF entity indices are known, so that the serializer can export
+     * each of them as one glTF material that every primitive using it shares. A provider that cannot tell returns
+     * undefined, or does not implement this, and the serializer then counts every material as referenced.
+     * @returns the referenced Babylon materials, or undefined when the provider cannot tell
+     */
+    getReferencedMaterials?(): readonly Material[] | undefined;
+    /**
+     * Gets the textures the graphs reference, as textures, images or samplers, before glTF entity indices are known, so
+     * that the serializer can export a texture the graphs may reference even when a material only uses a copy baked
+     * from it. A provider that cannot tell returns undefined, or does not implement this, and the serializer then
+     * counts every texture as referenced.
+     * @returns the referenced Babylon textures, or undefined when the provider cannot tell
+     */
+    getReferencedTextures?(): readonly BaseTexture[] | undefined;
 }
 
 /**
@@ -834,6 +850,71 @@ export class KHRInteractivityExportPlan implements IKHRInteractivityExportProvid
             throw new Error("Source glTF data is required to retain entity indices.");
         }
         return this.build(this._createSourceIndexContext());
+    }
+
+    /**
+     * Gets the materials the graphs reference, before glTF entity indices are known, as build resolves them (see
+     * _probeReferences). A material index the graph computes at run time is not looked up, so its material is not
+     * included. A source-preserving plan only builds with the indices of its source document, so it cannot tell, and
+     * returns undefined.
+     * @returns the referenced Babylon materials, or undefined for a source-preserving plan
+     */
+    public getReferencedMaterials(): readonly Material[] | undefined {
+        return this._probeReferences()?.materials;
+    }
+
+    /**
+     * Gets the textures the graphs reference, as textures, images or samplers, before glTF entity indices are known,
+     * as build resolves them (see _probeReferences). A source-preserving plan cannot tell, and returns undefined.
+     * @returns the referenced Babylon textures, or undefined for a source-preserving plan
+     */
+    public getReferencedTextures(): readonly BaseTexture[] | undefined {
+        return this._probeReferences()?.textures;
+    }
+
+    /**
+     * Gets the materials and textures the graphs reference: build runs with a context that records each material, and
+     * each texture looked up as a texture, an image or a sampler, and gives every entity a placeholder index, and its
+     * result is discarded.
+     * @returns the referenced materials and textures, or undefined for a source-preserving plan
+     */
+    private _probeReferences(): { materials: Material[]; textures: BaseTexture[] } | undefined {
+        if (this._options.preserveSourceDocument) {
+            return undefined;
+        }
+        const materials = new Set<Material>();
+        const textures = new Set<BaseTexture>();
+        // An authored reference without a collection is looked up in every collection, so record materials only.
+        const lookUpMaterial = (entity: object) => {
+            if (!(entity instanceof Material)) {
+                return undefined;
+            }
+            materials.add(entity);
+            return 0;
+        };
+        try {
+            this.build({
+                getNodeCount: () => 0,
+                getNodeIndex: () => 0,
+                getAnimationIndex: () => 0,
+                getCameraIndex: () => 0,
+                getMaterialIndex: lookUpMaterial,
+                getRootIndex: (collection, entity) => {
+                    if (collection === "materials") {
+                        return lookUpMaterial(entity);
+                    }
+                    if ((collection === "textures" || collection === "images" || collection === "samplers") && entity instanceof BaseTexture) {
+                        textures.add(entity);
+                    }
+                    return 0;
+                },
+                setNodeExtension: () => {},
+            });
+        } catch {
+            // A build that fails with the placeholder indices does so once it has looked up every reference, and one
+            // that fails before that fails the export as well.
+        }
+        return { materials: Array.from(materials), textures: Array.from(textures) };
     }
 
     private _getSourceGraph(graph: FlowGraph, graphIndex: number): IKHRInteractivity_Graph | undefined {
