@@ -400,7 +400,7 @@ export async function CreateV2Runner(manifest: V2Manifest, opts: V2RunnerOptions
                 throw new Error(`No JS output for ${path}`);
             }
             compiled[path] = emitted.js;
-        } else if (/[.]d[.]tsx?$/i.test(path)) {
+        } else if (/[.]d[.](?:[cm]?ts|tsx)$/i.test(path)) {
             compiled[path] = "";
         } else {
             compiled[path] = SanitizeCode(rawSrc) + `\n//# sourceURL=file:///pg/${path}`;

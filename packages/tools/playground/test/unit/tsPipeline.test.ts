@@ -636,6 +636,68 @@ describe("TsPipeline and CreateV2Runner TS compilation", () => {
         }
     });
 
+    it("does not let a .d.ts sidecar shadow a distinct .mjs or .cjs implementation", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-sidecar-mjs-"));
+        const files = {
+            "flags.js": "export const enabled = true;",
+            "flags.d.ts": "export const enum Mode { Fast = 17 }\nexport const enabled: boolean;",
+            "flags.mjs": "export const Mode = { Fast: 99 };",
+            "flags.cjs": "module.exports = { Mode: { Fast: 88 } };",
+            "index.ts": [
+                'import { Mode as MjsMode } from "./flags.mjs";',
+                'import { Mode as CjsMode } from "./flags.cjs";',
+                'import { Mode as JsMode, enabled } from "./flags.js";',
+                "export const fromMjs = MjsMode.Fast;",
+                "export const fromCjs = CjsMode.Fast;",
+                "export const fromJs = enabled ? JsMode.Fast : 0;",
+            ].join("\n"),
+        };
+        try {
+            const outputs = await pipeline.emitFilesAsync(files);
+            expect(outputs["index.ts"].js).toContain("./flags.mjs");
+            expect(outputs["index.ts"].js).toContain("./flags.cjs");
+            await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tempDir, "flags.js"), files["flags.js"]);
+            await fs.writeFile(path.join(tempDir, "flags.d.ts"), files["flags.d.ts"]);
+            await fs.writeFile(path.join(tempDir, "flags.mjs"), files["flags.mjs"]);
+            await fs.writeFile(path.join(tempDir, "flags.cjs"), files["flags.cjs"]);
+            await fs.writeFile(path.join(tempDir, "index.js"), outputs["index.ts"].js);
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.js")).href);
+            expect(entry.fromMjs).toBe(99);
+            expect(entry.fromCjs).toBe(88);
+            expect(entry.fromJs).toBe(17);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
+    it("matches .d.mts sidecars for explicit .mjs imports without cross-shadowing .d.ts", async () => {
+        const pipeline = new TsPipeline();
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "bjs-pg-sidecar-dmts-"));
+        const files = {
+            "flags.js": "export const enabled = false;",
+            "flags.d.ts": "export const enum Mode { Fast = 17 }\nexport const enabled: boolean;",
+            "flags.mjs": "export const enabled = true;",
+            "flags.d.mts": "export const enum Mode { Fast = 42 }\nexport const enabled: boolean;",
+            "index.ts": 'import { Mode, enabled } from "./flags.mjs";\nexport const selected = enabled ? Mode.Fast : 0;',
+        };
+        try {
+            const outputs = await pipeline.emitFilesAsync(files);
+            expect(outputs["index.ts"].js).toContain('import { enabled } from "./flags.mjs"');
+            await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+            await fs.writeFile(path.join(tempDir, "flags.mjs"), files["flags.mjs"]);
+            await fs.writeFile(path.join(tempDir, "flags.d.mts"), files["flags.d.mts"]);
+            await fs.writeFile(path.join(tempDir, "index.js"), outputs["index.ts"].js);
+            const entry = await import(pathToFileURL(path.join(tempDir, "index.js")).href);
+            expect(entry.selected).toBe(42);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            pipeline.dispose();
+        }
+    });
+
     it("aborts superseded compilation without mutating the DOM import map", async () => {
         const deferredEmit = CreateDeferred<Record<string, { js: string }>>();
         const emitStarted = CreateDeferred<void>();

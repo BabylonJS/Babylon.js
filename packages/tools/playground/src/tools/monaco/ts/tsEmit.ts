@@ -11,7 +11,7 @@ export interface ITsEmitOutput {
 }
 
 const TsFileRegex = /[.]tsx?$/i;
-const DtsFileRegex = /[.]d[.]tsx?$/i;
+const DtsFileRegex = /[.]d[.](?:[cm]?ts|tsx)$/i;
 
 function NormalizePath(path: string): string {
     return path.replace(/^\/+/, "");
@@ -43,14 +43,26 @@ function ResolveRelativeCleanPath(fromClean: string, spec: string): string {
 
 function GetTsExtension(ts: typeof tsNs, cleanPath: string): tsNs.Extension {
     const lower = cleanPath.toLowerCase();
-    if (lower.endsWith(".d.ts")) {
+    if (lower.endsWith(".d.ts") || lower.endsWith(".d.tsx")) {
         return ts.Extension.Dts;
+    }
+    if (lower.endsWith(".d.mts")) {
+        return ts.Extension.Dmts;
+    }
+    if (lower.endsWith(".d.cts")) {
+        return ts.Extension.Dcts;
     }
     if (lower.endsWith(".tsx")) {
         return ts.Extension.Tsx;
     }
     if (lower.endsWith(".ts")) {
         return ts.Extension.Ts;
+    }
+    if (lower.endsWith(".mts")) {
+        return ts.Extension.Mts;
+    }
+    if (lower.endsWith(".cts")) {
+        return ts.Extension.Cts;
     }
     if (lower.endsWith(".jsx")) {
         return ts.Extension.Jsx;
@@ -68,22 +80,64 @@ function ResolveWorkspaceModule(ts: typeof tsNs, spec: string, fromClean: string
     const isRelative = spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/");
     const base = isRelative ? ResolveRelativeCleanPath(fromClean, spec) : NormalizePath(spec);
 
-    const candidates: string[] = [base];
+    const candidates: string[] = [];
     const lower = base.toLowerCase();
     if (lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-        const stem = base.replace(/\.(?:js|jsx|mjs|cjs)$/i, "");
-        const declaration = `${stem}.d.ts`;
-        if (virtualUriByClean.has(base)) {
-            // Type-check an explicit JavaScript implementation through its declaration sidecar.
-            candidates.unshift(declaration);
-            candidates.push(`${stem}.ts`, `${stem}.tsx`);
+        const hasExact = virtualUriByClean.has(base);
+        if (lower.endsWith(".js")) {
+            const stem = base.slice(0, -3);
+            const declaration = `${stem}.d.ts`;
+            if (hasExact) {
+                // Type-check an explicit .js implementation through its matching .d.ts sidecar.
+                candidates.push(declaration, base);
+            } else {
+                candidates.push(`${stem}.ts`, `${stem}.tsx`, declaration);
+            }
+        } else if (lower.endsWith(".jsx")) {
+            const stem = base.slice(0, -4);
+            const declaration = `${stem}.d.ts`;
+            if (hasExact) {
+                // Avoid letting a sibling .js file's .d.ts shadow a distinct .jsx implementation.
+                if (!virtualUriByClean.has(`${stem}.js`)) {
+                    candidates.push(declaration);
+                }
+                candidates.push(base);
+            } else {
+                candidates.push(`${stem}.tsx`, declaration);
+            }
+        } else if (lower.endsWith(".mjs")) {
+            const stem = base.slice(0, -4);
+            const declaration = `${stem}.d.mts`;
+            if (hasExact) {
+                candidates.push(declaration, base);
+            } else {
+                candidates.push(`${stem}.mts`, declaration);
+            }
         } else {
-            candidates.push(`${stem}.ts`, `${stem}.tsx`, declaration);
+            const stem = base.slice(0, -4);
+            const declaration = `${stem}.d.cts`;
+            if (hasExact) {
+                candidates.push(declaration, base);
+            } else {
+                candidates.push(`${stem}.cts`, declaration);
+            }
         }
-    } else if (!lower.endsWith(".ts") && !lower.endsWith(".tsx")) {
-        candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`, `${base}.mjs`);
+    } else {
+        candidates.push(base);
+        if (!lower.endsWith(".ts") && !lower.endsWith(".tsx") && !lower.endsWith(".mts") && !lower.endsWith(".cts")) {
+            candidates.push(`${base}.ts`, `${base}.tsx`, `${base}.d.ts`, `${base}.js`, `${base}.jsx`, `${base}.d.mts`, `${base}.mjs`, `${base}.d.cts`, `${base}.cjs`);
+        }
     }
-    candidates.push(`${base}/index.ts`, `${base}/index.tsx`, `${base}/index.d.ts`, `${base}/index.js`);
+    candidates.push(
+        `${base}/index.ts`,
+        `${base}/index.tsx`,
+        `${base}/index.d.ts`,
+        `${base}/index.js`,
+        `${base}/index.d.mts`,
+        `${base}/index.mjs`,
+        `${base}/index.d.cts`,
+        `${base}/index.cjs`
+    );
 
     for (const candidate of candidates) {
         const resolvedFileName = virtualUriByClean.get(candidate);
@@ -199,7 +253,7 @@ export function EmitTypeScriptFiles(ts: typeof tsNs, files: Readonly<Record<stri
             virtualDirs.add(dir);
         }
 
-        if (isTs) {
+        if (isTs || isDts) {
             rootNames.push(uri);
             if (!isDts) {
                 origPathByUri.set(uri, origPath);
