@@ -185,14 +185,14 @@ export function _ProcessShaderCode(
     const shaderCodes: [string | undefined, string | undefined] = [undefined, undefined];
     // Report a failed shader file load once, even if both stages fail.
     let loadFailed = false;
-    const shaderLoadFailed = onLoadError
-        ? (message: string) => {
-              if (!loadFailed) {
-                  loadFailed = true;
-                  onLoadError(message);
-              }
-          }
-        : undefined;
+    const shaderLoadFailed =
+        onLoadError &&
+        ((message: string) => {
+            if (!loadFailed) {
+                loadFailed = true;
+                onLoadError(message);
+            }
+        });
     const shadersLoaded = () => {
         if (shaderCodes[0] && shaderCodes[1]) {
             const [vertexCode, fragmentCode] = shaderCodes;
@@ -318,20 +318,20 @@ function LoadShader(
         // we got to this point and loadFile was not injected - throw an error
         throw new Error("loadFileInjection is not defined");
     }
-    const url = shaderUrl + "." + key.toLowerCase() + ".fx";
+    key = key.toLowerCase();
+    const url = shaderUrl + "." + key + ".fx";
     _loadFileInjection(
         url,
         callback,
         undefined,
         undefined,
         undefined,
-        onError
-            ? (request, exception) => {
-                  const status = request?.status ? ` (status ${request.status})` : "";
-                  const reason = exception?.message ? `: ${exception.message}` : "";
-                  onError(`Unable to load ${key.toLowerCase()} shader "${url}"${status}${reason}`);
-              }
-            : undefined
+        onError &&
+            ((request, exception) => {
+                const status = request?.status ? ` (status ${request.status})` : "";
+                const reason = exception?.message ? `: ${exception.message}` : "";
+                onError(`Unable to load ${key} shader "${url}"${status}${reason}`);
+            })
     );
 }
 
