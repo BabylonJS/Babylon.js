@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Color4 } from "core/Maths/math.color";
 import { ThinEngine } from "core/Engines/thinEngine.pure";
+import { NullEngine } from "core/Engines/nullEngine.pure";
 import { WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
 
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
 
 /**
  * The lazy clear is an extension (thinEngine.lazyClear, which Engine imports): a ThinEngine without it issues every clear at once
- * and keeps nothing for it, and the same ThinEngine records the clear once the extension is imported. The tests run in order: the
- * extension is imported by the second one.
+ * and keeps nothing for it. Only engines created after the extension imports can track their full binding history.
  */
 describe("Lazy clear of a bare ThinEngine", () => {
     const engines: ThinEngine[] = [];
@@ -53,9 +53,26 @@ describe("Lazy clear of a bare ThinEngine", () => {
         expect("_flushRecordedLazyClear" in engine).toBe(false);
     });
 
-    it("records the clear, and issues it before the first draw, once the extension is imported", async () => {
+    it("keeps a pure NullEngine eager with only the shared lazy-clear code registered", async () => {
+        const { RegisterAbstractEngineLazyClear } = await import("core/Engines/AbstractEngine/abstractEngine.lazyClear.pure");
+        RegisterAbstractEngineLazyClear();
+        const engine = new NullEngine();
+        engines.push(engine);
+        const target = engine.createRenderTargetTexture(16, {});
+        engine.bindFramebuffer(target);
+        clearAsScene(engine);
+        expect(engine._lazyClearPending).toBe(false);
+        expect(() => engine.unBindFramebuffer(target)).not.toThrow();
+    });
+
+    it("records clears only on engines created after the extension is imported", async () => {
+        const existing = createEngine();
         await import("core/Engines/thinEngine.lazyClear");
         const { engine, clear } = createEngine();
+
+        clearAsScene(existing.engine);
+        expect(existing.engine._lazyClearPending).toBe(false);
+        expect(existing.clear).toHaveBeenCalledOnce();
 
         clearAsScene(engine);
 

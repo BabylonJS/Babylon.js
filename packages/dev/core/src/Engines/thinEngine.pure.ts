@@ -7,7 +7,7 @@ import { type Nullable, type DataArray, type IndicesArray, type FloatArray, type
 import { type IColor4Like } from "../Maths/math.like";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type IPipelineContext } from "./IPipelineContext";
-import { type WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
+import { WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
 import { type VertexBuffer } from "../Buffers/buffer.pure";
 import { type InstancingAttributeInfo } from "./instancingAttributeInfo";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -123,6 +123,8 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
  * The base engine class (root of all engines)
  */
 export class ThinEngine extends AbstractEngine {
+    /** @internal Whether the lazy-clear hooks have seen this engine's texture bindings since construction. */
+    public readonly _tracksLazyClearBindings = WebGLPipelineContext._CaptureSamplers !== null;
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
     private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
@@ -2422,6 +2424,9 @@ export class ThinEngine extends AbstractEngine {
             results.push(this._gl.getUniformLocation(webGLPipelineContext.program!, uniformsNames[index]));
         }
 
+        if (this._tracksLazyClearBindings) {
+            WebGLPipelineContext._CaptureSamplers?.(webGLPipelineContext, uniformsNames, results);
+        }
         return results;
     }
 

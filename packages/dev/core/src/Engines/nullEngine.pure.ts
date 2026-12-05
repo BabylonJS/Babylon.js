@@ -308,6 +308,9 @@ export class NullEngine extends Engine {
     public override _clearNow(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): void {}
 
     public override _canDeferClear(): boolean {
+        if (!this._tracksLazyClearBindings) {
+            return false;
+        }
         const renderTarget = this._currentRenderTarget;
         return renderTarget ? !renderTarget.isMulti && this._currentFramebuffer === this._getFramebuffer(renderTarget) : this._currentFramebuffer === null;
     }

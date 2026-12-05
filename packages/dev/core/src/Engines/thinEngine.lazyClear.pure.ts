@@ -70,37 +70,55 @@ function GetSamplerTarget(gl: WebGL2RenderingContext, type: number): number {
     return -1;
 }
 
+let _ProgramSamplers: WeakMap<WebGLProgram, { indices: Map<string, number>; targets: number[]; units: number[] }> | undefined;
+
 /**
- * Captures the sampler uniforms of the program of a pipeline context (see WebGLPipelineContext._samplerTargets) the first time, and
- * points the locations of the effect to the unit of each (see WebGLPipelineContext._samplerUnits)
+ * Reflects each linked program once and associates newly queried uniform locations with its sampler state.
  * @param context the pipeline context
- * @param uniforms the locations of the uniforms of the effect, by name
+ * @param names the queried uniform names
+ * @param locations the locations returned by WebGL
  */
-function CaptureSamplers(context: WebGLPipelineContext, uniforms: { [key: string]: Nullable<WebGLUniformLocation> }): void {
+function CaptureSamplers(context: WebGLPipelineContext, names: string[], locations: Nullable<WebGLUniformLocation>[]): void {
     const gl = context.engine._gl;
     const program = context.program;
-    // null once the context is lost: the samplers are then unknown, and every unit is checked
-    const count = gl && program ? gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) : 0;
-    // allocated once per program, by the first effect set up for it
-    const targets = (context._samplerTargets ||= []);
-    const units = (context._samplerUnits ||= []);
-    const capture = !targets.length;
-    for (let index = 0, sampler = 0; index < count; index++) {
-        const info = gl.getActiveUniform(program!, index);
-        const target = info ? GetSamplerTarget(gl, info.type) : -1;
-        if (target >= 0) {
-            if (capture) {
-                targets.push(target + (info!.size > 1 ? 4 : 0));
+    if (!gl || !program || gl.isContextLost()) {
+        context._samplerTargets = undefined;
+        context._samplerUnits = undefined;
+        return;
+    }
+    const programSamplers = (_ProgramSamplers ??= new WeakMap());
+    let samplers = programSamplers.get(program);
+    if (!samplers) {
+        const indices = new Map<string, number>();
+        const targets: number[] = [];
+        const units: number[] = [];
+        const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+        for (let index = 0; index < count; index++) {
+            const info = gl.getActiveUniform(program, index);
+            const target = info ? GetSamplerTarget(gl, info.type) : -1;
+            if (info && target >= 0) {
+                const name = info.name;
+                const hasArraySuffix = name.endsWith("[0]");
+                indices.set(name, targets.length);
+                if (hasArraySuffix) {
+                    indices.set(name.substring(0, name.length - 3), targets.length);
+                }
+                // Sampler arrays are checked against every unit, including writes to individual elements.
+                targets.push(target + (info.size > 1 || hasArraySuffix ? 4 : 0));
                 units.push(0);
             }
-            // an array of samplers is named after its first element
-            const name = info!.name;
-            const location = uniforms[name.endsWith("[0]") ? name.substring(0, name.length - 3) : name];
-            if (location) {
-                location._samplerUnits = units;
-                location._samplerIndex = sampler;
-            }
-            sampler++;
+        }
+        samplers = { indices, targets, units };
+        programSamplers.set(program, samplers);
+    }
+    context._samplerTargets = samplers.targets;
+    context._samplerUnits = samplers.units;
+    for (let index = 0; index < names.length; index++) {
+        const location = locations[index];
+        const sampler = location && samplers.indices.get(names[index]);
+        if (location && sampler !== undefined && sampler !== null) {
+            location._samplerUnits = samplers.units;
+            location._samplerIndex = sampler;
         }
     }
 }
@@ -148,7 +166,7 @@ export function RegisterThinEngineLazyClear(): void {
         // a texture is bound to the target of the unit unless it is bound already; no texture, unless none is
         const binds = !!texture || force || (this as unknown as ILazyClearEngineInternals)._boundTexturesCache[this._activeChannel] !== null;
         const wasPreviouslyBound = bindTextureDirectly.call(this, target, texture, forTextureDataUpdate, force);
-        if (binds) {
+        if (this._tracksLazyClearBindings && binds) {
             const boundTextures = (this._boundTexturesByTarget ||= new Array(this._caps.maxCombinedTexturesImageUnits * TextureTargetCount).fill(null));
             const index = this._activeChannel * TextureTargetCount + GetTextureTargetIndex(this._gl, target);
             if (index < boundTextures.length) {
@@ -196,7 +214,7 @@ export function RegisterThinEngineLazyClear(): void {
     };
 
     proto._canDeferClear = function (): boolean {
-        if (this._rasterizerDiscard) {
+        if (!this._tracksLazyClearBindings || this._rasterizerDiscard) {
             return false;
         }
         const renderTarget = this._currentRenderTarget as Nullable<WebGLRenderTargetWrapper>;

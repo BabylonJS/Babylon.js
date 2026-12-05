@@ -48,7 +48,7 @@ export class WebGLPipelineContext implements IPipelineContext {
      * Captures the sampler uniforms of a program once it is set up (see _samplerTargets and _samplerUnits): the lazy clear sets it
      * (see thinEngine.lazyClear)
      */
-    public static _CaptureSamplers: Nullable<(context: WebGLPipelineContext, uniforms: { [key: string]: Nullable<WebGLUniformLocation> }) => void> = null;
+    public static _CaptureSamplers: Nullable<(context: WebGLPipelineContext, names: string[], locations: Nullable<WebGLUniformLocation>[]) => void> = null;
 
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
@@ -113,7 +113,6 @@ export class WebGLPipelineContext implements IPipelineContext {
         samplerList.forEach((name, index) => {
             samplers[name] = index;
         });
-        WebGLPipelineContext._CaptureSamplers?.(this, uniforms);
 
         for (const attr of engine.getAttributes(this, attributesNames)) {
             attributes.push(attr);

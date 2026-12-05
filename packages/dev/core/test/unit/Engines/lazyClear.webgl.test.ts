@@ -1286,7 +1286,9 @@ const Scenarios: { [name: string]: { target?: "canvas" | "a" | "layers" | "multi
                 c.engine.setIntArray(effect.getUniform("array"), new Int32Array([0, 1]));
                 c.engine.setInt(effect.getUniform("sampler"), 3);
                 c.drawWithProgram("material");
-                c.engine.setInt(effect.getUniform("sampler"), 2);
+                const [freshLocation] = c.engine.getUniforms(effect._pipelineContext, ["sampler"]);
+                expect(freshLocation).not.toBe(effect.getUniform("sampler"));
+                expect(c.engine.setInt(freshLocation, 2)).toBe(true);
                 c.drawWithProgram("material moved");
             },
             (c) => c.engine.bindFramebuffer(c.a),
