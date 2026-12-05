@@ -308,14 +308,12 @@ export class Effect implements IDisposable {
     public _isShaderCodeProcessingPending = false;
 
     /**
-     * True when the last loading of the shader code of the effect failed (a shader file failed to load or its processing threw).
-     * The effect cannot get ready from it: it is cleared when a later processing of the shader code succeeds.
+     * The error of the last loading of the shader code of the effect when it failed (a shader file failed to load or its
+     * processing threw), for whenCompiledAsync callers. The effect cannot get ready from it: it is cleared when a later
+     * processing of the shader code succeeds.
      * @internal
      */
-    public _loadFailed = false;
-
-    /** The error of the failed loading, for whenCompiledAsync callers (read only while _loadFailed is true) */
-    private _loadError: Error;
+    public _loadError: Nullable<Error>;
 
     /** Rejections of the whenCompiledAsync calls waiting when the shader code fails to load */
     private _loadWaiters: Nullable<Array<(error: Error) => void>>;
@@ -535,7 +533,7 @@ export class Effect implements IDisposable {
                 this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
                 // Sources loaded again (a reprocessing after a failed one): the effect is no longer in the failed state
-                this._loadFailed = false;
+                this._loadError = null;
                 this._prepareEffect(keepExistingPipelineContext);
             },
             this._shaderLanguage,
@@ -547,7 +545,6 @@ export class Effect implements IDisposable {
                 }
                 this._isShaderCodeProcessingPending = false;
                 // Recorded before the notification: whenCompiledAsync callers reject with it and the readiness poll stops
-                this._loadFailed = true;
                 this._loadError = error;
                 // Pending whenCompiledAsync calls are settled before the public notification, which a listener can stop
                 // (a rejection runs its handlers asynchronously, so the list cannot change during the loop)
@@ -719,7 +716,7 @@ export class Effect implements IDisposable {
                 return;
             }
             // A shader file that failed to load will not compile: reject with its error instead of waiting forever
-            if (this._loadFailed) {
+            if (this._loadError) {
                 reject(this._loadError);
                 return;
             }
@@ -750,7 +747,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._loadFailed) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._loadError) {
             this._checkIsReady(null);
         }
     }
@@ -759,7 +756,7 @@ export class Effect implements IDisposable {
         _RetryWithInterval(
             () => {
                 // A shader file that failed to load already reported its error: the effect will not get ready
-                return this._isReadyInternal() || this._isDisposed || this._loadFailed;
+                return this._isReadyInternal() || this._isDisposed || !!this._loadError;
             },
             () => {
                 // no-op - done in the _isReadyInternal call

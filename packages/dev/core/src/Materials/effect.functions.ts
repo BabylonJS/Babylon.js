@@ -304,6 +304,21 @@ function LoadShader(
     // The loader also reports an exception thrown by the success callback as a failed request (with the status of the
     // successful response): the processing of the loaded code is kept apart, so that its error is not blamed on this file
     let loaded = false;
+    // Builds an error from a message, or from a thrown value with its message converted to a string (a fixed message if the
+    // conversion throws: an object without a prototype, a throwing getter...). It carries its message as its stack: the
+    // effect diagnostic prefers the stack, which some browsers (Firefox) give without the message, and its frames would
+    // only point to this function
+    const toError = (value: any) => {
+        let message = "Shader processing failed";
+        try {
+            message = String(value?.message ?? value);
+        } catch {
+            // The fixed message
+        }
+        const error = new Error(message);
+        error.stack = message;
+        return error;
+    };
     _loadFileInjection(
         url,
         (data) => {
@@ -311,8 +326,8 @@ function LoadShader(
             try {
                 callback(data);
             } catch (e: any) {
-                // An Error is forwarded as is; any other thrown value becomes one (its message converted to a string)
-                onError(e instanceof Error ? e : new Error(e?.message ?? e));
+                // An Error is forwarded as is; any other thrown value becomes one
+                onError(e instanceof Error ? e : toError(e));
             }
         },
         undefined,
@@ -331,7 +346,7 @@ function LoadShader(
             } catch {
                 // No path
             }
-            onError(new Error(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`));
+            onError(toError(`Unable to load ${stage} shader${path}${request?.status ? ` (status ${request.status})` : ""}`));
         }
     );
 }

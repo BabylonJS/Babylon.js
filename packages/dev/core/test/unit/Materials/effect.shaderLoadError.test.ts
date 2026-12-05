@@ -291,6 +291,9 @@ describe("Effect shader file loading", () => {
             ["an Error", new Error("processFinalCode failed on the vertex stage"), "processFinalCode failed on the vertex stage"],
             ["a non-Error object with a numeric message", { message: 404 }, "404"],
             ["a string", "processFinalCode failed", "processFinalCode failed"],
+            ["a Symbol", Symbol("processFinalCode failed"), "Symbol(processFinalCode failed)"],
+            // String() throws for an object without a prototype: a fixed message is used
+            ["an object whose message cannot be converted", { message: Object.create(null) }, "Shader processing failed"],
         ])("reports a processing error of loaded files (%s thrown) as a string, not as a failed file load", async (_kind, processingError, expectedText) => {
             const onError = vi.fn();
             const onErrorCallback = vi.fn();
@@ -321,8 +324,11 @@ describe("Effect shader file loading", () => {
 
             await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
             const rejection = await result;
-            expect(rejection).toBeInstanceOf(Error);
+            if (!(rejection instanceof Error)) {
+                throw new Error("whenCompiledAsync did not reject with an Error");
+            }
             expect(rejection.message).toBe(expectedText);
+            expect(onError).toHaveBeenCalledOnce();
             // A real Error is kept intact, any other thrown value is wrapped
             expect(rejection === processingError).toBe(processingError instanceof Error);
             const error = effect.getCompilationError();
@@ -332,6 +338,57 @@ describe("Effect shader file loading", () => {
             expect(onErrorCallback).toHaveBeenCalledExactlyOnceWith(effect, error);
             expect(error).not.toContain("Unable to load");
             expect(error).not.toContain("status 200");
+        });
+
+        it.each([
+            ["a shader file that fails to load", undefined, 'Unable to load vertex shader "/missing.vertex.fx" (status 404)'],
+            ["a thrown string", "processFinalCode failed", "processFinalCode failed"],
+        ])("keeps the message of %s in the diagnostic when the stack of a new Error omits it (Firefox)", async (_kind, thrown, expectedText) => {
+            const frames = "LoadShader@effect.functions.ts:1:1";
+            // Firefox gives a stack of frames only, while the effect diagnostic prefers the stack over the message
+            class FramesOnlyError extends Error {
+                constructor(message?: string) {
+                    super(message);
+                    this.stack = frames;
+                }
+            }
+            vi.stubGlobal("Error", FramesOnlyError);
+            const onError = vi.fn();
+
+            const effect = new Effect(
+                { vertex: "./missing", fragment: "./present" },
+                {
+                    attributes: [],
+                    uniformsNames: [],
+                    samplers: [],
+                    defines: "",
+                    processFinalCode: (type: string, code: string) => {
+                        if (type === "vertex") {
+                            throw thrown;
+                        }
+                        return code;
+                    },
+                } as any,
+                engine
+            );
+            effect.onErrorObservable.add(onError);
+            await vi.waitFor(() => expect(FakeXhr.Requests).toHaveLength(2));
+            if (thrown) {
+                FakeXhr.Requests[0].respond(200, "void main() { gl_Position = vec4(0.0); }");
+                FakeXhr.Requests[1].respond(200, "void main() { gl_FragColor = vec4(1.0); }");
+            } else {
+                FakeXhr.Requests[0].respond(404, "");
+            }
+
+            await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+            const logged = vi
+                .mocked(Logger.Error)
+                .mock.calls.map((call) => String(call[0]))
+                .join("\n");
+            for (const text of [effect.getCompilationError(), logged]) {
+                expect(text).toContain(expectedText);
+                expect(text).not.toContain(frames);
+            }
         });
     });
 });
