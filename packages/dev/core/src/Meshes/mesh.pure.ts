@@ -2500,7 +2500,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     instanceStorage._packedSortCameraY = cameraPosition.y;
                     instanceStorage._packedSortCameraZ = cameraPosition.z;
                 } else {
-                    instanceStorage._packedUnsortedInstancesValid = false;
+                    if (instanceStorage._packedUnsortedInstancesValid) {
+                        instanceStorage._packedUnsortedInstancesValid = false;
+                        if (instanceStorage._packedUnsortedInstances) {
+                            instanceStorage._packedUnsortedInstances.length = 0;
+                        }
+                    }
                 }
 
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);
@@ -2540,7 +2545,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
                 packedInstances.length = 0;
                 packedFlags.length = 0;
-                instanceStorage._packedUnsortedInstancesValid = false;
+                if (instanceStorage._packedUnsortedInstancesValid) {
+                    instanceStorage._packedUnsortedInstancesValid = false;
+                    if (instanceStorage._packedUnsortedInstances) {
+                        instanceStorage._packedUnsortedInstances.length = 0;
+                    }
+                }
             }
 
             instanceStorage._packedRenderSelf = renderSelf;

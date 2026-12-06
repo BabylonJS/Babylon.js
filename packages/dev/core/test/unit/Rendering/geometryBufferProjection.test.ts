@@ -1463,6 +1463,141 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("keeps frozen submesh replacements drawable after switching camera output render passes without dropping pass-skipped submeshes", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("frozenReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("frozenReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const meshA = CreatePlane("replacedMesh", { size: 1 }, scene);
+            const matA = new StandardMaterial("matA", scene);
+            meshA.material = matA;
+
+            const meshB = CreatePlane("overrideMesh", { size: 1 }, scene);
+            meshB.position.x = 1.5;
+            const matB = new StandardMaterial("matB", scene);
+            meshB.material = matB;
+            // Skip meshB only on pass A via a null material override; pass B restores matB.
+            meshB.setMaterialForRenderPass(outputA.renderPassId, null as any);
+            meshB.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Freeze on pass A (meshB is skipped by pass A's null override, yet remains in _frozenSubMeshes).
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDrawA = meshA._draw;
+            const origDrawB = meshB._draw;
+            vi.spyOn(meshA, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawA.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(meshB, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawB.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Replace meshA's submeshes while frozen via setIndices() and render on pass A first.
+            const oldSubMesh = meshA.subMeshes[0];
+            meshA.setIndices([0, 1, 2, 0, 2, 3]);
+            const replacementSubMesh = meshA.subMeshes[0];
+            expect(replacementSubMesh).not.toBe(oldSubMesh);
+
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMesh);
+            expect(drawnSubMeshes).not.toContain(oldSubMesh);
+
+            // Switch to pass B: both the replacement submesh on meshA and the previously pass-A-skipped meshB must draw.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMesh);
+            expect(drawnSubMeshes).toContain(meshB.subMeshes[0]);
+
+            // Replace again via subdivide(2) on pass B and immediately switch back to pass A before another pass-B render.
+            meshA.subdivide(2);
+            const subdividedSubMeshes = meshA.subMeshes.slice();
+            expect(subdividedSubMeshes.length).toBeGreaterThan(1);
+            camera.outputRenderTarget = outputA;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            for (const sub of subdividedSubMeshes) {
+                expect(drawnSubMeshes).toContain(sub);
+            }
+
+            // Replace pass-A-skipped meshB while on pass A (where meshB is not queued) and switch back to pass B:
+            // meshB's replacement submesh must still draw on pass B.
+            const oldSubMeshB = meshB.subMeshes[0];
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const replacementSubMeshB = meshB.subMeshes[0];
+            expect(replacementSubMeshB).not.toBe(oldSubMeshB);
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(replacementSubMeshB);
+            expect(drawnSubMeshes).not.toContain(oldSubMeshB);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("clears retained sort-scratch instance references when a mesh switches from transparent back to opaque while reusing the array", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        const previousSortTransparent = Mesh.INSTANCEDMESH_SORT_TRANSPARENT;
+        Mesh.INSTANCEDMESH_SORT_TRANSPARENT = true;
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("sortedInstanced", { size: 1 }, scene);
+            const mat = new StandardMaterial("transMat", scene);
+            mat.alpha = 0.5;
+            mesh.material = mat;
+
+            const inst1 = mesh.createInstance("inst1");
+            const inst2 = mesh.createInstance("inst2");
+            inst1.position.z = 1;
+            inst2.position.z = 3;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 (transparent): populates the reusable _packedUnsortedInstances scratch array.
+            scene.render();
+            const ds = (mesh as any)._instanceDataStorage;
+            const storage = ds.useMonoDataStorageRenderPass ? ds.dataStorageRenderPass : ds.renderPasses[engine.currentRenderPassId];
+            const scratchArray = storage._packedUnsortedInstances;
+            expect(Array.isArray(scratchArray)).toBe(true);
+            expect(storage._packedUnsortedInstancesValid).toBe(true);
+            expect(scratchArray.length).toBe(2);
+
+            // Switch to opaque and dispose inst2: the next opaque pack must clear the scratch entries while reusing the same array object.
+            mat.alpha = 1;
+            inst2.dispose();
+            scene.render();
+            expect(storage._packedUnsortedInstancesValid).toBe(false);
+            expect(storage._packedUnsortedInstances).toBe(scratchArray);
+            expect(scratchArray.length).toBe(0);
+        } finally {
+            Mesh.INSTANCEDMESH_SORT_TRANSPARENT = previousSortTransparent;
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

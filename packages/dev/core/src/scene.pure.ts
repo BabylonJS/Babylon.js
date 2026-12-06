@@ -4651,8 +4651,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         skipEvaluateSubMeshStage = false
     ): void {
         if (forcePush || subMesh.isInFrustum(frustumPlanes)) {
-            if (this._capturingFrozenSubMeshes && this._frozenSubMeshes) {
-                this._frozenSubMeshes.add(subMesh);
+            if (this._frozenSubMeshCaptureTarget) {
+                this._frozenSubMeshCaptureTarget.add(subMesh);
             }
 
             if (!skipEvaluateSubMeshStage) {
@@ -4920,7 +4920,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._preActivate)
             this.incrementRenderId();
-            this._capturingFrozenSubMeshes = true;
+            const capturedFrozenSubMeshes = !this._activeMeshesFrozen ? new Set<SubMesh>() : null;
+            this._frozenSubMeshCaptureTarget = capturedFrozenSubMeshes;
             try {
                 this._evaluateActiveMeshes();
             } catch (e) {
@@ -4929,7 +4930,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
                 throw e;
             } finally {
-                this._capturingFrozenSubMeshes = false;
+                this._frozenSubMeshCaptureTarget = null;
+            }
+            if (capturedFrozenSubMeshes) {
+                this._frozenSubMeshes = capturedFrozenSubMeshes;
             }
             if (!renderingManager._refreshesReleases) {
                 renderingManager._freezeQueues(this._activeMeshes);
@@ -5002,7 +5006,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _settledOutputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined;
     private _settledOutputCamera: Nullable<Camera> = null;
     private _frozenSubMeshes: Nullable<Set<SubMesh>> = null;
-    private _capturingFrozenSubMeshes = false;
+    private _frozenSubMeshCaptureTarget: Nullable<Set<SubMesh>> = null;
 
     /** @internal */
     public _getSettledCameraOutputRenderTarget(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
@@ -5023,8 +5027,17 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
-        // Derive the pass's draw queues from the original frozen submesh selection captured at freezeActiveMeshes()
-        // time (independent of any previous pass's reduced queues, e.g. from a null MultiMaterial override).
+        if (this._activeMeshesFrozen) {
+            const released = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
+            if (this._evaluatedReleasedSubMeshCount !== released) {
+                this._evaluatedReleasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
+            }
+            this._syncDisposedFrozenSubMeshes();
+        }
+
+        // Derive the pass's draw queues from the frozen submesh selection captured at freezeActiveMeshes()
+        // time and updated by frozen submesh replacements (independent of any previous pass's reduced queues,
+        // e.g. from a null MultiMaterial override).
         const frozenSubMeshes = this._activeMeshesFrozen ? this._frozenSubMeshes : null;
 
         const wasMaintainingState = this._renderingManager.maintainStateBetweenFrames;
@@ -5104,6 +5117,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             (frozenMeshes[i] as Mesh)._freeze();
         }
 
+        if (this._activeMeshesFrozen && this._renderingManager._refreshesReleases) {
+            this._renderingManager._claimQueues();
+        }
+
         this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
     }
 
@@ -5153,10 +5170,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         if (!this.activeCamera) {
             return;
-        }
-
-        if (this._capturingFrozenSubMeshes) {
-            this._frozenSubMeshes = new Set<SubMesh>();
         }
 
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);
@@ -5362,23 +5375,48 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 if (manager._beginMeshReplacement(mesh)) {
                     // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
                     RenderingManager._SyncReplacementBounds(mesh);
+                    const replacementCaptured = this._frozenSubMeshes ? new Set<SubMesh>() : null;
                     let drawsItself = false;
-                    for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
-                        const sourceMesh = manager._isSourceAccepted(source) ? manager._sourceAt(source) : null;
-                        if (!sourceMesh) {
-                            continue;
+                    this._frozenSubMeshCaptureTarget = replacementCaptured;
+                    try {
+                        for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
+                            const sourceMesh = manager._isSourceAccepted(source) ? manager._sourceAt(source) : null;
+                            if (!sourceMesh) {
+                                continue;
+                            }
+                            // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
+                            if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
+                                drawsItself = true;
+                            } else {
+                                manager._addFrozenInstance(mesh, sourceMesh);
+                            }
+                            this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
                         }
-                        // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
-                        if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
-                            drawsItself = true;
-                        } else {
-                            manager._addFrozenInstance(mesh, sourceMesh);
-                        }
-                        this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
+                    } finally {
+                        this._frozenSubMeshCaptureTarget = null;
                     }
                     manager._endMeshReplacement(mesh, drawsItself, false);
+                    if (this._frozenSubMeshes && replacementCaptured) {
+                        // Prune only submeshes no longer attached to `mesh` (disposed/replaced) so surviving
+                        // entries merely skipped by a pass's material override remain in the frozen selection.
+                        for (const existing of this._frozenSubMeshes) {
+                            if (existing.getMesh() === mesh && (!mesh.subMeshes || mesh.subMeshes.indexOf(existing) === -1)) {
+                                this._frozenSubMeshes.delete(existing);
+                            }
+                        }
+                        for (const added of replacementCaptured) {
+                            this._frozenSubMeshes.add(added);
+                        }
+                    }
                 } else if (!drawn) {
                     manager._replaceMesh(mesh);
+                    if (this._frozenSubMeshes) {
+                        for (const existing of this._frozenSubMeshes) {
+                            if (existing.getMesh() === mesh) {
+                                this._frozenSubMeshes.delete(existing);
+                            }
+                        }
+                    }
                 }
             }
         } catch (error) {
@@ -5445,6 +5483,97 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     // _activeMesh for a mesh a frozen refresh evaluates again, for one of its sources: each submesh once per refresh (RenderingManager._claimReplacement).
     // Culls replacement submeshes in the frozen selection's coordinate space (while keepFrustumCulling retains draw-time clipping).
+    private _isSubMeshInFrozenWorldFrustum(subMesh: SubMesh, mesh: AbstractMesh, frustumPlanes: Plane[], frozenWorldMatrix: Matrix): boolean {
+        const boundingInfo = subMesh.getBoundingInfo();
+        if (!boundingInfo) {
+            // Preserve missing-bounds submeshes without constructing live bounds
+            return false;
+        }
+        if (boundingInfo.isLocked) {
+            return subMesh.isInFrustum(frustumPlanes);
+        }
+        // Cull against engine-owned scratch bounds in frozen world space without mutating live submesh/mesh bounds
+        let scratch = this._frozenCullBoundingInfo;
+        if (!scratch) {
+            scratch = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+            this._frozenCullBoundingInfo = scratch;
+        } else {
+            scratch.reConstruct(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+        }
+        if (boundingInfo.constructor === BoundingInfo) {
+            return scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+        }
+        // Custom BoundingInfo subclass: invoke its isInFrustum override against frozen-space scratch
+        // box/sphere while keeping the installed live boundingBox and boundingSphere read-only.
+        const mutableBounds = boundingInfo as unknown as {
+            boundingBox: BoundingInfo["boundingBox"];
+            boundingSphere: BoundingInfo["boundingSphere"];
+        };
+        const savedBox = mutableBounds.boundingBox;
+        const savedSphere = mutableBounds.boundingSphere;
+        mutableBounds.boundingBox = scratch.boundingBox;
+        mutableBounds.boundingSphere = scratch.boundingSphere;
+        try {
+            return boundingInfo.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+        } finally {
+            mutableBounds.boundingBox = savedBox;
+            mutableBounds.boundingSphere = savedSphere;
+        }
+    }
+
+    private _syncDisposedFrozenSubMeshes(): void {
+        const frozenSubMeshes = this._frozenSubMeshes;
+        if (!frozenSubMeshes || frozenSubMeshes.size === 0) {
+            return;
+        }
+        let replacedMeshes: Set<AbstractMesh> | null = null;
+        for (const subMesh of frozenSubMeshes) {
+            if (subMesh._isDisposed) {
+                frozenSubMeshes.delete(subMesh);
+                const mesh = subMesh.getMesh();
+                if (mesh && !mesh.isDisposed()) {
+                    (replacedMeshes ??= new Set<AbstractMesh>()).add(mesh);
+                }
+            }
+        }
+        if (!replacedMeshes) {
+            return;
+        }
+        const frustumPlanes = this._frozenFrustumPlanes;
+        for (const mesh of replacedMeshes) {
+            if (!mesh.subMeshes || mesh.subMeshes.length === 0) {
+                continue;
+            }
+            RenderingManager._SyncReplacementBounds(mesh);
+            const subMeshes = this.getActiveSubMeshCandidates(mesh);
+            const len = subMeshes.length;
+            const forcePush =
+                mesh.hasInstances ||
+                mesh.isAnInstance ||
+                this.dispatchAllSubMeshesOfActiveMeshes ||
+                this._skipFrustumClipping ||
+                this._activeMeshesFrozenButKeepClipping ||
+                mesh.alwaysSelectAsActiveMesh ||
+                !frustumPlanes ||
+                len === 1;
+            const transformMesh = mesh._masterMesh ?? mesh;
+            const currentWorldMatrix = transformMesh.worldMatrixFromCache;
+            const frozenWorldMatrix = !forcePush ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
+            const useFrozenWorldSpace = !!frozenWorldMatrix && !frozenWorldMatrix.equals(currentWorldMatrix);
+            for (let i = 0; i < len; i++) {
+                const subMesh = subMeshes.data[i];
+                const inFrustum = forcePush
+                    ? true
+                    : useFrozenWorldSpace && frustumPlanes
+                      ? this._isSubMeshInFrozenWorldFrustum(subMesh, mesh, frustumPlanes, frozenWorldMatrix)
+                      : subMesh.isInFrustum(frustumPlanes);
+                if (inFrustum) {
+                    frozenSubMeshes.add(subMesh);
+                }
+            }
+        }
+    }
+
     private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, source: number): void {
         if (mesh.subMeshes && mesh.subMeshes.length > 0) {
             const subMeshes = this.getActiveSubMeshCandidates(mesh);
@@ -5470,44 +5599,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const wasDispatched = subMesh._wasDispatched;
                     subMesh._wasDispatched = false;
                     if (useFrozenWorldSpace && frustumPlanes) {
-                        const boundingInfo = subMesh.getBoundingInfo();
-                        let inFrozenFrustum: boolean;
-                        if (!boundingInfo) {
-                            // Preserve missing-bounds submeshes without constructing live bounds
-                            inFrozenFrustum = false;
-                        } else if (boundingInfo.isLocked) {
-                            inFrozenFrustum = subMesh.isInFrustum(frustumPlanes);
-                        } else {
-                            // Cull against engine-owned scratch bounds in frozen world space without mutating live submesh/mesh bounds
-                            let scratch = this._frozenCullBoundingInfo;
-                            if (!scratch) {
-                                scratch = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
-                                this._frozenCullBoundingInfo = scratch;
-                            } else {
-                                scratch.reConstruct(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
-                            }
-                            if (boundingInfo.constructor === BoundingInfo) {
-                                inFrozenFrustum = scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
-                            } else {
-                                // Custom BoundingInfo subclass: invoke its isInFrustum override against frozen-space scratch
-                                // box/sphere while keeping the installed live boundingBox and boundingSphere read-only.
-                                const mutableBounds = boundingInfo as unknown as {
-                                    boundingBox: BoundingInfo["boundingBox"];
-                                    boundingSphere: BoundingInfo["boundingSphere"];
-                                };
-                                const savedBox = mutableBounds.boundingBox;
-                                const savedSphere = mutableBounds.boundingSphere;
-                                mutableBounds.boundingBox = scratch.boundingBox;
-                                mutableBounds.boundingSphere = scratch.boundingSphere;
-                                try {
-                                    inFrozenFrustum = boundingInfo.isInFrustum(frustumPlanes, mesh.cullingStrategy);
-                                } finally {
-                                    mutableBounds.boundingBox = savedBox;
-                                    mutableBounds.boundingSphere = savedSphere;
-                                }
-                            }
-                        }
-                        if (inFrozenFrustum) {
+                        if (this._isSubMeshInFrozenWorldFrustum(subMesh, mesh, frustumPlanes, frozenWorldMatrix)) {
                             this._evaluateSubMesh(subMesh, mesh, sourceMesh, true, frustumPlanes);
                         }
                     } else {
