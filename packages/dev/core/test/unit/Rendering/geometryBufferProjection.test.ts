@@ -1895,6 +1895,176 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("retries a frozen selection-only replacement retired by a sibling material callback during the same refresh", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("midRefreshCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("midRefreshA", 64, scene);
+            const outputB = new RenderTargetTexture("midRefreshB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("midRefreshMesh", { size: 1 }, scene);
+            mesh.subdivide(2);
+            expect(mesh.subMeshes.length).toBe(2);
+            mesh.subMeshes[0].materialIndex = 0;
+            mesh.subMeshes[1].materialIndex = 1;
+
+            const mat0 = new StandardMaterial("midRefreshMat0", scene);
+            const siblingMat = new StandardMaterial("midRefreshSiblingMat", scene);
+            const passAMulti = new MultiMaterial("midRefreshPassAMulti", scene);
+            passAMulti.subMaterials = [null, siblingMat];
+            const passBMulti = new MultiMaterial("midRefreshPassBMulti", scene);
+            passBMulti.subMaterials = [mat0, siblingMat];
+            mesh.material = passBMulti;
+            mesh.setMaterialForRenderPass(outputA.renderPassId, passAMulti);
+            mesh.setMaterialForRenderPass(outputB.renderPassId, passBMulti);
+            mesh.computeWorldMatrix(true);
+            mesh.refreshBoundingInfo();
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Render pass A first so subMeshes[0] is selection-only (skipped by null slot) and subMeshes[1] is queued.
+            const initialSub0 = mesh.subMeshes[0];
+            const siblingSub1 = mesh.subMeshes[1];
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(initialSub0);
+            expect(drawnSubMeshes).toContain(siblingSub1);
+
+            // Replace selection-only sub0 with sub0Mid; during the same refresh, siblingMat's getRenderTargetTextures
+            // callback disposes sub0Mid (before its release bit is claimed) and installs live successor sub0Live.
+            const { verticesStart, verticesCount, indexStart, indexCount } = initialSub0;
+            initialSub0.dispose();
+            const sub0Mid = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+            mesh.subMeshes.splice(mesh.subMeshes.indexOf(sub0Mid), 1);
+            mesh.subMeshes.unshift(sub0Mid);
+
+            let sub0Live: SubMesh | null = null;
+            let retiredOnce = false;
+            vi.spyOn(siblingMat, "hasRenderTargetTextures", "get").mockReturnValue(true);
+            const origGetRtts = siblingMat.getRenderTargetTextures;
+            siblingMat.getRenderTargetTextures = () => {
+                if (!retiredOnce && sub0Mid._queuedMask === 0) {
+                    retiredOnce = true;
+                    sub0Mid.dispose();
+                    sub0Live = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+                    mesh.subMeshes.splice(mesh.subMeshes.indexOf(sub0Live), 1);
+                    mesh.subMeshes.unshift(sub0Live);
+                }
+                return origGetRtts ? origGetRtts.call(siblingMat) : ({ length: 0, data: [] } as any);
+            };
+
+            // Refresh on pass A: sub0Mid is captured then retired mid-refresh, keeping mesh pending for retry.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(retiredOnce).toBe(true);
+            expect(sub0Live).not.toBeNull();
+            expect(drawnSubMeshes).toContain(siblingSub1);
+            expect(drawnSubMeshes).not.toContain(sub0Mid);
+
+            // Switch to pass B: the pending retry captures and draws live successor sub0Live alongside siblingSub1.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(sub0Live);
+            expect(drawnSubMeshes).toContain(siblingSub1);
+            expect(drawnSubMeshes).not.toContain(sub0Mid);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("preserves an unchanged attached sibling in the frozen selection when getActiveSubMeshCandidates temporarily omits it during a partial replacement", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("partialReplaceCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("partialReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("partialReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("partialReplaceMesh", { size: 1 }, scene);
+            mesh.subdivide(2);
+            expect(mesh.subMeshes.length).toBe(2);
+            mesh.subMeshes[0].materialIndex = 0;
+            mesh.subMeshes[1].materialIndex = 1;
+            const multiMat = new MultiMaterial("partialReplaceMulti", scene);
+            multiMat.subMaterials = [new StandardMaterial("partialReplaceMat0", scene), new StandardMaterial("partialReplaceMat1", scene)];
+            mesh.material = multiMat;
+            mesh.computeWorldMatrix(true);
+            mesh.refreshBoundingInfo();
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            const oldSub0 = mesh.subMeshes[0];
+            const unchangedSub1 = mesh.subMeshes[1];
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(oldSub0);
+            expect(drawnSubMeshes).toContain(unchangedSub1);
+
+            // Replace only oldSub0 while temporarily omitting unchangedSub1 from getActiveSubMeshCandidates during the refresh.
+            const { verticesStart, verticesCount, indexStart, indexCount } = oldSub0;
+            oldSub0.dispose();
+            const newSub0 = new SubMesh(0, verticesStart, verticesCount, indexStart, indexCount, mesh, mesh, false);
+            const origGetCandidates = scene.getActiveSubMeshCandidates;
+            scene.getActiveSubMeshCandidates = (candidateMesh) => {
+                if (candidateMesh === mesh) {
+                    return { data: [newSub0], length: 1 };
+                }
+                return origGetCandidates(candidateMesh);
+            };
+            try {
+                drawnSubMeshes.length = 0;
+                scene.render();
+                expect(drawnSubMeshes).toContain(newSub0);
+            } finally {
+                scene.getActiveSubMeshCandidates = origGetCandidates;
+            }
+
+            // Switching to pass B must still draw both newSub0 and the unchanged attached sibling unchangedSub1.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(newSub0);
+            expect(drawnSubMeshes).toContain(unchangedSub1);
+            expect(drawnSubMeshes).not.toContain(oldSub0);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

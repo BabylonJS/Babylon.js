@@ -173,6 +173,8 @@ export class RenderingManager {
         // the meshes of _replacedMeshes, and those the owner evaluates again in a refresh
         replaced: Set<AbstractMesh>;
         evaluated: Set<AbstractMesh>;
+        // meshes whose newly captured selection-only submesh retired during the refresh before its release bit was claimed
+        selectionRetried: Set<AbstractMesh>;
         // optional frozen submesh selection tracked for release detection alongside queued entries (e.g. pass-skipped submeshes)
         selection: Nullable<Set<SubMesh>>;
         // the count of the bit of the manager when the queues were last searched for released entries
@@ -660,14 +662,23 @@ export class RenderingManager {
      * @param replacementCaptured the live submeshes captured by the replacement evaluation, or null if the mesh is gone
      */
     public _replaceFrozenSelection(mesh: AbstractMesh, replacementCaptured: Nullable<Set<SubMesh>>): void {
-        const selection = this._frozen?.selection;
+        const frozen = this._frozen;
+        const selection = frozen?.selection;
         if (!this._refreshing || !selection) {
             return;
         }
         const mask = this._releaseMask;
         const clearMask = !this._scene._releaseBitsShared;
+        const meshSubMeshes = mesh.subMeshes;
         for (const existing of selection) {
-            if (existing.getMesh() === mesh && (!replacementCaptured || !replacementCaptured.has(existing))) {
+            if (existing.getMesh() !== mesh) {
+                continue;
+            }
+            // When the mesh is gone (replacementCaptured === null), drop all its entries.
+            // Otherwise prune only retired or detached entries so an unchanged sibling temporarily
+            // omitted by getActiveSubMeshCandidates remains in the frozen selection for later passes.
+            const shouldPrune = !replacementCaptured || existing._isRetired() || !meshSubMeshes || meshSubMeshes.indexOf(existing) === -1;
+            if (shouldPrune) {
                 selection.delete(existing);
                 if (clearMask) {
                     existing._queuedMask &= ~mask;
@@ -676,6 +687,12 @@ export class RenderingManager {
         }
         if (replacementCaptured) {
             for (const added of replacementCaptured) {
+                if (added._isDisposed && added._isRetired()) {
+                    // Retired during this refresh before its release bit was claimed (e.g. a pass-skipped
+                    // submesh disposed by a sibling material callback): keep the mesh pending for retry.
+                    frozen.selectionRetried.add(mesh);
+                    continue;
+                }
                 selection.add(added);
                 added._queuedMask |= mask;
             }
@@ -701,6 +718,7 @@ export class RenderingManager {
             first: new Map(),
             replaced: new Set(),
             evaluated: new Set(),
+            selectionRetried: new Set(),
             selection: null,
             searched: 0,
             claimedSubMeshes: new Map(),
@@ -823,6 +841,7 @@ export class RenderingManager {
             frozen.first.clear();
             frozen.replaced.clear();
             frozen.evaluated.clear();
+            frozen.selectionRetried.clear();
             frozen.selection = null;
             frozen.claimedSubMeshes.clear();
             frozen.edgeGroups.clear();
@@ -938,6 +957,7 @@ export class RenderingManager {
         frozen.incomplete = null;
         frozen.claimedSubMeshes.clear();
         frozen.evaluated.clear();
+        frozen.selectionRetried.clear();
         const lengths = frozen.lengths;
         let length = 0;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
@@ -1472,8 +1492,9 @@ export class RenderingManager {
         for (let index = 0; index < meshes.length; index++) {
             const mesh = meshes[index];
             if (evaluated.has(mesh)) {
-                // an evaluation interrupted by an exception is made again; a source rejected by the readiness check waits on its own
-                let waits = mesh === frozen.incomplete;
+                // an evaluation interrupted by an exception or whose newly captured selection-only entry retired before
+                // its release bit was claimed is made again; a source rejected by the readiness check waits on its own
+                let waits = mesh === frozen.incomplete || frozen.selectionRetried.has(mesh);
                 if (waits) {
                     partial.delete(mesh);
                 } else if (!mesh.isDisposed()) {
@@ -1506,6 +1527,7 @@ export class RenderingManager {
         }
         meshes.length = kept;
         frozen.incomplete = null;
+        frozen.selectionRetried.clear();
         if (!frozen.changed) {
             return false;
         }
