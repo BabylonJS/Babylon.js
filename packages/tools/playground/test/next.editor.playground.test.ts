@@ -147,9 +147,8 @@ test.describe("Playground next editor", () => {
                 'import { DebugLayer } from "@babylonjs/core/Debug/debugLayer";\n' +
                 'import { DirectionalLightFrustumViewer } from "@babylonjs/core/Debug/directionalLightFrustumViewer";\n' +
                 'import { AxesViewer as AxesViewerJs } from "@babylonjs/core/Debug/axesViewer.js";\n' +
-                'import { AxesViewer as AxesViewerIndex } from "@babylonjs/core/Debug/axesViewer/index";\n' +
                 'import { PhysicsViewer } from "@babylonjs/core/Debug/physicsViewer.pure";\n' +
-                "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewerJs(); new AxesViewerIndex(); new PhysicsViewer();\n" +
+                "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewerJs(); new PhysicsViewer();\n" +
                 '/** @type {import("@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces").IAccessor} */\n' +
                 "const loaderAccessor = { index: 0 };\n" +
                 "const loaderIndex = loaderAccessor.index;\n" +

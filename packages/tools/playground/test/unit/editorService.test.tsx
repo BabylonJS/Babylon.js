@@ -117,7 +117,7 @@ type DocumentServiceMock = IDocumentService & {
     updateDocument(document: IPlaygroundDocument): void;
 };
 
-function createDocumentService(): DocumentServiceMock {
+function createDocumentService(imports: Readonly<Record<string, string>> = {}): DocumentServiceMock {
     const onChanged = new Observable<void>();
     let documentGeneration = 0;
     let document: IPlaygroundDocument = {
@@ -132,7 +132,7 @@ function createDocumentService(): DocumentServiceMock {
         },
         backend: "auto",
         framework: { channel: "stable", version: "9.0.0" },
-        imports: {},
+        imports,
     };
 
     return {
@@ -235,6 +235,27 @@ describe("PlaygroundEditorService", () => {
         documentService.updateDocument({ ...documentService.document, runtime: "esm-module" });
 
         expect(esmDisposables.every((disposable) => disposable.dispose.mock.calls.length === 1)).toBe(true);
+        service.dispose();
+    });
+
+    test("reuses the typing selection while only source files change", () => {
+        let importMapReads = 0;
+        const imports = new Proxy(
+            {},
+            {
+                ownKeys: () => {
+                    importMapReads++;
+                    return [];
+                },
+            }
+        );
+        const documentService = createDocumentService(imports);
+        const service = new PlaygroundEditorService(documentService);
+        const initialReads = importMapReads;
+
+        documentService.setFileContent("index.ts", "export const changed = true;");
+
+        expect(importMapReads).toBe(initialReads);
         service.dispose();
     });
 

@@ -61,15 +61,12 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
 }
 
 function NormalizeModuleSpecifier(specifier: string): string {
-    return specifier
-        .replace(/\.js$/, "")
-        .replace(/\/index$/, "")
-        .replace(/\.pure$/, "");
+    return specifier.replace(/\.js$/, "").replace(/\.pure$/, "");
 }
 
 function GetModuleSpecifierVariants(specifier: string): readonly string[] {
     const normalized = NormalizeModuleSpecifier(specifier);
-    return [normalized, `${normalized}.js`, `${normalized}/index`, `${normalized}/index.js`, `${normalized}.pure`, `${normalized}.pure.js`];
+    return [normalized, `${normalized}.js`, `${normalized}.pure`, `${normalized}.pure.js`];
 }
 
 function IsKnownBabylonMapping(bundleName: string, mapping: string, baseUrl: string): boolean {

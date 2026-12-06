@@ -27,8 +27,7 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer.js" { export = BABYLON.Debug; }');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index" { export = BABYLON.Debug; }');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index.js" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/axesViewer/index"');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/physicsViewer.pure" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces" { export = BABYLON.GLTF2.Loader; }');

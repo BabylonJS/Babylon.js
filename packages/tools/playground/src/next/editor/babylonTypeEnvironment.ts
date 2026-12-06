@@ -36,6 +36,15 @@ export class BabylonTypeEnvironment {
     private _loadedKey: string | undefined;
     private _pendingRequestKey: string | undefined;
     private _selectionKey: string | undefined;
+    private _selectionInputs:
+        | {
+              readonly framework: Readonly<IFrameworkPin>;
+              readonly imports: Readonly<Record<string, string>>;
+              readonly localCdnPort: number;
+              readonly localHostname: string;
+              readonly runtime: RuntimeProfile;
+          }
+        | undefined;
 
     /**
      * Configures the Monaco language workers for Playground snippets.
@@ -61,7 +70,17 @@ export class BabylonTypeEnvironment {
         const configuredCdnPort: unknown = Reflect.get(globalThis, "__CDN_PORT__");
         const localCdnPort = typeof configuredCdnPort === "number" ? configuredCdnPort : 1337;
         const localHostname = globalThis.location?.hostname || "localhost";
-        const selectionKey = GetBabylonTypingSetKey(runtime, framework, imports, localCdnPort, localHostname);
+        const previousInputs = this._selectionInputs;
+        const selectionChanged =
+            previousInputs?.runtime !== runtime ||
+            previousInputs.framework !== framework ||
+            previousInputs.imports !== imports ||
+            previousInputs.localCdnPort !== localCdnPort ||
+            previousInputs.localHostname !== localHostname;
+        const selectionKey = selectionChanged ? GetBabylonTypingSetKey(runtime, framework, imports, localCdnPort, localHostname) : this._selectionKey;
+        if (selectionChanged) {
+            this._selectionInputs = { runtime, framework, imports, localCdnPort, localHostname };
+        }
         if (selectionKey !== this._selectionKey) {
             this._selectionKey = selectionKey;
             this._loadedKey = undefined;
@@ -91,6 +110,7 @@ export class BabylonTypeEnvironment {
 
     /** Cancels pending fetches and removes the registered declarations. */
     public dispose(): void {
+        this._selectionInputs = undefined;
         this._selectionKey = undefined;
         this._loadedKey = undefined;
         this._pendingRequestKey = undefined;
