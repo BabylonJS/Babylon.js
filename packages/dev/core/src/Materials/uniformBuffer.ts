@@ -718,6 +718,19 @@ export class UniformBuffer {
             return;
         }
 
+        // Frame rollover first, so a flush in a new frame never acts on the previous frame's buffer protection (no-op after setDataBuffer())
+        this._checkNewFrame();
+
+        if (this._createBufferOnWrite && this._needSync && !this._dynamic && this._buffer) {
+            // Values still pending from an earlier frame, while a draw encoded again from its recorded commands references the current buffer:
+            // flush them to another buffer, so the recorded draw keeps reading what it was recorded with. Not needed when the current buffer
+            // already holds these values: the comparison below then skips the upload and the buffer stays bound
+            const shadow = this._buffers.length > 1 ? this._buffers[this._bufferIndex][1] : undefined;
+            if (!shadow || !this._buffersEqual(this._bufferData, shadow)) {
+                this._createNewBuffer();
+            }
+        }
+
         this.bindUniformBuffer();
 
         if (!this._buffer) {
@@ -966,10 +979,13 @@ export class UniformBuffer {
             this._currentFrameId = this._engine.frameId;
             this._createBufferOnWrite = false;
             if (this._buffers && this._buffers.length > 0) {
+                // Values staged in an earlier frame and not flushed by update() yet are still pending: keep them marked for upload, or a later
+                // write of equal values would find nothing changed and the GPU buffer would keep the older values
+                const pendingSync = this._needSync;
                 if (this._buffers.length === 1) {
-                    this._needSync = !this._bufferUpdatedLastFrame;
+                    this._needSync = pendingSync || !this._bufferUpdatedLastFrame;
                 } else {
-                    this._needSync = this._bufferIndex !== 0;
+                    this._needSync = pendingSync || this._bufferIndex !== 0;
                 }
                 this._bufferIndex = 0;
                 this._buffer = this._buffers[this._bufferIndex][0];
@@ -1517,7 +1533,7 @@ export class UniformBuffer {
                 this._buffer = dataBuffer;
                 this._createBufferOnWrite = false;
                 this._currentEffect = undefined as any;
-                // Note that if _buffers.length == 1, we don't copy _bufferData into _buffers[_bufferIndex][1] (see the update() method), and _bufferData already contains the right data
+                // Note that if _buffers.length == 1, _bufferData already contains the right data (it was last flushed to this only buffer)
                 if (this._buffers.length > 1 && this._buffers[b][1]) {
                     this._bufferData.set(this._buffers[b][1]!);
                     this._dataGeneration++;
