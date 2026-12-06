@@ -66,6 +66,23 @@ describe("STLExport", () => {
         }
     });
 
+    it("preserves distinct opening tokens for selective STL import", () => {
+        const first = CreateTriangleMesh("Left Wing", scene);
+        const second = CreateTriangleMesh("Left_Wing", scene);
+
+        const stl = STLExport.CreateSTL([first, second], false, "out", false, false, true, false, true) as string;
+
+        const importScene = new Scene(engine);
+        try {
+            const loadedMeshes: AbstractMesh[] = [];
+            const ok = new STLFileLoader().importMesh("Left_Wing", importScene, stl, "", loadedMeshes);
+            expect(ok).toBe(true);
+            expect(loadedMeshes.map((mesh) => mesh.name)).toEqual(["Left_Wing"]);
+        } finally {
+            importScene.dispose();
+        }
+    });
+
     it("keeps matching solid and endsolid labels when a world-matrix observer renames the mesh during transform baking", () => {
         const mesh = CreateTriangleMesh("Before", scene);
         mesh.onAfterWorldMatrixUpdateObservable.addOnce(() => {
