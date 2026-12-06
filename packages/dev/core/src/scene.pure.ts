@@ -5301,7 +5301,25 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         }
         if (clear) {
-            this._clearFrameBuffer(camera, effectiveOutput);
+            this._clearFrameBufferLazily(camera, effectiveOutput);
+        }
+    }
+
+    /**
+     * Clears the target of a camera when the camera starts rendering into it. The engine may issue the clears later, right before
+     * the first operation that reads or writes the target (see AbstractEngine.lazyClear): the render targets the camera renders
+     * first do not split the rendering of its target in two then. _flushLazyClear issues the clears if nothing did.
+     * @param camera the camera
+     * @param outputRenderTarget optional settled output render target to clear instead of reading camera.outputRenderTarget
+     */
+    private _clearFrameBufferLazily(camera: Nullable<Camera>, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined): void {
+        const engine = this._engine;
+        const deferClears = engine._deferClears;
+        engine._deferClears = true;
+        try {
+            this._clearFrameBuffer(camera, outputRenderTarget);
+        } finally {
+            engine._deferClears = deferClears;
         }
     }
 
@@ -5567,6 +5585,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                         this.finalizeSceneUbo();
                     }
                     this._renderingManager.render(null, null, true, !fastSnapshotMode);
+                    // The camera has drawn: its target, if it is the bound one, is cleared, were nothing drawn into it (post-processes draw
+                    // into it later)
+                    if (engine._lazyClearArmed) {
+                        engine._flushLazyClear();
+                    }
                 }
                 this.onAfterDrawPhaseObservable.notifyObservers(this);
 
@@ -5586,6 +5609,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     // if the camera has a settled output render target, render the post process to that render target
                     const texture = settledOutputRenderTarget ? settledOutputRenderTarget.renderTarget! : undefined;
                     this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass, settledOutputRenderTarget);
+                }
+
+                // The camera has rendered: its target is cleared, were nothing drawn into it by the post-processes either
+                if (!settledOutputDisposed() && engine._lazyClearPending) {
+                    engine._flushLazyClear();
                 }
 
                 // After post process
@@ -6100,7 +6128,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Clear
             if (!this.prePass) {
-                this._clearFrameBuffer(this.activeCamera);
+                if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
+                    // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
+                    // it otherwise)
+                    this._clearFrameBuffer(this.activeCamera);
+                } else {
+                    this._clearFrameBufferLazily(this.activeCamera);
+                }
             }
 
             // Collects render targets from external components.
@@ -6126,6 +6160,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
             } finally {
                 this._engine._drawsMayWait = drawsMayWait;
+                // The cameras have rendered: their target is cleared, were no camera rendered into it
+                if (this._engine._lazyClearPending) {
+                    this._engine._flushLazyClear();
+                }
             }
         }
 

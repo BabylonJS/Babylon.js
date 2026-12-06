@@ -768,6 +768,9 @@ export abstract class AbstractEngine {
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         setTimeout(async () => {
             this._clearEmptyResources();
+            if (this._lazyClearPending) {
+                this._cancelLazyClear();
+            }
 
             const depthTest = this._depthCullingState.depthTest; // backup those values because the call to initEngine / wipeCaches will reset them
             const depthFunc = this._depthCullingState.depthFunc;
@@ -1578,6 +1581,91 @@ export abstract class AbstractEngine {
      * @param stencilClearValue defines the value to use to clear the stencil buffer
      */
     public abstract clear(color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil?: boolean, stencilClearValue?: number): void;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues when it starts rendering into the target of a camera is issued
+     * lazily (true by default). The engine then records that clear and issues it right before the first operation that reads or
+     * writes the target: the first draw into it, another clear of it, a read back, the end of the camera's rendering... When the
+     * camera renders render targets first (shadow maps, mirrors, effect layers), its target is cleared after them, in the render pass
+     * that draws the camera's meshes, instead of in a pass of its own that a tiled GPU stores and loads back. What is rendered does
+     * not change.
+     *
+     * This applies to the cameras that render into a render target (outputRenderTarget, WebXR layers, multiview). The clear of the
+     * canvas is recorded only if lazyCanvasClear is true as well. Set it to false to issue every clear at once.
+     *
+     * Engine and WebGPUEngine import the lazy clear (AbstractEngine/abstractEngine.lazyClear, thinEngine.lazyClear for WebGL): a
+     * ThinEngine without them issues every clear at once.
+     */
+    public lazyClear = true;
+
+    /**
+     * Gets or sets a boolean indicating that the clear a scene issues for a camera that renders into the canvas is issued lazily as
+     * well (false by default, see lazyClear). What reads the canvas without the engine (canvas.toDataURL, a 2D context drawing the
+     * canvas, raw WebGL calls) from a hook that runs between the camera's clear and its first draw (an observer of a render target
+     * the camera renders first, for instance) then finds the canvas as it was before the clear.
+     * What the engine reads (readPixels...) and what the browser presents are not affected. Leave it false if such a hook exists.
+     */
+    public lazyCanvasClear = false;
+
+    /** @internal Set by a scene while it clears the target of a camera: clear() may then record the clear instead of issuing it */
+    public _deferClears = false;
+    /** @internal Whether a clear is recorded and not issued yet */
+    public _lazyClearPending = false;
+    /** @internal Whether a clear is recorded for the bound target: what draws into the bound target, or reads it, issues the clear first */
+    public _lazyClearArmed = false;
+    /** @internal The render target of the recorded clear (null: the default framebuffer, or no clear is recorded) */
+    public _lazyClearTarget: Nullable<RenderTargetWrapper> = null;
+    /** @internal The face, lod and layer the current render target is bound with (see _GetSubTarget) */
+    public _currentSubTarget = 0;
+
+    /**
+     * @internal
+     * Identifies the part of a render target that bindFramebuffer binds
+     * @param faceIndex the face of a cube texture
+     * @param lodLevel the lod level
+     * @param layer the layer of a 2D array texture, or the slice of a 3D texture
+     * @returns a number that differs for two different parts
+     */
+    public static _GetSubTarget(faceIndex: number, lodLevel: number, layer: number): number {
+        return faceIndex + lodLevel * 8 + layer * 256;
+    }
+
+    /**
+     * @internal
+     * Records a clear of the bound target instead of issuing it, if the engine can issue it later with the same result (see
+     * abstractEngine.lazyClear, without which every clear is issued at once). A clear recorded for the same target, with nothing
+     * issued in between, is completed by this one.
+     * @param _color the clear color
+     * @param _backBuffer whether the color is cleared
+     * @param _depth whether the depth is cleared
+     * @param _stencil whether the stencil is cleared
+     * @param _stencilClearValue the value the stencil is cleared with
+     * @returns true if the clear is recorded: false if it must be issued now
+     */
+    public _deferClear(_color: Nullable<IColor4Like>, _backBuffer: boolean, _depth: boolean, _stencil: boolean, _stencilClearValue: number): boolean {
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the clear a scene issues for the bound target when it starts rendering a frame can be recorded: false if it must
+     * be the first thing the frame issues
+     * @returns true if it can
+     */
+    public _canDeferFrameClear(): boolean {
+        return true;
+    }
+
+    /**
+     * @internal
+     * Issues the recorded clear, if any. The engine does it before anything that reads or writes the target of the clear; a scene
+     * does it once the camera has rendered.
+     */
+    public _flushLazyClear(): void {
+        if (this._lazyClearPending) {
+            this._flushRecordedLazyClear();
+        }
+    }
 
     /**
      * Gets a boolean indicating that only power of 2 textures are supported

@@ -27,6 +27,29 @@ export class WebGLPipelineContext implements IPipelineContext {
     /** @internal */
     public _isDisposed = false;
 
+    /**
+     * @internal
+     * The sampler uniforms of the program, captured once when it is set up (by the lazy clear, see _CaptureSamplers): the texture target
+     * each reads, from its type (OpenGL ES 3.0, 2.12.6): 0 for TEXTURE_2D, 1 for TEXTURE_CUBE_MAP, 2 for TEXTURE_2D_ARRAY, 3 for
+     * TEXTURE_3D, plus 4 for an array of samplers
+     */
+    public _samplerTargets: number[] | undefined;
+
+    /**
+     * @internal
+     * The texture unit each sampler uniform of the program is set to (see _samplerTargets): 0 once the program is linked, then the
+     * value the engine last wrote (see thinEngine.lazyClear), -1 when it is unknown. It is the state of the program, which effects
+     * that share it (cached pipelines) write through locations of their own: each location of a sampler points to its entry.
+     */
+    public _samplerUnits: number[] | undefined;
+
+    /**
+     * @internal
+     * Captures the sampler uniforms of a program once it is set up (see _samplerTargets and _samplerUnits): the lazy clear sets it
+     * (see thinEngine.lazyClear)
+     */
+    public static _CaptureSamplers: Nullable<(context: WebGLPipelineContext, names: string[], locations: Nullable<WebGLUniformLocation>[]) => void> = null;
+
     // eslint-disable-next-line no-restricted-syntax
     public get isAsync() {
         return this.isParallelCompiled;

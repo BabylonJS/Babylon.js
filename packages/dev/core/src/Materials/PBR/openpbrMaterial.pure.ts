@@ -3110,6 +3110,28 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         // Fallbacks
         const fallbacks = new EffectFallbacks();
         let fallbackRank = 0;
+
+        // HandleFallbacksForShadows only removes a light's shadow when SHADOWS is off, so a receiver whose shadow
+        // samplers take it past the fragment texture units would lose its secondary lights and never its shadows.
+        // Drop the shadows first and on their own, so the first retry keeps every light and every other feature.
+        let shadowFallbackRank = -1;
+        if (defines.SHADOWS) {
+            for (let lightIndex = 0; lightIndex < this._maxSimultaneousLights && defines["LIGHT" + lightIndex]; lightIndex++) {
+                if (defines["SHADOW" + lightIndex]) {
+                    shadowFallbackRank = fallbackRank;
+                    fallbacks.addFallback(shadowFallbackRank, "SHADOW" + lightIndex);
+                    // shadowsVertex writes a cascaded shadow's varyings under SHADOWCSM alone, and they are only
+                    // declared with SHADOW: drop both.
+                    if (defines["SHADOWCSM" + lightIndex]) {
+                        fallbacks.addFallback(shadowFallbackRank, "SHADOWCSM" + lightIndex);
+                    }
+                }
+            }
+        }
+        if (shadowFallbackRank >= 0) {
+            fallbackRank++;
+        }
+
         if (defines.USESPHERICALINVERTEX) {
             fallbacks.addFallback(fallbackRank++, "USESPHERICALINVERTEX");
         }
@@ -3144,7 +3166,9 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
             fallbacks.addFallback(fallbackRank++, "TANGENT");
         }
 
-        fallbackRank = HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank);
+        // This removes each light after the first, one rank at a time. With a single light it returns 0, and the
+        // fallbacks below could then share the shadows' rank: keep them after it.
+        fallbackRank = Math.max(HandleFallbacksForShadows(defines, fallbacks, this._maxSimultaneousLights, fallbackRank), shadowFallbackRank + 1);
 
         if (defines.SPECULARTERM) {
             fallbacks.addFallback(fallbackRank++, "SPECULARTERM");
@@ -3171,7 +3195,8 @@ export class OpenPBRMaterial extends OpenPBRMaterialBase {
         }
 
         if (defines.MULTIVIEW) {
-            fallbacks.addFallback(0, "MULTIVIEW");
+            // After the shadows, which a retry drops on their own.
+            fallbacks.addFallback(shadowFallbackRank + 1, "MULTIVIEW");
         }
 
         //Attributes
