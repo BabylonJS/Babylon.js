@@ -2912,14 +2912,17 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
 
             // Bodies may have been disposed between events. Check both still exist.
             if (bodyInfoA && bodyInfoB) {
+                // Read before any observer runs: observers receive the payload by reference and can change it
+                const type = this._nativeCollisionValueToCollisionType(event.type);
+                const isFinished = type === PhysicsEventType.COLLISION_FINISHED;
                 const collisionInfo: any = {
                     collider: bodyInfoA.body,
                     colliderIndex: bodyInfoA.index,
                     collidedAgainst: bodyInfoB.body,
                     collidedAgainstIndex: bodyInfoB.index,
-                    type: this._nativeCollisionValueToCollisionType(event.type),
+                    type: type,
                 };
-                if (collisionInfo.type === PhysicsEventType.COLLISION_FINISHED) {
+                if (isFinished) {
                     this.onCollisionEndedObservable.notifyObservers(collisionInfo);
                 } else {
                     event.contactOnB.position.subtractToRef(event.contactOnA.position, this._tmpVec3[0]);
@@ -2931,15 +2934,16 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                     this.onCollisionObservable.notifyObservers(collisionInfo);
                 }
 
-                if (this._bodyCollisionObservable.size && collisionInfo.type !== PhysicsEventType.COLLISION_FINISHED) {
+                if (this._bodyCollisionObservable.size && !isFinished) {
                     const observableA = this._bodyCollisionObservable.get(event.contactOnA.bodyId);
                     const observableB = this._bodyCollisionObservable.get(event.contactOnB.bodyId);
                     event.contactOnA.position.subtractToRef(event.contactOnB.position, this._tmpVec3[0]);
                     const distance = Vector3.Dot(this._tmpVec3[0], event.contactOnB.normal);
-                    if (observableA) {
+                    // An observer that already ran may have removed either body, and its id may belong to a new one by now
+                    if (observableA && this._bodies.get(event.contactOnA.bodyId) === bodyInfoA) {
                         observableA.notifyObservers(collisionInfo);
                     }
-                    if (observableB) {
+                    if (observableB && this._bodies.get(event.contactOnB.bodyId) === bodyInfoB) {
                         const collisionInfoB: any = {
                             collider: bodyInfoB.body,
                             colliderIndex: bodyInfoB.index,
@@ -2949,19 +2953,19 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                             distance: distance,
                             impulse: event.impulseApplied,
                             normal: event.contactOnB.normal,
-                            type: this._nativeCollisionValueToCollisionType(event.type),
+                            type: type,
                         };
                         observableB.notifyObservers(collisionInfoB);
                     }
-                } else if (this._bodyCollisionEndedObservable.size && collisionInfo.type === PhysicsEventType.COLLISION_FINISHED) {
+                } else if (this._bodyCollisionEndedObservable.size && isFinished) {
                     const observableA = this._bodyCollisionEndedObservable.get(event.contactOnA.bodyId);
                     const observableB = this._bodyCollisionEndedObservable.get(event.contactOnB.bodyId);
                     event.contactOnA.position.subtractToRef(event.contactOnB.position, this._tmpVec3[0]);
                     const distance = Vector3.Dot(this._tmpVec3[0], event.contactOnB.normal);
-                    if (observableA) {
+                    if (observableA && this._bodies.get(event.contactOnA.bodyId) === bodyInfoA) {
                         observableA.notifyObservers(collisionInfo);
                     }
-                    if (observableB) {
+                    if (observableB && this._bodies.get(event.contactOnB.bodyId) === bodyInfoB) {
                         const collisionInfoB: any = {
                             collider: bodyInfoB.body,
                             colliderIndex: bodyInfoB.index,
@@ -2971,7 +2975,7 @@ export class HavokPlugin implements IPhysicsEnginePluginV2 {
                             distance: distance,
                             impulse: event.impulseApplied,
                             normal: event.contactOnB.normal,
-                            type: this._nativeCollisionValueToCollisionType(event.type),
+                            type: type,
                         };
                         observableB.notifyObservers(collisionInfoB);
                     }
