@@ -243,7 +243,9 @@ export class PrePassRenderer {
             this._currentTarget = prePassRenderTarget;
         } else {
             this._currentTarget = this.defaultRT;
-            this._engine.currentRenderPassId = this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId;
+            this._engine.currentRenderPassId = this._scene._getColorRenderPassId
+                ? this._scene._getColorRenderPassId(this._scene.activeCamera)
+                : (this._scene.activeCamera?.renderPassId ?? this._currentTarget.renderPassId);
         }
     }
 
@@ -578,8 +580,11 @@ export class PrePassRenderer {
     private _renderPostProcesses(prePassRenderTarget: PrePassRenderTarget, faceIndex?: number, layer?: number) {
         const firstPP = this._postProcessesSourceForThisPass[0];
         const camera = this._scene.activeCamera;
-        const cameraOutput = GetCameraOutput(this._scene, camera);
         const rtt = prePassRenderTarget.renderTargetTexture;
+        if (!rtt && this._scene._isSettledCameraOutputDisposed?.(camera)) {
+            return;
+        }
+        const cameraOutput = GetCameraOutput(this._scene, camera);
 
         // Build post process chain for this prepass post draw
         let postProcessChain = this._currentTarget._beforeCompositionPostProcesses;

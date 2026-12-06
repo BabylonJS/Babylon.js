@@ -81,6 +81,7 @@ import { type MultiMaterial } from "./Materials/multiMaterial.pure";
 import { type Effect } from "./Materials/effect.pure";
 import { type RenderTargetTexture } from "./Materials/Textures/renderTargetTexture.pure";
 import { type Mesh } from "./Meshes/mesh.pure";
+import { type InstancedMesh } from "./Meshes/instancedMesh.pure";
 import { type SubMesh } from "./Meshes/subMesh.pure";
 import { type Node } from "./node";
 import { type Animation } from "./Animations/animation.pure";
@@ -4639,10 +4640,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._externalData.remove(key);
     }
 
-    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean): void {
+    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean, skipEvaluateSubMeshStage = false): void {
         if (forcePush || subMesh.isInFrustum(this._frustumPlanes)) {
-            for (const step of this._evaluateSubMeshStage) {
-                step.action(mesh, subMesh);
+            if (this._capturingFrozenSubMeshes && this._frozenSubMeshes) {
+                this._frozenSubMeshes.add(subMesh);
+            }
+
+            if (!skipEvaluateSubMeshStage) {
+                for (const step of this._evaluateSubMeshStage) {
+                    step.action(mesh, subMesh);
+                }
             }
 
             const material = subMesh.getMaterial();
@@ -4874,7 +4881,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.updateTransformMatrix();
             }
 
-            this._evaluateActiveMeshes();
+            this._frozenSubMeshes = new Set<SubMesh>();
+            this._capturingFrozenSubMeshes = true;
+            try {
+                this._evaluateActiveMeshes();
+            } finally {
+                this._capturingFrozenSubMeshes = false;
+            }
             this._activeMeshesFrozen = true;
             this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
             this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -4918,6 +4931,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this._activeMeshesFrozen = false;
+        this._frozenSubMeshes = null;
         return this;
     }
 
@@ -4936,6 +4950,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _settledColorRenderPassId: Nullable<number> = null;
     private _settledOutputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined;
     private _settledOutputCamera: Nullable<Camera> = null;
+    private _frozenSubMeshes: Nullable<Set<SubMesh>> = null;
+    private _capturingFrozenSubMeshes = false;
 
     /** @internal */
     public _getSettledCameraOutputRenderTarget(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
@@ -4945,15 +4961,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return camera?.outputRenderTarget ?? null;
     }
 
+    /** @internal */
+    public _isSettledCameraOutputDisposed(camera: Nullable<Camera>): boolean {
+        return !!this._settledOutputRenderTarget && camera === this._settledOutputCamera && !this._settledOutputRenderTarget.renderTarget;
+    }
+
     private _rebuildActiveMeshesForRenderPass(): void {
         if (!this.activeCamera || this._activeMeshes.length === 0) {
             this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
             return;
         }
 
-        // Snapshot the frozen submesh selection before resetting the queues so moving the camera during a
-        // pass change cannot permanently drop temporarily clipped submeshes or resurrect clipped ones.
-        const frozenDispatchedSubMeshes = this._activeMeshesFrozen ? this._renderingManager._collectDispatchedSubMeshes() : null;
+        // Derive the pass's draw queues from the original frozen submesh selection captured at freezeActiveMeshes()
+        // time (independent of any previous pass's reduced queues, e.g. from a null MultiMaterial override).
+        const frozenSubMeshes = this._activeMeshesFrozen ? this._frozenSubMeshes : null;
 
         const wasMaintainingState = this._renderingManager.maintainStateBetweenFrames;
         if (wasMaintainingState) {
@@ -4984,7 +5005,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             mesh._internalAbstractMeshDataInfo._isActive = false;
             meshToRender._internalAbstractMeshDataInfo._isActive = false;
             meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
-            const instanceSource = mesh.isAnInstance ? ((mesh as any).sourceMesh as Nullable<Mesh>) : null;
+            const instanceSource = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : null;
             if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
                 meshToRender._unFreeze();
                 frozenMeshes.push(meshToRender);
@@ -5022,7 +5043,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     meshToRender = mesh;
                 }
                 meshToRender._internalAbstractMeshDataInfo._isActive = true;
-                this._activeMesh(mesh, meshToRender, frozenDispatchedSubMeshes);
+                this._activeMesh(mesh, meshToRender, frozenSubMeshes, true);
             }
 
             mesh._postActivate();
@@ -5216,7 +5237,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
-    private _activeMesh(sourceMesh: AbstractMesh, mesh: AbstractMesh, allowedSubMeshes: Nullable<Set<SubMesh>> = null): void {
+    private _activeMesh(sourceMesh: AbstractMesh, mesh: AbstractMesh, allowedSubMeshes: Nullable<Set<SubMesh>> = null, skipEvaluateSubMeshStage = false): void {
         this._prepareSkeleton(mesh);
 
         if (allowedSubMeshes !== null) {
@@ -5225,7 +5246,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 for (let i = 0; i < subMeshes.length; i++) {
                     const subMesh = subMeshes[i];
                     if (allowedSubMeshes.has(subMesh)) {
-                        this._evaluateSubMesh(subMesh, mesh, sourceMesh, true);
+                        this._evaluateSubMesh(subMesh, mesh, sourceMesh, true, skipEvaluateSubMeshStage);
                     }
                 }
             }
@@ -5240,7 +5261,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             forcePush = forcePush || len === 1;
             for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
-                this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush);
+                this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush, skipEvaluateSubMeshStage);
             }
         }
     }
@@ -5504,9 +5525,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._intermediateRendering = false;
             }
 
+            const settledOutputDisposed = () => !!settledOutputRenderTarget && !settledOutputRenderTarget.renderTarget;
+
             // Restore framebuffer after rendering to targets using the settled output target; clear it if it was
             // newly selected before render targets and therefore skipped the initial clear.
-            if (needRebind && !this.prePass) {
+            if (needRebind && !this.prePass && !settledOutputDisposed()) {
                 if (needClearOnRebind) {
                     this._bindCameraOutputFrameBufferWithClearPolicy(this._activeCamera, settledOutputRenderTarget);
                 } else {
@@ -5517,46 +5540,50 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
-            // Prepare Frame
-            if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
-                this.postProcessManager._prepareFrame(settledOutputRenderTarget?.getInternalTexture());
-            }
+            // If a callback disposed the settled offscreen output target mid-frame, skip the camera draw and
+            // finalization rather than falling back to the default framebuffer (screen).
+            if (!settledOutputDisposed()) {
+                // Prepare Frame
+                if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
+                    this.postProcessManager._prepareFrame(settledOutputRenderTarget?.getInternalTexture());
+                }
 
-            // Restore the settled color pass ID for this draw without adopting any post-settle outputRenderTarget swap
-            // made in a render-target hook or onAfterRenderTargetsRenderObservable (which applies on the next camera render).
-            this._engine.currentRenderPassId = colorRenderPassId;
+                // Restore the settled color pass ID for this draw without adopting any post-settle outputRenderTarget swap
+                // made in a render-target hook or onAfterRenderTargetsRenderObservable (which applies on the next camera render).
+                this._engine.currentRenderPassId = colorRenderPassId;
 
-            // Before Camera Draw
-            for (const step of this._beforeCameraDrawStage) {
-                step.action(this.activeCamera);
-            }
+                // Before Camera Draw
+                for (const step of this._beforeCameraDrawStage) {
+                    step.action(this.activeCamera);
+                }
 
-            // Render
-            this.onBeforeDrawPhaseObservable.notifyObservers(this);
+                // Render
+                this.onBeforeDrawPhaseObservable.notifyObservers(this);
 
-            const fastSnapshotMode = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
-            // also while a snapshot records: draws encoded again from their recorded commands do not bind the materials that finalize it
-            if (engine.snapshotRendering) {
-                this.finalizeSceneUbo();
-            }
-            this._renderingManager.render(null, null, true, !fastSnapshotMode);
-            this.onAfterDrawPhaseObservable.notifyObservers(this);
+                const fastSnapshotMode = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+                // also while a snapshot records: draws encoded again from their recorded commands do not bind the materials that finalize it
+                if (engine.snapshotRendering) {
+                    this.finalizeSceneUbo();
+                }
+                this._renderingManager.render(null, null, true, !fastSnapshotMode);
+                this.onAfterDrawPhaseObservable.notifyObservers(this);
 
-            // After Camera Draw
-            for (const step of this._afterCameraDrawStage) {
-                step.action(this.activeCamera);
-            }
+                // After Camera Draw
+                for (const step of this._afterCameraDrawStage) {
+                    step.action(this.activeCamera);
+                }
 
-            // Finalize frame
-            if (this.postProcessManager && !camera._multiviewTexture) {
-                // if the camera has a settled output render target, render the post process to that render target
-                const texture = settledOutputRenderTarget ? settledOutputRenderTarget.renderTarget! : undefined;
-                this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass, settledOutputRenderTarget);
-            }
+                // Finalize frame
+                if (this.postProcessManager && !camera._multiviewTexture && !settledOutputDisposed()) {
+                    // if the camera has a settled output render target, render the post process to that render target
+                    const texture = settledOutputRenderTarget ? settledOutputRenderTarget.renderTarget! : undefined;
+                    this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass, settledOutputRenderTarget);
+                }
 
-            // After post process
-            for (const step of this._afterCameraPostProcessStage) {
-                step.action(this.activeCamera);
+                // After post process
+                for (const step of this._afterCameraPostProcessStage) {
+                    step.action(this.activeCamera);
+                }
             }
 
             // Reset some special arrays
@@ -6162,6 +6189,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this._isDisposing = true;
+        this._frozenSubMeshes = null;
 
         this.beforeRender = null;
         this.afterRender = null;
