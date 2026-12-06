@@ -17,6 +17,8 @@ import "core/Rendering/geometryBufferRendererSceneComponent";
 import { Scene } from "core/scene";
 import "core/Shaders/geometry.vertex";
 import "core/Shaders/geometry.fragment";
+import { FurMaterial } from "materials/fur/furMaterial";
+import { LavaMaterial } from "materials/lava/lavaMaterial";
 import { WaterMaterial } from "materials/water/waterMaterial";
 
 describe("WaterMaterial geometry-buffer projection sync", () => {
@@ -101,6 +103,36 @@ describe("WaterMaterial geometry-buffer projection sync", () => {
             await checkColorReady();
             expect((subMesh._getDrawWrapper(colorPassId)?.defines as any)?.USE_WORLD_COORDINATES).toBe(false);
             expect(await checkGbrDefines()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+        } finally {
+            renderer.dispose();
+        }
+    });
+
+    it("enables PROJECT_WORLD_VIEW_PROJECTION in GeometryBufferRenderer for matrix-first FurMaterial and LavaMaterial", async () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = camera;
+        const renderer = new GeometryBufferRenderer(scene);
+        const gbrPassId = renderer.getGBuffer().renderPassId;
+
+        const checkGbrDefines = async (subMesh: ReturnType<typeof CreatePlane>["subMeshes"][number]) => {
+            const prevPassId = engine.currentRenderPassId;
+            try {
+                engine.currentRenderPassId = gbrPassId;
+                await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+                return subMesh._getDrawWrapper(gbrPassId)?.defines ?? "";
+            } finally {
+                engine.currentRenderPassId = prevPassId;
+            }
+        };
+
+        try {
+            const furMesh = CreatePlane("fur", { size: 1 }, scene);
+            furMesh.material = new FurMaterial("furMat", scene);
+            expect(await checkGbrDefines(furMesh.subMeshes[0])).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            const lavaMesh = CreatePlane("lava", { size: 1 }, scene);
+            lavaMesh.material = new LavaMaterial("lavaMat", scene);
+            expect(await checkGbrDefines(lavaMesh.subMeshes[0])).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
         } finally {
             renderer.dispose();
         }

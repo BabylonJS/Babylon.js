@@ -8,7 +8,12 @@ import { type IDisposable } from "../scene.pure";
 import { type IPipelineContext } from "../Engines/IPipelineContext";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type IShaderProcessor } from "../Engines/Processors/iShaderProcessor";
-import { type _IProcessingOptions, type ShaderCustomProcessingFunction, type _IShaderProcessingContext } from "../Engines/Processors/shaderProcessingOptions";
+import {
+    type _IProcessingOptions,
+    type ShaderCustomProcessingFunction,
+    type _IShaderProcessingContext,
+    type _IPreparedSources,
+} from "../Engines/Processors/shaderProcessingOptions";
 import { type IMatrixLike, type IVector2Like, type IVector3Like, type IVector4Like, type IColor3Like, type IColor4Like, type IQuaternionLike } from "../Maths/math.like";
 import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type IEffectFallbacks } from "./iEffectFallbacks";
@@ -110,11 +115,17 @@ export interface IEffectCreationOptions {
      */
     transformFeedbackVaryings?: Nullable<string[]>;
     /**
-     * If provided, will be called two times with the vertex and fragment code so that this code can be updated before it is compiled by the GPU
+     * If provided, will be called two times with the vertex and fragment code so that this code can be updated before it is compiled by the GPU.
+     * When a define fallback applies and the sources are prepared again with the reduced defines, as EffectFallbacks does for sources
+     * whose preprocessor conditionals Babylon evaluated, this is called two times more for that variant. A fallback that only
+     * recompiles the sources already prepared, as custom IEffectFallbacks implementations do by default, does not call this again.
      */
     processFinalCode?: Nullable<ShaderCustomProcessingFunction>;
     /**
-     * If provided, will be called two times with the vertex and fragment code so that this code can be updated after the #include have been processed
+     * If provided, will be called two times with the vertex and fragment code so that this code can be updated after the #include have been processed.
+     * When a define fallback applies and the sources are prepared again with the reduced defines, as EffectFallbacks does for sources
+     * whose preprocessor conditionals Babylon evaluated, this is called two times more for that variant. A fallback that only
+     * recompiles the sources already prepared, as custom IEffectFallbacks implementations do by default, does not call this again.
      */
     processCodeAfterIncludes?: Nullable<ShaderCustomProcessingFunction>;
     /**
@@ -247,7 +258,8 @@ export class Effect implements IDisposable {
     private _uniformsNames: string[];
     /** @internal */
     public _samplers: { [key: string]: number } = {};
-    private _isReady = false;
+    /** @internal */
+    public _isReady = false;
     private _compilationError = "";
     private _allFallbacksProcessed = false;
     private _attributesNames: string[];
@@ -297,6 +309,8 @@ export class Effect implements IDisposable {
 
     private static _BaseCache: { [key: number]: DataBuffer } = {};
     private _processingContext: Nullable<_IShaderProcessingContext>;
+    /** @internal What the current prepared sources were prepared with, for a define fallback to prepare them again. */
+    public _preparedSources?: _IPreparedSources;
 
     private _processCodeAfterIncludes: ShaderCustomProcessingFunction | undefined = undefined;
     private _processFinalCode: Nullable<ShaderCustomProcessingFunction> = null;
@@ -441,7 +455,9 @@ export class Effect implements IDisposable {
         shaderProcessor: Nullable<IShaderProcessor> = null,
         keepExistingPipelineContext = false,
         shaderProcessingContext: Nullable<_IShaderProcessingContext> = null,
-        extraInitializationsAsync?: () => Promise<void>
+        extraInitializationsAsync?: () => Promise<void>,
+        shaderSources: IShaderPath | string = this.name,
+        optionOverrides?: Partial<_IProcessingOptions>
     ) {
         if (extraInitializationsAsync) {
             await extraInitializationsAsync();
@@ -451,9 +467,18 @@ export class Effect implements IDisposable {
         }
 
         this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
+        const defines = this.defines;
+        const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
+        // A copy, as the WebGPU shader processors clear them from the processing context.
+        const prepared: _IPreparedSources = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
+        // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
+        if (this._fallbacks?.hasMoreFallbacks) {
+            prepared.includes = {};
+            prepared.indexParameters = { vertex: {}, fragment: {} };
+        }
 
         const processorOptions: _IProcessingOptions = {
-            defines: this.defines.split("\n"),
+            defines: defines.split("\n"),
             indexParameters: this._indexParameters,
             isFragment: false,
             shouldUseHighPrecisionShader: this._engine._shouldUseHighPrecisionShader,
@@ -461,17 +486,20 @@ export class Effect implements IDisposable {
             supportsUniformBuffers: this._engine.supportsUniformBuffers,
             shadersRepository: EngineShaderStore.GetShadersRepository(this._shaderLanguage),
             includesShadersStore: EngineShaderStore.GetIncludesShadersStore(this._shaderLanguage),
+            includesUsed: prepared.includes,
+            indexParametersUsed: prepared.indexParameters,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
             processingContext: this._processingContext,
             isNDCHalfZRange: this._engine.isNDCHalfZRange,
             useReverseDepthBuffer: this._useReverseDepthBuffer,
             processCodeAfterIncludes: this._processCodeAfterIncludes,
+            ...optionOverrides,
         };
 
         _ProcessShaderCode(
             processorOptions,
-            this.name,
+            shaderSources,
             this._processFinalCode,
             (migratedVertexCode, migratedFragmentCode) => {
                 if (this.isDisposed) {
@@ -480,6 +508,8 @@ export class Effect implements IDisposable {
 
                 this._vertexSourceCode = migratedVertexCode;
                 this._fragmentSourceCode = migratedFragmentCode;
+                // Only sources whose conditionals Babylon evaluated are prepared again for a define fallback.
+                this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
                 this._prepareEffect(keepExistingPipelineContext);
             },
@@ -922,7 +952,8 @@ export class Effect implements IDisposable {
         return [code, errorLine];
     }
 
-    private _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true) {
+    /** @internal */
+    public _processCompilationErrors(e: any, previousPipelineContext: Nullable<IPipelineContext> = null, allowFallbacks = true, unpreparedDefines?: string) {
         this._compilationError = typeof e?.stack === "string" ? e.stack : (e?.message ?? String(e));
         const attributesNames = this._attributesNames;
         const fallbacks = this._fallbacks;
@@ -977,11 +1008,19 @@ export class Effect implements IDisposable {
         // Lets try to compile fallbacks as long as we have some.
         if (fallbacks && allowFallbacks) {
             this._pipelineContext = null;
-            if (fallbacks.hasMoreFallbacks) {
+            // When the error is a variant failing to prepare, a rank that leaves its defines unchanged would only prepare it again.
+            let hasNextVariant = false;
+            while (!hasNextVariant && fallbacks.hasMoreFallbacks) {
+                this.defines = fallbacks.reduce(this.defines, this);
+                hasNextVariant = this.defines !== unpreparedDefines;
+            }
+            if (hasNextVariant) {
                 this._allFallbacksProcessed = false;
                 Logger.Error("Trying next fallback.");
-                this.defines = fallbacks.reduce(this.defines, this);
-                this._prepareEffect();
+                // When the fallbacks do not prepare the sources again, the driver compiles the prepared sources with the new defines.
+                if (!fallbacks._prepareSourcesAgain?.(this)) {
+                    this._prepareEffect();
+                }
             } else {
                 // Sorry we did everything we can
                 this._allFallbacksProcessed = true;
@@ -1549,6 +1588,7 @@ export class Effect implements IDisposable {
         this._fragmentSourceCode = "";
         this._fragmentSourceCodeBeforeMigration = "";
         this._vertexSourceCodeBeforeMigration = "";
+        delete this._preparedSources?.includes;
     }
 
     /**

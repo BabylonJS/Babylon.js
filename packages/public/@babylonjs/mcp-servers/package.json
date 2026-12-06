@@ -21,6 +21,10 @@
     "nx": {
         "targets": {
             "build": {
+                "executor": "nx:run-script",
+                "options": {
+                    "script": "build:package"
+                },
                 "inputs": [
                     "default",
                     "^default",
@@ -30,11 +34,20 @@
                     "{workspaceRoot}/packages/tools/snippetLoader/**/*"
                 ]
             }
-        }
+        },
+        "implicitDependencies": [
+            "@tools/flow-graph-mcp-server",
+            "@tools/gui-mcp-server",
+            "@tools/nge-mcp-server",
+            "@tools/nme-mcp-server",
+            "@tools/npe-mcp-server",
+            "@tools/nrge-mcp-server",
+            "@tools/smart-filters-mcp-server"
+        ]
     },
     "scripts": {
-        "build": "npm run clean && npm run build:servers && npm run copy:servers",
-        "build:servers": "npm run build -w @tools/mcp-server-core && npm run build -w @tools/nme-mcp-server && npm run build -w @tools/npe-mcp-server && npm run build -w @tools/nge-mcp-server && npm run build -w @tools/nrge-mcp-server && npm run build -w @tools/gui-mcp-server && npm run build -w @tools/flow-graph-mcp-server && npm run build -w @tools/smart-filters-mcp-server",
+        "build": "nx run @babylonjs/mcp-servers:build --outputStyle=static",
+        "build:package": "npm run clean && npm run copy:servers",
         "clean": "rimraf dist",
         "copy:servers": "node scripts/copyMcpServers.mjs"
     },

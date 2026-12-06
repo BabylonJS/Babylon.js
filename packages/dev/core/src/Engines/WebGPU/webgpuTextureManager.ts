@@ -523,7 +523,15 @@ export const renderableTextureFormatToIndex: { [name: string]: number } = {
 
 /** @internal */
 export class WebGPUTextureManager {
+    /**
+     * Default of WebGPUEngineOptions.maxWriteTextureUploadSize: size in bytes of the largest raw data texture upload written with
+     * queue.writeTexture when its rows could also be copied from a staging buffer. Read when a texture manager is created.
+     */
+    public static MaxWriteTextureUploadSize = 65536;
+
     private _engine: WebGPUEngine;
+    // See WebGPUEngineOptions.maxWriteTextureUploadSize
+    private _maxWriteTextureUploadSize: number;
     private _device: GPUDevice;
     private _bufferManager: WebGPUBufferManager;
     private _enabledExtensions: GPUFeatureName[];
@@ -547,6 +555,11 @@ export class WebGPUTextureManager {
         this._device = device;
         this._bufferManager = bufferManager;
         this._enabledExtensions = enabledExtensions;
+        const maxWriteSize = engine._options?.maxWriteTextureUploadSize ?? WebGPUTextureManager.MaxWriteTextureUploadSize;
+        if (maxWriteSize !== Infinity && (!Number.isSafeInteger(maxWriteSize) || maxWriteSize < 0)) {
+            throw new RangeError("maxWriteTextureUploadSize must be a non-negative safe integer or Infinity.");
+        }
+        this._maxWriteTextureUploadSize = maxWriteSize;
 
         if (enabledExtensions.indexOf(WebGPUConstants.FeatureName.RG11B10UFloatRenderable) !== -1) {
             const keys = Object.keys(renderableTextureFormatToIndex);
@@ -1714,7 +1727,9 @@ export class WebGPUTextureManager {
             const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
             const aligned = Math.ceil(bytesPerRow / 256) * 256 === bytesPerRow;
 
-            if (aligned) {
+            // Up to this size, a staging buffer and a submission per upload (one per level of a compressed mip chain) cost more than
+            // the queue's copy of the data (see WebGPUEngineOptions.maxWriteTextureUploadSize).
+            if (aligned && imageBitmap.byteLength > this._maxWriteTextureUploadSize) {
                 const commandEncoder = this._device.createCommandEncoder({});
 
                 const buffer = this._bufferManager.createRawBuffer(

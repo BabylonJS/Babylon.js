@@ -382,6 +382,26 @@ export class RenderingGroup {
     }
 
     /**
+     * Collects all submeshes currently queued in this rendering group.
+     * @param target Set receiving the queued submeshes.
+     * @internal
+     */
+    public _collectDispatchedSubMeshes(target: Set<SubMesh>): void {
+        for (let i = 0; i < this._opaqueSubMeshes.length; i++) {
+            target.add(this._opaqueSubMeshes.data[i]);
+        }
+        for (let i = 0; i < this._transparentSubMeshes.length; i++) {
+            target.add(this._transparentSubMeshes.data[i]);
+        }
+        for (let i = 0; i < this._alphaTestSubMeshes.length; i++) {
+            target.add(this._alphaTestSubMeshes.data[i]);
+        }
+        for (let i = 0; i < this._depthOnlySubMeshes.length; i++) {
+            target.add(this._depthOnlySubMeshes.data[i]);
+        }
+    }
+
+    /**
      * Resets the different lists of submeshes to prepare a new frame.
      */
     public prepare(): void {

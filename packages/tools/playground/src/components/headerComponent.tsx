@@ -31,13 +31,9 @@ export class HeaderComponent extends React.Component<IHeaderComponentProps> {
     }
 
     updateDescription() {
-        this._refVersionNumber.current!.innerHTML = Engine.Version;
-
-        if (EngineStore.LastCreatedEngine && EngineStore.LastCreatedEngine.name) {
-            this._refVersionNumber.current!.innerHTML += ` (${EngineStore.LastCreatedEngine.name}${
-                EngineStore.LastCreatedEngine.version > 1 ? EngineStore.LastCreatedEngine.version : ""
-            })`;
-        }
+        const engine = EngineStore.LastCreatedEngine;
+        const suffix = engine?.name ? ` (${engine.name}${engine.version > 1 ? engine.version : ""})` : "";
+        this._refVersionNumber.current!.textContent = Engine.Version + suffix;
     }
 
     override componentDidMount() {

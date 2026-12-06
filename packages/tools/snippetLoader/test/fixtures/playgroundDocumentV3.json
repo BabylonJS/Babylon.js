@@ -1,0 +1,31 @@
+{
+    "formatVersion": 3,
+    "executionContract": 1,
+    "runtime": "babylon-esm",
+    "language": "TS",
+    "entry": "index.ts",
+    "files": {
+        "index.ts": "export function createScene(engine: Engine) { return new Scene(engine); }\n",
+        "message.ts": "export const message = \"こんにちは Babylon.js\";\n"
+    },
+    "backend": "webgpu",
+    "framework": {
+        "channel": "stable",
+        "version": "9.0.0"
+    },
+    "imports": {
+        "@babylonjs/core": "https://cdn.example.test/@babylonjs/core@9.0.0/index.js"
+    },
+    "resolution": {
+        "policyVersion": 1,
+        "dependencies": {
+            "@babylonjs/core": {
+                "specifier": "@babylonjs/core",
+                "version": "9.0.0",
+                "url": "https://cdn.example.test/@babylonjs/core@9.0.0/index.js",
+                "immutable": true
+            }
+        }
+    },
+    "assetBase": "https://assets.example.test/"
+}

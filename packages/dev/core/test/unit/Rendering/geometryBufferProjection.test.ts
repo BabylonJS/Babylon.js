@@ -16,6 +16,9 @@ import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import { Mesh } from "core/Meshes/mesh";
+import { SubMesh } from "core/Meshes/subMesh";
+import { VertexData } from "core/Meshes/mesh.vertexData";
 import "core/Meshes/instancedMesh";
 import { ParticleSystem } from "core/Particles/particleSystem";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
@@ -545,6 +548,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                             }
                         }
                     });
+                    const prepareFrameSpy = vi.spyOn(scene.postProcessManager, "_prepareFrame");
                     const ppPresentObserver = passPostProcess.onBeforeRenderObservable.add(() => {
                         presentedTargets.push(gbrEngine._currentRenderTarget);
                     });
@@ -557,6 +561,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                         scene.render();
                         expect(frame1Pass).toBe(outputTarget.renderPassId);
                         expect(frame1Material).toBe(stdOutputOverride);
+                        expect(prepareFrameSpy).toHaveBeenLastCalledWith(outputTarget.getInternalTexture());
                         expect(presentedTargets).toEqual([outputTarget.renderTarget]);
                         expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
@@ -564,9 +569,11 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                         scene.render();
                         expect(frame2Pass).toBe(outputTargetB.renderPassId);
                         expect(frame2Material).toBe(bgBase);
+                        expect(prepareFrameSpy).toHaveBeenLastCalledWith(outputTargetB.getInternalTexture());
                         expect(presentedTargets).toEqual([outputTarget.renderTarget, outputTargetB.renderTarget]);
                         expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
                     } finally {
+                        prepareFrameSpy.mockRestore();
                         passPostProcess.onBeforeRenderObservable.remove(ppPresentObserver);
                         passPostProcess.dispose(camera);
                         mesh.onBeforeRenderObservable.remove(swapDrawObserver);
@@ -586,6 +593,85 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             renderer.dispose();
             scene.dispose();
             gbrEngine.dispose();
+        }
+    });
+
+    it("preserves frozen multi-submesh selection when the camera moves during a color render-pass switch", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            camera.setTarget(new Vector3(0, 0, 2));
+            scene.activeCamera = camera;
+
+            const mesh = new Mesh("multiSubMesh", scene);
+            const vertexData = new VertexData();
+            // Submesh 0 sits at z = 2 (in front of camera); submesh 1 sits at z = -20 (behind camera).
+            vertexData.positions = [-1, -1, 2, 1, -1, 2, 0, 1, 2, -1, -1, -20, 1, -1, -20, 0, 1, -20];
+            vertexData.indices = [0, 1, 2, 3, 4, 5];
+            vertexData.normals = [0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+            vertexData.applyToMesh(mesh);
+
+            mesh.subMeshes = [];
+            const subFront = new SubMesh(0, 0, 3, 0, 3, mesh);
+            const subBack = new SubMesh(0, 3, 3, 3, 3, mesh);
+            const mat = new StandardMaterial("mat", scene);
+            mesh.material = mat;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const renderSpy = vi.spyOn(mesh, "render").mockImplementation(function (this: Mesh, subMesh: SubMesh) {
+                drawnSubMeshes.push(subMesh);
+                return this;
+            });
+
+            let frozen = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozen = true;
+            });
+            expect(frozen).toBe(true);
+
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFront]);
+
+            // Turn the camera away so subFront is temporarily outside the frustum and subBack is inside,
+            // then switch the color render pass by enabling the PrePassRenderer.
+            camera.setTarget(new Vector3(0, 0, -20));
+            scene.enablePrePassRenderer();
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFront]);
+
+            // Turning back must still draw subFront and never resurrect subBack.
+            camera.setTarget(new Vector3(0, 0, 2));
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toEqual([subFront]);
+
+            expect(subBack).not.toBe(subFront);
+            renderSpy.mockRestore();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            scene.disablePrePassRenderer();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
         }
     });
 });

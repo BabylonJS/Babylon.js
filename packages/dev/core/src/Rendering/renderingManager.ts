@@ -297,6 +297,22 @@ export class RenderingManager {
     }
 
     /**
+     * Collects all submeshes currently queued across all rendering groups.
+     * @returns Set of currently dispatched submeshes
+     * @internal
+     */
+    public _collectDispatchedSubMeshes(): Set<SubMesh> {
+        const result = new Set<SubMesh>();
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const renderingGroup = this._renderingGroups[index];
+            if (renderingGroup) {
+                renderingGroup._collectDispatchedSubMeshes(result);
+            }
+        }
+        return result;
+    }
+
+    /**
      * Resets the different information of the group to prepare a new frame
      * @internal
      */

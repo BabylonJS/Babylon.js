@@ -4941,6 +4941,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
 
+        // Snapshot the frozen submesh selection before resetting the queues so moving the camera during a
+        // pass change cannot permanently drop temporarily clipped submeshes or resurrect clipped ones.
+        const frozenDispatchedSubMeshes = this._activeMeshesFrozen ? this._renderingManager._collectDispatchedSubMeshes() : null;
+
         const wasMaintainingState = this._renderingManager.maintainStateBetweenFrames;
         if (wasMaintainingState) {
             this._renderingManager.maintainStateBetweenFrames = false;
@@ -4999,7 +5003,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     meshToRender = mesh;
                 }
                 meshToRender._internalAbstractMeshDataInfo._isActive = true;
-                this._activeMesh(mesh, meshToRender);
+                this._activeMesh(mesh, meshToRender, frozenDispatchedSubMeshes);
             }
 
             mesh._postActivate();
@@ -5187,8 +5191,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
-    private _activeMesh(sourceMesh: AbstractMesh, mesh: AbstractMesh): void {
+    private _activeMesh(sourceMesh: AbstractMesh, mesh: AbstractMesh, allowedSubMeshes: Nullable<Set<SubMesh>> = null): void {
         this._prepareSkeleton(mesh);
+
+        if (allowedSubMeshes !== null) {
+            if (mesh && mesh.subMeshes && mesh.subMeshes.length > 0) {
+                const subMeshes = mesh.subMeshes;
+                for (let i = 0; i < subMeshes.length; i++) {
+                    const subMesh = subMeshes[i];
+                    if (allowedSubMeshes.has(subMesh)) {
+                        this._evaluateSubMesh(subMesh, mesh, sourceMesh, true);
+                    }
+                }
+            }
+            return;
+        }
 
         let forcePush = sourceMesh.hasInstances || sourceMesh.isAnInstance || this.dispatchAllSubMeshesOfActiveMeshes || this._skipFrustumClipping || mesh.alwaysSelectAsActiveMesh;
 
@@ -5471,7 +5488,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Prepare Frame
             if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
-                this.postProcessManager._prepareFrame();
+                this.postProcessManager._prepareFrame(settledOutputRenderTarget?.getInternalTexture());
             }
 
             // Restore the settled color pass ID for this draw without adopting any post-settle outputRenderTarget swap

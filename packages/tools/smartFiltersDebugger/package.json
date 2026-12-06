@@ -24,8 +24,8 @@
         "@fortawesome/free-solid-svg-icons": "^7.3.1",
         "@fortawesome/react-fontawesome": "^3.5.0",
         "@tools/smart-filters-editor-control": "^1.0.0",
-        "@types/chrome": "^0.3.6",
-        "@types/react": "18.3.31",
+        "@types/chrome": "^0.3.8",
+        "@types/react": "18.3.32",
         "@types/react-dom": "18.3.7",
         "react": "18.3.1",
         "react-dom": "18.3.1"

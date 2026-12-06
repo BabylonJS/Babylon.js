@@ -238,7 +238,11 @@ export class PostProcessManager {
                     if (output?.renderTarget === targetTexture && faceIndex === undefined && layer === undefined) {
                         // The camera target owns the layer selection (e.g. one eye of a projection layer).
                         if (presentToCamera && !doNotPresent && output.getViewCount() === 1) {
-                            this._scene._bindFrameBuffer(camera, pp.isReady(), output);
+                            if (output !== camera.outputRenderTarget) {
+                                this._scene._bindFrameBuffer(camera, pp.isReady(), output);
+                            } else {
+                                this._scene._bindFrameBuffer(camera, pp.isReady());
+                            }
                         } else {
                             output._bindFrameBuffer(undefined, undefined, forceFullscreenViewport);
                         }
