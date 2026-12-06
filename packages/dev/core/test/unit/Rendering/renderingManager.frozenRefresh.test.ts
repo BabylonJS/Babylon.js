@@ -1017,6 +1017,275 @@ it("keeps drawing the sprites of a group without meshes after a frozen refresh o
     }
 });
 
+// Without maintainStateBetweenFrames, removing the last sprite manager in a sprite-only group before an unrelated frozen refresh marks the group
+// empty again once resetSprites() clears the non-retained sprite queue, so the group stops clearing depth/stencil.
+it("stops clearing depth/stencil for a sprite-only group when its last sprite manager is removed before an unrelated frozen refresh", async () => {
+    const { world, frame, freezeAsync, dispose } = CreateWorld("the scene");
+    try {
+        world.box("replaced", 0, 0, 0, world.material("transparent"));
+        const render = vi.fn();
+        const sprites = { name: "sprites", renderingGroupId: 1, layerMask: 0x0fffffff, isReady: () => true, render, dispose: () => {} } as unknown as ISpriteManager;
+        for (const [key, value] of [
+            ["spriteManagers", [sprites]],
+            ["onBeforeSpritesRenderingObservable", new Observable()],
+            ["onAfterSpritesRenderingObservable", new Observable()],
+        ] as const) {
+            Object.defineProperty(world.scene, key, { value, writable: true, configurable: true });
+        }
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        const clearSpy = vi.spyOn(world.engine, "_clearBetweenRenderingGroups");
+        render.mockClear();
+        frame();
+        expect(render).toHaveBeenCalledTimes(1);
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect(world.scene.renderingManager.renderingGroups[1]._empty).toBe(false);
+
+        // Remove the last sprite manager from group 1, then trigger an unrelated frozen refresh in group 0
+        (world.scene as unknown as { spriteManagers: ISpriteManager[] }).spriteManagers.length = 0;
+        Reverse(world.meshes[0] as Mesh);
+        clearSpy.mockClear();
+        render.mockClear();
+        frame();
+        expect(render).not.toHaveBeenCalled();
+        expect(world.scene.renderingManager.renderingGroups[1]._empty).toBe(true);
+        expect(clearSpy).not.toHaveBeenCalled();
+    } finally {
+        dispose();
+    }
+});
+
+// Two frozen object renderers sharing a mesh whose submesh array is reordered between their evaluations keep independent dispatch ranks.
+it("keeps per-manager dispatch ranks when two frozen frame graph renderers record opposite submesh orders for a shared mesh", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("transparent");
+        const shared = world.box("shared", 0, 0, 0, material);
+        shared.subdivide(2);
+        const unrelated = world.box("unrelated", 0, 0, -2, material);
+        await addFrameGraphAsync(2);
+        const [sub0, sub1] = shared.subMeshes;
+        const [rendererA, rendererB] = tasks.map((t) => t.objectRenderer);
+        // Reorder shared.subMeshes during each renderer's readiness check so rendererA records [sub0, sub1] and rendererB records [sub1, sub0]
+        rendererA.customIsReadyFunction = (mesh) => {
+            if (mesh === shared) {
+                shared.subMeshes = [sub0, sub1];
+            }
+            return mesh.isReady(true);
+        };
+        rendererB.customIsReadyFunction = (mesh) => {
+            if (mesh === shared) {
+                shared.subMeshes = [sub1, sub0];
+            }
+            return mesh.isReady(true);
+        };
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        // Keep rendererB retained so its freeze evaluation also exercises the maintainStateBetweenFrames early return
+        rendererB.renderingManager.maintainStateBetweenFrames = true;
+        await freezeAsync();
+
+        // Trigger a frozen refresh on unrelated; rendererA must keep [sub0, sub1] even after rendererB recorded [sub1, sub0]
+        shared.subMeshes = [sub0, sub1];
+        Reverse(unrelated);
+        frame();
+        expect(rendererA.renderingManager._dispatchOrder.filter((sm) => sm.getMesh() === shared)).toEqual([sub0, sub1]);
+        expect(rendererB.renderingManager._dispatchOrder.filter((sm) => sm.getMesh() === shared)).toEqual([sub1, sub0]);
+        rendererB.renderingManager.maintainStateBetweenFrames = false;
+    } finally {
+        dispose();
+    }
+});
+
+// Nested ObjectRenderer draw: A rejects an instance, its before-rendering-manager observer renders B (which accepts the instance),
+// and A still excludes the instance when A resumes drawing.
+it("preserves an outer frozen renderer's rejected-instance batch when its before-rendering-manager observer renders another renderer that accepts the instance", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, batches, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("transparent");
+        const source = world.box("source", 0, 0, 0, material);
+        const instance = source.createInstance("instance");
+        instance.position.set(0, 2, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(2);
+        const [rendererA, rendererB] = tasks.map((t) => t.objectRenderer);
+        rendererA.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        rendererA.customIsReadyFunction = (mesh) => mesh !== instance && mesh.isReady(true);
+        let nest = false;
+        rendererA.onBeforeRenderingManagerRenderObservable.add(() => {
+            if (nest) {
+                nest = false;
+                rendererB.render();
+            }
+        });
+
+        Reverse(source);
+        // First refresh both renderers, then run frames where A's observer nests B.render()
+        for (let index = 0; index < 3; index++) {
+            nest = true;
+            frame();
+            const batchesA = batches.filter((b) => b.pass === rendererA.renderPassId).map((b) => b.text);
+            const batchesB = batches.filter((b) => b.pass === rendererB.renderPassId).map((b) => b.text);
+            expect(batchesA).toEqual(["batch of source 0+36: self true, instances []"]);
+            expect(batchesB.length).toBeGreaterThanOrEqual(1);
+            for (const text of batchesB) {
+                expect(text).toBe("batch of source 0+36: self true, instances [instance]");
+            }
+        }
+    } finally {
+        dispose();
+    }
+});
+
+// If mesh A completes a material-target change and mesh B throws during the same refresh (and then stays unready),
+// the completed material render target change is still published before the next draw.
+it("publishes a completed material-target change when a later mesh throws during the same frozen refresh and then stays unready", async () => {
+    const { world, manager, frame, freezeAsync, dispose } = CreateWorld("the scene");
+    try {
+        const plainMat = world.material("plain");
+        const targetMat = world.material("withTarget");
+        const rtt = new RenderTargetTexture("matTarget", 64, world.scene);
+        Object.defineProperty(targetMat, "hasRenderTargetTextures", { get: () => true });
+        targetMat.getRenderTargetTextures = () => {
+            const arr = new SmartArray<RenderTargetTexture>(1);
+            arr.push(rtt);
+            return arr;
+        };
+        const a = world.box("a", 0, 0, 2, plainMat);
+        const b = world.box("b", 0, 0, -2, plainMat);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+        expect(world.scene._materialsRenderTargets.data.slice(0, world.scene._materialsRenderTargets.length)).not.toContain(rtt);
+
+        // Mesh A changes to targetMat and replaces its submeshes; mesh B replaces its submeshes and throws, then stays unready
+        a.material = targetMat;
+        Reverse(a);
+        Reverse(b);
+        const candidates = world.scene.getActiveSubMeshCandidates.bind(world.scene);
+        let bReady = true;
+        vi.spyOn(b, "isReady").mockImplementation(() => bReady);
+        world.scene.getActiveSubMeshCandidates = (mesh: AbstractMesh) => {
+            if (mesh === b && manager()._refreshing) {
+                bReady = false;
+                throw new Error("b failed");
+            }
+            return candidates(mesh);
+        };
+
+        expect(() => frame()).toThrow("b failed");
+        expect(world.scene._materialsRenderTargets.data.slice(0, world.scene._materialsRenderTargets.length)).toContain(rtt);
+
+        // Subsequent frames while b stays unready still have rtt published
+        frame();
+        expect(world.scene._materialsRenderTargets.data.slice(0, world.scene._materialsRenderTargets.length)).toContain(rtt);
+    } finally {
+        dispose();
+    }
+});
+
+// Default frozen refresh culls replacement submeshes against the frozen evaluation's frustum, so an offscreen replacement range with its own
+// material render target is not queued; keepFrustumCulling retains draw-time clipping when the camera looks away.
+it("culls an offscreen replacement submesh with its own material target against the frozen frustum and retains draw-time clipping for keepFrustumCulling", async () => {
+    const { world, frame, freezeAsync, dispose, draws } = CreateWorld("the scene");
+    try {
+        const visibleMat = world.material("visible");
+        const offscreenMat = world.material("offscreen");
+        const offscreenRtt = new RenderTargetTexture("offscreenTarget", 64, world.scene);
+        Object.defineProperty(offscreenMat, "hasRenderTargetTextures", { get: () => true });
+        offscreenMat.getRenderTargetTextures = () => {
+            const arr = new SmartArray<RenderTargetTexture>(1);
+            arr.push(offscreenRtt);
+            return arr;
+        };
+        const multi = new MultiMaterial("multi", world.scene);
+        multi.subMaterials.push(visibleMat, offscreenMat);
+        // Build a mesh with vertices at x=0 (in view from camera at x=-10 looking at origin) and x=-30 (behind camera, outside frozen frustum)
+        const mesh = world.box("splitMesh", 0, 0, 0, multi);
+        const pos = mesh.getVerticesData("position")!;
+        const vertCount = pos.length / 3;
+        const halfVerts = vertCount / 2;
+        for (let v = halfVerts; v < vertCount; v++) {
+            pos[v * 3] -= 30;
+        }
+        mesh.setVerticesData("position", pos, true);
+        mesh.subMeshes = [];
+        new SubMesh(0, 0, halfVerts, 0, 18, mesh);
+        new SubMesh(1, halfVerts, halfVerts, 18, 18, mesh);
+
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+        expect(world.scene._materialsRenderTargets.data.slice(0, world.scene._materialsRenderTargets.length)).not.toContain(offscreenRtt);
+
+        // Replace both submeshes while frozen (camera unchanged): the offscreen range must stay culled and its RTT must not be added
+        const oldSubs = mesh.subMeshes.slice();
+        mesh.subMeshes = [];
+        for (const s of oldSubs) {
+            s.dispose();
+        }
+        new SubMesh(0, 0, halfVerts, 0, 18, mesh);
+        new SubMesh(1, halfVerts, halfVerts, 18, 18, mesh);
+        frame();
+        expect(world.scene._materialsRenderTargets.data.slice(0, world.scene._materialsRenderTargets.length)).not.toContain(offscreenRtt);
+        expect(draws).toContain("splitMesh 0+18");
+        expect(draws).not.toContain("splitMesh 18+18");
+
+        // Now verify keepFrustumCulling retains draw-time clipping when looking away and draws again when looking back
+        world.scene.unfreezeActiveMeshes();
+        const single = world.box("clipped", 0, 0, 0, visibleMat);
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), true, true));
+        world.camera.setTarget(new Vector3(-20, 0, 0));
+        Reverse(single);
+        frame();
+        expect(draws).not.toContain("clipped 0+36");
+        world.camera.setTarget(Vector3.Zero());
+        frame();
+        expect(draws).toContain("clipped 0+36");
+    } finally {
+        dispose();
+    }
+});
+
+// A failed initial freeze clears staged _recorded references so meshes from the partial evaluation are not retained.
+it("clears staged LOD recording references when an initial freeze throws after recording a source", async () => {
+    const { world, manager, frame, dispose } = CreateWorld("the scene");
+    try {
+        const material = world.material("transparent");
+        const first = world.box("first", 0, 0, 2, material);
+        const second = world.box("second", 0, 0, -2, material);
+        frame();
+        await world.scene.whenReadyAsync();
+        const origCandidates = world.scene.getActiveSubMeshCandidates.bind(world.scene);
+        world.scene.getActiveSubMeshCandidates = (mesh: AbstractMesh) => {
+            if (mesh === second) {
+                throw new Error("freeze interrupted");
+            }
+            return origCandidates(mesh);
+        };
+        expect(() => world.scene.freezeActiveMeshes()).toThrow("freeze interrupted");
+        expect(first.isDisposed()).toBe(false);
+        expect((manager() as unknown as { _recorded: AbstractMesh[]; _recordedCount: number })._recorded).toEqual([]);
+        expect((manager() as unknown as { _recordedCount: number })._recordedCount).toBe(0);
+    } finally {
+        dispose();
+    }
+});
+
 // Two frozen object renderers whose readiness checks answer differently on the frame of the refresh: each one's batch draws its own accepted
 // sources (renderSelf, instances), on that frame and on the steady frames after it, whatever the order of the renderers.
 it.each((["the instance", "the source"] as const).flatMap((rejected) => (["first", "second"] as const).map((renderer) => ({ rejected, renderer }))))(

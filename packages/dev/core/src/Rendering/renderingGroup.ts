@@ -568,6 +568,7 @@ export class RenderingGroup {
      */
     public prepareSprites(): void {
         this._spriteManagers.reset();
+        this._updateEmpty();
     }
 
     public dispose(): void {

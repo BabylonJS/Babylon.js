@@ -209,8 +209,9 @@ export class RenderingManager {
     // the key of the instances of the batches of this manager in the instance storage of a mesh, unique to the manager (a render id is not negative)
     private readonly _batchKey = -2 - RenderingManager._BatchKeys++;
     private static _BatchKeys = 0;
-    // the rank of the next submesh dispatched while _recordsEvaluation is set (SubMesh._queueRank)
+    // the rank of the next submesh dispatched while _recordsEvaluation is set, kept per manager so two managers never overwrite each other
     private _dispatchRank = 0;
+    private _dispatchRanks: Nullable<WeakMap<SubMesh, number>> = null;
     /**
      * @internal Set from the start of the evaluation that freezes the queues until they are unfrozen: each dispatch ranks its submesh, and
      * the evaluation of the scene records itself (_freezeQueues) before its observers run
@@ -487,7 +488,7 @@ export class RenderingManager {
         }
         if (this._recordsEvaluation) {
             // also for an entry kept since an earlier frame (maintainStateBetweenFrames): the rank is the order of this evaluation
-            subMesh._queueRank = this._dispatchRank++;
+            (this._dispatchRanks ??= new WeakMap()).set(subMesh, this._dispatchRank++);
         }
         if (this.maintainStateBetweenFrames && subMesh._wasDispatched) {
             return;
@@ -584,7 +585,7 @@ export class RenderingManager {
         });
         const recorded = this._recordedCount === activeMeshes.length ? this._recorded : null;
         this._recordedCount = 0;
-        this._unfreezeQueues();
+        this._clearFrozenState();
         this._refreshesReleases = true;
         this._recordsEvaluation = true;
         const { sources, rendered, next, first, ready, rejected } = frozen;
@@ -619,9 +620,16 @@ export class RenderingManager {
 
     /**
      * @internal
-     * The owner of the queues fills them again from now on
+     * The owner of the queues fills them again from now on (also called when an initial freeze fails: drops any staged recording state)
      */
     public _unfreezeQueues(): void {
+        this._clearFrozenState();
+        this._recorded.length = this._recordedCount = 0;
+        this._dispatchRanks = null;
+        this._dispatchRank = 0;
+    }
+
+    private _clearFrozenState(): void {
         this._refreshesReleases = false;
         this._recordsEvaluation = false;
         this._refreshing = false;
@@ -657,7 +665,6 @@ export class RenderingManager {
             this._frozen.claimDeferred = false;
         }
         this._unfreezeQueues();
-        this._recorded.length = this._recordedCount = 0;
     }
 
     /**
@@ -883,13 +890,44 @@ export class RenderingManager {
      * @internal
      * An object renderer with frozen queues calls it before it draws them: the batch of each mesh a refresh evaluated draws the sources this
      * renderer accepted, whatever another renderer that draws the mesh set since (on WebGL, the renderers share the instance storage of a
-     * mesh). Nothing until a refresh evaluates a mesh that batches instances.
+     * mesh). Returns a restore callback that restores the previous batch selector after the draw so nested draws do not overwrite an outer
+     * renderer's selection. Returns null when no refreshed batch exists.
+     * @returns a callback restoring the previous batch overrides, or null if none were applied
      */
-    public _applyFrozenBatches(): void {
+    public _applyFrozenBatches(): Nullable<() => void> {
         const frozen = this._frozen;
-        for (let batch = 0; frozen && batch < frozen.batchMeshes.length; batch++) {
+        if (!frozen || frozen.batchMeshes.length === 0) {
+            return null;
+        }
+        const saved: Array<{
+            mesh: Mesh;
+            storage: ReturnType<Mesh["_getInstanceDataStorage"]>;
+            onlyForInstancesIntermediate: boolean;
+            intermediateDefaultRenderId: number;
+            hadVisibleInstances: boolean;
+        }> = new Array(frozen.batchMeshes.length);
+        for (let batch = 0; batch < frozen.batchMeshes.length; batch++) {
+            const mesh = frozen.batchMeshes[batch];
+            const storage = frozen.batchStorages[batch];
+            const visible = storage.visibleInstances;
+            saved[batch] = {
+                mesh,
+                storage,
+                onlyForInstancesIntermediate: mesh._internalAbstractMeshDataInfo._onlyForInstancesIntermediate,
+                intermediateDefaultRenderId: visible ? visible.intermediateDefaultRenderId : -1,
+                hadVisibleInstances: !!visible,
+            };
             this._applyFrozenBatch(batch, true);
         }
+        return () => {
+            for (let index = saved.length - 1; index >= 0; index--) {
+                const entry = saved[index];
+                entry.mesh._internalAbstractMeshDataInfo._onlyForInstancesIntermediate = entry.onlyForInstancesIntermediate;
+                if (entry.hadVisibleInstances && entry.storage.visibleInstances) {
+                    entry.storage.visibleInstances.intermediateDefaultRenderId = entry.intermediateDefaultRenderId;
+                }
+            }
+        };
     }
 
     private _batchOf(mesh: AbstractMesh): number {
@@ -1058,6 +1096,8 @@ export class RenderingManager {
         frozen.changed = false;
 
         const { lengths, added, first, removed, claimed } = frozen;
+        const ranks = this._dispatchRanks;
+        const compareEvaluationOrder = (a: SubMesh, b: SubMesh) => a._queueOrder - b._queueOrder || (ranks?.get(a) ?? 0) - (ranks?.get(b) ?? 0);
         let queueIndex = 0;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const group = this._renderingGroups[index];
@@ -1095,7 +1135,7 @@ export class RenderingManager {
                     }
                     place = first.get(subMesh.getMesh()) ?? place;
                     subMesh._queueOrder = place;
-                    inOrder &&= keptCount === 0 || RenderingManager._CompareEvaluationOrder(data[keptCount - 1], subMesh) <= 0;
+                    inOrder &&= keptCount === 0 || compareEvaluationOrder(data[keptCount - 1], subMesh) <= 0;
                     data[keptCount++] = subMesh;
                 }
                 if (!inOrder) {
@@ -1105,7 +1145,7 @@ export class RenderingManager {
                     for (let read = 0; read < keptCount; read++) {
                         kept[read] = data[read];
                     }
-                    kept.sort(RenderingManager._CompareEvaluationOrder);
+                    kept.sort(compareEvaluationOrder);
                     for (let read = 0; read < keptCount; read++) {
                         data[read] = kept[read];
                     }
@@ -1176,6 +1216,8 @@ export class RenderingManager {
 
         const order = this._dispatchOrder;
         const orderSources = this._dispatchSources;
+        const ranks = this._dispatchRanks;
+        const compareRank = (a: SubMesh, b: SubMesh) => (ranks?.get(a) ?? 0) - (ranks?.get(b) ?? 0);
         let count = 0;
         for (let index = 0; index < rendered.length; index++) {
             const mesh = rendered[index];
@@ -1189,7 +1231,7 @@ export class RenderingManager {
                     if (group < 0 || group >= groupCount) {
                         continue;
                     }
-                    ranked &&= count === start || order[count - 1]._queueRank <= subMesh._queueRank;
+                    ranked &&= count === start || (ranks?.get(order[count - 1]) ?? 0) <= (ranks?.get(subMesh) ?? 0);
                     order[count] = subMesh;
                     orderSources[count++] = sources[index] ?? mesh;
                 }
@@ -1199,7 +1241,7 @@ export class RenderingManager {
                     for (let at = start; at < count; at++) {
                         kept[at - start] = order[at];
                     }
-                    kept.sort(RenderingManager._CompareQueueRank);
+                    kept.sort(compareRank);
                     for (let at = start; at < count; at++) {
                         order[at] = kept[at - start];
                     }
@@ -1279,15 +1321,6 @@ export class RenderingManager {
 
     private static _CompareQueueOrder(a: SubMesh, b: SubMesh): number {
         return a._queueOrder - b._queueOrder;
-    }
-
-    private static _CompareQueueRank(a: SubMesh, b: SubMesh): number {
-        return a._queueRank - b._queueRank;
-    }
-
-    // the order of an evaluation: the source each entry is drawn for, then the order of the dispatch (SubMesh._queueRank)
-    private static _CompareEvaluationOrder(a: SubMesh, b: SubMesh): number {
-        return a._queueOrder - b._queueOrder || a._queueRank - b._queueRank;
     }
 
     /**

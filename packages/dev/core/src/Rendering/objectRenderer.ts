@@ -397,6 +397,7 @@ export class ObjectRenderer {
 
     // the count of the bit of the rendering manager (scene._releasedSubMeshCounts) when its queues were last filled or completed
     private _releasedSubMeshCount = 0;
+    private _frozenDerivedStateDirty = false;
 
     /** @internal */
     public _freezeActiveMeshesCancel: Nullable<() => void> = null;
@@ -457,6 +458,7 @@ export class ObjectRenderer {
             this._activeMeshes.data[index]._unFreeze();
         }
         this._renderingManager._unfreezeQueues();
+        this._frozenDerivedStateDirty = false;
         this._isFrozen = false;
     }
 
@@ -832,18 +834,24 @@ export class ObjectRenderer {
 
             this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
 
-            this._renderingManager.render(
-                this.customRenderFunction,
-                currentRenderList,
-                this.renderParticles,
-                this.renderSprites,
-                this.renderDepthOnlyMeshes,
-                this.renderOpaqueMeshes,
-                this.renderAlphaTestMeshes,
-                this.renderTransparentMeshes,
-                this.customRenderTransparentSubMeshes,
-                this.spriteManagerList
-            );
+            // Scope the renderer's refreshed batch selection to its draw so nested draws do not leak theirs back into this renderer
+            const restoreFrozenBatches = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._applyFrozenBatches() : null;
+            try {
+                this._renderingManager.render(
+                    this.customRenderFunction,
+                    currentRenderList,
+                    this.renderParticles,
+                    this.renderSprites,
+                    this.renderDepthOnlyMeshes,
+                    this.renderOpaqueMeshes,
+                    this.renderAlphaTestMeshes,
+                    this.renderTransparentMeshes,
+                    this.customRenderTransparentSubMeshes,
+                    this.spriteManagerList
+                );
+            } finally {
+                restoreFrozenBatches?.();
+            }
             this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
 
             if (outlineRenderer) {
@@ -1018,8 +1026,9 @@ export class ObjectRenderer {
                 // -1 while replacements wait for the readiness check: the queues are refreshed again at the next start
                 this._releasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
             }
-            // the batches of the meshes a refresh evaluated draw the sources of this renderer (nothing without such a mesh)
-            this._renderingManager._applyFrozenBatches();
+            if (this._frozenDerivedStateDirty) {
+                this._rebuildFrozenBoundingBoxes();
+            }
             this._renderingManager.resetSprites();
 
             if (this.enableBoundingBoxRendering && boundingBoxRenderer) {
@@ -1034,6 +1043,7 @@ export class ObjectRenderer {
         }
 
         this._releasedSubMeshCount = scene._releasedSubMeshCounts[this._renderingManager._releaseBit];
+        this._frozenDerivedStateDirty = false;
         this._renderingManager.reset();
         this._activeMeshes.reset();
         this._activeBoundingBoxes.reset();
@@ -1186,7 +1196,9 @@ export class ObjectRenderer {
         }
 
         const meshes = manager._replacedMeshes;
-        let changed: boolean;
+        let evalFailed = false;
+        let hasRebuildError = false;
+        let rebuildError: unknown;
         try {
             for (let index = 0; index < meshes.length; index++) {
                 const mesh = meshes[index];
@@ -1239,14 +1251,35 @@ export class ObjectRenderer {
                 }
                 manager._endMeshReplacement(mesh, drawsItself, true);
             }
+        } catch (error) {
+            evalFailed = true;
+            throw error;
         } finally {
-            // also when the evaluation throws: the queues hold what was dispatched, a mesh it interrupted and the meshes not evaluated wait
-            changed = manager._endReplacement();
+            // also when the evaluation throws: publish completed queue changes and their derived bounding boxes together
+            if (manager._endReplacement()) {
+                this._frozenDerivedStateDirty = true;
+                try {
+                    this._rebuildFrozenBoundingBoxes();
+                } catch (error) {
+                    if (!evalFailed) {
+                        rebuildError = error;
+                        hasRebuildError = true;
+                    }
+                }
+            }
         }
+        if (hasRebuildError) {
+            throw rebuildError;
+        }
+        return meshes.length !== 0;
+    }
 
+    private _rebuildFrozenBoundingBoxes(): void {
+        const manager = this._renderingManager;
+        const activeMeshes = this._activeMeshes;
         // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
         const boundingBoxRenderer = this.enableBoundingBoxRendering ? ((this._scene as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>) : null;
-        if (changed && boundingBoxRenderer) {
+        if (boundingBoxRenderer) {
             boundingBoxRenderer.reset();
             for (let meshIndex = 0; meshIndex < activeMeshes.length; meshIndex++) {
                 boundingBoxRenderer._preActiveMesh(activeMeshes.data[meshIndex]);
@@ -1260,7 +1293,7 @@ export class ObjectRenderer {
                 this._activeBoundingBoxes.push(boundingBoxRenderer.renderList.data[i]);
             }
         }
-        return meshes.length !== 0;
+        this._frozenDerivedStateDirty = false;
     }
 
     /**

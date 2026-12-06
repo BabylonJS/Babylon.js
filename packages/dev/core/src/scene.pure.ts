@@ -4639,8 +4639,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._externalData.remove(key);
     }
 
-    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean): void {
-        if (forcePush || subMesh.isInFrustum(this._frustumPlanes)) {
+    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean, frustumPlanes = this._frustumPlanes): void {
+        if (forcePush || subMesh.isInFrustum(frustumPlanes)) {
             for (const step of this._evaluateSubMeshStage) {
                 step.action(mesh, subMesh);
             }
@@ -4776,6 +4776,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public _releaseBitsShared = false;
     // the count of the bit of the rendering manager of the scene when its queues were last filled or completed
     private _evaluatedReleasedSubMeshCount = 0;
+    // frustum planes captured at the frozen evaluation so replacement submesh culling uses the frozen view rather than the current camera
+    private _frozenFrustumPlanes: Nullable<Plane[]> = null;
+    // set when a frozen refresh changed the queues until the derived material/stage lists have been rebuilt
+    private _frozenDerivedStateDirty = false;
     /** @internal */
     public _activeMeshesFrozenButKeepClipping = false;
     private _skipEvaluateActiveMeshesCompletely = false;
@@ -4896,6 +4900,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 throw e;
             }
             if (!renderingManager._refreshesReleases) {
+                this._captureFrozenFrustum();
                 renderingManager._freezeQueues(this._activeMeshes);
             }
             this._activeMeshesFrozen = true;
@@ -4940,6 +4945,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         }
         this._renderingManager._unfreezeQueues();
+        this._frozenFrustumPlanes = null;
+        this._frozenDerivedStateDirty = false;
 
         this._activeMeshesFrozen = false;
         return this;
@@ -4976,6 +4983,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 // -1 while replacements wait for their mesh to be ready: the queues are refreshed again at the next evaluation
                 this._evaluatedReleasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
             }
+            if (this._frozenDerivedStateDirty) {
+                this._rebuildFrozenDerivedLists();
+            }
 
             if (!this._skipEvaluateActiveMeshesCompletely) {
                 const len = this._activeMeshes.length;
@@ -5004,6 +5014,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);
 
         this._evaluatedReleasedSubMeshCount = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
+        this._frozenDerivedStateDirty = false;
         this.activeCamera._activeMeshes.reset();
         this._activeMeshes.reset();
         this._renderingManager.reset();
@@ -5102,6 +5113,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (this._renderingManager._recordsEvaluation && this._activeMeshes.length) {
             // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
             // evaluation on, as it dispatched, whatever its observers change after (the camera)
+            this._captureFrozenFrustum();
             this._renderingManager._freezeQueues(this._activeMeshes);
         }
 
@@ -5172,7 +5184,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return false;
         }
         const meshes = manager._replacedMeshes;
-        let changed: boolean;
+        let evalFailed = false;
+        let hasRebuildError = false;
+        let rebuildError: unknown;
         try {
             for (let index = 0; index < meshes.length; index++) {
                 const mesh = meshes[index];
@@ -5205,52 +5219,84 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     manager._replaceMesh(mesh);
                 }
             }
+        } catch (error) {
+            evalFailed = true;
+            throw error;
         } finally {
-            // also when the evaluation throws: the queues hold what was dispatched, a mesh it interrupted and the meshes not evaluated wait
-            changed = manager._endReplacement();
+            // also when the evaluation throws: publish completed queue changes and their derived lists together
+            if (manager._endReplacement()) {
+                this._frozenDerivedStateDirty = true;
+                try {
+                    this._rebuildFrozenDerivedLists();
+                } catch (error) {
+                    if (!evalFailed) {
+                        rebuildError = error;
+                        hasRebuildError = true;
+                    }
+                }
+            }
         }
-        if (changed) {
-            // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
-            const activeMeshes = this._activeMeshes;
-            for (const step of this._beforeEvaluateActiveMeshStage) {
-                step.action();
-            }
-            for (let i = 0; i < activeMeshes.length; i++) {
-                for (const step of this._preActiveMeshStage) {
-                    step.action(activeMeshes.data[i]);
-                }
-            }
-            this._processedMaterials.reset();
-            this._materialsRenderTargets.reset();
-            const order = manager._dispatchOrder;
-            for (let i = 0; i < order.length; i++) {
-                const subMesh = order[i];
-                for (const step of this._evaluateSubMeshStage) {
-                    step.action(subMesh.getMesh(), subMesh);
-                }
-                const material = subMesh.getMaterial();
-                if (material && material.hasRenderTargetTextures && material.getRenderTargetTextures != null && this._processedMaterials.indexOf(material) === -1) {
-                    this._processedMaterials.push(material);
-                    this._materialsRenderTargets.concatWithNoDuplicate(material.getRenderTargetTextures());
-                }
-            }
+        if (hasRebuildError) {
+            throw rebuildError;
         }
         return meshes.length !== 0;
     }
 
+    private _captureFrozenFrustum(): void {
+        this._frozenFrustumPlanes = this._frustumPlanes ? this._frustumPlanes.map((plane) => plane.clone()) : null;
+    }
+
+    private _rebuildFrozenDerivedLists(): void {
+        const manager = this._renderingManager;
+        // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
+        const activeMeshes = this._activeMeshes;
+        for (const step of this._beforeEvaluateActiveMeshStage) {
+            step.action();
+        }
+        for (let i = 0; i < activeMeshes.length; i++) {
+            for (const step of this._preActiveMeshStage) {
+                step.action(activeMeshes.data[i]);
+            }
+        }
+        this._processedMaterials.reset();
+        this._materialsRenderTargets.reset();
+        const order = manager._dispatchOrder;
+        for (let i = 0; i < order.length; i++) {
+            const subMesh = order[i];
+            for (const step of this._evaluateSubMeshStage) {
+                step.action(subMesh.getMesh(), subMesh);
+            }
+            const material = subMesh.getMaterial();
+            if (material && material.hasRenderTargetTextures && material.getRenderTargetTextures != null && this._processedMaterials.indexOf(material) === -1) {
+                this._processedMaterials.push(material);
+                this._materialsRenderTargets.concatWithNoDuplicate(material.getRenderTargetTextures());
+            }
+        }
+        this._frozenDerivedStateDirty = false;
+    }
+
     // _activeMesh for a mesh a frozen refresh evaluates again, for one of its sources: each submesh once per refresh (RenderingManager._claimReplacement).
-    // The frozen selection is not clipped again: the replacements are queued whatever the frustum of this frame is (keepFrustumCulling tests it
-    // at each draw).
+    // Culls replacement submeshes against the frustum of the frozen evaluation (while keepFrustumCulling retains draw-time clipping).
     private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, source: number): void {
         if (mesh.subMeshes && mesh.subMeshes.length > 0) {
             const subMeshes = this.getActiveSubMeshCandidates(mesh);
-            for (let i = 0; i < subMeshes.length; i++) {
+            const len = subMeshes.length;
+            const frustumPlanes = this._frozenFrustumPlanes;
+            const forcePush =
+                sourceMesh.hasInstances ||
+                sourceMesh.isAnInstance ||
+                this.dispatchAllSubMeshesOfActiveMeshes ||
+                this._skipFrustumClipping ||
+                mesh.alwaysSelectAsActiveMesh ||
+                !frustumPlanes ||
+                len === 1;
+            for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
                 if (this._renderingManager._claimReplacement(subMesh, source)) {
                     // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
                     const wasDispatched = subMesh._wasDispatched;
                     subMesh._wasDispatched = false;
-                    this._evaluateSubMesh(subMesh, mesh, sourceMesh, true);
+                    this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush, frustumPlanes ?? this._frustumPlanes);
                     subMesh._wasDispatched ||= wasDispatched;
                 }
             }
