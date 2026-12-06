@@ -903,8 +903,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     //                              Initialization
     //------------------------------------------------------------------------------
     private _workingGlslangAndTintPromise: Nullable<Promise<void>> = null;
-    private _loadedGlslangOptions?: GlslangOptions;
-    private _loadedTwgslOptions?: TwgslOptions;
+    private _loadedGlslangOptions: GlslangOptions | undefined = undefined;
+    private _loadedTwgslOptions: TwgslOptions | undefined = undefined;
     private _initGeneration = 0;
     private _publicInitWaiterGeneration = 0;
     private _contextLostRecovery: Nullable<{
@@ -919,10 +919,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             initGen: number;
             baseInitPromise: Nullable<Promise<void>>;
             syncEntryActive: boolean;
-            recoveryEnteredSuper: boolean;
-            overrideAcceptsOptions: boolean;
-            syncPublicEntryDepth: number;
-            publicCallerOptions: Set<object>;
             recoveryGlslangArg: GlslangOptions;
             recoveryTwgslArg: TwgslOptions;
             initialGlslangSnapshot: GlslangOptions | undefined;
@@ -980,10 +976,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 initGen: number;
                 baseInitPromise: Nullable<Promise<void>>;
                 syncEntryActive: boolean;
-                recoveryEnteredSuper: boolean;
-                overrideAcceptsOptions: boolean;
-                syncPublicEntryDepth: number;
-                publicCallerOptions: Set<object>;
                 recoveryGlslangArg: GlslangOptions;
                 recoveryTwgslArg: TwgslOptions;
                 initialGlslangSnapshot: GlslangOptions | undefined;
@@ -1068,7 +1060,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         callerOverride: { applied: boolean; value: T | undefined }
     ): T | undefined {
         if (passed === undefined) {
-            return callerOverride.applied ? callerOverride.value : attemptDefault;
+            return callerOverride.applied ? callerOverride.value : undefined;
         }
         const cleaned = this._stripRecoveryOptionTag(passed);
         const isTaggedOrForwarded = passed === recoveryArg || (passed as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt;
@@ -1186,22 +1178,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         (WebGPUEngine._RecoveryOptionTokens.get(twgslOptions) === activeAttempt ||
                             (twgslOptions as Record<symbol, unknown>)[WebGPUEngine._RecoveryAttemptSymbol] === activeAttempt)));
             const isExplicitRecoveryEntry = !!activeAttempt && (activeAttempt.syncEntryActive || hasRecoveryOptionToken);
-            const hasPublicCallerOption =
-                !!activeAttempt &&
-                ((glslangOptions !== undefined && glslangOptions !== activeRecovery.attemptGlslangOptions && activeAttempt.publicCallerOptions.has(glslangOptions)) ||
-                    (twgslOptions !== undefined && twgslOptions !== activeRecovery.attemptTwgslOptions && activeAttempt.publicCallerOptions.has(twgslOptions)));
-            // A deferred subclass override that constructs fresh option objects without spreading (or takes 0 args)
-            // has no option-object token; let the recovery attempt's own first async `super.initAsync(...)` entry
-            // drive base setup without deadlocking while synchronous public entries and pre-loss retained calls join.
-            const isDeferredRecoveryEntry =
-                !isExplicitRecoveryEntry &&
-                !!activeAttempt &&
-                !activeAttempt.recoveryEnteredSuper &&
-                activeAttempt.syncPublicEntryDepth === 0 &&
-                !hasPublicCallerOption &&
-                (!activeAttempt.overrideAcceptsOptions || glslangOptions !== undefined || twgslOptions !== undefined);
-            if (isExplicitRecoveryEntry || isDeferredRecoveryEntry) {
-                activeAttempt.recoveryEnteredSuper = true;
+            if (isExplicitRecoveryEntry) {
                 if (!activeAttempt.baseInitPromise) {
                     const effectiveGlslangOptions = this._resolveRecoveryOverrideOption(
                         glslangOptions,
@@ -1357,10 +1334,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 initGen: 0,
                 baseInitPromise: null as Nullable<Promise<void>>,
                 syncEntryActive: false,
-                recoveryEnteredSuper: false,
-                overrideAcceptsOptions: currentInitAsync.length > 0,
-                syncPublicEntryDepth: 0,
-                publicCallerOptions: new Set<object>(),
                 recoveryGlslangArg,
                 recoveryTwgslArg,
                 initialGlslangSnapshot,
@@ -1377,61 +1350,28 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             recovery.attemptTwgslOptions = attemptTwgslOptions;
 
             try {
-                // Invoke the subclass/instance `initAsync` override directly on the real `this` receiver (no Proxy),
-                // preserving ECMAScript private fields, WeakMap identity, arrow-field overrides, and virtual dispatch
-                // for concurrent public calls. Track public calls entering through `this.initAsync` during the override
-                // so recovery ownership is carried independently of whether the override forwards, mutates, or recreates
-                // compiler option objects across pre-super awaits.
+                // Invoke the subclass/instance `initAsync` override directly on the real `this` receiver (no Proxy
+                // and no patching of `this.initAsync`), preserving ECMAScript private fields, WeakMap identity,
+                // arrow-field overrides, non-extensible instances, and virtual dispatch for concurrent public calls.
+                // Carrying recovery ownership on tagged option copies (WeakMap + enumerable Symbol, stripped before
+                // storing and diffed against the initial snapshot) keeps recovery exclusive across pre-super awaits
+                // while preserving in-place edits, spread clones, and omitted-option fallbacks.
                 if (currentInitAsync === WebGPUEngine.prototype.initAsync) {
                     // eslint-disable-next-line no-await-in-loop
                     await this._initOnceAsync(attemptGlslangOptions, attemptTwgslOptions, recoveryAttempt, false);
                 } else {
                     recovery.activeAttempt = recoveryAttempt;
-                    const savedOwnInitDescriptor = Object.getOwnPropertyDescriptor(this, "initAsync");
-                    let installedTracker = false;
-                    const publicInitTrackerAsync = async function (this: WebGPUEngine, glslang?: GlslangOptions, twgsl?: TwgslOptions): Promise<void> {
-                        if (glslang !== undefined) {
-                            recoveryAttempt.publicCallerOptions.add(glslang);
-                        }
-                        if (twgsl !== undefined) {
-                            recoveryAttempt.publicCallerOptions.add(twgsl);
-                        }
-                        recoveryAttempt.syncPublicEntryDepth++;
-                        let result: Promise<void>;
+                    try {
+                        recoveryAttempt.syncEntryActive = true;
+                        let overridePromise: Promise<void>;
                         try {
-                            result = currentInitAsync.call(this, glslang, twgsl);
+                            overridePromise = currentInitAsync.call(this, recoveryGlslangArg, recoveryTwgslArg);
                         } finally {
-                            recoveryAttempt.syncPublicEntryDepth--;
+                            recoveryAttempt.syncEntryActive = false;
                         }
-                        return await result;
-                    };
-                    if (!savedOwnInitDescriptor || savedOwnInitDescriptor.configurable) {
-                        Object.defineProperty(this, "initAsync", {
-                            value: publicInitTrackerAsync,
-                            writable: true,
-                            configurable: true,
-                            enumerable: savedOwnInitDescriptor ? savedOwnInitDescriptor.enumerable : false,
-                        });
-                        installedTracker = true;
-                    }
-                    recoveryAttempt.syncEntryActive = true;
-                    let overridePromise: Promise<void>;
-                    try {
-                        overridePromise = currentInitAsync.call(this, recoveryGlslangArg, recoveryTwgslArg);
-                    } finally {
-                        recoveryAttempt.syncEntryActive = false;
-                    }
-                    try {
                         // eslint-disable-next-line no-await-in-loop
                         await overridePromise;
                     } finally {
-                        if (installedTracker && Object.getOwnPropertyDescriptor(this, "initAsync")?.value === publicInitTrackerAsync) {
-                            if (savedOwnInitDescriptor) {
-                                Object.defineProperty(this, "initAsync", savedOwnInitDescriptor);
-                            } else {
-                                delete (this as { initAsync?: WebGPUEngine["initAsync"] }).initAsync;
-                            }
-                        }
                         if (recovery.activeAttempt === recoveryAttempt) {
                             recovery.activeAttempt = null;
                         }

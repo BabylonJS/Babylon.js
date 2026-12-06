@@ -1701,6 +1701,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         await vi.waitFor(() => expect(syncThrowObserved).toBe(true));
         await vi.waitFor(() => expect((syncThrowEngine as any)._contextLostRecovery).toBeNull());
         expect((syncThrowEngine as any)._recoveryAttempt).toBeNull();
+        expect(Object.getOwnPropertyDescriptor(syncThrowEngine, "initAsync")).toBeUndefined();
+        expect(syncThrowEngine.initAsync).toBe(SyncThrowSubclassWebGPUEngine.prototype.initAsync);
 
         // Subsequent public initAsync() must not inherit a stale recovery attempt slot.
         await syncThrowEngine.initAsync();
@@ -2622,7 +2624,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 }
             }
             const sharedEngine2 = new SharedTintDeferredSubclassEngine(makeCanvas(), { doNotHandleContextLost: false });
-            stubEngineHooks(sharedEngine2);
+            const savedSharedInitAsync = sharedEngine2.initAsync;
+            const sharedRebuildSpy = stubEngineHooks(sharedEngine2);
             const sharedRestored: unknown[] = [];
             sharedEngine2.onContextRestoredObservable.add(() => {
                 sharedRestored.push((sharedEngine2 as any)._device);
@@ -2640,16 +2643,28 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             resolveSharedBPreSuper();
             await vi.waitFor(() => expect(sharedRestored).toEqual([sharedB]));
             expect(sharedIdx).toBe(2);
+            expect(sharedRebuildSpy).toHaveBeenCalledTimes(1);
 
-            // Second loss: a public join submitting BOTH a new GLSLang (fakeGlslangC) and incompatible Tint C must
-            // reject atomically without installing fakeGlslangC, so first GLSL compilation still uses original fakeGlslangA.
+            // Second loss: a retained pre-loss method reference submitting BOTH a new GLSLang (fakeGlslangC) and
+            // incompatible Tint C must stay on the public readiness path, reject atomically without acquiring a device
+            // or installing fakeGlslangC, and a retained reference with compatible Tint B must wait for full rebuild.
             resolveSharedBLost({ reason: "destroyed", message: "lost sharedB" } as GPUDeviceLostInfo);
             await vi.waitFor(() => expect(sharedInitCalls).toBe(3));
-            await expect(sharedEngine2.initAsync(conflictingGlslang, conflictingTwgsl)).rejects.toThrow("shader compiler options");
-            const sharedMatchingJoin = sharedEngine2.initAsync(undefined, { twgsl: fakeTintB });
+            await expect(savedSharedInitAsync.call(sharedEngine2, conflictingGlslang, conflictingTwgsl)).rejects.toThrow("shader compiler options");
+            expect(sharedIdx).toBe(2);
+            let savedTintJoinSettled = false;
+            const sharedMatchingJoin = savedSharedInitAsync.call(sharedEngine2, undefined, { twgsl: fakeTintB }).then(() => {
+                savedTintJoinSettled = true;
+            });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(savedTintJoinSettled).toBe(false);
+            expect(sharedIdx).toBe(2);
+            expect(sharedRebuildSpy).toHaveBeenCalledTimes(1);
             resolveSharedCPreSuper();
             await sharedMatchingJoin;
+            expect(savedTintJoinSettled).toBe(true);
             expect(sharedRestored).toEqual([sharedB, sharedC]);
+            expect(sharedRebuildSpy).toHaveBeenCalledTimes(2);
             expect(sharedIdx).toBe(3);
 
             await sharedEngine2.prepareGlslangAndTintAsync();
@@ -2733,10 +2748,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             (WebGPUTintWASM as any)._LoadedTwgslOptions = savedSharedTwgslOptions;
         }
 
-        // 17f. A deferred `initAsync()` override that awaits setup and passes a fresh normalized GLSLang options object
-        // (without forwarding option object identity or spreading) must complete standalone recovery without hanging
-        // (one replacement device, one rebuild, one restoration notification) and also handle an overlapping public
-        // call awaiting the same pre-super setup.
+        // 17f. A deferred `initAsync()` override on a non-extensible subclass instance that awaits setup and passes a
+        // fresh normalized GLSLang options object (forwarding twgslOptions or spreading glslangOptions) must complete
+        // standalone recovery without hanging (one replacement device, one rebuild, one restoration notification) and
+        // keep an overlapping public call that resumes BEFORE recovery on the public readiness path (two-gate public-first order).
         const savedSharedTwgsl17f = (WebGPUTintWASM as any)._Twgsl;
         const savedSharedTwgslOptions17f = (WebGPUTintWASM as any)._LoadedTwgslOptions;
         (WebGPUTintWASM as any)._Twgsl = null;
@@ -2745,7 +2760,8 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             let resolveNormALost!: (info: GPUDeviceLostInfo) => void;
             let resolveNormBLost!: (info: GPUDeviceLostInfo) => void;
             let resolveNormSetup!: () => void;
-            let resolveNormSetup2!: () => void;
+            let resolveNormRecoveryGate!: () => void;
+            let resolveNormPublicGate!: () => void;
             const normA = makeMockDevice(
                 "normA",
                 new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -2776,9 +2792,11 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             });
             const normOldGlslang = { compileGLSL: vi.fn(() => new Uint32Array([10])) };
             const normFreshGlslang = { compileGLSL: vi.fn(() => new Uint32Array([11])) };
+            const normFreshGlslangPromise = Promise.resolve(normFreshGlslang);
             const normTint = { convertSpirV2WGSL: vi.fn(() => "// norm tint") };
             let normInitCalls = 0;
-            let normGate2: Promise<void> | null = null;
+            let normRecoveryGate: Promise<void> | null = null;
+            let normPublicGate: Promise<void> | null = null;
             class NormalizingDeferredWebGPUEngine extends WebGPUEngine {
                 public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
                     const call = ++normInitCalls;
@@ -2786,19 +2804,28 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                         await new Promise<void>((resolve) => {
                             resolveNormSetup = resolve;
                         });
-                        // Pass a completely fresh GLSLang options object (no spread) and omit twgslOptions.
-                        await super.initAsync({ glslang: Promise.resolve(normFreshGlslang), jsPath: glslangOptions?.jsPath });
+                        // Pass a fresh GLSLang options object (no spread) while forwarding twgslOptions.
+                        await super.initAsync({ glslang: normFreshGlslangPromise, jsPath: glslangOptions?.jsPath }, twgslOptions);
                         return;
                     }
-                    if (call >= 3 && normGate2) {
-                        await normGate2;
-                        await super.initAsync({ glslang: Promise.resolve(normFreshGlslang) });
+                    if (call === 3 && normRecoveryGate) {
+                        await normRecoveryGate;
+                        // Pass a fresh spread GLSLang options object while omitting twgslOptions.
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise });
+                        return;
+                    }
+                    if (call === 4 && normPublicGate) {
+                        await normPublicGate;
+                        await super.initAsync({ ...glslangOptions, glslang: normFreshGlslangPromise });
                         return;
                     }
                     await super.initAsync(glslangOptions, twgslOptions);
                 }
             }
-            const normEngine = new NormalizingDeferredWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+            const normEngine = new NormalizingDeferredWebGPUEngine(makeCanvas(), {
+                doNotHandleContextLost: false,
+                twgslOptions: { twgsl: normTint },
+            });
             const normRebuildSpy = stubEngineHooks(normEngine);
             const normRestored: unknown[] = [];
             normEngine.onContextRestoredObservable.add(() => {
@@ -2809,7 +2836,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect((normEngine as any)._device).toBe(normA);
             expect(normIdx).toBe(1);
 
-            // Standalone recovery with pre-super await + fresh normalized GLSLang options object.
+            // Standalone recovery with pre-super await + fresh GLSLang options object.
             resolveNormALost({ reason: "destroyed", message: "lost normA" } as GPUDeviceLostInfo);
             await vi.waitFor(() => expect(normInitCalls).toBe(2));
             resolveNormSetup();
@@ -2820,16 +2847,36 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect(Object.getOwnPropertyDescriptor(normEngine, "initAsync")).toBeUndefined();
             expect(Object.getOwnPropertySymbols((normEngine as any)._glslangOptions ?? {})).toEqual([]);
 
-            // Second loss with an overlapping public initAsync() awaiting the same pre-super gate.
-            normGate2 = new Promise<void>((resolve) => {
-                resolveNormSetup2 = resolve;
+            // Make the initialized subclass instance non-extensible to verify recovery never patches `this.initAsync`
+            // or adds own properties during subsequent recovery.
+            Object.preventExtensions(normEngine);
+            expect(Object.isExtensible(normEngine)).toBe(false);
+
+            // Second loss with two independent gates in public-first order: the overlapping public call resumes
+            // BEFORE recovery and constructs a fresh options object; it must NOT claim the recovery attempt or
+            // acquire a device before recovery resumes.
+            normRecoveryGate = new Promise<void>((resolve) => {
+                resolveNormRecoveryGate = resolve;
+            });
+            normPublicGate = new Promise<void>((resolve) => {
+                resolveNormPublicGate = resolve;
             });
             resolveNormBLost({ reason: "destroyed", message: "lost normB" } as GPUDeviceLostInfo);
             await vi.waitFor(() => expect(normInitCalls).toBe(3));
-            const normOverlappingPublic = normEngine.initAsync();
+            let normPublicSettled = false;
+            const normOverlappingPublic = normEngine.initAsync().then(() => {
+                normPublicSettled = true;
+            });
             await vi.waitFor(() => expect(normInitCalls).toBe(4));
-            resolveNormSetup2();
+            resolveNormPublicGate();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(normPublicSettled).toBe(false);
+            expect(normIdx).toBe(2);
+            expect(normRebuildSpy).toHaveBeenCalledTimes(1);
+
+            resolveNormRecoveryGate();
             await normOverlappingPublic;
+            expect(normPublicSettled).toBe(true);
             await vi.waitFor(() => expect(normRestored).toEqual([normB, normC]));
             expect(normIdx).toBe(3);
             expect(normRebuildSpy).toHaveBeenCalledTimes(2);
@@ -2911,6 +2958,80 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             expect((mutEngine as any)._glslang).toBe(mutNewGlslang);
             expect((mutEngine as any)._glslang).not.toBe(mutOldGlslang);
             mutEngine.dispose();
+
+            // 17h. Omitting an option (`super.initAsync(undefined, twgslOptions)`) during recovery when the constructor
+            // supplied GLSLang A and initial `initAsync()` supplied GLSLang B must clear `_glslangOptions` so lazy
+            // compiler loading falls back to constructor GLSLang A instead of silently retaining B.
+            (WebGPUTintWASM as any)._Twgsl = null;
+            (WebGPUTintWASM as any)._LoadedTwgslOptions = undefined;
+            let resolveOmitALost!: (info: GPUDeviceLostInfo) => void;
+            let resolveOmitPreSuper!: () => void;
+            const omitA = makeMockDevice(
+                "omitA",
+                new Promise<GPUDeviceLostInfo>((resolve) => {
+                    resolveOmitALost = resolve;
+                }),
+                200
+            );
+            const omitB = makeMockDevice("omitB", new Promise(() => {}), 200);
+            const omitDevices = [omitA, omitB];
+            let omitIdx = 0;
+            vi.stubGlobal("navigator", {
+                gpu: {
+                    getPreferredCanvasFormat: () => "bgra8unorm",
+                    requestAdapter: vi.fn(async () => ({
+                        features: new Set<string>(),
+                        limits: omitA.limits,
+                        info: {},
+                        requestDevice: vi.fn(async () => omitDevices[omitIdx++]),
+                    })),
+                },
+            });
+            const omitCtorGlslangA = { compileGLSL: vi.fn(() => new Uint32Array([30])) };
+            const omitInitGlslangB = { compileGLSL: vi.fn(() => new Uint32Array([31])) };
+            const omitTint = { convertSpirV2WGSL: vi.fn(() => "// omit tint") };
+            let omitInitCalls = 0;
+            class OmittingGlslangWebGPUEngine extends WebGPUEngine {
+                public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                    const call = ++omitInitCalls;
+                    if (call === 2) {
+                        await new Promise<void>((resolve) => {
+                            resolveOmitPreSuper = resolve;
+                        });
+                        await super.initAsync(undefined, twgslOptions);
+                        return;
+                    }
+                    await super.initAsync(glslangOptions, twgslOptions);
+                }
+            }
+            const omitEngine = new OmittingGlslangWebGPUEngine(makeCanvas(), {
+                doNotHandleContextLost: false,
+                glslangOptions: { glslang: Promise.resolve(omitCtorGlslangA) },
+                twgslOptions: { twgsl: omitTint },
+            });
+            const omitRebuildSpy = stubEngineHooks(omitEngine);
+            const omitRestored: unknown[] = [];
+            omitEngine.onContextRestoredObservable.add(() => {
+                omitRestored.push((omitEngine as any)._device);
+            });
+
+            await omitEngine.initAsync({ glslang: Promise.resolve(omitInitGlslangB) }, { twgsl: omitTint });
+            expect((omitEngine as any)._device).toBe(omitA);
+            expect((omitEngine as any)._workingGlslangAndTintPromise).toBeNull();
+
+            resolveOmitALost({ reason: "destroyed", message: "lost omitA" } as GPUDeviceLostInfo);
+            await vi.waitFor(() => expect(omitInitCalls).toBe(2));
+            resolveOmitPreSuper();
+            await vi.waitFor(() => expect(omitRestored).toEqual([omitB]));
+            expect(omitIdx).toBe(2);
+            expect(omitRebuildSpy).toHaveBeenCalledTimes(1);
+            expect((omitEngine as any)._device).toBe(omitB);
+
+            // Lazy compiler load must fall back to constructor GLSLang A, not initial initAsync GLSLang B.
+            await omitEngine.prepareGlslangAndTintAsync();
+            expect((omitEngine as any)._glslang).toBe(omitCtorGlslangA);
+            expect((omitEngine as any)._glslang).not.toBe(omitInitGlslangB);
+            omitEngine.dispose();
         } finally {
             (WebGPUTintWASM as any)._Twgsl = savedSharedTwgsl17f;
             (WebGPUTintWASM as any)._LoadedTwgslOptions = savedSharedTwgslOptions17f;
