@@ -1284,7 +1284,7 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             scene.customRenderTargets.push(velocityRtt);
 
             const recorded: Array<{ target: unknown; name: string; tx: number }> = [];
-            const setMatricesSpy = vi.spyOn(Effect.prototype, "setMatrices").mockImplementation(function (this: Effect, uniformName: string, matrices: Float32Array) {
+            const setMatricesSpy = vi.spyOn(Effect.prototype, "setMatrices").mockImplementation(function (this: Effect, uniformName, matrices) {
                 if (uniformName === "mBones" || uniformName === "mPreviousBones") {
                     recorded.push({
                         target: prePassRenderer.getRenderTarget(),
