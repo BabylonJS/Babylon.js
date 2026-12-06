@@ -5550,8 +5550,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _pendingClearTargetsRendered = false;
     /** Whether the clear of the target of the camera the scene renders is recorded and not issued yet */
     private _clearDeferred = false;
-    /** Whether a deferred clear of this camera invocation was consumed by a bind hook or nested render */
-    private _deferredClearConsumed = false;
     /** That camera's target, and the layer and level of it that the camera binds (as its engine reports them) */
     private _deferredClearTarget: Nullable<RenderTargetWrapper> = null;
     private _deferredClearLayer = 0;
@@ -5681,20 +5679,35 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return false;
     }
 
-    private static _GetWebGLMsaaDepthRenderBuffer(wrapper: RenderTargetWrapper): { buffer: Nullable<WebGLRenderbuffer>; hasStencil: boolean } {
+    private static _GetWebGLMsaaDepthRenderBuffer(wrapper: RenderTargetWrapper): Nullable<WebGLRenderbuffer> {
+        const glWrapper = wrapper as Partial<WebGLRenderTargetWrapper>;
+        if (glWrapper._msaaDepthStencilBuffer !== undefined) {
+            return glWrapper._msaaDepthStencilBuffer;
+        }
+        if (glWrapper._depthStencilBuffer) {
+            return glWrapper._depthStencilBuffer;
+        }
         const depthTex = wrapper._depthStencilTexture;
         if (depthTex?._autoMSAAManagement) {
             const hw = depthTex._hardwareTexture as Nullable<Partial<WebGLHardwareTexture>>;
-            return {
-                buffer: hw?.getMSAARenderBuffer?.(0) ?? null,
-                hasStencil: wrapper._depthStencilTextureWithStencil,
-            };
+            return hw?.getMSAARenderBuffer?.(0) ?? null;
         }
+        return null;
+    }
+
+    private static _GetWebGLMsaaDepthHasStencil(wrapper: RenderTargetWrapper): boolean {
         const glWrapper = wrapper as Partial<WebGLRenderTargetWrapper>;
-        return {
-            buffer: glWrapper._depthStencilBuffer ?? null,
-            hasStencil: wrapper._generateStencilBuffer,
-        };
+        if (glWrapper._msaaDepthStencilBuffer !== undefined) {
+            return !!glWrapper._msaaDepthStencilHasStencil;
+        }
+        if (glWrapper._depthStencilBuffer) {
+            return wrapper._generateStencilBuffer;
+        }
+        const depthTex = wrapper._depthStencilTexture;
+        if (depthTex?._autoMSAAManagement) {
+            return wrapper._depthStencilTextureWithStencil;
+        }
+        return wrapper._generateStencilBuffer;
     }
 
     private static _SharesColorAttachments(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>, boundLayer = 0): boolean {
@@ -5776,8 +5789,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
                 const aMsaaDepth = Scene._GetWebGLMsaaDepthRenderBuffer(a);
                 const bMsaaDepth = Scene._GetWebGLMsaaDepthRenderBuffer(b);
-                if (aMsaaDepth.buffer || bMsaaDepth.buffer) {
-                    return aMsaaDepth.buffer != null && aMsaaDepth.buffer === bMsaaDepth.buffer && aMsaaDepth.hasStencil === bMsaaDepth.hasStencil;
+                if (aMsaaDepth || bMsaaDepth) {
+                    return aMsaaDepth != null && aMsaaDepth === bMsaaDepth && Scene._GetWebGLMsaaDepthHasStencil(a) === Scene._GetWebGLMsaaDepthHasStencil(b);
                 }
                 return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
             }
@@ -5920,7 +5933,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._recordedClearDepth = clearDepth;
             this._recordedClearStencil = clearStencil;
             this._clearDeferred = false;
-            this._deferredClearConsumed = true;
             const observable = this._onCameraClearInRenderTargetsObservable;
             const timed = observable.hasObservers();
             if (timed) {
@@ -6123,9 +6135,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             scissorHeight: this._recordedClearScissorHeight,
             consumed: false,
         };
-        const prevDeferredClearConsumed = this._deferredClearConsumed;
         this._clearDeferred = false;
-        this._deferredClearConsumed = false;
         this._deferredClearTarget = null;
         // Keep the outer deferred clear eligible to run if the nested camera binds or reuses the same output subresource
         this._suspendedDeferredClears.push(record);
@@ -6143,7 +6153,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._deferredClearTarget = record.target;
             this._deferredClearLayer = record.layer;
             this._deferredClearLodLevel = record.lodLevel;
-            this._deferredClearConsumed = prevDeferredClearConsumed || record.consumed;
             if (!record.consumed) {
                 this._clearDeferred = true;
                 if (record.backBuffer) {
@@ -6204,11 +6213,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // before it runs (an earlier one may change whether it draws).
         // Whether the camera's target must be bound again before the camera draws
         let needRebind = false;
-        const prevDeferredClearConsumed = this._deferredClearConsumed;
+        let recordedDeferredClear = false;
         const prevDeferredClearTarget = this._deferredClearTarget;
         const prevDeferredClearLayer = this._deferredClearLayer;
         const prevDeferredClearLodLevel = this._deferredClearLodLevel;
-        this._deferredClearConsumed = false;
         this._deferredClearTarget = null;
         this._deferredClearLayer = 0;
         this._deferredClearLodLevel = 0;
@@ -6258,7 +6266,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     camera.outputRenderTarget.skipInitialClear = skipInitialClear;
                 }
                 // nothing to issue later if nothing was to be cleared
-                this._clearDeferred = this._cameraClearRecorded;
+                recordedDeferredClear = this._cameraClearRecorded;
+                this._clearDeferred = recordedDeferredClear;
             }
 
             this.updateTransformMatrix();
@@ -6421,9 +6430,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._intermediateRendering = false;
             }
 
-            // Restore framebuffer after rendering to targets (also when a deferred clear was consumed by a nested
-            // render or bind hook that left another target or layer bound, without altering the eager-clear path)
-            if (this._clearDeferred || this._deferredClearConsumed) {
+            // Restore framebuffer after rendering to targets whenever this invocation recorded a deferred clear
+            // (regardless of whether it is still pending or was already replayed by a bind hook, nested render,
+            // or active-mesh callback), without altering the eager-clear path.
+            if (recordedDeferredClear) {
                 if (needRebind || (bindFrameBuffer && this._mustBindCameraFrameBufferAgain(camera))) {
                     this._bindFrameBuffer(this._activeCamera, false);
                 }
@@ -6444,9 +6454,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         } finally {
             // Discard any unissued deferred clear if this camera invocation aborted before issuing it,
-            // and restore any outer invocation's consumed-clear flag and recorded subresource across nested renders.
+            // and restore any outer invocation's recorded subresource across nested renders.
             this._clearDeferred = false;
-            this._deferredClearConsumed = prevDeferredClearConsumed;
             this._deferredClearTarget = prevDeferredClearTarget;
             this._deferredClearLayer = prevDeferredClearLayer;
             this._deferredClearLodLevel = prevDeferredClearLodLevel;

@@ -264,6 +264,13 @@ export function RegisterEnginesExtensionsEngineRenderTarget(): void {
             samples,
             depthFormat
         );
+        if (rtWrapper._MSAAFramebuffer) {
+            rtWrapper._msaaDepthStencilBuffer = rtWrapper._depthStencilBuffer;
+            rtWrapper._msaaDepthStencilHasStencil = rtWrapper._generateStencilBuffer;
+        } else {
+            rtWrapper._msaaDepthStencilBuffer = null;
+            rtWrapper._msaaDepthStencilHasStencil = false;
+        }
 
         this._bindUnboundFramebuffer(null);
 

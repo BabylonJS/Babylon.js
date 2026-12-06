@@ -9,7 +9,11 @@ import { FrameGraph } from "core/FrameGraph/frameGraph";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { TargetCamera } from "core/Cameras/targetCamera";
 import { type AbstractEngine } from "core/Engines/abstractEngine";
+import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { ThinEngine } from "core/Engines/thinEngine";
+import { WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
+import "core/Engines/Extensions/engine.renderTarget";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { type RenderTargetWrapper } from "core/Engines/renderTargetWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -2278,6 +2282,77 @@ describe("Clear of a camera's target", () => {
             ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
             engine.endFrame();
 
+            // Rebuilding sibling's MSAA framebuffer via updateRenderTargetTextureSampleCount (4 -> 1 -> 4) creates a new
+            // _depthStencilBuffer attached to _MSAAFramebuffer without changing _depthStencilTexture: verify both that
+            // WebGLRenderTargetWrapper + updateRenderTargetTextureSampleCount updates _msaaDepthStencilBuffer and that the
+            // matcher keeps DS pending for output while still clearing shared color (C) on sibling.
+            const mockGl: any = {
+                FRAMEBUFFER: 1,
+                RENDERBUFFER: 2,
+                COLOR_ATTACHMENT0: 3,
+                DEPTH_ATTACHMENT: 4,
+                DEPTH_STENCIL_ATTACHMENT: 5,
+                createFramebuffer: () => ({ id: "gl-fb-" + Math.random() }),
+                deleteFramebuffer: () => {},
+                deleteRenderbuffer: () => {},
+                framebufferRenderbuffer: () => {},
+                renderbufferStorageMultisample: () => {},
+            };
+            const mockGlEngine: any = {
+                webGLVersion: 2,
+                _gl: mockGl,
+                _currentFramebuffer: null,
+                _bindUnboundFramebuffer: () => {},
+                getCaps: () => ({ maxMSAASamples: 4 }),
+                _getRGBABufferInternalSizedFormat: () => 0,
+                _createRenderBuffer: () => ({ id: "gl-color-rb-" + Math.random() }),
+                _setupFramebufferDepthAttachments: () => ({ id: "gl-rebuilt-depth-rb" }),
+            };
+            const realGlWrapperA = new WebGLRenderTargetWrapper(false, false, { width: 32, height: 32 }, mockGlEngine, mockGl);
+            const realGlWrapperB = new WebGLRenderTargetWrapper(false, false, { width: 32, height: 32 }, mockGlEngine, mockGl);
+            realGlWrapperA._samples = 4;
+            realGlWrapperB._samples = 4;
+            realGlWrapperA._MSAAFramebuffer = { id: "real-msaa-a" } as any;
+            realGlWrapperB._MSAAFramebuffer = { id: "real-msaa-b" } as any;
+            realGlWrapperA._generateDepthBuffer = true;
+            realGlWrapperA._generateStencilBuffer = true;
+            realGlWrapperB._generateDepthBuffer = true;
+            realGlWrapperB._generateStencilBuffer = true;
+            const realColorTexB = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+            realColorTexB._hardwareTexture = { releaseMSAARenderBuffers: () => {}, addMSAARenderBuffer: () => {} } as any;
+            realGlWrapperB.setTextures(realColorTexB);
+            sharedGlDepthTex.format = Constants.TEXTUREFORMAT_DEPTH24_STENCIL8;
+            realGlWrapperA.setDepthStencilTexture(sharedGlDepthTex, false);
+            realGlWrapperB.setDepthStencilTexture(sharedGlDepthTex, false);
+            expect(realGlWrapperA._msaaDepthStencilBuffer).toBe(sharedGlDepthRb);
+            expect(realGlWrapperB._msaaDepthStencilBuffer).toBe(sharedGlDepthRb);
+            expect((Scene as any)._SharesDepthStencilAttachment(realGlWrapperA, realGlWrapperB)).toBe(true);
+
+            // Change B's sample count 4 -> 1 -> 4: _depthStencilTexture stays sharedGlDepthTex, but _msaaDepthStencilBuffer is now the new renderbuffer.
+            ThinEngine.prototype.updateRenderTargetTextureSampleCount.call(mockGlEngine, realGlWrapperB, 1);
+            ThinEngine.prototype.updateRenderTargetTextureSampleCount.call(mockGlEngine, realGlWrapperB, 4);
+            expect(realGlWrapperB._depthStencilTexture).toBe(sharedGlDepthTex);
+            expect(realGlWrapperB._msaaDepthStencilBuffer).not.toBe(sharedGlDepthRb);
+            expect(realGlWrapperB._msaaDepthStencilBuffer).toBe(realGlWrapperB._depthStencilBuffer);
+            expect((Scene as any)._SharesDepthStencilAttachment(realGlWrapperA, realGlWrapperB)).toBe(false);
+
+            (outputWrapper as any)._msaaDepthStencilBuffer = sharedGlDepthRb;
+            (outputWrapper as any)._msaaDepthStencilHasStencil = true;
+            (siblingWrapper as any)._depthStencilBuffer = realGlWrapperB._depthStencilBuffer;
+            (siblingWrapper as any)._msaaDepthStencilBuffer = realGlWrapperB._msaaDepthStencilBuffer;
+            (siblingWrapper as any)._msaaDepthStencilHasStencil = true;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (C--)", "paint into sibling", "clear output (-DS)", "draw texture camera into output"]);
+            engine.endFrame();
+            delete (outputWrapper as any)._msaaDepthStencilBuffer;
+            delete (outputWrapper as any)._msaaDepthStencilHasStencil;
+            delete (siblingWrapper as any)._depthStencilBuffer;
+            delete (siblingWrapper as any)._msaaDepthStencilBuffer;
+            delete (siblingWrapper as any)._msaaDepthStencilHasStencil;
+
             // WebGPU MSAA (samples > 1, no _MSAAFramebuffer): two wrappers sharing the same WebGPUHardwareTexture
             // for color and depth bind the same MSAA GPUTexture per layer/index and DO consume the camera's clear.
             delete (outputWrapper as any)._MSAAFramebuffer;
@@ -2478,6 +2553,42 @@ describe("Clear of a camera's target", () => {
                 engine.endFrame();
             }
             secondTarget.dispose();
+        });
+
+        // When an eligible eye camera records a deferred clear, an active-mesh LOD callback replays that clear and then
+        // renders an effect into a scratch RTT leaving the default framebuffer bound with no scheduled RTTs or post-processes,
+        // the eye camera must still rebind its eye target (without clearing a second time) and draw into it rather than canvas.
+        it("rebinds an eligible eye target when an LOD callback replays its deferred clear and leaves the default framebuffer bound with no scheduled RTT", () => {
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [];
+            const scratch = Name(new RenderTargetTexture("lodScratch", 32, scene), "lodScratch");
+            output.clearColor = new Color4(0.25, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                if (Bound() === "output") {
+                    events.push(`clear output with ${color?.r}`);
+                }
+            });
+
+            const lodMesh = CreateBox("lodBox", { size: 1 }, scene);
+            const farLod = CreateBox("lodBoxFar", { size: 1 }, scene);
+            lodMesh.addLODLevel(100, farLod);
+            lodMesh.onLODLevelSelection = () => {
+                if (scene.activeCamera === textureCamera) {
+                    // Render an effect into a scratch RTT and unbind it, leaving the default framebuffer bound.
+                    engine.bindFramebuffer(scratch.renderTarget!);
+                    engine.unBindFramebuffer(scratch.renderTarget!);
+                }
+            };
+
+            expect(scene._cameraDrawRenderTargetStage.length).toBe(0);
+            for (let frame = 0; frame < 2; frame++) {
+                const frameEvents = RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"));
+                expect(frameEvents).toEqual(["draw canvas camera into canvas", "clear output with 0.25", "draw texture camera into output"]);
+                engine.endFrame();
+            }
+            lodMesh.dispose();
+            farLod.dispose();
+            scratch.dispose();
         });
 
         // On the eager-clear path (no clear was deferred and no render target ran), a scratch target left bound by
