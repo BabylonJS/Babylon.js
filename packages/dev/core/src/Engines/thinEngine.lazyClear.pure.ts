@@ -7,6 +7,7 @@ import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import { IsIntegerTextureFormat } from "../Materials/Textures/textureHelper.functions";
 import { type RenderTargetWrapper } from "./renderTargetWrapper";
+import { type IPipelineContext } from "./IPipelineContext";
 import { type WebGLRenderTargetWrapper } from "./WebGL/webGLRenderTargetWrapper";
 import { WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
 import { type EngineOptions, ThinEngine } from "./thinEngine.pure";
@@ -140,6 +141,12 @@ export function RegisterThinEngineLazyClear(): void {
     const proto = ThinEngine.prototype;
     const abstractBeforeBind = AbstractEngine.prototype._lazyClearBeforeBind;
     const clearNow = proto.clear;
+    const clearColorAttachment = proto._clearColorAttachment;
+    const bindUnboundFramebuffer = proto._bindUnboundFramebuffer;
+    const drawElementsType = proto.drawElementsType;
+    const drawArraysType = proto.drawArraysType;
+    const getUniforms = proto.getUniforms;
+    const readPixels = proto.readPixels;
     const bindTextureDirectly = proto._bindTextureDirectly;
     const releaseTexture = proto._releaseTexture;
     const setInt = proto.setInt;
@@ -156,6 +163,59 @@ export function RegisterThinEngineLazyClear(): void {
             this._flushLazyClear();
         }
         this._clearNow(color, backBuffer, depth, stencil, stencilClearValue);
+    };
+
+    proto._clearColorAttachment = function (attachmentIndex: number, color: IColor4Like, format: number, type: number): void {
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+        clearColorAttachment.call(this, attachmentIndex, color, format, type);
+    };
+
+    proto._bindUnboundFramebuffer = function (framebuffer: Nullable<WebGLFramebuffer>): void {
+        const changed = this._currentFramebuffer !== framebuffer;
+        bindUnboundFramebuffer.call(this, framebuffer);
+        if (changed && this._lazyClearPending) {
+            this._lazyClearArmed = framebuffer === this._lazyClearFramebuffer;
+        }
+    };
+
+    proto.drawElementsType = function (fillMode: number, indexStart: number, indexCount: number, instancesCount?: number): void {
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeDraw();
+        }
+        drawElementsType.call(this, fillMode, indexStart, indexCount, instancesCount);
+    };
+
+    proto.drawArraysType = function (fillMode: number, verticesStart: number, verticesCount: number, instancesCount?: number): void {
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeDraw();
+        }
+        drawArraysType.call(this, fillMode, verticesStart, verticesCount, instancesCount);
+    };
+
+    proto.getUniforms = function (pipelineContext: IPipelineContext, uniformsNames: string[]): Nullable<WebGLUniformLocation>[] {
+        const results = getUniforms.call(this, pipelineContext, uniformsNames);
+        if (this._tracksLazyClearBindings) {
+            CaptureSamplers(pipelineContext as WebGLPipelineContext, uniformsNames, results);
+        }
+        return results;
+    };
+
+    // eslint-disable-next-line @typescript-eslint/promise-function-async
+    proto.readPixels = function (
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        hasAlpha = true,
+        flushRenderer = true,
+        data: Nullable<Uint8Array> = null
+    ): Promise<ArrayBufferView> {
+        if (this._lazyClearArmed && (!data || data.length >= width * height * (hasAlpha ? 4 : 3))) {
+            this._flushLazyClear();
+        }
+        return readPixels.call(this, x, y, width, height, hasAlpha, flushRenderer, data);
     };
 
     proto._bindTextureDirectly = function (target: number, texture: Nullable<InternalTexture>, forTextureDataUpdate = false, force = false): boolean {

@@ -18,6 +18,40 @@ export function RegisterAbstractEngineLazyClear(): void {
     _Registered = true;
 
     const proto = AbstractEngine.prototype;
+    const endFrame = proto.endFrame;
+    const releaseRenderTargetWrapper = proto._releaseRenderTargetWrapper;
+    const setSize = proto.setSize;
+    const dispose = proto.dispose;
+
+    proto.endFrame = function (): void {
+        if (this._lazyClearPending) {
+            // the frame is presented with its target cleared
+            this._flushLazyClear();
+        }
+        endFrame.call(this);
+    };
+
+    proto._releaseRenderTargetWrapper = function (rtWrapper: RenderTargetWrapper): void {
+        if (this._lazyClearTarget === rtWrapper) {
+            this._cancelLazyClear();
+        }
+        releaseRenderTargetWrapper.call(this, rtWrapper);
+    };
+
+    proto.setSize = function (width: number, height: number, forceSetSize = false): boolean {
+        if (this._lazyClearPending && this._renderingCanvas && (forceSetSize || this._renderingCanvas.width !== (width | 0) || this._renderingCanvas.height !== (height | 0))) {
+            // resizing the canvas resets what a clear issued before it cleared
+            this._flushLazyClear();
+        }
+        return setSize.call(this, width, height, forceSetSize);
+    };
+
+    proto.dispose = function (): void {
+        if (this._lazyClearPending) {
+            this._cancelLazyClear();
+        }
+        dispose.call(this);
+    };
 
     proto._deferClear = function (color: Nullable<IColor4Like>, backBuffer: boolean, depth: boolean, stencil: boolean, stencilClearValue: number): boolean {
         // a hook may read the canvas without the engine (see lazyCanvasClear)

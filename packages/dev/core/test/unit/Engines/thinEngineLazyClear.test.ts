@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Color4 } from "core/Maths/math.color";
 import { ThinEngine } from "core/Engines/thinEngine.pure";
 import { NullEngine } from "core/Engines/nullEngine.pure";
+import { type WebGLRenderTargetWrapper } from "core/Engines/WebGL/webGLRenderTargetWrapper";
 import { WebGLPipelineContext } from "core/Engines/WebGL/webGLPipelineContext";
+import "core/Engines/Extensions/engine.renderTarget";
 
 import { CreateMockWebGL2Canvas } from "./mockWebGL2Canvas";
 
@@ -67,12 +69,42 @@ describe("Lazy clear of a bare ThinEngine", () => {
 
     it("records clears only on engines created after the extension is imported", async () => {
         const existing = createEngine();
+        const gl = existing.engine._gl as unknown as Record<string, any>;
+        gl.createTexture = () => ({});
+        gl.createFramebuffer = () => ({});
+        gl.createRenderbuffer = () => ({});
+
+        // Bind a render-target texture on the existing engine before importing the extension so the binding is retained
+        const target = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
+        const aux = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
+        expect(target._framebuffer).not.toBe(aux._framebuffer);
+        existing.engine._bindTexture(0, target.texture);
+
         await import("core/Engines/thinEngine.lazyClear");
         const { engine, clear } = createEngine();
 
+        // Clear target on the existing engine, then draw into an auxiliary target that samples the retained unit-0 binding without rebinding it
+        const events: string[] = [];
+        const labelFb = () => (existing.engine._currentFramebuffer === target._framebuffer ? "target" : existing.engine._currentFramebuffer === aux._framebuffer ? "aux" : "other");
+        const origClear = gl.clear;
+        gl.clear = vi.fn((...args: unknown[]) => {
+            events.push(`clear:${labelFb()}`);
+            return origClear(...args);
+        });
+        gl.drawElements = vi.fn(() => {
+            events.push(`draw:${labelFb()}`);
+        });
+        const pipelineContext = new WebGLPipelineContext(existing.engine);
+        pipelineContext._samplerTargets = [0];
+        pipelineContext._samplerUnits = [0];
+        (existing.engine as any)._currentEffect = { _pipelineContext: pipelineContext };
+
+        existing.engine.bindFramebuffer(target);
         clearAsScene(existing.engine);
         expect(existing.engine._lazyClearPending).toBe(false);
-        expect(existing.clear).toHaveBeenCalledOnce();
+        existing.engine.bindFramebuffer(aux);
+        existing.engine.drawElementsType(0, 0, 3);
+        expect(events).toEqual(["clear:target", "draw:aux"]);
 
         clearAsScene(engine);
 

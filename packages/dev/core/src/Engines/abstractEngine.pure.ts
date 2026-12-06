@@ -1050,11 +1050,6 @@ export abstract class AbstractEngine {
      * End the current frame
      */
     public endFrame(): void {
-        if (this._lazyClearPending) {
-            // the frame is presented with its target cleared
-            this._flushLazyClear();
-        }
-
         this._frameId++;
 
         this.onEndFrameObservable.notifyObservers(this);
@@ -1497,9 +1492,6 @@ export abstract class AbstractEngine {
      * @internal
      */
     public _releaseRenderTargetWrapper(rtWrapper: RenderTargetWrapper): void {
-        if (this._lazyClearTarget === rtWrapper) {
-            this._cancelLazyClear();
-        }
         const index = this._renderTargetWrapperCache.indexOf(rtWrapper);
         if (index !== -1) {
             this._renderTargetWrapperCache.splice(index, 1);
@@ -2465,11 +2457,6 @@ export abstract class AbstractEngine {
             return false;
         }
 
-        if (this._lazyClearPending) {
-            // resizing the canvas resets what a clear issued before it cleared
-            this._flushLazyClear();
-        }
-
         this._renderingCanvas.width = width;
         this._renderingCanvas.height = height;
 
@@ -3145,9 +3132,6 @@ export abstract class AbstractEngine {
      * Dispose and release all associated resources
      */
     public dispose(): void {
-        if (this._lazyClearPending) {
-            this._cancelLazyClear();
-        }
         this.releaseEffects();
 
         this._isDisposed = true;

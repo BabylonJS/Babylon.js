@@ -7,7 +7,7 @@ import { type Nullable, type DataArray, type IndicesArray, type FloatArray, type
 import { type IColor4Like } from "../Maths/math.like";
 import { type DataBuffer } from "../Buffers/dataBuffer";
 import { type IPipelineContext } from "./IPipelineContext";
-import { WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
+import { type WebGLPipelineContext } from "./WebGL/webGLPipelineContext";
 import { type VertexBuffer } from "../Buffers/buffer.pure";
 import { type InstancingAttributeInfo } from "./instancingAttributeInfo";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
@@ -124,7 +124,7 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
  */
 export class ThinEngine extends AbstractEngine {
     /** @internal Whether the lazy-clear hooks have seen this engine's texture bindings since construction. */
-    public readonly _tracksLazyClearBindings = WebGLPipelineContext._CaptureSamplers !== null;
+    public readonly _tracksLazyClearBindings = "_lazyClearBeforeDraw" in this;
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
     private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
@@ -1084,9 +1084,6 @@ export class ThinEngine extends AbstractEngine {
      * @internal
      */
     public _clearColorAttachment(attachmentIndex: number, color: IColor4Like, format: number, type: number): void {
-        if (this._lazyClearArmed) {
-            this._flushLazyClear();
-        }
         if (IsIntegerTextureFormat(format)) {
             const unsigned = IsUnsignedIntegerTextureType(type);
             const values = unsigned ? ThinEngine._TempClearColorUint32 : ThinEngine._TempClearColorInt32;
@@ -1314,9 +1311,6 @@ export class ThinEngine extends AbstractEngine {
         if (this._currentFramebuffer !== framebuffer) {
             this._gl.bindFramebuffer(this._gl.FRAMEBUFFER, framebuffer);
             this._currentFramebuffer = framebuffer;
-            if (this._lazyClearPending) {
-                this._lazyClearArmed = framebuffer === this._lazyClearFramebuffer;
-            }
         }
     }
 
@@ -2036,10 +2030,6 @@ export class ThinEngine extends AbstractEngine {
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
     public drawElementsType(fillMode: number, indexStart: number, indexCount: number, instancesCount?: number): void {
-        if (this._lazyClearPending) {
-            this._lazyClearBeforeDraw();
-        }
-
         // Apply states
         this.applyStates();
 
@@ -2065,10 +2055,6 @@ export class ThinEngine extends AbstractEngine {
      * @param instancesCount defines the number of instances to draw (if instantiation is enabled)
      */
     public drawArraysType(fillMode: number, verticesStart: number, verticesCount: number, instancesCount?: number): void {
-        if (this._lazyClearPending) {
-            this._lazyClearBeforeDraw();
-        }
-
         // Apply states
         this.applyStates();
 
@@ -2424,9 +2410,6 @@ export class ThinEngine extends AbstractEngine {
             results.push(this._gl.getUniformLocation(webGLPipelineContext.program!, uniformsNames[index]));
         }
 
-        if (this._tracksLazyClearBindings) {
-            WebGLPipelineContext._CaptureSamplers?.(webGLPipelineContext, uniformsNames, results);
-        }
         return results;
     }
 
@@ -4819,9 +4802,6 @@ export class ThinEngine extends AbstractEngine {
             return Promise.resolve(data);
         }
 
-        if (this._lazyClearArmed) {
-            this._flushLazyClear();
-        }
         if (flushRenderer) {
             this.flushFramebuffer();
         }
