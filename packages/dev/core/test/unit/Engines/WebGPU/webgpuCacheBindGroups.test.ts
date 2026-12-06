@@ -3,6 +3,7 @@ import { WebGPUCacheBindGroups } from "core/Engines/WebGPU/webgpuCacheBindGroups
 import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
 import { WebGPUMaterialContext } from "core/Engines/WebGPU/webgpuMaterialContext";
 import { ExternalTexture } from "core/Materials/Textures/externalTexture";
+import { WebGPUDataBuffer } from "core/Meshes/WebGPU/webgpuDataBuffer";
 
 function createFixture() {
     const createBindGroup = vi.fn((_descriptor: GPUBindGroupDescriptor) => ({}) as GPUBindGroup);
@@ -139,7 +140,7 @@ describe("WebGPUCacheBindGroups", () => {
         const source = {} as HTMLVideoElement;
         const material = new WebGPUMaterialContext();
         material.setTexture("video", new ExternalTexture(source));
-        const context = new WebGPUDrawContext({} as never);
+        const context = new WebGPUDrawContext({} as never, new WebGPUDataBuffer({} as GPUBuffer));
         context.setBuffer("view", view as never);
         const shader = {
             bufferNames: ["view"],
