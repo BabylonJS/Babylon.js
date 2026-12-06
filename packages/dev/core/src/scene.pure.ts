@@ -5035,84 +5035,78 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // e.g. from a null MultiMaterial override).
         const frozenSubMeshes = this._activeMeshesFrozen ? this._frozenSubMeshes : null;
 
-        const wasMaintainingState = this._renderingManager.maintainStateBetweenFrames;
-        if (wasMaintainingState) {
-            this._renderingManager.maintainStateBetweenFrames = false;
-        }
-        this._renderingManager._resetForPassRebuild();
-        this._processedMaterials.reset();
-        this._materialsRenderTargets.reset();
+        this._renderingManager._beginPassRebuild();
+        try {
+            this._processedMaterials.reset();
+            this._materialsRenderTargets.reset();
 
-        // Re-dispatch already-animated active particle systems into the reset rendering groups
-        // without calling animate() a second time or re-firing evaluation/particle observables.
-        for (let particleIndex = 0; particleIndex < this._activeParticleSystems.length; particleIndex++) {
-            this._renderingManager.dispatchParticles(this._activeParticleSystems.data[particleIndex]);
-        }
-
-        const activeCamera = this.activeCamera;
-        const len = this._activeMeshes.length;
-        const frozenMeshes: AbstractMesh[] = [];
-
-        // Reset per-pass active/instance flags and clear stale per-pass frozen batches before re-registering instances.
-        for (let i = 0; i < len; i++) {
-            const mesh = this._activeMeshes.data[i];
-            const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
-            const meshToRender = lodEntry?.[0] ?? mesh;
-            mesh._internalAbstractMeshDataInfo._isActive = false;
-            meshToRender._internalAbstractMeshDataInfo._isActive = false;
-            meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
-            const instanceSource = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : null;
-            if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
-                (meshToRender as Mesh)._unFreeze(true);
-                frozenMeshes.push(meshToRender);
-            }
-            if (this._activeMeshesFrozen && instanceSource?._instanceDataStorage?.isFrozen) {
-                instanceSource._unFreeze(true);
-                frozenMeshes.push(instanceSource);
-            }
-            const asMesh = mesh as Mesh;
-            asMesh._resetPreActivateId?.();
-            const asMeshToRender = meshToRender as Mesh;
-            asMeshToRender._resetPreActivateId?.();
-            instanceSource?._resetPreActivateId?.();
-            if (asMesh.edgesShareWithInstances && asMesh.edgesRenderer) {
-                asMesh.edgesRenderer.customInstances.reset();
-            }
-        }
-
-        // Re-register instances and re-dispatch active submeshes under the new currentRenderPassId.
-        for (let i = 0; i < len; i++) {
-            const mesh = this._activeMeshes.data[i];
-            const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
-            let meshToRender = lodEntry?.[0] ?? mesh;
-
-            mesh._preActivate();
-            if (meshToRender !== mesh) {
-                meshToRender._preActivate();
-                meshToRender._activate(this._renderId, false);
+            // Re-dispatch already-animated active particle systems into the reset rendering groups
+            // without calling animate() a second time or re-firing evaluation/particle observables.
+            for (let particleIndex = 0; particleIndex < this._activeParticleSystems.length; particleIndex++) {
+                this._renderingManager.dispatchParticles(this._activeParticleSystems.data[particleIndex]);
             }
 
-            if (mesh._activate(this._renderId, false)) {
-                if (!mesh.isAnInstance) {
-                    meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
-                } else if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
-                    meshToRender = mesh;
+            const activeCamera = this.activeCamera;
+            const len = this._activeMeshes.length;
+            const frozenMeshes: AbstractMesh[] = [];
+
+            // Reset per-pass active/instance flags and clear stale per-pass frozen batches before re-registering instances.
+            for (let i = 0; i < len; i++) {
+                const mesh = this._activeMeshes.data[i];
+                const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+                const meshToRender = lodEntry?.[0] ?? mesh;
+                mesh._internalAbstractMeshDataInfo._isActive = false;
+                meshToRender._internalAbstractMeshDataInfo._isActive = false;
+                meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                const instanceSource = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : null;
+                if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
+                    (meshToRender as Mesh)._unFreeze(true);
+                    frozenMeshes.push(meshToRender);
                 }
-                meshToRender._internalAbstractMeshDataInfo._isActive = true;
-                this._activeMesh(mesh, meshToRender, frozenSubMeshes, true);
+                if (this._activeMeshesFrozen && instanceSource?._instanceDataStorage?.isFrozen) {
+                    instanceSource._unFreeze(true);
+                    frozenMeshes.push(instanceSource);
+                }
+                const asMesh = mesh as Mesh;
+                asMesh._resetPreActivateId?.();
+                const asMeshToRender = meshToRender as Mesh;
+                asMeshToRender._resetPreActivateId?.();
+                instanceSource?._resetPreActivateId?.();
+                if (asMesh.edgesShareWithInstances && asMesh.edgesRenderer) {
+                    asMesh.edgesRenderer.customInstances.reset();
+                }
             }
 
-            mesh._postActivate();
-        }
+            // Re-register instances and re-dispatch active submeshes under the new currentRenderPassId.
+            for (let i = 0; i < len; i++) {
+                const mesh = this._activeMeshes.data[i];
+                const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+                let meshToRender = lodEntry?.[0] ?? mesh;
 
-        for (let i = 0; i < frozenMeshes.length; i++) {
-            (frozenMeshes[i] as Mesh)._freeze();
-        }
+                mesh._preActivate();
+                if (meshToRender !== mesh) {
+                    meshToRender._preActivate();
+                    meshToRender._activate(this._renderId, false);
+                }
 
-        if (wasMaintainingState) {
-            this._renderingManager.maintainStateBetweenFrames = true;
-        } else if (this._activeMeshesFrozen && this._renderingManager._refreshesReleases) {
-            this._renderingManager._claimRebuiltQueues();
+                if (mesh._activate(this._renderId, false)) {
+                    if (!mesh.isAnInstance) {
+                        meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                    } else if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                        meshToRender = mesh;
+                    }
+                    meshToRender._internalAbstractMeshDataInfo._isActive = true;
+                    this._activeMesh(mesh, meshToRender, frozenSubMeshes, true);
+                }
+
+                mesh._postActivate();
+            }
+
+            for (let i = 0; i < frozenMeshes.length; i++) {
+                (frozenMeshes[i] as Mesh)._freeze();
+            }
+        } finally {
+            this._renderingManager._endPassRebuild((this._activeMeshesFrozen && this._renderingManager._refreshesReleases) || this._renderingManager.maintainStateBetweenFrames);
         }
 
         this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;

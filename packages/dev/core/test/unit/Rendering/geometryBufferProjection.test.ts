@@ -34,7 +34,7 @@ import "core/Rendering/boundingBoxRenderer";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
-import { Scene } from "core/scene";
+import { Scene, ScenePerformancePriority } from "core/scene";
 
 // Side-effect imports register the vertex shaders and their includes into ShaderStore.
 import "core/Shaders/background.vertex";
@@ -1644,6 +1644,18 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 return origDrawB.call(this, sm, fillMode, instancesCount);
             });
 
+            // Render pass A first so the active queues are on pass A and meshB is genuinely pass-skipped (not queued)
+            // before testing unready replacement of both queued meshA and selection-only meshB.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(meshA.subMeshes[0]);
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
+            const queuedSubMeshesOnPassA = (
+                scene as unknown as { _renderingManager: { renderingGroups: Array<{ _queues: Array<{ data: SubMesh[]; length: number }> }> } }
+            )._renderingManager.renderingGroups.flatMap((group) => (group ? group._queues.flatMap((queue) => queue.data.slice(0, queue.length)) : []));
+            expect(queuedSubMeshesOnPassA).toContain(meshA.subMeshes[0]);
+            expect(queuedSubMeshesOnPassA).not.toContain(meshB.subMeshes[0]);
+
             // 1. Unready replacements (both queued meshA and pass-skipped meshB) must stay unqueued across a pass switch.
             let ready = false;
             const origReadyA = meshA.isReady;
@@ -1776,10 +1788,14 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         }
     });
 
-    it("avoids frozen-selection scans and unrelated scene submesh mask writes on steady multi-camera pass switches", async () => {
+    it.each([
+        { label: "BackwardCompatible", priority: ScenePerformancePriority.BackwardCompatible },
+        { label: "Aggressive", priority: ScenePerformancePriority.Aggressive },
+    ])("avoids frozen-selection scans and unrelated scene submesh updates on steady multi-camera pass switches ($label)", async ({ priority }) => {
         const engine = new NullEngine();
         const scene = new Scene(engine);
         try {
+            scene.performancePriority = priority;
             const camera1 = new FreeCamera("steadyCam1", new Vector3(0, 0, -5), scene);
             const camera2 = new FreeCamera("steadyCam2", new Vector3(0, 0, -5), scene);
             const outputTarget = new RenderTargetTexture("steadyPassTarget", 64, scene);
@@ -1789,6 +1805,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const activeMesh = CreatePlane("activeSteadyMesh", { size: 1 }, scene);
             activeMesh.material = new StandardMaterial("activeSteadyMat", scene);
+
+            const passBOnlyMesh = CreatePlane("passBOnlySteadyMesh", { size: 1 }, scene);
+            passBOnlyMesh.position.x = 1.5;
+            const passBMat = new StandardMaterial("passBSteadyMat", scene);
+            passBOnlyMesh.material = passBMat;
+            const skipCam1Mat = new MultiMaterial("skipCam1Multi", scene);
+            skipCam1Mat.subMaterials = [null];
+            passBOnlyMesh.setMaterialForRenderPass(camera1.renderPassId, skipCam1Mat);
+            passBOnlyMesh.setMaterialForRenderPass(outputTarget.renderPassId, passBMat);
 
             const unrelatedMesh = CreatePlane("unrelatedSteadyMesh", { size: 1 }, scene);
             unrelatedMesh.material = new StandardMaterial("unrelatedSteadyMat", scene);
@@ -1817,22 +1842,50 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                     unrelatedMaskValue = value;
                 },
             });
+            let unrelatedDispatchedValue = unrelatedSubMesh._wasDispatched;
+            let unrelatedDispatchedWrites = 0;
+            Object.defineProperty(unrelatedSubMesh, "_wasDispatched", {
+                configurable: true,
+                get: () => unrelatedDispatchedValue,
+                set: (value: boolean) => {
+                    unrelatedDispatchedWrites++;
+                    unrelatedDispatchedValue = value;
+                },
+            });
+
+            const renderingManager = (scene as unknown as { _renderingManager: { maintainStateBetweenFrames: boolean } })._renderingManager;
+            const maintainStateSetterSpy = vi.spyOn(renderingManager, "maintainStateBetweenFrames", "set");
 
             const drawPasses: number[] = [];
+            const passBOnlyDrawPasses: number[] = [];
             const origDraw = activeMesh._draw;
+            const origDrawPassB = passBOnlyMesh._draw;
             vi.spyOn(activeMesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
                 drawPasses.push(engine.currentRenderPassId);
                 return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(passBOnlyMesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                passBOnlyDrawPasses.push(engine.currentRenderPassId);
+                return origDrawPassB.call(this, sm, fillMode, instancesCount);
             });
 
             for (let frame = 0; frame < 3; frame++) {
                 scene.render();
             }
 
+            expect(maintainStateSetterSpy).not.toHaveBeenCalled();
             expect(selectionIterations).toBe(0);
             expect(unrelatedMaskWrites).toBe(0);
-            expect(drawPasses).toContain(camera1.renderPassId);
-            expect(drawPasses).toContain(outputTarget.renderPassId);
+            expect(unrelatedDispatchedWrites).toBe(0);
+            expect(drawPasses).toEqual([
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+                camera1.renderPassId,
+                outputTarget.renderPassId,
+            ]);
+            expect(passBOnlyDrawPasses).toEqual([outputTarget.renderPassId, outputTarget.renderPassId, outputTarget.renderPassId]);
 
             outputTarget.dispose();
         } finally {

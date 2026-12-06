@@ -532,6 +532,19 @@ export class RenderingGroup {
     }
 
     /**
+     * @internal
+     * Clears _wasDispatched on particle systems and sprite managers currently held by this group (scoped pass rebuild).
+     */
+    public _clearDispatchedParticleAndSpriteFlags(): void {
+        for (let i = 0; i < this._particleSystems.length; i++) {
+            this._particleSystems.data[i]._wasDispatched = false;
+        }
+        for (let i = 0; i < this._spriteManagers.length; i++) {
+            this._spriteManagers.data[i]._wasDispatched = false;
+        }
+    }
+
+    /**
      * Resets the different lists of submeshes to prepare a new frame.
      */
     public prepare(): void {

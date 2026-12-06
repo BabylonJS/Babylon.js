@@ -260,6 +260,7 @@ export class RenderingManager {
     public readonly _dispatchSources: AbstractMesh[] = [];
     /** @internal Set while the owner of the queues refreshes them after releases instead of filling them again (frozen active meshes) */
     public _refreshesReleases = false;
+    private _rebuildingPass = false;
 
     /**
      * Instantiates a new rendering group for a particular scene
@@ -490,7 +491,7 @@ export class RenderingManager {
      * @param spriteManager Define the sprite manager to render
      */
     public dispatchSprites(spriteManager: ISpriteManager) {
-        if (this.maintainStateBetweenFrames && spriteManager._wasDispatched) {
+        if (this.maintainStateBetweenFrames && !this._rebuildingPass && spriteManager._wasDispatched) {
             return;
         }
         spriteManager._wasDispatched = true;
@@ -502,7 +503,7 @@ export class RenderingManager {
      * @param particleSystem Define the particle system to render
      */
     public dispatchParticles(particleSystem: IParticleSystem) {
-        if (this.maintainStateBetweenFrames && particleSystem._wasDispatched) {
+        if (this.maintainStateBetweenFrames && !this._rebuildingPass && particleSystem._wasDispatched) {
             return;
         }
         particleSystem._wasDispatched = true;
@@ -523,7 +524,7 @@ export class RenderingManager {
             // also for an entry kept since an earlier frame (maintainStateBetweenFrames): the rank is the order of this evaluation
             (this._dispatchRanks ??= new WeakMap()).set(subMesh, this._dispatchRank++);
         }
-        if (this.maintainStateBetweenFrames && subMesh._wasDispatched) {
+        if (this.maintainStateBetweenFrames && !this._rebuildingPass && subMesh._wasDispatched) {
             return;
         }
         subMesh._wasDispatched = true;
@@ -571,11 +572,13 @@ export class RenderingManager {
 
     /**
      * @internal
-     * Resets rendering groups for an in-place render-pass rebuild while limiting queue-mask cleanup
-     * to entries currently held by this manager's queues (avoiding full-scene scans on steady pass switches).
+     * Begins an in-place render-pass rebuild without toggling maintainStateBetweenFrames: clears queue-mask
+     * ownership and _wasDispatched flags strictly on the entries currently held by this manager's queues,
+     * prepares each group, and lets rebuild dispatches bypass maintainStateBetweenFrames until _endPassRebuild.
      */
-    public _resetForPassRebuild(): void {
-        const clearMasks = this._refreshesReleases && !this._scene._releaseBitsShared;
+    public _beginPassRebuild(): void {
+        const clearMasks = (this._refreshesReleases || this._maintainStateBetweenFrames) && !this._scene._releaseBitsShared;
+        const clearDispatched = this._maintainStateBetweenFrames;
         const mask = this._releaseMask;
         const selection = this._frozen?.selection ?? null;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
@@ -583,27 +586,39 @@ export class RenderingManager {
             if (!group) {
                 continue;
             }
-            if (clearMasks) {
+            if (clearMasks || clearDispatched) {
                 for (const queue of group._queues) {
                     const data = queue.data;
                     for (let read = 0; read < queue.length; read++) {
                         const subMesh = data[read];
-                        if (!selection || !selection.has(subMesh)) {
+                        if (clearDispatched) {
+                            subMesh._wasDispatched = false;
+                        }
+                        if (clearMasks && (!selection || !selection.has(subMesh))) {
                             subMesh._queuedMask &= ~mask;
                         }
                     }
                 }
             }
+            if (clearDispatched) {
+                group._clearDispatchedParticleAndSpriteFlags();
+            }
             group.prepare();
         }
+        this._rebuildingPass = true;
     }
 
     /**
      * @internal
-     * Claims release-bit ownership for the queues populated by an in-place render-pass rebuild without scanning
-     * the scene or the frozen selection.
+     * Ends an in-place render-pass rebuild and claims release-bit ownership for the rebuilt queues without
+     * scanning the scene or the frozen selection.
+     * @param claimRebuiltQueues whether to claim ownership of the rebuilt queues
      */
-    public _claimRebuiltQueues(): void {
+    public _endPassRebuild(claimRebuiltQueues: boolean): void {
+        this._rebuildingPass = false;
+        if (!claimRebuiltQueues) {
+            return;
+        }
         if (this._refreshing) {
             this._frozen!.claimDeferred = true;
             return;
