@@ -367,15 +367,37 @@ export class MaterialPluginManager {
                 this._uboDeclaration = uboDeclaration.join("");
                 this._vertexDeclaration = vertexDeclaration.join("");
                 this._fragmentDeclaration = fragmentDeclaration.join("");
-                // the materials whose plugins add the same uniforms to the buffer in the same order share the value, and so their effects.
-                // The value is the layout itself (identifiers, numbers, ":" and ","), so it lives in the effect cache with the effects
-                // compiled for it; it starts with a letter so that it is never read as a number (a uniform named "Infinity..." would be
-                // by the WGSL processor, which turns numeric defines into constants). The vertex and fragment declarations do not lay out
-                // the buffer: their uniforms are bound by name
-                this._uniformLayout = uniformLayout.length ? "L" + uniformLayout.join(",") : "0";
+                // the materials whose plugins add the same uniforms to the buffer in the same order, and declare the same uniforms outside
+                // it, share the value, and so their effects. The value is the layout itself (identifiers, numbers, ":" and ","), followed
+                // by the vertex and fragment declarations when there are any (";" then each one encoded, see _EncodeDeclaration), so it
+                // lives in the effect cache with the effects compiled for it; it starts with a letter so that it is never read as a number
+                // (a uniform named "Infinity..." would be by the WGSL processor, which turns numeric defines into constants)
+                const layout = uniformLayout.join(",");
+                if (this._vertexDeclaration || this._fragmentDeclaration) {
+                    this._uniformLayout = `L${layout};${MaterialPluginManager._EncodeDeclaration(this._vertexDeclaration)};${MaterialPluginManager._EncodeDeclaration(this._fragmentDeclaration)}`;
+                } else {
+                    this._uniformLayout = layout ? "L" + layout : "0";
+                }
                 break;
             }
         }
+    }
+
+    // a declaration as letters, digits and "_" only, so that it fits on the line of a define and is read by no preprocessor: any other
+    // character is written "_" and its code in 2 hexadecimal digits, or "_u" and 4 digits past 0xff. The result is cut in pieces of 64
+    // characters, each one after a "D" and separated by ",": the GLSL preprocessor rejects longer tokens (256 characters in WebGL1,
+    // 1024 in WebGL2), and a piece starting with a digit would be read as a number. The encoding is exact, and has no ";", which
+    // separates the parts of the value
+    private static _EncodeDeclaration(declaration: string): string {
+        const encoded = declaration.replace(/[^A-Za-z0-9]/g, (character) => {
+            const code = character.charCodeAt(0);
+            return code < 0x100 ? "_" + code.toString(16).padStart(2, "0") : "_u" + code.toString(16).padStart(4, "0");
+        });
+        const pieces: string[] = [];
+        for (let start = 0; start < encoded.length; start += 64) {
+            pieces.push("D" + encoded.substring(start, start + 64));
+        }
+        return pieces.join(",");
     }
 
     protected _collectPointNames(shaderType: string, customCode: Nullable<{ [pointName: string]: string }> | undefined): void {

@@ -403,7 +403,9 @@ export class ShadowDepthWrapper {
             // the effect of a material keeping it itself is the variant of the sub mesh it was last made ready for (see _getBaseEffect):
             // make it ready for this one (nothing is created again while its defines stay the same), in the pass of the wrapper, where
             // no draw slot of the sub mesh is used. A material that is not ready (a texture still loading) may not have switched to the
-            // variant of the sub mesh: its effect can be the variant of another mesh
+            // variant of the sub mesh: its effect can be the variant of another mesh. A material that picks its shader from
+            // engine.currentRenderPassId (customShaderNameResolve) sees the pass of the wrapper here, not the pass of a camera: the depth
+            // effect is built from the variant it gives outside the camera passes, which a camera may never draw
             this._renderPassId ??= engine.createRenderPassId(`ShadowDepthWrapper - ${this._baseMaterial.name}`);
             const currentRenderPassId = engine.currentRenderPassId;
             engine.currentRenderPassId = this._renderPassId;

@@ -14,6 +14,7 @@ import { ShaderMaterial } from "core/Materials/shaderMaterial";
 import { ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
+import { DrawWrapper } from "core/Materials/drawWrapper";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
@@ -438,6 +439,91 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
             expect(released).not.toHaveBeenCalled();
         }
     );
+
+    it.each([false, true])(
+        "keeps one reference to each variant of a source that keeps its effect itself while it switches between its casters, released with the material (standalone: %s)",
+        async (standalone) => {
+            const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
+            light.position = new Vector3(5, 10, 5);
+            const source = createScaledShaderMaterial(scene, "1.0", false);
+            const wrapper = new ShadowDepthWrapper(source, scene, { standalone });
+            const material = standalone ? new StandardMaterial("mat", scene) : source;
+            material.shadowDepthWrapper = wrapper;
+            const generator = new ShadowGenerator(64, light);
+
+            const plain: Mesh = CreateSphere("plain", { diameter: 2, segments: 4 }, scene);
+            const colored: Mesh = CreateSphere("colored", { diameter: 2, segments: 4 }, scene);
+            colored.position.x = 3;
+            colored.setVerticesData("color", new Array(colored.getTotalVertices() * 4).fill(1));
+            for (const sphere of [plain, colored]) {
+                sphere.material = material;
+                generator.addShadowCaster(sphere);
+            }
+
+            const drawn = new Set<Mesh>();
+            generator.onBeforeShadowMapRenderMeshObservable.add((mesh) => drawn.add(mesh));
+            // a frame as the render loop runs it: the engine releases what it disposes at the end of a frame
+            const frame = () => {
+                engine.beginFrame();
+                scene.render();
+                engine.endFrame();
+            };
+            await vi.waitFor(() => {
+                frame();
+                expect(drawn.size).toBe(2);
+            });
+
+            const variantOf = (mesh: Mesh) => {
+                expect(source.isReadyForSubMesh(mesh, mesh.subMeshes[0])).toBe(true);
+                return source.getEffect()!;
+            };
+            const variants = [variantOf(plain), variantOf(colored)];
+            expect(variants[0]).not.toBe(variants[1]);
+            const references = () => variants.map((effect) => effect._refCount);
+            let switches = 0;
+            source.onEffectCreatedObservable.add(() => ++switches);
+            for (let i = 0; i < 5; ++i) {
+                frame();
+            }
+            expect(switches).toBeGreaterThanOrEqual(5);
+
+            // the shadow map (and, non-standalone, the camera) switches the source from one variant to the other on each frame: the
+            // material holds one reference to each, and takes no other from the cache of the engine
+            expect(references()).toEqual([1, 1]);
+
+            generator.dispose();
+            for (const sphere of [plain, colored]) {
+                sphere.dispose();
+            }
+            material.dispose();
+            source.dispose();
+            frame();
+            expect(variants.map((effect) => effect.isDisposed)).toEqual([true, true]);
+        }
+    );
+
+    it("leaves the effect of a draw wrapper lent to a ShaderMaterial to the renderer that lent it", async () => {
+        // EdgesRenderer on WebGPU: the renderers of a scene share one ShaderMaterial, each one lends it its own draw wrapper while it
+        // draws, and disposes that draw wrapper with its reference to the effect
+        const material = createScaledShaderMaterial(scene, "1.0", false);
+        const mesh = CreateSphere("sphere", { diameter: 1, segments: 4 }, scene);
+        const own = material._getDrawWrapper();
+        const lent = [new DrawWrapper(engine), new DrawWrapper(engine)];
+        for (const drawWrapper of lent) {
+            material._setDrawWrapper(drawWrapper);
+            await vi.waitFor(() => expect(material.isReady(mesh)).toBe(true));
+        }
+        material._setDrawWrapper(own);
+        const effect = lent[0].effect!;
+        expect(lent[1].effect).toBe(effect);
+
+        lent[0].dispose(true);
+        // the second renderer still draws with it
+        expect([effect.isDisposed, effect._refCount]).toEqual([false, 1]);
+        lent[1].dispose(true);
+        expect(effect.isDisposed).toBe(true);
+        material.dispose();
+    });
 
     it("does not build the depth effect of a caster from the variant of another mesh while a source that keeps its effect itself is not ready", async () => {
         const light = new DirectionalLight("light", new Vector3(-1, -2, -1), scene);
@@ -1358,6 +1444,29 @@ class SlotPlugin extends MaterialPluginBase {
     }
 }
 
+// A plugin adding the same uniform to the buffer whatever its instance, and the declarations it is given outside the buffer
+class DeclarationPlugin extends MaterialPluginBase {
+    private _declarations: { vertex?: string; fragment?: string };
+
+    constructor(material: Material, declarations: { vertex?: string; fragment?: string }) {
+        super(material, "Declaration", 300, { DECLARATION: false });
+        this._declarations = declarations;
+        this._enable(true);
+    }
+
+    public override prepareDefines(defines: any): void {
+        defines.DECLARATION = true;
+    }
+
+    public override getClassName(): string {
+        return "ShadowDepthWrapperTestDeclarationPlugin";
+    }
+
+    public override getUniforms() {
+        return { ubo: [{ name: "declared", size: 4, type: "vec4" }], ...this._declarations };
+    }
+}
+
 type UniformShape = { size: number; type: string; arraySize?: number };
 
 // A plugin declaring one uniform "pair" of a given shape
@@ -1696,7 +1805,7 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
 
         // the layout is part of the key of the effect in the cache of the engine, and leaves it with the effects compiled for it
         const compiledKeys = () => Object.keys((engine as unknown as { _compiledEffects: Record<string, unknown> })._compiledEffects);
-        const layoutOfD = ",slotA:vec4:4,slotB:vec4:4\n";
+        const layoutOfD = ",slotA:vec4:4,slotB:vec4:4;";
         expect(compiledKeys().filter((key) => key.includes(layoutOfD))).toHaveLength(1);
         meshes[3].dispose(false, true);
         // the engine releases the effects of a disposed material at the end of a frame
@@ -1704,5 +1813,48 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
             frame();
             expect(compiledKeys().filter((key) => key.includes(layoutOfD))).toHaveLength(0);
         });
+    });
+
+    it("does not share the effect of materials whose plugins lay out the buffer alike but declare other uniforms outside it", async () => {
+        // the shaders read the declarations of the plugins outside the buffer where uniform buffers are not supported
+        (engine as unknown as { _webGLVersion: number })._webGLVersion = 1;
+        const createCaster = (name: string, x: number, declarations: { vertex?: string; fragment?: string }) => {
+            const mesh = CreateSphere(name, { diameter: 1, segments: 4 }, scene);
+            mesh.position.x = x;
+            const material = new StandardMaterial(name, scene);
+            new DeclarationPlugin(material, declarations);
+            mesh.material = material;
+            return mesh;
+        };
+        // same class, same defines and same uniform in the buffer: only the declarations outside the buffer differ
+        const meshes = [
+            createCaster("a", -2, { fragment: "uniform float extraA;" }),
+            createCaster("b", 0, { fragment: "uniform float extraA;" }),
+            createCaster("c", 2, { fragment: "uniform float extraB;" }),
+            createCaster("d", 4, { vertex: "uniform float extraB;" }),
+            // longer than the longest token the GLSL preprocessor accepts (256 characters in WebGL1), once encoded
+            createCaster("e", -4, { fragment: Array.from({ length: 40 }, (_, i) => `uniform float extraLong${i};`).join("\n") }),
+        ];
+        await vi.waitFor(() => {
+            scene.render();
+            expect(meshes.every((mesh) => mesh.subMeshes[0].effect?.isReady())).toBe(true);
+        });
+
+        const [a, b, c, d, e] = meshes.map((mesh) => mesh.subMeshes[0].effect!);
+        expect(b).toBe(a);
+        expect(new Set([a, c, d, e]).size).toBe(4);
+        // the value is made of short tokens
+        const value = /MATERIALPLUGIN_UNIFORMLAYOUT (.*)/.exec(e.defines)![1];
+        expect(value.length).toBeGreaterThan(1000);
+        expect(Math.max(...value.split(/[^A-Za-z0-9_]/).map((token) => token.length))).toBeLessThanOrEqual(65);
+        expect(e.fragmentSourceCodeBeforeMigration).toContain("extraLong39");
+        // each effect was compiled with the declarations of its own material
+        expect(
+            [a, c, d].map((effect) => [effect.vertexSourceCodeBeforeMigration.includes("extraB"), effect.fragmentSourceCodeBeforeMigration.match(/extra[AB]/)?.[0] ?? null])
+        ).toEqual([
+            [false, "extraA"],
+            [false, "extraB"],
+            [true, null],
+        ]);
     });
 });
