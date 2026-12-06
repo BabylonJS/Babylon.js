@@ -5353,6 +5353,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.postProcessManager._prepareFrame();
         }
 
+        // Refresh the color pass ID before camera draw in case a render-target callback attached or detached PrePassRenderer
+        // (or changed outputRenderTarget) after _renderForCamera's initial setup.
+        this._engine.currentRenderPassId = this._getColorRenderPassId(this.activeCamera);
+
         // Before Camera Draw
         for (const step of this._beforeCameraDrawStage) {
             step.action(this.activeCamera);

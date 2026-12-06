@@ -232,13 +232,14 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         gbrEngine.getCaps().maxDrawBuffers = 8;
         gbrEngine.getCaps().drawBuffersExtension = true;
         vi.spyOn(gbrEngine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(gbrEngine, "clearAttachments").mockImplementation(() => {});
+        vi.spyOn(gbrEngine, "bindAttachments").mockImplementation(() => {});
         vi.spyOn(gbrEngine, "createMultipleRenderTarget").mockImplementation((size, options) => {
             const target = new RenderTargetWrapper(true, false, size, gbrEngine);
+            const textureCount = options.textureCount ?? 1;
+            target._attachments = Array.from({ length: textureCount }, (_, index) => index + 1);
             target.setTextures(
-                Array.from(
-                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
-                    () => new InternalTexture(gbrEngine, InternalTextureSource.MultiRenderTarget)
-                )
+                Array.from({ length: textureCount + (options.generateDepthTexture ? 1 : 0) }, () => new InternalTexture(gbrEngine, InternalTextureSource.MultiRenderTarget))
             );
             return target;
         });
@@ -321,6 +322,44 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 scene.disablePrePassRenderer();
                 expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
                 expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Detaching PrePassRenderer inside onBeforeRenderTargetsRenderObservable (between camera setup and draw)
+                // must keep both the G-buffer preparation and the actual color draw on outputTarget.renderPassId.
+                scene.enablePrePassRenderer();
+                mesh.material = stdOutputOverride;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                // Attach the geometry buffer renderer to the scene so scene.render() renders it during the render-targets phase.
+                scene.geometryBufferRenderer = renderer;
+                // Ensure both materials are ready before capturing the transition frame.
+                const prevPass = gbrEngine.currentRenderPassId;
+                try {
+                    gbrEngine.currentRenderPassId = camera.renderPassId;
+                    await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                    gbrEngine.currentRenderPassId = outputTarget.renderPassId;
+                    await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                } finally {
+                    gbrEngine.currentRenderPassId = prevPass;
+                }
+                let drawnPassId: number | undefined;
+                let drawnMaterial: unknown;
+                const drawObserver = mesh.onBeforeRenderObservable.add(() => {
+                    if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                        drawnPassId = gbrEngine.currentRenderPassId;
+                        drawnMaterial = subMesh.getMaterial();
+                    }
+                });
+                const detachObserver = scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                    scene.disablePrePassRenderer();
+                });
+                try {
+                    scene.render();
+                    expect(drawnPassId).toBe(outputTarget.renderPassId);
+                    expect(drawnMaterial).toBe(bgBase);
+                    expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                } finally {
+                    mesh.onBeforeRenderObservable.remove(drawObserver);
+                    scene.onBeforeRenderTargetsRenderObservable.remove(detachObserver);
+                }
             } finally {
                 camera.outputRenderTarget = null;
                 scene.disablePrePassRenderer();
