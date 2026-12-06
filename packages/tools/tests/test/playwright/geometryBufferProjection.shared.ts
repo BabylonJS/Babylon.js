@@ -41,9 +41,10 @@ const ExpectedCaseNames = [
 export const renderGeometryBufferProjectionAsync = async (page: Page, engineName: string): Promise<GeometryBufferProjectionResults> => {
     await page.goto(getGlobalConfig().baseUrl + "/empty.html", { waitUntil: "load" });
     await page.waitForSelector("#babylon-canvas");
-    await page.waitForFunction(
-        () => !!window.BABYLON?.StandardMaterial && !!window.BABYLON?.BackgroundMaterial && !!window.BABYLON?.SkyMaterial && !!window.BABYLON?.WaterMaterial
-    );
+    await page.waitForFunction(() => {
+        const babylon = window.BABYLON as (typeof window.BABYLON & { SkyMaterial?: unknown; WaterMaterial?: unknown }) | undefined;
+        return !!babylon?.StandardMaterial && !!babylon?.BackgroundMaterial && !!babylon?.SkyMaterial && !!babylon?.WaterMaterial;
+    });
     await skipOnPublishedBuildsUpToAsync(page, "9.38.1");
     await page.evaluate(evaluateInitEngine, { engineName });
 
@@ -81,7 +82,10 @@ export const renderGeometryBufferProjectionAsync = async (page: Page, engineName
                 expectMinCoverage: number
             ): Promise<ProjectionCoverageCase> => {
                 const gbrPassId = gbr.getGBuffer().renderPassId;
-                const colorPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? B.Constants.RENDERPASS_MAIN;
+                const colorPassId =
+                    typeof scene._getColorRenderPassId === "function"
+                        ? scene._getColorRenderPassId(camera)
+                        : (camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? B.Constants.RENDERPASS_MAIN);
                 let colorRead: Promise<ArrayBufferView> | null = null;
 
                 await new Promise<void>((resolve, reject) => {
@@ -308,7 +312,6 @@ export const renderGeometryBufferProjectionAsync = async (page: Page, engineName
             for (const spec of specs) {
                 const { scene, camera, plane, gbr, depthTexture } = createTestScene(spec.planeWidth);
                 spec.configure(scene, camera, plane);
-                await scene.whenReadyAsync();
                 cases.push(await waitAndCaptureAsync(spec.name, scene, camera, plane, gbr, depthTexture, spec.expectMinCoverage));
                 scene.dispose();
             }
@@ -326,7 +329,6 @@ export const renderGeometryBufferProjectionAsync = async (page: Page, engineName
                 mat.backFaceCulling = false;
                 plane.material = mat;
 
-                await scene.whenReadyAsync();
                 await waitAndCaptureAsync("WaterMaterial frozen warmup", scene, camera, plane, gbr, depthTexture, 20);
                 mat.freeze();
                 await waitAndCaptureAsync("WaterMaterial frozen lock", scene, camera, plane, gbr, depthTexture, 20);

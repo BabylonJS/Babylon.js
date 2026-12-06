@@ -12,11 +12,13 @@ import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
+import "core/Rendering/prePassRendererSceneComponent";
 import { Scene } from "core/scene";
 
 // Side-effect imports register the vertex shaders and their includes into ShaderStore.
@@ -288,6 +290,42 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             // Removing the camera-only override restores StandardMaterial's worldPos-first projection.
             mesh.setMaterialForRenderPass(camera.renderPassId, undefined);
             expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // When camera.outputRenderTarget has its own renderPassId and resolves a different material from
+            // camera.renderPassId, PrePassRenderer's _beforeCameraDraw hook switches the color draw to camera.renderPassId.
+            const outputTarget = new RenderTargetTexture("cameraOutput", 64, scene);
+            try {
+                camera.outputRenderTarget = outputTarget;
+                const bgBase = new BackgroundMaterial("bgBase", scene);
+                const stdOutputOverride = new StandardMaterial("stdOutputOverride", scene);
+                mesh.material = bgBase;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, stdOutputOverride);
+
+                // Without PrePassRenderer, the color draw uses outputTarget.renderPassId (StandardMaterial).
+                expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
+                expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // With PrePassRenderer enabled, the color draw uses camera.renderPassId (BackgroundMaterial).
+                const prePass = scene.enablePrePassRenderer();
+                expect(prePass).not.toBeNull();
+                expect(scene._getColorRenderPassId(camera)).toBe(camera.renderPassId);
+                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Reversing the two materials confirms the opposite direction: outputTarget has BackgroundMaterial,
+                // camera.renderPassId has StandardMaterial.
+                mesh.material = stdOutputOverride;
+                mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                // Disabling PrePassRenderer returns the color draw to outputTarget.renderPassId (BackgroundMaterial).
+                scene.disablePrePassRenderer();
+                expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
+                expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+            } finally {
+                camera.outputRenderTarget = null;
+                scene.disablePrePassRenderer();
+                outputTarget.dispose();
+            }
         } finally {
             vi.restoreAllMocks();
             renderer.dispose();

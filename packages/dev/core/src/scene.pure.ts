@@ -5186,6 +5186,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    /**
+     * Returns the render pass ID used by the scene's color draw for the given camera.
+     * When a PrePassRenderer is attached, its `_beforeCameraDraw` hook switches `currentRenderPassId`
+     * to `camera.renderPassId` (or `defaultRT.renderPassId`), overriding `camera.outputRenderTarget.renderPassId`.
+     * @internal
+     */
+    public _getColorRenderPassId(camera: Nullable<Camera> = this.activeCamera): number {
+        if (this.prePassRenderer) {
+            return camera?.renderPassId ?? this.prePassRenderer.defaultRT?.renderPassId ?? Constants.RENDERPASS_MAIN;
+        }
+        return camera?.outputRenderTarget?.renderPassId ?? camera?.renderPassId ?? Constants.RENDERPASS_MAIN;
+    }
+
     /** @internal */
     public _allowPostProcessClearColor = true;
     /**
@@ -5232,7 +5245,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
         // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+        this._engine.currentRenderPassId = this._getColorRenderPassId(camera);
 
         // Meshes
         this._evaluateActiveMeshes();
