@@ -428,9 +428,9 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             const blob = new Blob([bytes], { type: "image/png" });
             const arrayBufferSpy = vi.spyOn(blob, "arrayBuffer");
             let totalSlicedBytes = 0;
-            const origSlice = blob.slice.bind(blob);
+            const origSlice = blob.slice;
             vi.spyOn(blob, "slice").mockImplementation((start?: number, end?: number, contentType?: string) => {
-                const sliced = origSlice(start, end, contentType);
+                const sliced = origSlice.call(blob, start, end, contentType);
                 totalSlicedBytes += sliced.size;
                 return sliced;
             });
@@ -1961,10 +1961,10 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             return Promise.resolve(createFakeBitmap(`gapProbe${gapProbeCalls}`));
         });
         let gapInit2: Promise<void> | undefined;
-        const origGapInitOnce = (gapEngine as any)._initOnceAsync.bind(gapEngine);
+        const origGapInitOnce = (gapEngine as any)._initOnceAsync;
         let hookedFirstGapOnce = false;
         vi.spyOn(gapEngine as any, "_initOnceAsync").mockImplementation((...args: unknown[]) => {
-            const p = origGapInitOnce(...args) as Promise<void>;
+            const p = origGapInitOnce.apply(gapEngine, args) as Promise<void>;
             if (!hookedFirstGapOnce) {
                 hookedFirstGapOnce = true;
                 return p.catch((err) => {
@@ -2138,6 +2138,90 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         delete ShaderStore.ShadersStoreWGSL["overlapDrawTestFragmentShader"];
         overlapScene.dispose();
         overlapEngine.dispose();
+
+        // 17b. If a subclass defers BEFORE `super.initAsync()` on recovery while an independent public
+        // `initAsync()` reaches `super.initAsync()` first, the independent call must NOT steal recovery's
+        // attempt or cause recovery to wait on itself; recovery completes onto B and the independent call joins it.
+        let resolvePreSuperALost!: (info: GPUDeviceLostInfo) => void;
+        let resolvePreSuperGate!: () => void;
+        const preA = makeMockDevice(
+            "preA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolvePreSuperALost = resolve;
+            }),
+            200
+        );
+        const preB = makeMockDevice("preB", new Promise(() => {}), 0);
+        const preC = makeMockDevice("preC", new Promise(() => {}), 200);
+        const preDevices = [preA, preB, preC];
+        let preIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: preA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => preDevices[preIdx++]),
+                })),
+            },
+        });
+        let preSuperCallCount = 0;
+        const superEntryOrder: number[] = [];
+        const superExitOrder: number[] = [];
+        class PreSuperDeferredWebGPUEngine extends WebGPUEngine {
+            public override async initAsync(glslangOptions?: any, twgslOptions?: any): Promise<void> {
+                const callNum = ++preSuperCallCount;
+                if (callNum === 2) {
+                    await new Promise<void>((resolve) => {
+                        resolvePreSuperGate = resolve;
+                    });
+                }
+                superEntryOrder.push(callNum);
+                await super.initAsync(glslangOptions, twgslOptions);
+                superExitOrder.push(callNum);
+            }
+        }
+        const preSuperEngine = new PreSuperDeferredWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const preRebuildSpy = stubEngineHooks(preSuperEngine);
+        const preRestoredDevices: unknown[] = [];
+        preSuperEngine.onContextRestoredObservable.add(() => {
+            preRestoredDevices.push((preSuperEngine as any)._device);
+        });
+
+        await preSuperEngine.initAsync();
+        expect((preSuperEngine as any)._device).toBe(preA);
+        expect(superEntryOrder).toEqual([1]);
+        expect(superExitOrder).toEqual([1]);
+
+        // Lose preA so recovery invokes virtual initAsync() (call 2) and pauses BEFORE super.initAsync().
+        resolvePreSuperALost({ reason: "destroyed", message: "lost preA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(preSuperCallCount).toBe(2));
+        expect(superEntryOrder).toEqual([1]);
+
+        // Start an independent public initAsync() (call 3) that reaches super.initAsync() BEFORE call 2 does.
+        const independentPreSuperInit = preSuperEngine.initAsync();
+        await vi.waitFor(() => expect(superEntryOrder).toEqual([1, 3]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(preIdx).toBe(1);
+        expect(superExitOrder).toEqual([1]);
+        expect(preRebuildSpy).toHaveBeenCalledTimes(0);
+        expect(preRestoredDevices).toEqual([]);
+        expect((preSuperEngine as any)._contextWasLost).toBe(true);
+
+        // Release recovery's pre-super gate: recovery runs super.initAsync() onto B, rebuilds once,
+        // notifies restoration on B, and then the independent call settles without deadlocking or replacing B.
+        resolvePreSuperGate();
+        await independentPreSuperInit;
+        expect(superEntryOrder).toEqual([1, 3, 2]);
+        expect(superExitOrder).toEqual([1, 2, 3]);
+        expect((preSuperEngine as any)._device).toBe(preB);
+        expect(preRestoredDevices).toEqual([preB]);
+        expect(preRebuildSpy).toHaveBeenCalledTimes(1);
+        expect((preSuperEngine as any)._contextWasLost).toBe(false);
+        expect((preSuperEngine as any)._contextLostRecovery).toBeNull();
+        expect(preIdx).toBe(2);
+        preSuperEngine.dispose();
 
         // 18. WebGPUClearQuad retires its Effect through full lifecycle across repeated recovery (with real `_rebuildEffects`),
         // `releaseEffects()`, and `engine.dispose()` without leaking observers, `_compiledEffects` entries, or uniform buffers.

@@ -906,16 +906,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private static readonly _RecoveryAttemptLost = /*#__PURE__*/ Symbol("WebGPURecoveryAttemptLost");
     private static readonly _InitSuperseded = /*#__PURE__*/ Symbol("WebGPUInitSuperseded");
+    private static readonly _RecoveryReceivers = /*#__PURE__*/ new WeakMap<
+        object,
+        {
+            engine: WebGPUEngine;
+            attempt: {
+                lost: boolean;
+                lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+                notifyLost: () => void;
+                initGen: number;
+            };
+            consumed: boolean;
+        }
+    >();
 
     private _activeInitAttempts = new Set<{ lost: boolean; notifyLost: () => void }>();
 
     private _recoveryAttempt: Nullable<{
-        lost: boolean;
-        lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
-        notifyLost: () => void;
-        initGen: number;
-    }> = null;
-    private _pendingRecoveryAttempt: Nullable<{
         lost: boolean;
         lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
         notifyLost: () => void;
@@ -1012,10 +1019,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise notifying the readiness of the engine.
      */
     public async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
-        if (this._pendingRecoveryAttempt) {
-            const recoveryAttempt = this._pendingRecoveryAttempt;
-            this._pendingRecoveryAttempt = null;
-            await this._initOnceAsync(glslangOptions, twgslOptions, recoveryAttempt, false);
+        const recoveryBinding = WebGPUEngine._RecoveryReceivers.get(this);
+        if (recoveryBinding) {
+            if (recoveryBinding.consumed) {
+                return;
+            }
+            recoveryBinding.consumed = true;
+            await recoveryBinding.engine._initOnceAsync(glslangOptions, twgslOptions, recoveryBinding.attempt, false);
             return;
         }
         const publicWaiterGen = ++this._publicInitWaiterGeneration;
@@ -1111,14 +1121,34 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             });
             const recoveryAttempt = { lost: false, lostPromise, notifyLost, initGen: 0 };
             this._recoveryAttempt = recoveryAttempt;
-            this._pendingRecoveryAttempt = recoveryAttempt;
             this._activeInitAttempts.add(recoveryAttempt);
 
             try {
                 // Invoke virtual `this.initAsync(...)` so subclass overrides run on recovery, and await
-                // its full completion (including post-super async setup) before rebuilding resources.
-                // eslint-disable-next-line no-await-in-loop
-                await this.initAsync(glslangOptions, twgslOptions);
+                // its full completion (including pre- and post-super async setup) before rebuilding resources.
+                // Bind `recoveryAttempt` to this specific invocation's receiver so an independent public call
+                // reaching `super.initAsync()` while a subclass awaits before `super` cannot steal the attempt
+                // or cause recovery to wait on itself.
+                if (this.initAsync === WebGPUEngine.prototype.initAsync) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this._initOnceAsync(glslangOptions, twgslOptions, recoveryAttempt, false);
+                } else {
+                    const recoveryReceiver = new Proxy(this, {
+                        get(target, prop) {
+                            return Reflect.get(target, prop, target);
+                        },
+                        set(target, prop, value) {
+                            return Reflect.set(target, prop, value, target);
+                        },
+                    });
+                    WebGPUEngine._RecoveryReceivers.set(recoveryReceiver, { engine: this, attempt: recoveryAttempt, consumed: false });
+                    try {
+                        // eslint-disable-next-line no-await-in-loop
+                        await this.initAsync.call(recoveryReceiver, glslangOptions, twgslOptions);
+                    } finally {
+                        WebGPUEngine._RecoveryReceivers.delete(recoveryReceiver);
+                    }
+                }
                 if (this._isDisposed) {
                     return;
                 }
@@ -1140,9 +1170,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 throw err;
             } finally {
                 this._activeInitAttempts.delete(recoveryAttempt);
-                if (this._pendingRecoveryAttempt === recoveryAttempt) {
-                    this._pendingRecoveryAttempt = null;
-                }
                 if (this._recoveryAttempt === recoveryAttempt) {
                     this._recoveryAttempt = null;
                 }
@@ -6030,7 +6057,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._activeInitAttempts.clear();
         }
         this._recoveryAttempt = null;
-        this._pendingRecoveryAttempt = null;
         this._publicInitWaiterGeneration++;
         this._settleContextLostRecovery?.(this._contextLostRecovery);
         this._clearQuad?.dispose();
