@@ -905,7 +905,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     private static readonly _RecoveryAttemptLost = /*#__PURE__*/ Symbol("WebGPURecoveryAttemptLost");
 
-    private _inFlightStartupInitCount = 0;
+    private _activeInitAttempts = new Set<{ lost: boolean; notifyLost: () => void }>();
 
     private _recoveryAttempt: Nullable<{
         lost: boolean;
@@ -996,10 +996,55 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise notifying the readiness of the engine.
      */
     public async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
-        await this._initOnceAsync(glslangOptions, twgslOptions);
+        if (this._recoveryAttempt) {
+            await this._initOnceAsync(glslangOptions, twgslOptions, this._recoveryAttempt, false);
+            return;
+        }
+        await this._initWithStartupRetryAsync(glslangOptions, twgslOptions);
     }
 
-    private async _initWithRecoveryRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined, ownedByStartup: boolean): Promise<void> {
+    private async _initWithStartupRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined): Promise<void> {
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            let notifyLost!: () => void;
+            const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
+                notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
+            });
+            const startupAttempt = { lost: false, lostPromise, notifyLost };
+            this._activeInitAttempts.add(startupAttempt);
+
+            let lost: boolean;
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                await this._initOnceAsync(glslangOptions, twgslOptions, startupAttempt, true);
+                if (this._isDisposed) {
+                    return;
+                }
+                lost = startupAttempt.lost;
+            } catch (err) {
+                if (this._isDisposed) {
+                    return;
+                }
+                if (err === WebGPUEngine._RecoveryAttemptLost || startupAttempt.lost) {
+                    lost = true;
+                } else {
+                    throw err;
+                }
+            } finally {
+                this._activeInitAttempts.delete(startupAttempt);
+            }
+            if (lost) {
+                if (this._doNotHandleContextLost) {
+                    throw new Error("WebGPU device was lost during initialization.");
+                }
+                continue;
+            }
+            return;
+        }
+        throw new Error("WebGPU device was lost repeatedly during initialization.");
+    }
+
+    private async _initWithRecoveryRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined): Promise<void> {
         const maxAttempts = 5;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let notifyLost!: () => void;
@@ -1008,14 +1053,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             });
             const recoveryAttempt = { lost: false, lostPromise, notifyLost };
             this._recoveryAttempt = recoveryAttempt;
+            this._activeInitAttempts.add(recoveryAttempt);
 
             try {
-                // When an outer startup `initAsync()` is still awaiting `super.initAsync()`, keep sole
-                // ownership of subclass post-init on that startup invocation by calling `_initOnceAsync`.
-                // Otherwise invoke `this.initAsync(...)` so subclass overrides run on recovery, and await
-                // its completion without racing past subclass post-init work.
+                // Invoke virtual `this.initAsync(...)` so subclass overrides run on recovery, and await
+                // its completion without racing past post-super subclass work.
                 // eslint-disable-next-line no-await-in-loop
-                await (ownedByStartup ? this._initOnceAsync(glslangOptions, twgslOptions) : this.initAsync(glslangOptions, twgslOptions));
+                await this.initAsync(glslangOptions, twgslOptions);
                 if (this._isDisposed) {
                     return;
                 }
@@ -1032,6 +1076,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
                 throw err;
             } finally {
+                this._activeInitAttempts.delete(recoveryAttempt);
                 if (this._recoveryAttempt === recoveryAttempt) {
                     this._recoveryAttempt = null;
                 }
@@ -1040,31 +1085,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         throw new Error("WebGPU device was lost repeatedly during initialization.");
     }
 
-    private async _initOnceAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined): Promise<void> {
+    private async _initOnceAsync(
+        glslangOptions: GlslangOptions | undefined,
+        twgslOptions: TwgslOptions | undefined,
+        attemptForThisInit: { lost: boolean; lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>; notifyLost: () => void },
+        isStartupRetry: boolean
+    ): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         const initGen = ++this._initGeneration;
-        const attemptForThisInit = this._recoveryAttempt;
-        const isStartupInit = !attemptForThisInit;
-        if (isStartupInit) {
-            this._inFlightStartupInitCount++;
-        }
+        let inBaseInit = true;
         let acquiredDevice: Nullable<GPUDevice> = null;
         let isAcquiredDeviceLost = false;
-        let deviceRecovery: Nullable<{
-            promise: Promise<void>;
-            resolve: () => void;
-            reject: (reason?: unknown) => void;
-            settled: boolean;
-        }> = null;
         const isCurrentInitActive = () =>
-            !this._isDisposed && !isAcquiredDeviceLost && !attemptForThisInit?.lost && this._initGeneration === initGen && this._device === acquiredDevice;
+            !this._isDisposed && !isAcquiredDeviceLost && !attemptForThisInit.lost && this._initGeneration === initGen && this._device === acquiredDevice;
         const awaitCancellableAsync = async <T>(promise: Promise<T>): Promise<T> => {
-            if (!attemptForThisInit) {
-                return await promise;
-            }
-            // Absorb late rejections from an abandoned base-owned wait if device loss wins the race.
+            // Absorb late rejections from an abandoned base-owned wait if device loss or disposal wins the race.
             // eslint-disable-next-line github/no-then
             promise.catch(() => {});
             const winner = await Promise.race([promise, attemptForThisInit.lostPromise]);
@@ -1077,18 +1114,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (this._isDisposed) {
                 return;
             }
-            if (isAcquiredDeviceLost || attemptForThisInit?.lost) {
-                if (attemptForThisInit) {
-                    // Reject with the internal sentinel so subclass `initAsync` overrides do not run
-                    // device-bound post-init logic on a lost replacement device and the recovery loop retries.
-                    throw WebGPUEngine._RecoveryAttemptLost;
-                }
-                const recovery = deviceRecovery ?? this._contextLostRecovery;
-                if (recovery) {
-                    await recovery.promise;
-                    return;
-                }
-                throw new Error("WebGPU device was lost during initialization.");
+            if (isAcquiredDeviceLost || attemptForThisInit.lost) {
+                // Reject with the internal sentinel so subclass `initAsync` overrides do not run
+                // device-bound post-init logic on a lost device and the owning retry loop retries.
+                throw WebGPUEngine._RecoveryAttemptLost;
             }
         };
         try {
@@ -1098,7 +1127,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 return;
             }
             if (this._initGeneration !== initGen) {
-                if (attemptForThisInit) {
+                if (attemptForThisInit.lost) {
                     throw WebGPUEngine._RecoveryAttemptLost;
                 }
                 return;
@@ -1145,14 +1174,30 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             deviceDescriptor.label = `BabylonWebGPUDevice${this.uniqueId}`;
 
-            const device = await awaitCancellableAsync(this._adapter.requestDevice(deviceDescriptor));
+            const devicePromise = this._adapter.requestDevice(deviceDescriptor);
+            let device: GPUDevice;
+            try {
+                device = await awaitCancellableAsync(devicePromise);
+            } catch (err) {
+                // Destroy any replacement device that arrives after disposal or superseding loss canceled the wait.
+                // eslint-disable-next-line github/no-then
+                devicePromise.then(
+                    (lateDevice) => {
+                        if (lateDevice && this._device !== lateDevice) {
+                            lateDevice.destroy?.();
+                        }
+                    },
+                    () => {}
+                );
+                throw err;
+            }
             if (this._isDisposed) {
                 device.destroy?.();
                 return;
             }
             if (this._initGeneration !== initGen) {
                 device.destroy?.();
-                if (attemptForThisInit) {
+                if (attemptForThisInit.lost) {
                     throw WebGPUEngine._RecoveryAttemptLost;
                 }
                 return;
@@ -1186,7 +1231,25 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._settleContextLostRecovery(this._contextLostRecovery);
                     return;
                 }
+                // Ignore late loss events from devices already superseded by a newer initialization generation.
+                if (this._device !== acquiredDevice) {
+                    return;
+                }
                 if (this._doNotHandleContextLost) {
+                    if (isStartupRetry && inBaseInit && !attemptForThisInit.lost) {
+                        attemptForThisInit.lost = true;
+                        attemptForThisInit.notifyLost();
+                    }
+                    return;
+                }
+                // Device lost during startup base setup: retry directly inside `initAsync()` without rebuilding
+                // resources or announcing restoration before subclass `initAsync()` has finished.
+                if (isStartupRetry && inBaseInit) {
+                    Logger.Warn("WebGPU context lost during initialization. " + info);
+                    if (!attemptForThisInit.lost) {
+                        attemptForThisInit.lost = true;
+                        attemptForThisInit.notifyLost();
+                    }
                     return;
                 }
                 this._contextWasLost = true;
@@ -1196,17 +1259,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 // If a recovery operation is already active (e.g. a replacement device was lost during init),
                 // wake the active attempt so the single recovery owner can immediately request the next device.
                 if (this._contextLostRecovery) {
-                    deviceRecovery = this._contextLostRecovery;
-                    if (attemptForThisInit && !attemptForThisInit.lost) {
+                    if (!attemptForThisInit.lost) {
                         attemptForThisInit.lost = true;
                         attemptForThisInit.notifyLost();
                     }
                     return;
                 }
                 const recovery = this._createContextLostRecovery();
-                const ownedByStartup = this._inFlightStartupInitCount > 0;
                 this._contextLostRecovery = recovery;
-                deviceRecovery = recovery;
                 try {
                     this.onContextLostObservable.notifyObservers(this);
                     if (this._isDisposed) {
@@ -1227,11 +1287,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                             const disableCacheBindGroups = this.disableCacheBindGroups;
                             const enableGPUTimingMeasurements = this._timestampQuery ? this.enableGPUTimingMeasurements : false;
 
-                            await this._initWithRecoveryRetryAsync(
-                                this._glslangOptions ?? this._options?.glslangOptions,
-                                this._twgslOptions ?? this._options?.twgslOptions,
-                                ownedByStartup
-                            );
+                            await this._initWithRecoveryRetryAsync(this._glslangOptions ?? this._options?.glslangOptions, this._twgslOptions ?? this._options?.twgslOptions);
 
                             if (this._isDisposed) {
                                 this._settleContextLostRecovery(recovery);
@@ -1343,28 +1399,23 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
             // Yield one microtask when a device was already acquired so an already-resolved `device.lost`
             // handler can run before deciding whether the rejection was caused by device loss vs a genuine error.
-            if (acquiredDevice && !isAcquiredDeviceLost && !attemptForThisInit?.lost) {
+            if (acquiredDevice && !isAcquiredDeviceLost && !attemptForThisInit.lost) {
                 await Promise.resolve();
             }
             if (this._isDisposed) {
                 return;
             }
-            if (isAcquiredDeviceLost || attemptForThisInit?.lost) {
+            if (isAcquiredDeviceLost || attemptForThisInit.lost) {
                 await finishInactiveAsync();
                 return;
             }
             if (this._initGeneration !== initGen) {
-                if (attemptForThisInit) {
-                    throw WebGPUEngine._RecoveryAttemptLost;
-                }
                 return;
             }
             Logger.Error("A fatal error occurred during WebGPU creation/initialization.");
             throw e;
         } finally {
-            if (isStartupInit) {
-                this._inFlightStartupInitCount--;
-            }
+            inBaseInit = false;
         }
     }
 
@@ -5885,10 +5936,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     public override dispose(): void {
         this._isDisposed = true;
         this._initGeneration++;
-        if (this._recoveryAttempt) {
-            this._recoveryAttempt.notifyLost();
-            this._recoveryAttempt = null;
+        if (this._activeInitAttempts) {
+            for (const attempt of this._activeInitAttempts) {
+                attempt.notifyLost();
+            }
+            this._activeInitAttempts.clear();
         }
+        this._recoveryAttempt = null;
         this._settleContextLostRecovery?.(this._contextLostRecovery);
         this._disposeWebGLUnpacker?.();
         // the commands not submitted yet never will be: their readbacks go on, and return nothing
