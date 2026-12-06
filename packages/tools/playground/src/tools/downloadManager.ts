@@ -249,7 +249,7 @@ export class DownloadManager {
     public async downloadAsync() {
         this.globalState.onDisplayWaitRingObservable.notifyObservers(true);
         try {
-            const runner = await this.globalState.getRunnable();
+            const runner = await this.globalState.getRunnable({ skipDiagnostics: true });
             const snap = runner.getPackSnapshot?.() as V2PackSnapshot | null;
             if (!snap) {
                 throw new Error("No pack snapshot available. Please run the scene once before downloading.");
