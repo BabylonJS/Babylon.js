@@ -91,7 +91,7 @@ describe("Lazy clear of a bare ThinEngine", () => {
         const target = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
         const aux = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
         expect(target._framebuffer).not.toBe(aux._framebuffer);
-        existing.engine._bindTexture(0, target.texture);
+        existing.engine._bindTexture(0, target.texture, "tex");
         const targetTexHandle = target.texture!._hardwareTexture!.underlyingResource;
         expect(unitBindings.get(0)).toBe(targetTexHandle);
         bindTextureSpy.mockClear();
@@ -111,7 +111,8 @@ describe("Lazy clear of a bare ThinEngine", () => {
             }
             return origClear(...args);
         });
-        const pipelineContext = new WebGLPipelineContext(existing.engine);
+        const pipelineContext = new WebGLPipelineContext();
+        pipelineContext.engine = existing.engine;
         pipelineContext._samplerTargets = [0];
         pipelineContext._samplerUnits = [0];
         let sampledTextureAtDraw: unknown = null;
