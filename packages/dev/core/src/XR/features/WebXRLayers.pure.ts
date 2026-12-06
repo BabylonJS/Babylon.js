@@ -239,13 +239,16 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * @returns true if successful.
      */
     public override attach(): boolean {
+        const engine = this._xrSessionManager.scene.getEngine();
+        const isWebGPU = engine.isWebGPU;
+        const webGPUProjectionTextureUsage = isWebGPU ? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage) : undefined;
+
         if (!super.attach()) {
             return false;
         }
 
-        const engine = this._xrSessionManager.scene.getEngine();
         this._existingLayers.length = 0;
-        this._isWebGPU = engine.isWebGPU;
+        this._isWebGPU = isWebGPU;
 
         if (this._isWebGPU) {
             const binding = this._xrSessionManager._getGraphicsBinding();
@@ -255,7 +258,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
             this._xrGPUBinding = binding.binding;
             // Multiview is not yet supported on the WebGPU XR path; force single-view (two sub-images).
             this._isMultiviewEnabled = false;
-            this._createWebGPUProjectionLayer();
+            this._createWebGPUProjectionLayer(webGPUProjectionTextureUsage);
         } else {
             const binding = this._xrSessionManager._getGraphicsBinding();
             if (binding.bindingType !== WebXRGraphicsBindingType.WebGL) {
@@ -611,9 +614,10 @@ export class WebXRLayers extends WebXRAbstractFeature {
     /**
      * Creates the base projection layer for the WebGPU (XRGPUBinding) backend.
      * Single-view only for now (multiview is deferred); the color format is the binding's preferred format.
+     * @param textureUsage optional pre-validated texture usage mask for the projection layer
      * @returns the WebGPU projection layer wrapper
      */
-    private _createWebGPUProjectionLayer(): WebXRWebGPUProjectionLayerWrapper {
+    private _createWebGPUProjectionLayer(textureUsage?: GPUTextureUsageFlags): WebXRWebGPUProjectionLayerWrapper {
         if (!this._xrSessionManager.inXRSession) {
             throw new Error("Cannot create a layer outside of a WebXR session. Make sure the session has started before creating layers.");
         }
@@ -621,7 +625,7 @@ export class WebXRLayers extends WebXRAbstractFeature {
         const binding = this._xrGPUBinding!;
         const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
         init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
-        init.textureUsage = GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
+        init.textureUsage = textureUsage ?? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage);
         const projLayer = binding.createProjectionLayer(init);
         const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
         this.addXRSessionLayer(layer);

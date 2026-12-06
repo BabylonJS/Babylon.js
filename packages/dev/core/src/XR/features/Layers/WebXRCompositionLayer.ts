@@ -332,7 +332,7 @@ export class WebXRCubeLayerWrapper extends WebXRSpatialLayerWrapper<XRCubeLayer,
 
     /**
      * Gets the compositor-owned cube subimage for the current frame.
-     * WebGL callers must populate all six cubemap faces. WebGPU callers must render to six consecutive array layers beginning at the descriptor's base array layer.
+     * WebGL callers must populate all six cubemap faces. WebGPU callers must populate all six consecutive array layers beginning at the descriptor's base array layer, by upload or rendering according to the requested texture usage.
      * @param frame the current XR frame
      * @param eye the eye to retrieve for stereo cube layers
      * @returns the raw WebGL or WebGPU cube subimage

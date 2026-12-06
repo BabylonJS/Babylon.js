@@ -328,7 +328,7 @@ describe("WebXRLayers", () => {
             });
         });
 
-        it.each([NaN, Infinity, -1, 2 ** 32])("rejects textureUsage %s before calling the projection binding", (textureUsage) => {
+        it.each([NaN, Infinity, -1, 2 ** 32])("rejects textureUsage %s before calling the projection binding or attaching the feature", (textureUsage) => {
             const createProjectionLayer = vi.fn();
             testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
                 return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
@@ -337,8 +337,14 @@ describe("WebXRLayers", () => {
             (engine as any)._device = {};
             initializeSession();
             const feature = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage } });
+            const onAttach = vi.fn();
+            feature.onFeatureAttachObservable.add(onAttach);
+            const frameObserversBefore = sessionManager.onXRFrameObservable.observers.length;
 
             expect(() => feature.attach()).toThrow(TypeError);
+            expect(feature.attached).toBe(false);
+            expect(onAttach).not.toHaveBeenCalled();
+            expect(sessionManager.onXRFrameObservable.observers.length).toBe(frameObserversBefore);
             expect(createProjectionLayer).not.toHaveBeenCalled();
         });
     });
