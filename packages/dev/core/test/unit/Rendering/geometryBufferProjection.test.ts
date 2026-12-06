@@ -16,6 +16,7 @@ import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
+import "core/Meshes/instancedMesh";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
@@ -231,6 +232,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         const gbrEngine = new NullEngine();
         gbrEngine.getCaps().maxDrawBuffers = 8;
         gbrEngine.getCaps().drawBuffersExtension = true;
+        gbrEngine.getCaps().instancedArrays = true;
         vi.spyOn(gbrEngine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
         vi.spyOn(gbrEngine, "clearAttachments").mockImplementation(() => {});
         vi.spyOn(gbrEngine, "bindAttachments").mockImplementation(() => {});
@@ -323,11 +325,17 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 expect(scene._getColorRenderPassId(camera)).toBe(outputTarget.renderPassId);
                 expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
-                // Detaching PrePassRenderer inside onBeforeRenderTargetsRenderObservable (between camera setup and draw)
-                // must keep both the G-buffer preparation and the actual color draw on outputTarget.renderPassId.
+                // Detaching PrePassRenderer inside the per-camera onBeforeRenderTargetsRenderObservable callback
+                // (armed from onBeforeCameraRenderObservable so the scene-level render-targets notification does not
+                // consume it early) must keep mesh/instance preparation, G-buffer projection, and color draw on
+                // outputTarget.renderPassId, including WebGPU per-pass instanced meshes.
                 scene.enablePrePassRenderer();
                 mesh.material = stdOutputOverride;
                 mesh.setMaterialForRenderPass(outputTarget.renderPassId, bgBase);
+                const instance = mesh.createInstance("planeInstance");
+                instance.position.x = 0.25;
+                // Simulate WebGPU per-render-pass instance data storage
+                (mesh as unknown as { _instanceDataStorage: { useMonoDataStorageRenderPass: boolean } })._instanceDataStorage.useMonoDataStorageRenderPass = false;
                 // Attach the geometry buffer renderer to the scene so scene.render() renders it during the render-targets phase.
                 scene.geometryBufferRenderer = renderer;
                 // Ensure both materials are ready before capturing the transition frame.
@@ -340,25 +348,95 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 } finally {
                     gbrEngine.currentRenderPassId = prevPass;
                 }
+                let passAtDetach: number | undefined;
                 let drawnPassId: number | undefined;
                 let drawnMaterial: unknown;
+                let drawnInstances: unknown[] | undefined;
                 const drawObserver = mesh.onBeforeRenderObservable.add(() => {
                     if (gbrEngine.currentRenderPassId !== gbrPassId) {
                         drawnPassId = gbrEngine.currentRenderPassId;
                         drawnMaterial = subMesh.getMaterial();
+                        const batch = mesh._getInstancesRenderList(subMesh._id);
+                        drawnInstances = batch.visibleInstances[subMesh._id]?.slice() ?? [];
                     }
                 });
-                const detachObserver = scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
-                    scene.disablePrePassRenderer();
+                const armDetachObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
+                    scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                        passAtDetach = gbrEngine.currentRenderPassId;
+                        scene.disablePrePassRenderer();
+                    });
                 });
                 try {
                     scene.render();
+                    expect(passAtDetach).toBe(camera.renderPassId);
                     expect(drawnPassId).toBe(outputTarget.renderPassId);
                     expect(drawnMaterial).toBe(bgBase);
+                    expect(drawnInstances).toEqual([instance]);
                     expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
                 } finally {
                     mesh.onBeforeRenderObservable.remove(drawObserver);
-                    scene.onBeforeRenderTargetsRenderObservable.remove(detachObserver);
+                    scene.onBeforeCameraRenderObservable.remove(armDetachObserver);
+                    instance.dispose();
+                    (mesh as unknown as { _instanceDataStorage: { useMonoDataStorageRenderPass: boolean } })._instanceDataStorage.useMonoDataStorageRenderPass = true;
+                }
+
+                // Swapping camera.outputRenderTarget from A to B inside the per-camera onAfterRenderTargetsRenderObservable
+                // (after the G-buffer has rendered and A's framebuffer is bound) must keep the current color draw on A's pass
+                // and material, and apply B on the next camera render.
+                const outputTargetB = new RenderTargetTexture("cameraOutputB", 64, scene);
+                try {
+                    camera.outputRenderTarget = outputTarget;
+                    mesh.material = stdOutputOverride;
+                    mesh.setMaterialForRenderPass(outputTarget.renderPassId, stdOutputOverride);
+                    mesh.setMaterialForRenderPass(outputTargetB.renderPassId, bgBase);
+                    const prevPassSwap = gbrEngine.currentRenderPassId;
+                    try {
+                        gbrEngine.currentRenderPassId = outputTarget.renderPassId;
+                        await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                        gbrEngine.currentRenderPassId = outputTargetB.renderPassId;
+                        await vi.waitFor(() => expect(mesh.isReady(true)).toBe(true));
+                    } finally {
+                        gbrEngine.currentRenderPassId = prevPassSwap;
+                    }
+                    let frame1Pass: number | undefined;
+                    let frame1Material: unknown;
+                    let frame2Pass: number | undefined;
+                    let frame2Material: unknown;
+                    let isFrame2 = false;
+                    const swapDrawObserver = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            if (!isFrame2) {
+                                frame1Pass = gbrEngine.currentRenderPassId;
+                                frame1Material = subMesh.getMaterial();
+                            } else {
+                                frame2Pass = gbrEngine.currentRenderPassId;
+                                frame2Material = subMesh.getMaterial();
+                            }
+                        }
+                    });
+                    const armSwapObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                            camera.outputRenderTarget = outputTargetB;
+                        });
+                    });
+                    try {
+                        scene.render();
+                        expect(frame1Pass).toBe(outputTarget.renderPassId);
+                        expect(frame1Material).toBe(stdOutputOverride);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                        isFrame2 = true;
+                        scene.render();
+                        expect(frame2Pass).toBe(outputTargetB.renderPassId);
+                        expect(frame2Material).toBe(bgBase);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        mesh.onBeforeRenderObservable.remove(swapDrawObserver);
+                        scene.onBeforeCameraRenderObservable.remove(armSwapObserver);
+                        mesh.setMaterialForRenderPass(outputTargetB.renderPassId, undefined);
+                    }
+                } finally {
+                    outputTargetB.dispose();
                 }
             } finally {
                 camera.outputRenderTarget = null;

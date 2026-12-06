@@ -5225,6 +5225,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.resetCachedMaterial();
         this._renderId++;
 
+        const boundOutputRenderTarget = camera.outputRenderTarget;
         if (!this.prePass && bindFrameBuffer) {
             let skipInitialClear = true;
             if (camera._renderingMultiview && camera.outputRenderTarget) {
@@ -5245,7 +5246,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
         // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        this._engine.currentRenderPassId = this._getColorRenderPassId(camera);
+        let colorRenderPassId = this._getColorRenderPassId(camera);
+        this._engine.currentRenderPassId = colorRenderPassId;
 
         // Meshes
         this._evaluateActiveMeshes();
@@ -5259,6 +5261,23 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Render targets
         this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
+
+        // Settle the color pass ID before render targets (such as the G-buffer) run: if a callback attached or detached
+        // PrePassRenderer (or changed outputRenderTarget), rebuild pass-dependent instance batches and render queues now so
+        // preparation, G-buffer projection, and color draw stay on the same pass.
+        let needRebind = camera.outputRenderTarget !== boundOutputRenderTarget;
+        const updatedColorRenderPassId = this._getColorRenderPassId(camera);
+        if (updatedColorRenderPassId !== colorRenderPassId) {
+            colorRenderPassId = updatedColorRenderPassId;
+            this._engine.currentRenderPassId = colorRenderPassId;
+            this._renderId++;
+            this._evaluateActiveMeshes();
+            for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
+                const mesh = this._softwareSkinnedMeshes.data[softwareSkinnedMeshIndex];
+
+                mesh.applySkeleton(<Skeleton>mesh.skeleton);
+            }
+        }
 
         this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
 
@@ -5279,7 +5298,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             step.action(this._renderTargets);
         }
 
-        let needRebind = false;
         if (this.renderTargetsEnabled) {
             this._intermediateRendering = true;
 
@@ -5353,9 +5371,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.postProcessManager._prepareFrame();
         }
 
-        // Refresh the color pass ID before camera draw in case a render-target callback attached or detached PrePassRenderer
-        // (or changed outputRenderTarget) after _renderForCamera's initial setup.
-        this._engine.currentRenderPassId = this._getColorRenderPassId(this.activeCamera);
+        // Restore the settled color pass ID for this draw without adopting any post-bind outputRenderTarget swap made in
+        // onAfterRenderTargetsRenderObservable (which applies on the next camera render).
+        this._engine.currentRenderPassId = colorRenderPassId;
 
         // Before Camera Draw
         for (const step of this._beforeCameraDrawStage) {
