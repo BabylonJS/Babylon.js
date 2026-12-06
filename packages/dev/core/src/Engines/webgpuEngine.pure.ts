@@ -5048,8 +5048,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return [this._device.createRenderPipelineAsync(options as GPURenderPipelineDescriptor)];
         }
 
-        const entries = Array.isArray(options) ? options : [options];
-        for (const entry of entries) {
+        const entries = Array.isArray(options) ? options.slice() : [options];
+        const validatedWriteMasks = new Array<number>(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
             if (!entry.mesh.geometry) {
                 throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
             }
@@ -5057,19 +5059,24 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (!Number.isInteger(writeMask) || writeMask < 0 || writeMask > 0xf) {
                 throw new RangeError(`WebGPUEngine.createRenderPipelineAsync: writeMask must be an integer between 0 and 15 (0x0..0xF), received ${writeMask}.`);
             }
+            validatedWriteMasks[i] = writeMask;
         }
         const promises: Promise<GPURenderPipeline>[] = [];
         const cache = this._cacheRenderPipeline;
         let prewarmAlphaState: Nullable<AlphaState> = null;
 
         try {
-            for (const entry of entries) {
+            for (let i = 0; i < entries.length; i++) {
+                const entry = entries[i];
                 // Render target formats
                 cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
                 cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
 
-                // Vertex / index buffers from mesh (already validated across the batch above)
-                const geometry = entry.mesh.geometry!;
+                // Vertex / index buffers from mesh (re-check live geometry in case an earlier entry's winding observer detached it)
+                const geometry = entry.mesh.geometry;
+                if (!geometry) {
+                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
+                }
                 cache.setBuffers(geometry.getVertexBuffers(), geometry.getIndexBuffer(), null);
 
                 // Alpha / blend state
@@ -5112,8 +5119,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 cache.setCullFace(entry.cullFace ?? 1);
                 cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
 
-                // Write mask (validated across the batch above)
-                cache.setWriteMask(entry.writeMask ?? 0xf);
+                // Write mask (use the value validated during preflight)
+                cache.setWriteMask(validatedWriteMasks[i]);
 
                 // Stencil
                 cache.setStencilEnabled(entry.stencilEnabled ?? false);

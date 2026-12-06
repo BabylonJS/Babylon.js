@@ -198,22 +198,20 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(renderPass.setPipeline).toHaveBeenLastCalledWith(prewarmedPipeline);
     });
 
-    it("restores the live cache blend state and color write mask when a later batch entry throws", async () => {
+    it("restores the live cache blend state and color write mask when GPU submission throws after state installation", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();
         const { engine, device, mesh, draw } = createEngine(true);
         const effect = createEffect([]);
-        const meshWithoutGeometry = { geometry: null } as unknown as AbstractMesh;
 
         engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
         engine.setColorWrite(false);
 
-        expect(() =>
-            engine.createRenderPipelineAsync([
-                { effect, mesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
-                { effect, mesh: meshWithoutGeometry, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
-            ])
-        ).toThrow("mesh has no geometry");
+        device.createRenderPipelineAsync.mockImplementationOnce(() => {
+            throw new Error("gpu submission failed");
+        });
+
+        expect(() => engine.createRenderPipelineAsync({ effect, mesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf })).toThrow("gpu submission failed");
 
         expect(engine.getAlphaMode()).toBe(Constants.ALPHA_COMBINE);
         expect(engine.getColorWrite()).toBe(false);
@@ -370,6 +368,71 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
             ])
         ).toThrow(RangeError);
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
+
+        // Mutating writeMask between preflight and submission (e.g. from a world-matrix observer during winding derivation)
+        // must carry the preflight-checked mask forward instead of reading the mutated 0x10 and hitting the cached 0 pipeline.
+        const entryWithObserver: { effect: Effect; mesh: AbstractMesh; writeMask?: number } = {
+            effect,
+            mesh: {
+                geometry: mesh.geometry,
+                subMeshes: [
+                    {
+                        effect,
+                        getMaterial: () => ({ _isReverseSide: () => false }),
+                        getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                    },
+                ],
+                computeWorldMatrix: () => {
+                    entryWithObserver.writeMask = 0x10;
+                },
+            } as unknown as AbstractMesh,
+            writeMask: 0xf,
+        };
+        const promises = engine.createRenderPipelineAsync(entryWithObserver);
+        expect(promises).toHaveLength(1);
+        await Promise.all(promises);
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
+        const submittedTargets = (device.createRenderPipelineAsync.mock.calls[1][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(submittedTargets[0].writeMask).toBe(0xf);
+    });
+
+    it("throws missing-geometry error (not TypeError) if an earlier entry's winding observer detaches a later mesh's geometry", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+        engine.setColorWrite(false);
+
+        const secondMesh = { geometry: mesh.geometry } as { geometry: AbstractMesh["geometry"] };
+        const firstMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                },
+            ],
+            computeWorldMatrix: () => {
+                secondMesh.geometry = null;
+            },
+        } as unknown as AbstractMesh;
+
+        expect(() =>
+            engine.createRenderPipelineAsync([
+                { effect, mesh: firstMesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
+                { effect, mesh: secondMesh as unknown as AbstractMesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
+            ])
+        ).toThrow("mesh has no geometry");
+
+        // Cache state must still be restored after the mid-batch throw.
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const drawTarget = (device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets?.[0] as GPUColorTargetState | undefined;
+        expect(drawTarget?.writeMask).toBe(0);
+        expect(drawTarget?.blend?.color).toEqual({ srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" });
     });
 
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {
