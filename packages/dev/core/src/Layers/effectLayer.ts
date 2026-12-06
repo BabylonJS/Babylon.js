@@ -499,9 +499,11 @@ export abstract class EffectLayer {
         this._mainTexture.renderList = null;
         this._mainTexture.ignoreCameraViewport = true;
 
-        this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
+        const onClearObserver = this._mainTexture.onClearObservable.add((engine: AbstractEngine) => {
             engine.clear(this.neutralColor, true, true, true);
         });
+        // clears the layer's main texture
+        this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
     }
 
     /**

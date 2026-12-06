@@ -1,5 +1,5 @@
 import { Bone } from "./bone";
-import { Observable } from "../Misc/observable";
+import { type Observable, _RegisteredObservable } from "../Misc/observable";
 import { Vector3, Matrix, TmpVectors } from "../Maths/math.vector.pure";
 import { type Scene } from "../scene";
 import { type Nullable } from "../types";
@@ -119,7 +119,10 @@ export class Skeleton implements IAnimatable {
     /**
      * An observable triggered before computing the skeleton's matrices
      */
-    public onBeforeComputeObservable = new Observable<Skeleton>();
+    public onBeforeComputeObservable: Observable<Skeleton> = new _RegisteredObservable<Skeleton>(this);
+
+    /** The observable the skeleton registers with its scene, which dispose unregisters even if the field above was replaced */
+    private readonly _registeredBeforeComputeObservable = this.onBeforeComputeObservable as _RegisteredObservable<Skeleton>;
 
     /**
      * Gets a boolean indicating that the skeleton effectively stores matrices into a texture
@@ -784,6 +787,15 @@ export class Skeleton implements IAnimatable {
 
         // Remove from scene
         this.getScene().removeSkeleton(this);
+
+        // its scene forgets its observers for good: one added from now on does not register it again
+        this._registeredBeforeComputeObservable._detach();
+        const beforeComputeObservable = this.onBeforeComputeObservable;
+        if (beforeComputeObservable instanceof _RegisteredObservable) {
+            beforeComputeObservable._detach();
+        } else {
+            beforeComputeObservable.clear();
+        }
 
         if (this._parentContainer) {
             const index = this._parentContainer.skeletons.indexOf(this);

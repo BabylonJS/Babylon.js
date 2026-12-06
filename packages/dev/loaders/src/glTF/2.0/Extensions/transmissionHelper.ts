@@ -831,7 +831,7 @@ export class TransmissionHelper {
         objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
         // The submeshes of the meshes drawn through LOD levels are swapped, and the selections of those skipped unset, only for the
         // target's dispatch (see _isMeshReadyForCapture).
-        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
+        const onBeforeRenderingManagerRenderObserver = objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
         this._opaqueRenderTarget.ignoreCameraViewport = true;
         this._opaqueRenderTarget.renderList = this._opaqueMeshesCache;
         // The opaque cache holds every opaque mesh of the scene, regardless of the camera currently rendering.
@@ -852,7 +852,7 @@ export class TransmissionHelper {
         this._opaqueRenderTarget._renderEyeLayersInMultiview = true;
 
         let saveSceneEnvIntensity: number;
-        this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
+        const onBeforeBindObserver = this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
             // Meshes without a material are drawn with the scene's default material, which may have changed since they were classified,
             // or which they may have started to draw with by getting submeshes.
             this._refreshMeshesWithoutMaterial();
@@ -880,7 +880,7 @@ export class TransmissionHelper {
                 }
             }
         });
-        this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
+        const onAfterUnbindObserver = this._opaqueRenderTarget.onAfterUnbindObservable.add(() => {
             this._scene.environmentIntensity = saveSceneEnvIntensity;
 
             // A pass the target prepared without dispatching it, if any, swapped submeshes out of meshes drawn through LOD levels, and
@@ -896,6 +896,10 @@ export class TransmissionHelper {
             // Move the meshes the capture found with new submeshes (see _isMeshReadyForCapture), now that it's done with its render list.
             this._refreshMeshesWithoutMaterial();
         });
+        // they set up and restore the capture and do not draw into the camera's target
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
+        this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderingManagerRenderObserver, () => false);
 
         // Bind the new target to the translucent materials of the translucent and mixed meshes (see _bindCapture), once the
         // meshes without a material are classified with the current default material.

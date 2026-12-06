@@ -1457,7 +1457,7 @@ export class GeometryBufferRenderer {
         const attachmentsAllButDepth = engine.buildTextureLayout(layoutAttachmentsAllButDepth);
         const attachmentsDepthOnly = engine.buildTextureLayout(layoutAttachmentsDepthOnly);
 
-        this._multiRenderTarget.onClearObservable.add((engine) => {
+        const onClearObserver = this._multiRenderTarget.onClearObservable.add((engine) => {
             const colorAttachments = this.useSpecificClearForDepthTexture ? attachmentsAllButDepth : attachmentsAll;
             engine.clearAttachments(this._clearColor, colorAttachments, true, true, true);
             if (this.useSpecificClearForDepthTexture) {
@@ -1465,6 +1465,8 @@ export class GeometryBufferRenderer {
             }
             engine.bindAttachments(attachmentsAll);
         });
+        // clears the geometry buffer
+        this._scene._observersDrawingIntoCameraTarget.set(onClearObserver, () => false);
 
         this._resizeObserver = engine.onResizeObservable.add(() => {
             if (this._multiRenderTarget) {

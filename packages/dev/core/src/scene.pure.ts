@@ -6,7 +6,7 @@ import { Tools } from "./Misc/tools.pure";
 import { TimingTools, _RetryWithInterval } from "./Misc/timingTools";
 import { type IAnimatable } from "./Animations/animatable.interface";
 import { PrecisionDate } from "./Misc/precisionDate";
-import { type Observer, Observable } from "./Misc/observable.pure";
+import { type Observer, Observable, type _RegisteredObservable } from "./Misc/observable.pure";
 import { type ISmartArrayLike, SmartArrayNoDuplicate, SmartArray } from "./Misc/smartArray";
 import { StringDictionary } from "./Misc/stringDictionary";
 import { Tags } from "./Misc/tags";
@@ -79,6 +79,7 @@ import { type TransformNode } from "./Meshes/transformNode.pure";
 import { type AbstractMesh } from "./Meshes/abstractMesh.pure";
 import { type MultiMaterial } from "./Materials/multiMaterial.pure";
 import { type Effect } from "./Materials/effect.pure";
+import { type InternalTexture } from "./Materials/Textures/internalTexture";
 import { type RenderTargetTexture } from "./Materials/Textures/renderTargetTexture.pure";
 import { type Mesh } from "./Meshes/mesh.pure";
 import { type SubMesh } from "./Meshes/subMesh.pure";
@@ -90,6 +91,10 @@ import { type Texture } from "./Materials/Textures/texture.pure";
 import { PointerPickingConfiguration } from "./Inputs/pointerPickingConfiguration";
 import { Logger } from "./Misc/logger";
 import { type AbstractEngine } from "./Engines/abstractEngine.pure";
+import { type RenderTargetWrapper } from "./Engines/renderTargetWrapper";
+import { type WebGLRenderTargetWrapper } from "./Engines/WebGL/webGLRenderTargetWrapper";
+import { type WebGLHardwareTexture } from "./Engines/WebGL/webGLHardwareTexture";
+import { type WebGPUHardwareTexture } from "./Engines/WebGPU/webgpuHardwareTexture";
 import { type FrameGraph } from "./FrameGraph/frameGraph";
 import { type IAssetContainer } from "./IAssetContainer";
 
@@ -5162,6 +5167,918 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    /** Whether the scene records the clear of the camera's target instead of issuing it (see _clearCameraTarget) */
+    private _recordingCameraClear = false;
+    /** Whether a clear of the camera's target is recorded, and that clear, with the color, depth and stencil writes of its time */
+    private _cameraClearRecorded = false;
+    private _recordedClearColor: Nullable<Color4> = null;
+    private _recordedClearBackBuffer = false;
+    private _recordedClearDepth = false;
+    private _recordedClearStencil = false;
+    private _recordedClearColorWrite = true;
+    private _recordedClearDepthMask = true;
+    private _recordedClearStencilMask = 0xff;
+    private _recordedClearScissorEnabled = false;
+    private _recordedClearScissorX = 0;
+    private _recordedClearScissorY = 0;
+    private _recordedClearScissorWidth = 0;
+    private _recordedClearScissorHeight = 0;
+
+    /**
+     * @internal
+     * Clears the bound target, which is the camera's, for the scene's clear of the camera's target. When the scene defers that clear
+     * past the camera's render targets, it records it instead, with the color, depth and stencil writes in effect, and issues it later
+     * as recorded (see _issueRecordedCameraClear). The clear observers run, and the clear color and flags are read, where they are
+     * when the clear is not deferred.
+     * @param color the clear color (null: the color is not cleared)
+     * @param backBuffer whether the color is cleared
+     * @param depth whether the depth is cleared
+     * @param stencil whether the stencil is cleared
+     */
+    public _clearCameraTarget(color: Nullable<Color4>, backBuffer: boolean, depth: boolean, stencil: boolean): void {
+        if (this._recordingCameraClear && this._cameraClearRecorded) {
+            // a second clear: both are issued now, as when the clear is not deferred
+            this._recordingCameraClear = false;
+            this._cameraClearRecorded = false;
+            this._issueRecordedCameraClear();
+        }
+        if (!this._recordingCameraClear) {
+            this._engine.clear(color, backBuffer, depth, stencil);
+            return;
+        }
+        const engine = this._engine;
+        this._cameraClearRecorded = true;
+        if (color) {
+            (this._recordedClearColor ??= new Color4()).copyFromFloats(color.r, color.g, color.b, color.a ?? 1);
+        }
+        this._recordedClearBackBuffer = backBuffer && !!color;
+        this._recordedClearDepth = depth;
+        this._recordedClearStencil = stencil;
+        this._recordedClearColorWrite = engine.getColorWrite();
+        this._recordedClearDepthMask = engine.depthCullingState.depthMask;
+        this._recordedClearStencilMask = engine.stencilState.mask;
+        this._recordedClearScissorEnabled = !!engine._currentScissorEnabled;
+        this._recordedClearScissorX = engine._currentScissorX;
+        this._recordedClearScissorY = engine._currentScissorY;
+        this._recordedClearScissorWidth = engine._currentScissorWidth;
+        this._recordedClearScissorHeight = engine._currentScissorHeight;
+    }
+
+    /**
+     * Issues the recorded clear of the camera's target into the bound target, with the color, depth and stencil writes and the scissor
+     * test it was recorded with (a pass may have turned the color writes off, as PCF shadows do, or set a scissor), and gives the bound
+     * target its own writes and scissor test back after it
+     */
+    private _issueRecordedCameraClear(): void {
+        const engine = this._engine;
+        const depthCullingState = engine.depthCullingState;
+        const stencilState = engine.stencilState;
+        const colorWrite = engine.getColorWrite();
+        const depthMask = depthCullingState.depthMask;
+        const stencilMask = stencilState.mask;
+        const scissorEnabled = !!engine._currentScissorEnabled;
+        const scissorX = engine._currentScissorX;
+        const scissorY = engine._currentScissorY;
+        const scissorWidth = engine._currentScissorWidth;
+        const scissorHeight = engine._currentScissorHeight;
+        // set only when it differs: each call is a command on Native
+        const colorWriteChanged = colorWrite !== this._recordedClearColorWrite;
+        const scissorChanged =
+            scissorEnabled !== this._recordedClearScissorEnabled ||
+            (scissorEnabled &&
+                (scissorX !== this._recordedClearScissorX ||
+                    scissorY !== this._recordedClearScissorY ||
+                    scissorWidth !== this._recordedClearScissorWidth ||
+                    scissorHeight !== this._recordedClearScissorHeight));
+        if (colorWriteChanged) {
+            engine.setColorWrite(this._recordedClearColorWrite);
+        }
+        depthCullingState.depthMask = this._recordedClearDepthMask;
+        stencilState.mask = this._recordedClearStencilMask;
+        try {
+            if (scissorChanged) {
+                this._setScissor(
+                    this._recordedClearScissorEnabled,
+                    this._recordedClearScissorX,
+                    this._recordedClearScissorY,
+                    this._recordedClearScissorWidth,
+                    this._recordedClearScissorHeight
+                );
+            }
+            engine.clear(this._recordedClearBackBuffer ? this._recordedClearColor : null, this._recordedClearBackBuffer, this._recordedClearDepth, this._recordedClearStencil);
+        } finally {
+            if (colorWriteChanged) {
+                engine.setColorWrite(colorWrite);
+            }
+            depthCullingState.depthMask = depthMask;
+            stencilState.mask = stencilMask;
+            if (scissorChanged) {
+                this._setScissor(scissorEnabled, scissorX, scissorY, scissorWidth, scissorHeight);
+            }
+        }
+    }
+
+    /**
+     * Sets the engine's scissor test (only called when it was set, so the engine has enableScissor and disableScissor)
+     * @param enabled whether the scissor test is enabled
+     * @param x the x-coordinate of the bottom left corner of the rectangle
+     * @param y the y-coordinate of the bottom left corner of the rectangle
+     * @param width the width of the rectangle
+     * @param height the height of the rectangle
+     */
+    private _setScissor(enabled: boolean, x: number, y: number, width: number, height: number): void {
+        if (enabled) {
+            this._engine.enableScissor(x, y, width, height);
+        } else {
+            this._engine.disableScissor();
+        }
+    }
+
+    /**
+     * Whether the clear of a camera's target may wait for the camera's render targets: the target is a render target that the cameras
+     * use alone, as a WebXR view's is (no material samples it in between), the clear observers of the camera's output, which run where
+     * they run when the clear is not deferred, are known to clear it only, and the camera renders all of the target (not one layer or
+     * face of it, which a bind of another one would not tell from it). Something that draws into the target in a render target's pass
+     * binds it first (see _issueDeferredClearOnBind). The canvas is bound without a bind each time a render target unbinds: a camera
+     * that renders to the canvas clears it first.
+     * @param camera the camera
+     * @returns true if the clear may wait
+     */
+    private _cameraClearMayWait(camera: Camera): boolean {
+        const output = camera.outputRenderTarget;
+        if (!output || camera._multiviewTexture) {
+            return false;
+        }
+        const renderTarget = output.renderTarget;
+        return (
+            output._usedOnlyAsCameraOutput &&
+            !this._mayDrawIntoCameraTarget(output.onClearObservable) &&
+            !(renderTarget && !camera._renderingMultiview && (renderTarget.is2DArray || renderTarget.is3D || renderTarget.isCube))
+        );
+    }
+
+    /**
+     * @internal
+     * Observers that run before a camera's target is cleared (of the camera's view and projection matrix observables,
+     * onBeforeCameraRenderObservable, onBeforeActiveMeshesEvaluationObservable, onAfterActiveMeshesEvaluationObservable,
+     * onBeforeParticlesRenderingObservable, onAfterParticlesRenderingObservable, onBeforeRenderTargetsRenderObservable, of the
+     * onAfterWorldMatrixUpdateObservable of the scene's meshes and transform nodes, of the onBeforeBindObservable and
+     * onAfterUnbindObservable of the render targets the camera renders, and of their object renderers'
+     * onInitRenderingObservable and onFinishRenderingObservable), and the render list predicates of those object renderers, that tell
+     * whether they may draw into the camera's target this time, into the bound target or into the camera's target they bind
+     * themselves: the function returns true if the observer or predicate may. One that is not in this map may draw. An observer that
+     * computes the matrices of a camera tells whether that camera's matrix observers may draw. The camera's target is cleared after
+     * its render targets unless one of them may, else before the first one that may.
+     */
+    public _observersDrawingIntoCameraTarget = new WeakMap<object, () => boolean>();
+
+    /**
+     * @internal
+     * Notified once the camera's render targets have rendered and its target is bound again, before that target is cleared if its
+     * clear was deferred past the render targets, and once the scene's render targets have rendered (in a frame rendered by the
+     * scene's cameras or by a frame graph): it is notified before each onAfterRenderTargetsRenderObservable notification.
+     */
+    public _onRenderTargetsRenderedObservable = new Observable<Scene>();
+
+    /**
+     * @internal
+     * Whether an observer may draw into the bound target (the camera's target, not cleared yet)
+     * @param observable an observable whose observers run before the camera's target is cleared
+     * @returns true if an observer may draw
+     */
+    public _mayDrawIntoCameraTarget(observable: Observable<any>): boolean {
+        const observers = observable.observers;
+        for (let index = 0; index < observers.length; index++) {
+            const observer = observers[index];
+            if (observer._willBeUnregistered) {
+                continue;
+            }
+            const mayDraw = this._observersDrawingIntoCameraTarget.get(observer);
+            if (!mayDraw || mayDraw()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the observers of a camera's view or projection matrix changes may draw into the bound target: they run when the
+     * camera's matrices are computed again (a camera notifies its parent camera's view observers too)
+     * @param camera the camera
+     * @returns true if an observer may draw
+     */
+    public _cameraMatrixObserversMayDraw(camera: Camera): boolean {
+        const parent = camera.parent as Nullable<Camera>;
+        return (
+            this._mayDrawIntoCameraTarget(camera.onViewMatrixChangedObservable) ||
+            this._mayDrawIntoCameraTarget(camera.onProjectionMatrixChangedObservable) ||
+            (!!parent && !!parent.onViewMatrixChangedObservable && this._mayDrawIntoCameraTarget(parent.onViewMatrixChangedObservable))
+        );
+    }
+
+    /**
+     * Whether the particles' observers may draw into the bound target: they run in the evaluation of the active meshes
+     * @returns true if an observer may draw
+     */
+    private _particlesObserversMayDraw(): boolean {
+        return (
+            this.particlesEnabled &&
+            (this._mayDrawIntoCameraTarget(this.onBeforeParticlesRenderingObservable) || this._mayDrawIntoCameraTarget(this.onAfterParticlesRenderingObservable))
+        );
+    }
+
+    /**
+     * The registered observables whose observers may run before a camera's target is cleared: the world matrix observables of the
+     * nodes and the before-compute observables of the skeletons, not disposed, that have observers (an observable unregisters when
+     * its last observer is removed or when it is cleared)
+     */
+    private _registeredObservables: _RegisteredObservable<any>[] = [];
+
+    /**
+     * @internal
+     * Registers an observable that had an observer added, whose observers may run before a camera's target is cleared, in the
+     * update of the camera's transform, in the evaluation of the active meshes or while the render targets render: the world matrix
+     * observable of a node (a parent of the camera, a mesh or its parent) or the before-compute observable of a skeleton. Deciding
+     * whether to defer the clear checks the observers of the registered observables only.
+     * @param observable the observable, not registered
+     */
+    public _addRegisteredObservable(observable: _RegisteredObservable<any>): void {
+        observable._registryIndex = this._registeredObservables.length;
+        this._registeredObservables.push(observable);
+    }
+
+    /**
+     * @internal
+     * Unregisters an observable: it was cleared, its node or skeleton was disposed, or none of its observers is left
+     * @param observable the observable, registered
+     */
+    public _removeRegisteredObservable(observable: _RegisteredObservable<any>): void {
+        const observables = this._registeredObservables;
+        const index = observable._registryIndex;
+        const last = observables.pop()!;
+        if (last !== observable) {
+            observables[index] = last;
+            last._registryIndex = index;
+        }
+        observable._registryIndex = -1;
+    }
+
+    /**
+     * Whether the observers and callbacks of the scene's nodes and skeletons may draw into the bound target: the world matrix
+     * observers of a node that moved, which run when it computes its world matrix, the before-compute observers of a dirty skeleton,
+     * and the scene's custom LOD selector. It checks the registered observables only: its cost follows the observables with
+     * observers, not the scene's size or past subscriptions. An observable unregisters by itself when its last observer is removed,
+     * whether this check runs or not; one whose observers are all about to be removed is forgotten here already. A mesh's LOD level
+     * selection callback is not predicted: the clear comes right before the callback when it runs in the evaluation of the active
+     * meshes (see _clearCameraFrameBufferBeforeCallback), and when a callback binds the camera's target in the pass of a render target
+     * (see _issueDeferredClearOnBind).
+     * @returns true if an observer or a callback may draw
+     */
+    private _nodeObserversMayDraw(): boolean {
+        if (this.customLODSelector !== undefined && this.customLODSelector !== null) {
+            return true;
+        }
+        const observables = this._registeredObservables;
+        for (let index = 0; index < observables.length;) {
+            const observable = observables[index];
+            // not hasObservers(): it stays true after Observer.remove() removed the last observer
+            const observers = observable.observers;
+            let hasObservers = false;
+            for (let observerIndex = 0; observerIndex < observers.length; observerIndex++) {
+                const observer = observers[observerIndex];
+                if (observer._willBeUnregistered) {
+                    continue;
+                }
+                hasObservers = true;
+                const mayDraw = this._observersDrawingIntoCameraTarget.get(observer);
+                if (!mayDraw || mayDraw()) {
+                    return true;
+                }
+            }
+            if (hasObservers) {
+                index++;
+            } else {
+                // the last one takes its index
+                this._removeRegisteredObservable(observable);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the observers of the matrix changes of a camera may draw into its target: the scene's transform is updated for the
+     * camera (for the cameras of its views, when it renders them at once) after its target is bound
+     * @param camera the camera
+     * @returns true if an observer may draw
+     */
+    private _transformObserversMayDrawIntoCameraTarget(camera: Camera): boolean {
+        if (this._cameraMatrixObserversMayDraw(camera)) {
+            return true;
+        }
+        if (camera._renderingMultiview) {
+            for (let index = 0; index < camera._rigCameras.length; index++) {
+                if (this._cameraMatrixObserversMayDraw(camera._rigCameras[index])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @internal
+     * Whether the observers a render target notifies while it is not bound may draw into the camera's target: its bind observers,
+     * its object renderer's init observers and the matrix observers of its own camera, which run before it binds, and its unbind
+     * observers and its object renderer's finish observers, which run after it unbinds, and the observers of its pass, which run
+     * while its target is bound (before and after the render, the clear, before and after the rendering manager's draws). Whatever
+     * target is bound when they run, an observer not known not to draw may bind the camera's target itself (EffectRenderer lets it
+     * select the camera's output), and set a state of the pass (a scissor) that the camera's clear must not find.
+     * @param camera the camera
+     * @param renderTarget the render target about to render
+     * @returns true if an observer may draw into the camera's target
+     */
+    public _renderTargetMayDrawIntoCameraTarget(camera: Camera, renderTarget: RenderTargetTexture): boolean {
+        const renderer = renderTarget._renderer;
+        const ownCamera = renderTarget.activeCamera;
+        return (
+            this._callbackMayDrawIntoCameraTarget(renderer.renderListPredicate) ||
+            this._mayDrawIntoCameraTarget(renderTarget.onBeforeBindObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onInitRenderingObservable) ||
+            (!!ownCamera && ownCamera !== camera && this._cameraMatrixObserversMayDraw(ownCamera)) ||
+            this._mayDrawIntoCameraTarget(renderer.onBeforeRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onBeforeRenderingManagerRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderTarget.onClearObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onAfterRenderingManagerRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onAfterRenderObservable) ||
+            this._mayDrawIntoCameraTarget(renderTarget.onAfterUnbindObservable) ||
+            this._mayDrawIntoCameraTarget(renderer.onFinishRenderingObservable)
+        );
+    }
+
+    /**
+     * Whether a callback of a render target's object renderer that runs before the render target is bound (its render list predicate,
+     * while the camera's target may still be bound) may draw into the camera's target
+     * @param callback the callback, if set
+     * @returns true if it may
+     */
+    private _callbackMayDrawIntoCameraTarget(callback: Nullable<object> | undefined): boolean {
+        if (!callback) {
+            return false;
+        }
+        const mayDraw = this._observersDrawingIntoCameraTarget.get(callback);
+        return !mayDraw || mayDraw();
+    }
+
+    /**
+     * @internal
+     * Notified when the camera's target, whose clear was deferred, is cleared while the camera's render targets render (before a
+     * hook of one of them that may draw into it, or when something binds the camera's target): with true before the clear, and with
+     * false after it. The render targets' time leaves the clear out.
+     */
+    public _onCameraClearInRenderTargetsObservable = new Observable<boolean>();
+
+    /**
+     * The camera whose target's clear is still deferred, while the active meshes are evaluated, a render target of the camera renders
+     * or a step of the camera draw render target stage runs: a callback or a step can then have it cleared, which sets this to null
+     */
+    private _pendingClearCamera: Nullable<Camera> = null;
+    /**
+     * For a step, whether a render target rendered for that camera before the step. After a clear in the evaluation of the active
+     * meshes, whether the camera's target must be bound again before the camera draws.
+     */
+    private _pendingClearTargetsRendered = false;
+    /** Whether the clear of the target of the camera the scene renders is recorded and not issued yet */
+    private _clearDeferred = false;
+    /** That camera's target, and the layer and level of it that the camera binds (as its engine reports them) */
+    private _deferredClearTarget: Nullable<RenderTargetWrapper> = null;
+    private _deferredClearLayer = 0;
+    private _deferredClearLodLevel = 0;
+    /** Outer cameras' deferred clears suspended while a nested _renderForCamera runs; consumed if the nested camera binds the same subresource */
+    private _suspendedDeferredClears: Array<{
+        target: Nullable<RenderTargetWrapper>;
+        layer: number;
+        lodLevel: number;
+        r: number;
+        g: number;
+        b: number;
+        a: number;
+        backBuffer: boolean;
+        depth: boolean;
+        stencil: boolean;
+        colorWrite: boolean;
+        depthMask: boolean;
+        stencilMask: number;
+        scissorEnabled: boolean;
+        scissorX: number;
+        scissorY: number;
+        scissorWidth: number;
+        scissorHeight: number;
+        consumed: boolean;
+    }> = [];
+
+    private _issueSuspendedDeferredClear(record: (typeof this._suspendedDeferredClears)[number], backBuffer: boolean, depth: boolean, stencil: boolean): void {
+        record.backBuffer = record.backBuffer && !backBuffer;
+        record.depth = record.depth && !depth;
+        record.stencil = record.stencil && !stencil;
+        record.consumed = !record.backBuffer && !record.depth && !record.stencil;
+        const savedColor = this._recordedClearColor;
+        const savedR = savedColor?.r ?? 0;
+        const savedG = savedColor?.g ?? 0;
+        const savedB = savedColor?.b ?? 0;
+        const savedA = savedColor?.a ?? 0;
+        const savedBackBuffer = this._recordedClearBackBuffer;
+        const savedDepth = this._recordedClearDepth;
+        const savedStencil = this._recordedClearStencil;
+        const savedColorWrite = this._recordedClearColorWrite;
+        const savedDepthMask = this._recordedClearDepthMask;
+        const savedStencilMask = this._recordedClearStencilMask;
+        const savedScissorEnabled = this._recordedClearScissorEnabled;
+        const savedScissorX = this._recordedClearScissorX;
+        const savedScissorY = this._recordedClearScissorY;
+        const savedScissorWidth = this._recordedClearScissorWidth;
+        const savedScissorHeight = this._recordedClearScissorHeight;
+        if (backBuffer) {
+            (this._recordedClearColor ??= new Color4()).copyFromFloats(record.r, record.g, record.b, record.a);
+        }
+        this._recordedClearBackBuffer = backBuffer;
+        this._recordedClearDepth = depth;
+        this._recordedClearStencil = stencil;
+        this._recordedClearColorWrite = record.colorWrite;
+        this._recordedClearDepthMask = record.depthMask;
+        this._recordedClearStencilMask = record.stencilMask;
+        this._recordedClearScissorEnabled = record.scissorEnabled;
+        this._recordedClearScissorX = record.scissorX;
+        this._recordedClearScissorY = record.scissorY;
+        this._recordedClearScissorWidth = record.scissorWidth;
+        this._recordedClearScissorHeight = record.scissorHeight;
+        const observable = this._onCameraClearInRenderTargetsObservable;
+        const timed = observable.hasObservers();
+        if (timed) {
+            observable.notifyObservers(true);
+        }
+        try {
+            this._issueRecordedCameraClear();
+        } finally {
+            if (timed) {
+                observable.notifyObservers(false);
+            }
+            savedColor?.copyFromFloats(savedR, savedG, savedB, savedA);
+            this._recordedClearColor = savedColor;
+            this._recordedClearBackBuffer = savedBackBuffer;
+            this._recordedClearDepth = savedDepth;
+            this._recordedClearStencil = savedStencil;
+            this._recordedClearColorWrite = savedColorWrite;
+            this._recordedClearDepthMask = savedDepthMask;
+            this._recordedClearStencilMask = savedStencilMask;
+            this._recordedClearScissorEnabled = savedScissorEnabled;
+            this._recordedClearScissorX = savedScissorX;
+            this._recordedClearScissorY = savedScissorY;
+            this._recordedClearScissorWidth = savedScissorWidth;
+            this._recordedClearScissorHeight = savedScissorHeight;
+        }
+    }
+
+    private static readonly _DeferredClearMaskBackBuffer = 1;
+    private static readonly _DeferredClearMaskDepth = 2;
+    private static readonly _DeferredClearMaskStencil = 4;
+
+    private static _SameInternalTexture(a: Nullable<InternalTexture>, b: Nullable<InternalTexture>): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b) {
+            return false;
+        }
+        const aResource = a._hardwareTexture?.underlyingResource;
+        return aResource != null && aResource === b._hardwareTexture?.underlyingResource;
+    }
+
+    private static _SameMsaaTexture(a: Nullable<InternalTexture>, b: Nullable<InternalTexture>, index = 0): boolean {
+        if (!a || !b) {
+            return false;
+        }
+        const aHw = a._hardwareTexture as Nullable<Partial<WebGPUHardwareTexture> & Partial<WebGLHardwareTexture>>;
+        const bHw = b._hardwareTexture as Nullable<Partial<WebGPUHardwareTexture> & Partial<WebGLHardwareTexture>>;
+        if (!aHw || !bHw) {
+            return false;
+        }
+        // WebGPU: MSAA GPUTextures are owned per WebGPUHardwareTexture and indexed by layer/face/depthSlice (0 for depth/stencil).
+        if (typeof aHw.getMSAATexture === "function" && typeof bHw.getMSAATexture === "function") {
+            if (aHw === bHw) {
+                return true;
+            }
+            const aExisting = aHw._getExistingMSAATexture?.(index);
+            return aExisting != null && aExisting === bHw._getExistingMSAATexture?.(index);
+        }
+        // WebGL: shared auto-managed MSAA renderbuffer attached to separate _MSAAFramebuffers via setTexture/setDepthStencilTexture.
+        if (a._autoMSAAManagement && b._autoMSAAManagement && typeof aHw.getMSAARenderBuffer === "function" && typeof bHw.getMSAARenderBuffer === "function") {
+            const aRb = aHw.getMSAARenderBuffer(index);
+            return aRb != null && aRb === bHw.getMSAARenderBuffer(index);
+        }
+        return false;
+    }
+
+    private static _GetWebGLMsaaDepthRenderBuffer(wrapper: RenderTargetWrapper): Nullable<WebGLRenderbuffer> {
+        const glWrapper = wrapper as Partial<WebGLRenderTargetWrapper>;
+        if (glWrapper._msaaDepthStencilBuffer !== undefined) {
+            return glWrapper._msaaDepthStencilBuffer;
+        }
+        if (glWrapper._depthStencilBuffer) {
+            return glWrapper._depthStencilBuffer;
+        }
+        const depthTex = wrapper._depthStencilTexture;
+        if (depthTex?._autoMSAAManagement) {
+            const hw = depthTex._hardwareTexture as Nullable<Partial<WebGLHardwareTexture>>;
+            return hw?.getMSAARenderBuffer?.(0) ?? null;
+        }
+        return null;
+    }
+
+    private static _GetWebGLMsaaDepthHasStencil(wrapper: RenderTargetWrapper): boolean {
+        const glWrapper = wrapper as Partial<WebGLRenderTargetWrapper>;
+        if (glWrapper._msaaDepthStencilBuffer !== undefined) {
+            return !!glWrapper._msaaDepthStencilHasStencil;
+        }
+        if (glWrapper._depthStencilBuffer) {
+            return wrapper._generateStencilBuffer;
+        }
+        const depthTex = wrapper._depthStencilTexture;
+        if (depthTex?._autoMSAAManagement) {
+            return wrapper._depthStencilTextureWithStencil;
+        }
+        return wrapper._generateStencilBuffer;
+    }
+
+    private static _SharesColorAttachments(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>, boundLayer = 0): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b || a.samples !== b.samples) {
+            return false;
+        }
+        const aGL = a as Partial<WebGLRenderTargetWrapper>;
+        const bGL = b as Partial<WebGLRenderTargetWrapper>;
+        const aColorArray = aGL._colorTextureArray;
+        const bColorArray = bGL._colorTextureArray;
+        if (aColorArray || bColorArray) {
+            return aColorArray != null && aColorArray === bColorArray;
+        }
+        if (a.samples > 1) {
+            const aMsaaFb = aGL._MSAAFramebuffer;
+            const bMsaaFb = bGL._MSAAFramebuffer;
+            if (aMsaaFb != null && aMsaaFb === bMsaaFb) {
+                return true;
+            }
+        }
+        const aTextures = a.textures;
+        const bTextures = b.textures;
+        const aCount = aTextures?.length ?? 0;
+        const bCount = bTextures?.length ?? 0;
+        if (aCount === 0 || aCount !== bCount) {
+            return false;
+        }
+        const aLayers = a.layerIndices;
+        const bLayers = b.layerIndices;
+        const aFaces = a.faceIndices;
+        const bFaces = b.faceIndices;
+        let hasColor = false;
+        for (let i = 0; i < aCount; i++) {
+            const aTex = aTextures![i];
+            const bTex = bTextures![i];
+            if ((aLayers || bLayers) && (aLayers?.[i] ?? 0) !== (bLayers?.[i] ?? 0)) {
+                return false;
+            }
+            if ((aFaces || bFaces) && (aFaces?.[i] ?? 0) !== (bFaces?.[i] ?? 0)) {
+                return false;
+            }
+            if (a.samples > 1) {
+                const aMsaaIndex = a.isMulti ? (aTex?.is3D ? (aLayers?.[i] ?? 0) : a.getBaseArrayLayer(i)) : boundLayer;
+                const bMsaaIndex = b.isMulti ? (bTex?.is3D ? (bLayers?.[i] ?? 0) : b.getBaseArrayLayer(i)) : boundLayer;
+                if (aMsaaIndex !== bMsaaIndex || !Scene._SameMsaaTexture(aTex, bTex, aMsaaIndex)) {
+                    return false;
+                }
+            } else if (!Scene._SameInternalTexture(aTex, bTex)) {
+                return false;
+            }
+            if (aTex) {
+                hasColor = true;
+            }
+        }
+        return hasColor;
+    }
+
+    private static _SharesDepthStencilAttachment(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b || a.samples !== b.samples) {
+            return false;
+        }
+        const aGL = a as Partial<WebGLRenderTargetWrapper>;
+        const bGL = b as Partial<WebGLRenderTargetWrapper>;
+        if (aGL._depthStencilTextureArray || bGL._depthStencilTextureArray) {
+            return aGL._depthStencilTextureArray != null && aGL._depthStencilTextureArray === bGL._depthStencilTextureArray;
+        }
+        const aDepth = a._depthStencilTexture;
+        const bDepth = b._depthStencilTexture;
+        if (a.samples > 1) {
+            if (aGL._MSAAFramebuffer || bGL._MSAAFramebuffer) {
+                if (aGL._MSAAFramebuffer != null && aGL._MSAAFramebuffer === bGL._MSAAFramebuffer) {
+                    return true;
+                }
+                const aMsaaDepth = Scene._GetWebGLMsaaDepthRenderBuffer(a);
+                const bMsaaDepth = Scene._GetWebGLMsaaDepthRenderBuffer(b);
+                if (aMsaaDepth || bMsaaDepth) {
+                    return aMsaaDepth != null && aMsaaDepth === bMsaaDepth && Scene._GetWebGLMsaaDepthHasStencil(a) === Scene._GetWebGLMsaaDepthHasStencil(b);
+                }
+                return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
+            }
+            if (aDepth || bDepth) {
+                return a._depthStencilTextureWithStencil === b._depthStencilTextureWithStencil && Scene._SameMsaaTexture(aDepth, bDepth, 0);
+            }
+            return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
+        }
+        // Single-sample: WebGL bindFramebuffer attaches _depthStencilTexture over any stale _depthStencilBuffer left by shareDepth,
+        // so check _depthStencilTexture before _depthStencilBuffer.
+        if (aDepth || bDepth) {
+            return a._depthStencilTextureWithStencil === b._depthStencilTextureWithStencil && Scene._SameInternalTexture(aDepth, bDepth);
+        }
+        if (aGL._depthStencilBuffer || bGL._depthStencilBuffer) {
+            return aGL._depthStencilBuffer != null && aGL._depthStencilBuffer === bGL._depthStencilBuffer && a._generateStencilBuffer === b._generateStencilBuffer;
+        }
+        // Two wrappers that each generate their own depth/stencil storage without a backend-confirmed shared buffer cannot share depth/stencil
+        return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
+    }
+
+    private static _MatchDeferredClearAttachments(
+        renderTarget: Nullable<RenderTargetWrapper>,
+        layer: number,
+        lodLevel: number,
+        target: Nullable<RenderTargetWrapper>,
+        targetLayer: number,
+        targetLodLevel: number,
+        backBuffer: boolean,
+        depth: boolean,
+        stencil: boolean
+    ): number {
+        if (layer !== targetLayer || lodLevel !== targetLodLevel) {
+            return 0;
+        }
+        const canClearDepth = depth && !renderTarget?.depthReadOnly;
+        const canClearStencil = stencil && !renderTarget?.stencilReadOnly;
+        if (renderTarget === target) {
+            return (
+                (backBuffer ? Scene._DeferredClearMaskBackBuffer : 0) |
+                (canClearDepth ? Scene._DeferredClearMaskDepth : 0) |
+                (canClearStencil ? Scene._DeferredClearMaskStencil : 0)
+            );
+        }
+        let mask = 0;
+        if (backBuffer && Scene._SharesColorAttachments(renderTarget, target, layer)) {
+            mask |= Scene._DeferredClearMaskBackBuffer;
+        }
+        if ((canClearDepth || canClearStencil) && Scene._SharesDepthStencilAttachment(renderTarget, target)) {
+            if (canClearDepth) {
+                mask |= Scene._DeferredClearMaskDepth;
+            }
+            if (canClearStencil) {
+                mask |= Scene._DeferredClearMaskStencil;
+            }
+        }
+        return mask;
+    }
+
+    private _chainFramebufferBoundListener(
+        previous: Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void>,
+        listener: (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void
+    ): (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void {
+        if (!previous || previous === listener || previous === this._issueDeferredClearOnBind || previous === this._issueSuspendedClearOnBind) {
+            return listener;
+        }
+        return (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => {
+            previous(renderTarget, layer, lodLevel);
+            listener(renderTarget, layer, lodLevel);
+        };
+    }
+
+    private _issueSuspendedClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void => {
+        for (let index = 0; index < this._suspendedDeferredClears.length; index++) {
+            const record = this._suspendedDeferredClears[index];
+            if (record.consumed) {
+                continue;
+            }
+            const mask = Scene._MatchDeferredClearAttachments(
+                renderTarget,
+                layer,
+                lodLevel,
+                record.target,
+                record.layer,
+                record.lodLevel,
+                record.backBuffer,
+                record.depth,
+                record.stencil
+            );
+            if (mask !== 0) {
+                this._issueSuspendedDeferredClear(
+                    record,
+                    (mask & Scene._DeferredClearMaskBackBuffer) !== 0,
+                    (mask & Scene._DeferredClearMaskDepth) !== 0,
+                    (mask & Scene._DeferredClearMaskStencil) !== 0
+                );
+            }
+        }
+    };
+
+    /**
+     * Issues the deferred clear of the camera's target when something binds that target, at the layer and level that the camera binds,
+     * while the camera's render targets render (a hook in a render target's pass, which binds the camera's output to draw into it, or
+     * to read it): no list of such hooks is kept. While the clear is recorded, records the camera's own bind instead.
+     * @param renderTarget the render target just bound
+     * @param layer the layer of its texture that is bound
+     * @param lodLevel the level that is bound
+     */
+    private _issueDeferredClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void => {
+        this._issueSuspendedClearOnBind(renderTarget, layer, lodLevel);
+        if (this._recordingCameraClear) {
+            if (!this._deferredClearTarget) {
+                this._deferredClearTarget = renderTarget;
+                this._deferredClearLayer = layer;
+                this._deferredClearLodLevel = lodLevel;
+            }
+            return;
+        }
+        if (this._clearDeferred) {
+            const mask = Scene._MatchDeferredClearAttachments(
+                renderTarget,
+                layer,
+                lodLevel,
+                this._deferredClearTarget,
+                this._deferredClearLayer,
+                this._deferredClearLodLevel,
+                this._recordedClearBackBuffer,
+                this._recordedClearDepth,
+                this._recordedClearStencil
+            );
+            if (mask === 0) {
+                return;
+            }
+            const clearBackBuffer = (mask & Scene._DeferredClearMaskBackBuffer) !== 0;
+            const clearDepth = (mask & Scene._DeferredClearMaskDepth) !== 0;
+            const clearStencil = (mask & Scene._DeferredClearMaskStencil) !== 0;
+            const remainingBackBuffer = this._recordedClearBackBuffer && !clearBackBuffer;
+            const remainingDepth = this._recordedClearDepth && !clearDepth;
+            const remainingStencil = this._recordedClearStencil && !clearStencil;
+            this._recordedClearBackBuffer = clearBackBuffer;
+            this._recordedClearDepth = clearDepth;
+            this._recordedClearStencil = clearStencil;
+            this._clearDeferred = false;
+            const observable = this._onCameraClearInRenderTargetsObservable;
+            const timed = observable.hasObservers();
+            if (timed) {
+                observable.notifyObservers(true);
+            }
+            try {
+                this._issueRecordedCameraClear();
+            } finally {
+                this._recordedClearBackBuffer = remainingBackBuffer;
+                this._recordedClearDepth = remainingDepth;
+                this._recordedClearStencil = remainingStencil;
+                this._clearDeferred = remainingBackBuffer || remainingDepth || remainingStencil;
+                if (timed) {
+                    observable.notifyObservers(false);
+                }
+            }
+        }
+    };
+
+    /**
+     * @internal
+     * Notified when the camera's target, whose clear was deferred, is cleared while the active meshes are evaluated (before a mesh's
+     * LOD level selection callback): with true before the clear, and with false after it. The time of the evaluation leaves the
+     * clear out.
+     */
+    public _onCameraClearInActiveMeshesEvaluationObservable = new Observable<boolean>();
+
+    /**
+     * @internal
+     * Clears the camera's target, if its clear is still deferred, right before a callback that runs in the evaluation of the active
+     * meshes and may draw into it (a mesh's LOD level selection callback): the clear follows the callbacks that run, with no list,
+     * count or history of them to maintain. In the pass of a render target, the camera's target is not bound: a callback that binds
+     * it has it cleared then (see _issueDeferredClearOnBind). The caller reads the callback again after the clear.
+     */
+    public _clearCameraFrameBufferBeforeCallback(): void {
+        const camera = this._pendingClearCamera;
+        if (camera && this._clearDeferred && !this._intermediateRendering) {
+            this._pendingClearCamera = null;
+            const observable = this._onCameraClearInActiveMeshesEvaluationObservable;
+            const timed = observable.hasObservers();
+            if (timed) {
+                observable.notifyObservers(true);
+            }
+            this._pendingClearTargetsRendered = this._clearPendingCameraFrameBuffer(camera, false, false);
+            if (timed) {
+                observable.notifyObservers(false);
+            }
+        }
+    }
+
+    /**
+     * @internal
+     * For a step of the camera draw render target stage, right before it renders a render target (after deciding to render it):
+     * clears the camera's target first if its clear is still deferred and a hook of the render target may draw into it
+     * @param renderTarget the render target about to render
+     * @param targetsRendered whether the step rendered a render target already
+     */
+    public _clearCameraFrameBufferBeforeRenderTarget(renderTarget: RenderTargetTexture, targetsRendered: boolean): void {
+        const camera = this._pendingClearCamera;
+        // not again once a bind issued it
+        if (camera && this._clearDeferred) {
+            if (this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
+                this._pendingClearCamera = null;
+                this._clearPendingCameraFrameBuffer(camera, this._pendingClearTargetsRendered || targetsRendered, true);
+            }
+        }
+    }
+
+    /**
+     * Renders a render target of the camera while the clear of the camera's target is still deferred: what binds the camera's target
+     * in its pass has the target cleared first (see _issueDeferredClearOnBind)
+     * @param renderTarget the render target
+     * @param useCameraPostProcess whether the render target uses the camera's post processes
+     * @returns true if the clear is still deferred
+     */
+    private _renderRenderTargetBeforeCameraClear(renderTarget: RenderTargetTexture, useCameraPostProcess: boolean): boolean {
+        const engine = this._engine;
+        const onFramebufferBound = engine._onFramebufferBound;
+        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
+        try {
+            renderTarget.render(useCameraPostProcess, this.dumpNextRenderTargets);
+            return this._clearDeferred;
+        } finally {
+            // also when the rendering throws: no request outlives it
+            engine._onFramebufferBound = onFramebufferBound;
+        }
+    }
+
+    /**
+     * Clears the camera's target, whose clear was deferred, before a hook that may draw into it: binds it again first if needed, and
+     * issues the recorded clear (no observer runs, and no state of the scene is read). When no render target was bound (a render target
+     * that rendered leaves none bound), the camera's target is bound for the clear only: the hook finds the default framebuffer bound,
+     * as it did when the target was cleared before the render targets. Another render target left bound is not bound again after the
+     * clear (the engine does not track its face, layer and level).
+     * @param camera the camera
+     * @param targetsRendered whether a render target rendered already
+     * @param inRenderTargets whether the camera's render targets are rendering (the clear is left out of their time)
+     * @returns true if the default framebuffer is bound again: the camera's target must be bound before the camera draws
+     */
+    private _clearPendingCameraFrameBuffer(camera: Camera, targetsRendered: boolean, inRenderTargets: boolean): boolean {
+        const engine = this._engine;
+        this._clearDeferred = false;
+        const timed = inRenderTargets && this._onCameraClearInRenderTargetsObservable.hasObservers();
+        if (timed) {
+            this._onCameraClearInRenderTargetsObservable.notifyObservers(true);
+        }
+        const defaultFrameBufferWasBound = !engine._currentRenderTarget;
+        let restoreDefaultFrameBuffer: boolean;
+        try {
+            if (targetsRendered || this._mustBindCameraFrameBufferAgain(camera)) {
+                this._bindFrameBuffer(this._activeCamera, false);
+            }
+            this._issueRecordedCameraClear();
+        } finally {
+            restoreDefaultFrameBuffer = defaultFrameBufferWasBound && !!engine._currentRenderTarget;
+            if (restoreDefaultFrameBuffer) {
+                engine.restoreDefaultFramebuffer();
+            }
+            if (timed) {
+                this._onCameraClearInRenderTargetsObservable.notifyObservers(false);
+            }
+        }
+        return restoreDefaultFrameBuffer;
+    }
+
+    /**
+     * Whether the camera's target must be bound again before its deferred clear, when no render target rendered
+     * @param camera the camera
+     * @returns true if another target is bound (the clear of a target with layers or faces that the camera renders one of is not
+     * deferred, see _cameraClearMayWait)
+     */
+    private _mustBindCameraFrameBufferAgain(camera: Camera): boolean {
+        if (this._useCurrentFrameBuffer) {
+            return false;
+        }
+        const expectedTarget = camera._multiviewTexture?.renderTarget ?? camera.outputRenderTarget?.renderTarget ?? null;
+        if (this._engine._currentRenderTarget !== expectedTarget) {
+            return true;
+        }
+        return (
+            this._deferredClearTarget !== null &&
+            this._deferredClearTarget === expectedTarget &&
+            (this._engine._currentRenderTargetLayer !== this._deferredClearLayer || this._engine._currentRenderTargetLodLevel !== this._deferredClearLodLevel)
+        );
+    }
+
     private _clearFrameBuffer(camera: Nullable<Camera>) {
         // we assume the framebuffer currently bound is the right one
         if (camera && camera._multiviewTexture) {
@@ -5172,7 +6089,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
                 if (this.autoClear) {
-                    this._engine.clear(rtt.clearColor || this._clearColor, !rtt._cleared, true, true);
+                    this._clearCameraTarget(rtt.clearColor || this._clearColor, !rtt._cleared, true, true);
                 }
                 rtt._cleared = true;
             }
@@ -5181,7 +6098,79 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._defaultFrameBufferCleared = true;
                 this._clear();
             } else {
-                this._engine.clear(null, false, true, true);
+                this._clearCameraTarget(null, false, true, true);
+            }
+        }
+    }
+
+    /**
+     * Renders a camera while the clear of another camera's target is deferred (from a step of that camera's camera draw render
+     * target stage): the record of that clear is kept for that camera, and its bind listener is off meanwhile
+     * @param camera the camera to render
+     * @param rigParent the camera's rig parent, if any
+     * @param bindFrameBuffer whether the camera's target is bound
+     */
+    private _renderForCameraInDeferredClear(camera: Camera, rigParent: Camera | undefined, bindFrameBuffer: boolean): void {
+        const engine = this._engine;
+        const onFramebufferBound = engine._onFramebufferBound;
+        const color = this._recordedClearColor;
+        const record = {
+            target: this._deferredClearTarget,
+            layer: this._deferredClearLayer,
+            lodLevel: this._deferredClearLodLevel,
+            r: color?.r ?? 0,
+            g: color?.g ?? 0,
+            b: color?.b ?? 0,
+            a: color?.a ?? 0,
+            backBuffer: this._recordedClearBackBuffer,
+            depth: this._recordedClearDepth,
+            stencil: this._recordedClearStencil,
+            colorWrite: this._recordedClearColorWrite,
+            depthMask: this._recordedClearDepthMask,
+            stencilMask: this._recordedClearStencilMask,
+            scissorEnabled: this._recordedClearScissorEnabled,
+            scissorX: this._recordedClearScissorX,
+            scissorY: this._recordedClearScissorY,
+            scissorWidth: this._recordedClearScissorWidth,
+            scissorHeight: this._recordedClearScissorHeight,
+            consumed: false,
+        };
+        this._clearDeferred = false;
+        this._deferredClearTarget = null;
+        // Keep the outer deferred clear eligible to run if the nested camera binds or reuses the same output subresource
+        this._suspendedDeferredClears.push(record);
+        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueSuspendedClearOnBind);
+        try {
+            if (!bindFrameBuffer || this._useCurrentFrameBuffer) {
+                this._issueSuspendedClearOnBind(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
+            }
+            this._renderForCamera(camera, rigParent, bindFrameBuffer);
+        } finally {
+            this._suspendedDeferredClears.pop();
+            engine._onFramebufferBound = onFramebufferBound;
+            // Always restore the outer camera's recorded target/layer/lod snapshot so _mustBindCameraFrameBufferAgain
+            // can still detect a layer/lod mismatch on the same wrapper even after the nested camera consumed the clear.
+            this._deferredClearTarget = record.target;
+            this._deferredClearLayer = record.layer;
+            this._deferredClearLodLevel = record.lodLevel;
+            if (!record.consumed) {
+                this._clearDeferred = true;
+                if (record.backBuffer) {
+                    (this._recordedClearColor ??= new Color4()).copyFromFloats(record.r, record.g, record.b, record.a);
+                }
+                this._recordedClearBackBuffer = record.backBuffer;
+                this._recordedClearDepth = record.depth;
+                this._recordedClearStencil = record.stencil;
+                this._recordedClearColorWrite = record.colorWrite;
+                this._recordedClearDepthMask = record.depthMask;
+                this._recordedClearStencilMask = record.stencilMask;
+                this._recordedClearScissorEnabled = record.scissorEnabled;
+                this._recordedClearScissorX = record.scissorX;
+                this._recordedClearScissorY = record.scissorY;
+                this._recordedClearScissorWidth = record.scissorWidth;
+                this._recordedClearScissorHeight = record.scissorHeight;
+            } else {
+                this._clearDeferred = false;
             }
         }
     }
@@ -5193,6 +6182,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      */
     public _renderForCamera(camera: Camera, rigParent?: Camera, bindFrameBuffer = true): void {
         if (camera && camera._skipRendering) {
+            return;
+        }
+        if (this._clearDeferred) {
+            this._renderForCameraInDeferredClear(camera, rigParent, bindFrameBuffer);
             return;
         }
 
@@ -5212,125 +6205,260 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.resetCachedMaterial();
         this._renderId++;
 
-        if (!this.prePass && bindFrameBuffer) {
-            let skipInitialClear = true;
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                skipInitialClear = camera.outputRenderTarget.skipInitialClear;
-                if (this.autoClear) {
-                    this._defaultFrameBufferCleared = false;
-                    camera.outputRenderTarget.skipInitialClear = false;
-                }
-            }
-            this._bindFrameBuffer(this._activeCamera);
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                camera.outputRenderTarget.skipInitialClear = skipInitialClear;
-            }
-        }
-
-        this.updateTransformMatrix();
-
-        this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
-
-        // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
-
-        // Meshes
-        this._evaluateActiveMeshes();
-
-        // Software skinning
-        for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
-            const mesh = this._softwareSkinnedMeshes.data[softwareSkinnedMeshIndex];
-
-            mesh.applySkeleton(<Skeleton>mesh.skeleton);
-        }
-
-        // Render targets
-        this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
-
-        this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
-
-        if (camera.customRenderTargets && camera.customRenderTargets.length > 0) {
-            this._renderTargets.concatWithNoDuplicate(camera.customRenderTargets);
-        }
-
-        if (rigParent && rigParent.customRenderTargets && rigParent.customRenderTargets.length > 0) {
-            this._renderTargets.concatWithNoDuplicate(rigParent.customRenderTargets);
-        }
-
-        if (this.environmentTexture && this.environmentTexture.isRenderTarget) {
-            this._renderTargets.pushNoDuplicate(this.environmentTexture as RenderTargetTexture);
-        }
-
-        // Collects render targets from external components.
-        for (const step of this._gatherActiveCameraRenderTargetsStage) {
-            step.action(this._renderTargets);
-        }
-
+        // The camera's target is cleared after the camera's render targets render (shadow maps, a refraction background): clearing
+        // it first ends its render pass before them, which makes a tiled GPU store the target and load it back. The clear is recorded
+        // here (its observers run, and its color is read, here) and issued later, unless an observer may draw into the target before
+        // the render targets, or something may read it (see _cameraClearMayWait), or with snapshot rendering, which records the passes
+        // as they are bound. It is then issued before the first hook that may draw into the target, each hook being checked right
+        // before it runs (an earlier one may change whether it draws).
+        // Whether the camera's target must be bound again before the camera draws
         let needRebind = false;
-        if (this.renderTargetsEnabled) {
-            this._intermediateRendering = true;
+        let recordedDeferredClear = false;
+        const prevDeferredClearTarget = this._deferredClearTarget;
+        const prevDeferredClearLayer = this._deferredClearLayer;
+        const prevDeferredClearLodLevel = this._deferredClearLodLevel;
+        this._deferredClearTarget = null;
+        this._deferredClearLayer = 0;
+        this._deferredClearLodLevel = 0;
+        try {
+            if ((!bindFrameBuffer || this._useCurrentFrameBuffer) && engine._onFramebufferBound) {
+                engine._onFramebufferBound(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
+            }
+            if (!this.prePass && bindFrameBuffer) {
+                const deferClear = !(
+                    engine.snapshotRendering ||
+                    // no render target renders: deferring the clear cannot help
+                    !this.renderTargetsEnabled ||
+                    // the target bound by the caller would not be bound again after the render targets
+                    this._useCurrentFrameBuffer ||
+                    !this._cameraClearMayWait(camera) ||
+                    this._transformObserversMayDrawIntoCameraTarget(camera) ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable) ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
+                    this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
+                    this._particlesObserversMayDraw() ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable) ||
+                    this._nodeObserversMayDraw()
+                );
+                let skipInitialClear = true;
+                if (camera._renderingMultiview && camera.outputRenderTarget) {
+                    skipInitialClear = camera.outputRenderTarget.skipInitialClear;
+                    if (this.autoClear) {
+                        this._defaultFrameBufferCleared = false;
+                        camera.outputRenderTarget.skipInitialClear = false;
+                    }
+                }
+                this._cameraClearRecorded = false;
+                this._recordingCameraClear = deferClear;
+                this._deferredClearTarget = null;
+                const onFramebufferBound = engine._onFramebufferBound;
+                if (deferClear) {
+                    // records the target, layer and level the camera binds
+                    engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
+                }
+                try {
+                    this._bindFrameBuffer(this._activeCamera);
+                } finally {
+                    this._recordingCameraClear = false;
+                    engine._onFramebufferBound = onFramebufferBound;
+                }
+                if (camera._renderingMultiview && camera.outputRenderTarget) {
+                    camera.outputRenderTarget.skipInitialClear = skipInitialClear;
+                }
+                // nothing to issue later if nothing was to be cleared
+                recordedDeferredClear = this._cameraClearRecorded;
+                this._clearDeferred = recordedDeferredClear;
+            }
 
-            let currentBoundingBoxMeshList: Array<BoundingBox> | undefined;
+            this.updateTransformMatrix();
 
-            if (this._renderTargets.length > 0) {
-                Tools.StartPerformanceCounter("Render targets", this._renderTargets.length > 0);
+            // A matrix observer may have changed what a before-camera observer does (dirtied a GUI texture, which then renders)
+            if (this._clearDeferred && this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable)) {
+                needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
+            }
 
-                // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
-                const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+            this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
 
-                for (let renderIndex = 0; renderIndex < this._renderTargets.length; renderIndex++) {
-                    const renderTarget = this._renderTargets.data[renderIndex];
-                    if (renderTarget._shouldRender()) {
-                        this._renderId++;
-                        const hasSpecialRenderTargetCamera = renderTarget.activeCamera && renderTarget.activeCamera !== this.activeCamera;
-                        if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
-                            // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which will be reset/updated when processing this target
-                            currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
-                            currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+            // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
+            this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
+
+            if (
+                this._clearDeferred &&
+                (this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
+                    this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
+                    this._particlesObserversMayDraw())
+            ) {
+                needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
+            }
+
+            // Meshes
+            if (this._clearDeferred) {
+                // A LOD level selection callback that runs has the target cleared first: see _clearCameraFrameBufferBeforeCallback
+                const pendingClearCamera = this._pendingClearCamera;
+                const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
+                this._pendingClearCamera = camera;
+                try {
+                    this._evaluateActiveMeshes();
+                    if (this._pendingClearCamera !== camera) {
+                        needRebind = this._pendingClearTargetsRendered;
+                    }
+                } finally {
+                    // also when the evaluation throws: no request outlives the camera's rendering
+                    this._pendingClearCamera = pendingClearCamera;
+                    this._pendingClearTargetsRendered = pendingClearTargetsRendered;
+                }
+            } else {
+                this._evaluateActiveMeshes();
+            }
+
+            // Software skinning
+            for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
+                const mesh = this._softwareSkinnedMeshes.data[softwareSkinnedMeshIndex];
+
+                mesh.applySkeleton(<Skeleton>mesh.skeleton);
+            }
+
+            // Render targets
+            if (this._clearDeferred && this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)) {
+                needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
+            }
+            this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
+
+            this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
+
+            if (camera.customRenderTargets && camera.customRenderTargets.length > 0) {
+                this._renderTargets.concatWithNoDuplicate(camera.customRenderTargets);
+            }
+
+            if (rigParent && rigParent.customRenderTargets && rigParent.customRenderTargets.length > 0) {
+                this._renderTargets.concatWithNoDuplicate(rigParent.customRenderTargets);
+            }
+
+            if (this.environmentTexture && this.environmentTexture.isRenderTarget) {
+                this._renderTargets.pushNoDuplicate(this.environmentTexture as RenderTargetTexture);
+            }
+
+            // Collects render targets from external components.
+            for (const step of this._gatherActiveCameraRenderTargetsStage) {
+                step.action(this._renderTargets);
+            }
+
+            if (this.renderTargetsEnabled) {
+                this._intermediateRendering = true;
+
+                let currentBoundingBoxMeshList: Array<BoundingBox> | undefined;
+
+                if (this._renderTargets.length > 0) {
+                    Tools.StartPerformanceCounter("Render targets", this._renderTargets.length > 0);
+
+                    // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+                    const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+
+                    for (let renderIndex = 0; renderIndex < this._renderTargets.length; renderIndex++) {
+                        const renderTarget = this._renderTargets.data[renderIndex];
+                        if (renderTarget._shouldRender()) {
+                            if (this._clearDeferred && this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
+                                // Clear the camera's target before the render target's observers run: they find bound what an earlier
+                                // render target left bound
+                                this._clearPendingCameraFrameBuffer(camera, needRebind, true);
+                            }
+                            this._renderId++;
+                            const hasSpecialRenderTargetCamera = renderTarget.activeCamera && renderTarget.activeCamera !== this.activeCamera;
+                            if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
+                                // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which will be reset/updated when processing this target
+                                currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
+                                currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+                            }
+                            if (this._clearDeferred) {
+                                this._renderRenderTargetBeforeCameraClear(renderTarget, <boolean>hasSpecialRenderTargetCamera);
+                            } else {
+                                renderTarget.render(<boolean>hasSpecialRenderTargetCamera, this.dumpNextRenderTargets);
+                            }
+                            needRebind = true;
                         }
-                        renderTarget.render(<boolean>hasSpecialRenderTargetCamera, this.dumpNextRenderTargets);
-                        needRebind = true;
+                    }
+
+                    if (boundingBoxRenderer && currentBoundingBoxMeshList) {
+                        boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
+                        boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
+                    }
+
+                    Tools.EndPerformanceCounter("Render targets", this._renderTargets.length > 0);
+
+                    this._renderId++;
+                }
+
+                if (this._cameraDrawRenderTargetStage.length > 0) {
+                    // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+                    const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+
+                    if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
+                        // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which can be reset/updated during the loop below
+                        currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
+                        currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+                    }
+
+                    // A step clears the camera's target, if its clear is still deferred, right before it renders a render target with a hook
+                    // that may draw into it (an effect layer's blur observers): see _clearCameraFrameBufferBeforeRenderTarget, and when
+                    // something binds the camera's target (see _issueDeferredClearOnBind). A camera that a step renders restores the state of
+                    // this one unless it consumed the same output subresource.
+                    const pendingClearCamera = this._pendingClearCamera;
+                    const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
+                    const onFramebufferBound = engine._onFramebufferBound;
+                    if (this._clearDeferred) {
+                        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
+                    }
+                    try {
+                        for (const step of this._cameraDrawRenderTargetStage) {
+                            this._pendingClearCamera = this._clearDeferred ? camera : null;
+                            this._pendingClearTargetsRendered = needRebind;
+                            // effect layer call object renderer in this step so bounding box render list must be restored
+                            needRebind = step.action(this.activeCamera) || needRebind;
+                        }
+                    } finally {
+                        this._pendingClearCamera = pendingClearCamera;
+                        this._pendingClearTargetsRendered = pendingClearTargetsRendered;
+                        engine._onFramebufferBound = onFramebufferBound;
+                    }
+
+                    if (boundingBoxRenderer && currentBoundingBoxMeshList) {
+                        boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
+                        boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
                     }
                 }
 
-                if (boundingBoxRenderer && currentBoundingBoxMeshList) {
-                    boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
-                    boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
-                }
-
-                Tools.EndPerformanceCounter("Render targets", this._renderTargets.length > 0);
-
-                this._renderId++;
+                this._intermediateRendering = false;
             }
 
-            if (this._cameraDrawRenderTargetStage.length > 0) {
-                // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
-                const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
-
-                if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
-                    // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which can be reset/updated during the loop below
-                    currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
-                    currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+            // Restore framebuffer after rendering to targets whenever this invocation recorded a deferred clear
+            // (regardless of whether it is still pending or was already replayed by a bind hook, nested render,
+            // or active-mesh callback), without altering the eager-clear path.
+            if (recordedDeferredClear) {
+                if (needRebind || (bindFrameBuffer && this._mustBindCameraFrameBufferAgain(camera))) {
+                    this._bindFrameBuffer(this._activeCamera, false);
                 }
-
-                for (const step of this._cameraDrawRenderTargetStage) {
-                    // effect layer call object renderer in this step so bounding box render list must be restored
-                    needRebind = step.action(this.activeCamera) || needRebind;
+                if (needRebind) {
+                    this.updateTransformMatrix();
                 }
-
-                if (boundingBoxRenderer && currentBoundingBoxMeshList) {
-                    boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
-                    boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
-                }
+            } else if (needRebind && !this.prePass) {
+                this._bindFrameBuffer(this._activeCamera, false);
+                this.updateTransformMatrix();
             }
 
-            this._intermediateRendering = false;
-        }
+            this._onRenderTargetsRenderedObservable.notifyObservers(this);
 
-        // Restore framebuffer after rendering to targets
-        if (needRebind && !this.prePass) {
-            this._bindFrameBuffer(this._activeCamera, false);
-            this.updateTransformMatrix();
+            // The target is bound: the recorded clear goes into it
+            if (this._clearDeferred) {
+                this._clearDeferred = false;
+                this._issueRecordedCameraClear();
+            }
+        } finally {
+            // Discard any unissued deferred clear if this camera invocation aborted before issuing it,
+            // and restore any outer invocation's recorded subresource across nested renders.
+            this._clearDeferred = false;
+            this._deferredClearTarget = prevDeferredClearTarget;
+            this._deferredClearLayer = prevDeferredClearLayer;
+            this._deferredClearLodLevel = prevDeferredClearLodLevel;
         }
 
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
@@ -5527,7 +6655,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** @internal */
     public _clear(clearColor = this._clearColor): void {
         if (this.autoClearDepthAndStencil || this.autoClear) {
-            this._engine.clear(clearColor, this.autoClear || this.forceWireframe || this.forcePointsCloud, this.autoClearDepthAndStencil, this.autoClearDepthAndStencil);
+            this._clearCameraTarget(clearColor, this.autoClear || this.forceWireframe || this.forcePointsCloud, this.autoClearDepthAndStencil, this.autoClearDepthAndStencil);
         }
     }
 
@@ -5616,6 +6744,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._renderId++;
         }
 
+        this._onRenderTargetsRenderedObservable.notifyObservers(this);
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
         // We must keep these steps because the procedural texture component relies on them.
@@ -5864,6 +6993,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_CUSTOM && !this.prePass) {
                 this._bindFrameBuffer(this._activeCamera, false);
             }
+            this._onRenderTargetsRenderedObservable.notifyObservers(this);
             this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
 
             for (const step of this._beforeClearStage) {
@@ -6150,6 +7280,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onAfterRenderObservable.clear();
         this.onBeforeRenderTargetsRenderObservable.clear();
         this.onAfterRenderTargetsRenderObservable.clear();
+        this._onRenderTargetsRenderedObservable.clear();
+        this._onCameraClearInRenderTargetsObservable.clear();
+        this._onCameraClearInActiveMeshesEvaluationObservable.clear();
+        for (const observable of this._registeredObservables) {
+            observable._registryIndex = -1;
+        }
+        this._registeredObservables.length = 0;
         this.onAfterStepObservable.clear();
         this.onBeforeStepObservable.clear();
         this.onBeforeActiveMeshesEvaluationObservable.clear();

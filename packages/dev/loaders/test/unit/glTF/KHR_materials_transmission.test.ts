@@ -919,4 +919,50 @@ describe("KHR_materials_transmission – MergeMeshes with MultiMaterial", () => 
         opaqueRenderTarget.render();
         expect(getRenderedMeshes()).not.toContain(opaqueMesh);
     });
+
+    it("should keep camera eye clear deferred until after the transmission opaque capture", async () => {
+        const gltf = buildTransmissionGltf();
+        await ImportMeshAsync(`data:${gltf}`, scene);
+
+        // Wait for SetImmediate in _addMesh to execute
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        const helper = getTransmissionHelper(scene);
+        const opaqueRenderTarget = helper.getOpaqueTarget() as RenderTargetTexture;
+        expect(opaqueRenderTarget).toBeTruthy();
+
+        const canvasCamera = scene.activeCamera!;
+        canvasCamera.position.set(0, 0, -5);
+        const eyeCamera = new FreeCamera("eyeCamera", new Vector3(0, 0, -5), scene);
+        const eyeOutput = new RenderTargetTexture("eyeOutput", 64, scene);
+        eyeOutput._usedOnlyAsCameraOutput = true;
+        eyeCamera.outputRenderTarget = eyeOutput;
+        scene.activeCameras = [canvasCamera, eyeCamera];
+        await scene.whenReadyAsync();
+        // Exercise the exact scene predicate that decides whether the camera's clear can wait past the capture
+        expect(scene._renderTargetMayDrawIntoCameraTarget(eyeCamera, opaqueRenderTarget)).toBe(false);
+
+        const events: string[] = [];
+        vi.spyOn(engine, "clear").mockImplementation((_color, backBuffer) => {
+            if (!backBuffer) {
+                return;
+            }
+            if (engine._currentRenderTarget === opaqueRenderTarget.renderTarget && scene.activeCamera === eyeCamera) {
+                events.push("clear transmission");
+            } else if (engine._currentRenderTarget === eyeOutput.renderTarget) {
+                events.push("clear eye");
+            }
+        });
+        scene.onBeforeDrawPhaseObservable.add(() => {
+            if (scene.activeCamera === eyeCamera && engine._currentRenderTarget === eyeOutput.renderTarget) {
+                events.push("draw eye");
+            }
+        });
+
+        scene.render();
+        engine.endFrame();
+
+        expect(events).toEqual(["clear transmission", "clear eye", "draw eye"]);
+        eyeOutput.dispose();
+    });
 });

@@ -1680,6 +1680,10 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             return;
         }
 
+        if (this.onStoppedObservable.hasObservers()) {
+            // they may draw into a camera's target: a clear of it still deferred comes first
+            this._scene?._clearCameraFrameBufferBeforeCallback();
+        }
         this.onStoppedObservable.notifyObservers(this);
 
         this._stopped = true;
@@ -2162,7 +2166,9 @@ export class ThinParticleSystem extends BaseParticleSystem implements IDisposabl
             if (!this._alive) {
                 this._started = false;
                 if (this.onAnimationEnd) {
-                    this.onAnimationEnd();
+                    // it may draw into a camera's target: a clear of it still deferred comes first
+                    this._scene?._clearCameraFrameBufferBeforeCallback();
+                    this.onAnimationEnd?.();
                 }
                 if (this.disposeOnStop && this._scene) {
                     this._scene._toBeDisposed.push(this);

@@ -1166,9 +1166,13 @@ export class IblShadowsRenderPipeline extends PostProcessRenderPipeline {
 
     private _listenForCameraChanges() {
         // We want to listen for camera changes and change settings while the camera is moving.
-        this.scene.activeCamera?.onViewMatrixChangedObservable.add(() => {
+        const observer = this.scene.activeCamera?.onViewMatrixChangedObservable.add(() => {
             this._accumulationPass.isMoving = true;
         });
+        if (observer) {
+            // does not draw into the camera's target
+            this.scene._observersDrawingIntoCameraTarget.set(observer, () => false);
+        }
     }
 
     /**

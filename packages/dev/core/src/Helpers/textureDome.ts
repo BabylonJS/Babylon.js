@@ -340,6 +340,10 @@ export abstract class TextureDome<T extends Texture> extends TransformNode {
                 });
                 break;
         }
+        if (this._onBeforeCameraRenderObserver) {
+            // sets the eye's texture offset and does not draw into the camera's target
+            this._scene._observersDrawingIntoCameraTarget.set(this._onBeforeCameraRenderObserver, () => false);
+        }
     }
 
     /**

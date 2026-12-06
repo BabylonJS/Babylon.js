@@ -304,12 +304,35 @@ export class PerfCollectionStrategy {
         return (scene) => {
             let startTime = PrecisionDate.Now;
             let timeTaken = 0;
+            // Whether the sample, and a clear in it, started: an observer added meanwhile (by a clear observer, say) is told of their
+            // end only
+            let started = false;
+            let clearStarted = false;
             const onBeforeActiveMeshesObserver = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
                 startTime = PrecisionDate.Now;
+                started = true;
+                clearStarted = false;
             });
+            scene._observersDrawingIntoCameraTarget.set(onBeforeActiveMeshesObserver, () => false);
 
             const onAfterActiveMeshesObserver = scene.onAfterActiveMeshesEvaluationObservable.add(() => {
-                timeTaken = PrecisionDate.Now - startTime;
+                if (started) {
+                    started = false;
+                    timeTaken = PrecisionDate.Now - startTime;
+                }
+            });
+            scene._observersDrawingIntoCameraTarget.set(onAfterActiveMeshesObserver, () => false);
+
+            // The camera's clear that a LOD level selection callback brings forward is left out
+            let clearStartTime = 0;
+            const onCameraClearObserver = scene._onCameraClearInActiveMeshesEvaluationObservable.add((starts) => {
+                if (starts) {
+                    clearStartTime = PrecisionDate.Now;
+                    clearStarted = started;
+                } else if (clearStarted) {
+                    clearStarted = false;
+                    startTime += PrecisionDate.Now - clearStartTime;
+                }
             });
 
             return {
@@ -318,6 +341,7 @@ export class PerfCollectionStrategy {
                 dispose: () => {
                     scene.onBeforeActiveMeshesEvaluationObservable.remove(onBeforeActiveMeshesObserver);
                     scene.onAfterActiveMeshesEvaluationObservable.remove(onAfterActiveMeshesObserver);
+                    scene._onCameraClearInActiveMeshesEvaluationObservable.remove(onCameraClearObserver);
                 },
             };
         };
@@ -331,12 +355,35 @@ export class PerfCollectionStrategy {
         return (scene) => {
             let startTime = PrecisionDate.Now;
             let timeTaken = 0;
+            // Whether the sample, and a clear in it, started: an observer added meanwhile (by a clear observer, say) is told of their
+            // end only
+            let started = false;
+            let clearStarted = false;
             const onBeforeRenderTargetsObserver = scene.onBeforeRenderTargetsRenderObservable.add(() => {
                 startTime = PrecisionDate.Now;
+                started = true;
+                clearStarted = false;
+            });
+            scene._observersDrawingIntoCameraTarget.set(onBeforeRenderTargetsObserver, () => false);
+
+            // Stops before the camera's target is cleared, which can come after its render targets
+            const onRenderTargetsRenderedObserver = scene._onRenderTargetsRenderedObservable.add(() => {
+                if (started) {
+                    started = false;
+                    timeTaken = PrecisionDate.Now - startTime;
+                }
             });
 
-            const onAfterRenderTargetsObserver = scene.onAfterRenderTargetsRenderObservable.add(() => {
-                timeTaken = PrecisionDate.Now - startTime;
+            // ... and before a render target with a hook that may draw into it: that clear is left out
+            let clearStartTime = 0;
+            const onCameraClearObserver = scene._onCameraClearInRenderTargetsObservable.add((starts) => {
+                if (starts) {
+                    clearStartTime = PrecisionDate.Now;
+                    clearStarted = started;
+                } else if (clearStarted) {
+                    clearStarted = false;
+                    startTime += PrecisionDate.Now - clearStartTime;
+                }
             });
 
             return {
@@ -344,7 +391,8 @@ export class PerfCollectionStrategy {
                 getData: () => timeTaken,
                 dispose: () => {
                     scene.onBeforeRenderTargetsRenderObservable.remove(onBeforeRenderTargetsObserver);
-                    scene.onAfterRenderTargetsRenderObservable.remove(onAfterRenderTargetsObserver);
+                    scene._onRenderTargetsRenderedObservable.remove(onRenderTargetsRenderedObserver);
+                    scene._onCameraClearInRenderTargetsObservable.remove(onCameraClearObserver);
                 },
             };
         };

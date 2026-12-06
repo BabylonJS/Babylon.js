@@ -171,6 +171,9 @@ export class EffectLayerSceneComponent implements ISceneSerializableComponent {
 
                     const renderTarget = <RenderTargetTexture>(<any>effectLayer)._mainTexture;
                     if (renderTarget._shouldRender()) {
+                        // The texture's hooks (a highlight layer's blur observers) may draw into the camera's target, whose clear may be
+                        // deferred: checked right before it renders, as an earlier layer may have changed them
+                        this.scene._clearCameraFrameBufferBeforeRenderTarget(renderTarget, needRebind);
                         this.scene.incrementRenderId();
                         renderTarget.render(false, false);
                         needRebind = true;

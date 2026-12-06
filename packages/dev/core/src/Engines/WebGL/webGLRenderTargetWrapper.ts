@@ -28,6 +28,16 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
      */
     // eslint-disable-next-line @typescript-eslint/naming-convention
     public _MSAAFramebuffer: Nullable<WebGLFramebuffer> = null;
+    /**
+     * @internal
+     * The depth/stencil renderbuffer actually attached to `_MSAAFramebuffer` (distinct from `_depthStencilTexture`'s
+     * auto-managed renderbuffer once `updateRenderTargetTextureSampleCount` rebuilds `_MSAAFramebuffer`).
+     */
+    public _msaaDepthStencilBuffer: Nullable<WebGLRenderbuffer> = null;
+    /**
+     * @internal
+     */
+    public _msaaDepthStencilHasStencil = false;
 
     // Multiview
     /**
@@ -65,14 +75,13 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
 
         if (hardwareTexture && texture._autoMSAAManagement && this._MSAAFramebuffer) {
             const currentFb = engine._currentFramebuffer;
+            const msaaDepthBuffer = hardwareTexture.getMSAARenderBuffer();
+            const hasStencil = HasStencilAspect(texture.format);
             engine._bindUnboundFramebuffer(this._MSAAFramebuffer);
-            gl.framebufferRenderbuffer(
-                gl.FRAMEBUFFER,
-                HasStencilAspect(texture.format) ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT,
-                gl.RENDERBUFFER,
-                hardwareTexture.getMSAARenderBuffer()
-            );
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, hasStencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msaaDepthBuffer);
             engine._bindUnboundFramebuffer(currentFb);
+            this._msaaDepthStencilBuffer = msaaDepthBuffer;
+            this._msaaDepthStencilHasStencil = hasStencil;
         }
     }
 
@@ -103,11 +112,14 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         this._externalAttachments = undefined;
         target._depthStencilBuffer = this._depthStencilBuffer;
         target._MSAAFramebuffer = this._MSAAFramebuffer;
+        target._msaaDepthStencilBuffer = this._msaaDepthStencilBuffer;
+        target._msaaDepthStencilHasStencil = this._msaaDepthStencilHasStencil;
         target._colorTextureArray = this._colorTextureArray;
         target._depthStencilTextureArray = this._depthStencilTextureArray;
         target._attachedMultiviewTextures = this._attachedMultiviewTextures;
 
-        this._framebuffer = this._depthStencilBuffer = this._MSAAFramebuffer = this._colorTextureArray = this._depthStencilTextureArray = null;
+        this._framebuffer = this._depthStencilBuffer = this._MSAAFramebuffer = this._msaaDepthStencilBuffer = this._colorTextureArray = this._depthStencilTextureArray = null;
+        this._msaaDepthStencilHasStencil = false;
         this._attachedMultiviewTextures = null;
     }
 
@@ -166,6 +178,10 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             gl.deleteRenderbuffer(renderTarget._depthStencilBuffer);
         }
         renderTarget._depthStencilBuffer = depthbuffer;
+        if (renderTarget._MSAAFramebuffer) {
+            renderTarget._msaaDepthStencilBuffer = depthbuffer;
+            renderTarget._msaaDepthStencilHasStencil = renderTarget._generateStencilBuffer;
+        }
         const attachment = renderTarget._generateStencilBuffer ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT;
         engine._bindUnboundFramebuffer(framebuffer);
         renderTarget._attachedMultiviewTextures = null;
@@ -344,6 +360,8 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
             gl.deleteFramebuffer(this._MSAAFramebuffer);
             this._MSAAFramebuffer = null;
         }
+        this._msaaDepthStencilBuffer = null;
+        this._msaaDepthStencilHasStencil = false;
 
         if (!disposeOnlyFramebuffers) {
             this._externalAttachments = undefined;

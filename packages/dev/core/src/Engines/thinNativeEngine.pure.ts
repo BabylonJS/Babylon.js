@@ -813,6 +813,11 @@ export class ThinNativeEngine extends ThinEngine {
         this._commandBufferEncoder.encodeCommandArgAsFloat32(width);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(height);
         this._commandBufferEncoder.finishEncodingCommand();
+        this._currentScissorEnabled = true;
+        this._currentScissorX = x;
+        this._currentScissorY = y;
+        this._currentScissorWidth = width;
+        this._currentScissorHeight = height;
     }
 
     /**
@@ -825,6 +830,7 @@ export class ThinNativeEngine extends ThinEngine {
         this._commandBufferEncoder.encodeCommandArgAsFloat32(0);
         this._commandBufferEncoder.encodeCommandArgAsFloat32(0);
         this._commandBufferEncoder.finishEncodingCommand();
+        this._currentScissorEnabled = false;
     }
 
     /**
@@ -5107,6 +5113,7 @@ export class ThinNativeEngine extends ThinEngine {
             this._bindLayeredMultiFramebuffer(nativeRTWrapper);
             nativeRTWrapper._resolvePendingGeneratedDepthShares();
             this._applyBoundViewport(forceFullscreenViewport);
+            this._notifyFramebufferBound(texture, 0, 0);
             return;
         }
 
@@ -5118,6 +5125,7 @@ export class ThinNativeEngine extends ThinEngine {
             nativeRTWrapper._resolvePendingGeneratedDepthShares();
             this._bindUnboundFramebuffer(framebuffer);
             this._applyBoundViewport(forceFullscreenViewport);
+            this._notifyFramebufferBound(texture, layer ?? 0, lodLevel ?? 0);
             return;
         }
 
@@ -5167,6 +5175,7 @@ export class ThinNativeEngine extends ThinEngine {
 
         // Match ThinEngine: re-apply the cached viewport (or the fullscreen override) after a framebuffer bind.
         this._applyBoundViewport(forceFullscreenViewport);
+        this._notifyFramebufferBound(texture, nativeRTWrapper._framebuffers ? (nativeRTWrapper.isCube ? (faceIndex ?? 0) : layer || faceIndex || 0) : 0, lodLevel ?? 0);
     }
 
     // Re-apply the engine's cached viewport onto the newly bound framebuffer (WebGL/WebGPU behaviour).
