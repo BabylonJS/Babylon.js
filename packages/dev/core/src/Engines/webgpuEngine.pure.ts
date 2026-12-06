@@ -3910,7 +3910,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             (<IEffectCreationOptions>attributesNamesOrOptions).shaderLanguage ?? shaderLanguage,
             (<IEffectCreationOptions>attributesNamesOrOptions).extraInitializationsAsync ?? extraInitializationsAsync
         );
-        this._compiledEffects[name] = effect;
+        // A shader processing hook can create an effect with the same key while this one is created: the effect it created was
+        // published first and stays the cached one, so that the next request for the key gets it
+        if (!this._compiledEffects[name]) {
+            this._compiledEffects[name] = effect;
+        }
 
         return effect;
     }
@@ -4205,6 +4209,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _releaseEffect(effect: Effect): void {
+        // Another effect can be cached under the same key (see createEffect): only remove this one
         if (this._compiledEffects[effect._key] === effect) {
             delete this._compiledEffects[effect._key];
         }
