@@ -10,12 +10,22 @@ export function IsLocalEsmBundleFile(file: string, bundleFiles: ReadonlySet<stri
 }
 
 async function GetLocalBundleFilesAsync(): Promise<ReadonlySet<string> | undefined> {
+    const manifestFile = path.join(LocalEsmDirectory, "manifest.json");
+    let manifestText: string;
     try {
-        const manifestFile = path.join(LocalEsmDirectory, "manifest.json");
-        const manifest = JSON.parse(await readFile(manifestFile, "utf8")) as { bundles?: { file?: unknown }[] };
+        manifestText = await readFile(manifestFile, "utf8");
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            return undefined;
+        }
+        throw new Error(`Unable to read the local ESM bundle manifest '${manifestFile}'.`, { cause: error });
+    }
+
+    try {
+        const manifest = JSON.parse(manifestText) as { bundles?: { file?: unknown }[] };
         return new Set(["manifest.json", ...(manifest.bundles ?? []).map(({ file }) => file).filter((file): file is string => typeof file === "string")]);
-    } catch {
-        return undefined;
+    } catch (error) {
+        throw new Error(`Unable to parse the local ESM bundle manifest '${manifestFile}'.`, { cause: error });
     }
 }
 

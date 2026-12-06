@@ -401,6 +401,20 @@ describe("Playground resolver", () => {
         });
     });
 
+    it("rejects import.meta in Classic execution", async () => {
+        const source = "document.body.dataset.url = import.meta.url; var createScene = function () {};";
+        const service = new ResolverService({
+            compileAsync: async () => ({ modules: { "index.ts": source }, sourceMaps: {} }),
+            dispose: () => {},
+        });
+
+        await expect(service.createSnapshotAsync(document({ runtime: "classic" }))).rejects.toMatchObject({
+            phase: "compile",
+            file: "index.ts",
+            message: expect.stringContaining("does not support module imports or exports"),
+        });
+    });
+
     it("rejects cancellation after compilation without resolving dependencies", async () => {
         const controller = new AbortController();
         const source = 'import "example-package";';

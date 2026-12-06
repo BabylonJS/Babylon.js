@@ -242,6 +242,28 @@ test("Playground runner disposes a handle returned after cancellation, even when
     expect(await page.evaluate(() => (window as IFixtureWindow).service.errors)).toMatchObject([{ phase: "dispose", message: "fixture disposal failed" }]);
 });
 
+test("Playground runner stops while ESM module evaluation remains pending", async ({ page }) => {
+    await SetUpAsync(page, HostOrigin);
+    await page.evaluate(
+        (snapshot) => {
+            void (window as IFixtureWindow).service.runAsync(snapshot);
+        },
+        {
+            ...Snapshot,
+            modules: {
+                [Snapshot.entry]: `document.body.dataset.moduleEvaluation = "pending"; await new Promise(() => {}); export const result = 7;`,
+            },
+        }
+    );
+    await expect(page.frameLocator("main iframe").locator("body")).toHaveAttribute("data-module-evaluation", "pending");
+
+    await page.evaluate(async () => (window as IFixtureWindow).service.stopAsync());
+
+    await expect(page.locator("main iframe")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as IFixtureWindow).retired)).toEqual([{ listeners: 0, urls: 0 }]);
+    expect(await page.evaluate(() => (window as IFixtureWindow).service.errors)).toEqual([]);
+});
+
 for (const { modules, error } of [
     {
         modules: { ...Snapshot.modules, "invalid.js": `import "./missing.js";` },

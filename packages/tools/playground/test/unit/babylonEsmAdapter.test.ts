@@ -168,7 +168,7 @@ describe("Babylon.js ESM runtime adapter", () => {
         expect(customEngine.dispose).toHaveBeenCalledOnce();
     });
 
-    it("shares disposal completion while Inspector is closing", async () => {
+    it("waits for an Inspector hide that is already closing", async () => {
         const setup = Setup();
         const close = Deferred<void>();
         setup.inspectorToken.dispose.mockImplementation(async () => {
@@ -183,20 +183,40 @@ describe("Babylon.js ESM runtime adapter", () => {
         });
         await handle.setInspectorVisible!(true);
 
-        const firstDisposal = handle.dispose();
-        const secondDisposal = handle.dispose();
-        expect(secondDisposal).toBe(firstDisposal);
+        const hiding = handle.setInspectorVisible!(false);
+        await vi.waitFor(() => expect(setup.inspectorToken.dispose).toHaveBeenCalledOnce());
+        const disposal = handle.dispose();
         expect(setup.webglEngine.dispose).toHaveBeenCalledOnce();
 
         let completed = false;
-        void firstDisposal.then(() => {
+        void disposal.then(() => {
             completed = true;
         });
         await Promise.resolve();
         expect(completed).toBe(false);
         close.resolve();
-        await firstDisposal;
+        await Promise.all([hiding, disposal]);
         expect(completed).toBe(true);
+    });
+
+    it("interrupts pending WebGPU initialization when aborted", async () => {
+        const setup = Setup({ webgpuSupported: true });
+        const initialization = Deferred<void>();
+        setup.webgpuEngine.initAsync.mockImplementation(() => initialization.promise);
+        const abort = new AbortController();
+        const running = setup.adapter.runAsync({
+            canvas: document.createElement("canvas"),
+            entryModule: { createScene: () => Scene(setup.events) },
+            backend: "webgpu",
+            signal: abort.signal,
+        });
+
+        await vi.waitFor(() => expect(setup.webgpuEngine.initAsync).toHaveBeenCalledOnce());
+        abort.abort();
+
+        await expect(running).rejects.toMatchObject({ name: "AbortError" });
+        expect(setup.webgpuEngine.dispose).toHaveBeenCalledOnce();
+        expect(setup.Engine).not.toHaveBeenCalled();
     });
 
     it("cleans up when aborted while Inspector loading succeeds or fails", async () => {

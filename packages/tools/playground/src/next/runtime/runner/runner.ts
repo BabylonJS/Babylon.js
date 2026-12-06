@@ -23,6 +23,14 @@ function ToRunError(phase: RunErrorPhase, error: unknown): IRunError {
     return { phase, message: ToText(error) };
 }
 
+async function SettleAsync(operation: Promise<void>): Promise<void> {
+    try {
+        await operation;
+    } catch {
+        // The run path reports startup failures; stop only waits for cleanup to settle.
+    }
+}
+
 /**
  * Starts the runner endpoint. An iframe accepts at most one authenticated run.
  * @param adapters Adapters registered by this runner entry.
@@ -39,6 +47,7 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
     const { signal } = abort;
     const modules = new RunnerModules();
     let startup: Promise<void> | undefined;
+    let adapterStartup: Promise<void> | undefined;
     let handle: IRuntimeRunHandle | undefined;
     let handleDisposal: Promise<void> | undefined;
     let restoreConsole: (() => void) | undefined;
@@ -113,24 +122,28 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
             const entryModule = await modules.loadAsync(snapshot, signal);
             signal.throwIfAborted();
             phase = "engine";
-            const startedHandle = await adapter.runAsync({ canvas, entryModule, backend: snapshot.backend, signal });
-            handle = startedHandle;
-            if (signal.aborted) {
-                await disposeHandleAsync();
-                return;
-            }
-            bridge.post({ type: "state", state: "running", ...(handle.backend === undefined ? {} : { backend: handle.backend }) });
-            statsTimer = setInterval(() => {
-                try {
-                    const fps = handle?.getFps();
-                    if (fps !== undefined && Number.isFinite(fps) && fps >= 0) {
-                        bridge.post({ type: "stats", fps });
-                    }
-                } catch (error) {
-                    clearInterval(statsTimer);
-                    postError("runtime", error);
+            const adapterOperation = (async () => {
+                const startedHandle = await adapter.runAsync({ canvas, entryModule, backend: snapshot.backend, signal });
+                handle = startedHandle;
+                if (signal.aborted) {
+                    await disposeHandleAsync();
+                    return;
                 }
-            }, 250);
+                bridge.post({ type: "state", state: "running", ...(handle.backend === undefined ? {} : { backend: handle.backend }) });
+                statsTimer = setInterval(() => {
+                    try {
+                        const fps = handle?.getFps();
+                        if (fps !== undefined && Number.isFinite(fps) && fps >= 0) {
+                            bridge.post({ type: "stats", fps });
+                        }
+                    } catch (error) {
+                        clearInterval(statsTimer);
+                        postError("runtime", error);
+                    }
+                }, 250);
+            })();
+            adapterStartup = SettleAsync(adapterOperation);
+            await adapterOperation;
         } catch (error) {
             if (!signal.aborted) {
                 postError(phase, error);
@@ -153,7 +166,7 @@ export function StartRunner(adapters: readonly IRuntimeAdapter[]): void {
         restoreConsole?.();
         let error: IRunError | undefined;
         try {
-            await startup;
+            await adapterStartup;
             await disposeHandleAsync();
         } catch (reason) {
             error = ToRunError("dispose", reason);

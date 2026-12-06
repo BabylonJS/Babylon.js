@@ -130,10 +130,10 @@ async function CreateEngineAsync(
         let engine: (IBabylonEngine & { initAsync(): Promise<void> }) | undefined;
         try {
             const isSupportedAsync = (webGpuEngineConstructor as unknown as Record<string, Promise<boolean>>)["IsSupportedAsync"];
-            if (await isSupportedAsync) {
+            if (await WaitForAbortableAsync(isSupportedAsync, signal)) {
                 signal.throwIfAborted();
                 engine = new webGpuEngineConstructor(canvas, { antialias: true });
-                await engine.initAsync();
+                await WaitForAbortableAsync(engine.initAsync(), signal);
                 signal.throwIfAborted();
                 return { engine, backend: "webgpu" };
             }
@@ -223,6 +223,7 @@ export function CreateBabylonEsmAdapter(
             let inspectorToken: IInspectorToken | undefined;
             let inspectorModule: Promise<ShowInspector> | undefined;
             let inspectorUpdate: Promise<void> | undefined;
+            let inspectorClose: Promise<void> | undefined;
             let inspectorVisible = false;
             let disposed = false;
             let disposePromise: Promise<void> | undefined;
@@ -255,8 +256,16 @@ export function CreateBabylonEsmAdapter(
                             if (!token || token.isDisposed) {
                                 return;
                             }
-                            // eslint-disable-next-line no-await-in-loop
-                            await token.dispose();
+                            const close = token.dispose();
+                            inspectorClose = close;
+                            try {
+                                // eslint-disable-next-line no-await-in-loop
+                                await close;
+                            } finally {
+                                if (inspectorClose === close) {
+                                    inspectorClose = undefined;
+                                }
+                            }
                         }
                     }
                 })().finally(() => {
@@ -274,6 +283,7 @@ export function CreateBabylonEsmAdapter(
 
                     const token = inspectorToken;
                     inspectorToken = undefined;
+                    const closingToken = inspectorClose;
                     const cleanupErrors: unknown[] = [];
 
                     try {
@@ -292,8 +302,14 @@ export function CreateBabylonEsmAdapter(
                         cleanupErrors.push(error);
                     }
 
-                    if (token && !token.isDisposed) {
-                        await token.dispose();
+                    try {
+                        if (closingToken) {
+                            await closingToken;
+                        } else if (token && !token.isDisposed) {
+                            await token.dispose();
+                        }
+                    } catch (error) {
+                        cleanupErrors.push(error);
                     }
 
                     if (cleanupErrors.length === 1) {
