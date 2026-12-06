@@ -5007,11 +5007,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
             const instanceSource = mesh.isAnInstance ? (mesh as InstancedMesh).sourceMesh : null;
             if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
-                meshToRender._unFreeze();
+                (meshToRender as Mesh)._unFreeze(true);
                 frozenMeshes.push(meshToRender);
             }
             if (this._activeMeshesFrozen && instanceSource?._instanceDataStorage?.isFrozen) {
-                instanceSource._unFreeze();
+                instanceSource._unFreeze(true);
                 frozenMeshes.push(instanceSource);
             }
             const asMesh = mesh as Mesh;
@@ -5050,13 +5050,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         for (let i = 0; i < frozenMeshes.length; i++) {
-            const frozenMesh = frozenMeshes[i] as Mesh;
-            frozenMesh._freeze();
-            // Force a one-shot instance buffer repack/upload on the newly active render pass in case it already
-            // holds a same-sized GPU buffer from an earlier visible instance set.
-            if (frozenMesh._instanceDataStorage) {
-                frozenMesh._getInstanceDataStorage()._forceFrozenInstanceUpdate = true;
-            }
+            (frozenMeshes[i] as Mesh)._freeze();
         }
 
         this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
