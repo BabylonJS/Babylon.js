@@ -2205,14 +2205,41 @@ describe("Clear of a camera's target", () => {
                 )
             ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
             engine.endFrame();
+
+            // Read-only depth on a shared-depth sibling (WebGPU depthReadOnly) must not consume the camera's depth clear.
+            siblingWrapper.depthReadOnly = true;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (C-S)", "paint into sibling", "clear output (-D-)", "draw texture camera into output"]);
+            siblingWrapper.depthReadOnly = false;
+            engine.endFrame();
+
+            // Shared resolve texture + equal sample count (> 1) with distinct multisample color renderbuffers must not consume
+            // the camera's color clear on the sibling (nor clear the sibling's multisample color).
+            (outputWrapper as any)._samples = 4;
+            (siblingWrapper as any)._samples = 4;
+            (outputWrapper as any)._MSAAFramebuffer = { id: "msaa-fb-output" };
+            (siblingWrapper as any)._MSAAFramebuffer = { id: "msaa-fb-sibling" };
+            delete (outputWrapper as any)._depthStencilBuffer;
+            delete (siblingWrapper as any)._depthStencilBuffer;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "paint into sibling", "clear output (CDS)", "draw texture camera into output"]);
+            engine.endFrame();
         });
 
-        // When a gather-stage step renders a nested camera into the current framebuffer and no later render target or
-        // draw-render-target step runs, the outer clear consumed by the nested camera must not replay and erase it.
-        it("does not replay a deferred clear already consumed by a nested camera in the gather stage when no later targets or steps run", () => {
+        // When a gather-stage step renders a nested camera into the current framebuffer (consuming the outer clear) and
+        // then leaves a different framebuffer bound with no later render target or draw-render-target step, the outer
+        // camera must still restore its own output framebuffer without clearing it a second time.
+        it("restores the outer camera framebuffer without replaying a clear already consumed by a nested camera in the gather stage", () => {
             const textureCamera = scene.activeCameras![1];
             textureCamera.customRenderTargets = [];
             const innerCamera = new FreeCamera("gather inner camera", new Vector3(0, 0, -5), scene);
+            const strayTarget = Name(new RenderTargetTexture("strayTarget", 32, scene), "strayTarget");
             output.clearColor = new Color4(0.5, 0, 0, 1);
             vi.mocked(engine.clear).mockImplementation((color) => {
                 if (Bound() === "output") {
@@ -2226,6 +2253,8 @@ describe("Clear of a camera's target", () => {
                     try {
                         // Reuse the currently bound camera output framebuffer (bindFrameBuffer = false)
                         scene._renderForCamera(innerCamera, undefined, false);
+                        // Leave a different framebuffer bound before returning with no later RTTs or draw-stage steps
+                        (engine as AbstractEngine).bindFramebuffer(strayTarget.renderTarget!, 0, undefined, undefined, undefined, 0, 0);
                     } finally {
                         scene.autoClear = prevAutoClear;
                         scene._activeCamera = textureCamera;
@@ -2243,6 +2272,7 @@ describe("Clear of a camera's target", () => {
                 ]);
                 engine.endFrame();
             }
+            strayTarget.dispose();
         });
 
         // A particle system's stop observers and animation end callback run in the evaluation of the active meshes, when the system

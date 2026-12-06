@@ -92,6 +92,7 @@ import { PointerPickingConfiguration } from "./Inputs/pointerPickingConfiguratio
 import { Logger } from "./Misc/logger";
 import { type AbstractEngine } from "./Engines/abstractEngine.pure";
 import { type RenderTargetWrapper } from "./Engines/renderTargetWrapper";
+import { type WebGLRenderTargetWrapper } from "./Engines/WebGL/webGLRenderTargetWrapper";
 import { type FrameGraph } from "./FrameGraph/frameGraph";
 import { type IAssetContainer } from "./IAssetContainer";
 
@@ -5636,6 +5637,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    private static readonly _DeferredClearMaskBackBuffer = 1;
+    private static readonly _DeferredClearMaskDepth = 2;
+    private static readonly _DeferredClearMaskStencil = 4;
+
     private static _SameInternalTexture(a: Nullable<InternalTexture>, b: Nullable<InternalTexture>): boolean {
         if (a === b) {
             return true;
@@ -5647,6 +5652,14 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return aResource != null && aResource === b._hardwareTexture?.underlyingResource;
     }
 
+    private static _SameMsaaTexture(a: Nullable<InternalTexture>, b: Nullable<InternalTexture>): boolean {
+        if (!a || !b) {
+            return false;
+        }
+        const aMsaa = (a._hardwareTexture as Nullable<{ msaaTexture?: Nullable<object> }>)?.msaaTexture;
+        return aMsaa != null && aMsaa === (b._hardwareTexture as Nullable<{ msaaTexture?: Nullable<object> }>)?.msaaTexture;
+    }
+
     private static _SharesColorAttachments(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
         if (a === b) {
             return true;
@@ -5654,10 +5667,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (!a || !b || a.samples !== b.samples) {
             return false;
         }
-        const aColorArray = (a as { _colorTextureArray?: Nullable<object> })._colorTextureArray;
-        const bColorArray = (b as { _colorTextureArray?: Nullable<object> })._colorTextureArray;
+        const aGL = a as Partial<WebGLRenderTargetWrapper>;
+        const bGL = b as Partial<WebGLRenderTargetWrapper>;
+        const aColorArray = aGL._colorTextureArray;
+        const bColorArray = bGL._colorTextureArray;
         if (aColorArray || bColorArray) {
             return aColorArray != null && aColorArray === bColorArray;
+        }
+        if (a.samples > 1) {
+            const aMsaaFb = aGL._MSAAFramebuffer;
+            const bMsaaFb = bGL._MSAAFramebuffer;
+            if (aMsaaFb || bMsaaFb) {
+                return aMsaaFb != null && aMsaaFb === bMsaaFb;
+            }
         }
         const aTextures = a.textures;
         const bTextures = b.textures;
@@ -5666,11 +5688,21 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (aCount === 0 || aCount !== bCount) {
             return false;
         }
+        const aLayers = a.layerIndices;
+        const bLayers = b.layerIndices;
+        const aFaces = a.faceIndices;
+        const bFaces = b.faceIndices;
         let hasColor = false;
         for (let i = 0; i < aCount; i++) {
             const aTex = aTextures![i];
             const bTex = bTextures![i];
-            if (!Scene._SameInternalTexture(aTex, bTex)) {
+            if (a.samples > 1 ? !Scene._SameMsaaTexture(aTex, bTex) : !Scene._SameInternalTexture(aTex, bTex)) {
+                return false;
+            }
+            if ((aLayers || bLayers) && (aLayers?.[i] ?? 0) !== (bLayers?.[i] ?? 0)) {
+                return false;
+            }
+            if ((aFaces || bFaces) && (aFaces?.[i] ?? 0) !== (bFaces?.[i] ?? 0)) {
                 return false;
             }
             if (aTex) {
@@ -5687,18 +5719,27 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (!a || !b || a.samples !== b.samples) {
             return false;
         }
-        const aDepth = a._depthStencilTexture;
-        const bDepth = b._depthStencilTexture;
-        if (aDepth || bDepth) {
-            return Scene._SameInternalTexture(aDepth, bDepth) && a._depthStencilTextureWithStencil === b._depthStencilTextureWithStencil;
+        const aGL = a as Partial<WebGLRenderTargetWrapper>;
+        const bGL = b as Partial<WebGLRenderTargetWrapper>;
+        if (aGL._depthStencilTextureArray || bGL._depthStencilTextureArray) {
+            return aGL._depthStencilTextureArray != null && aGL._depthStencilTextureArray === bGL._depthStencilTextureArray;
         }
-        const aGL = a as { _depthStencilBuffer?: Nullable<object>; _depthStencilTextureArray?: Nullable<object> };
-        const bGL = b as { _depthStencilBuffer?: Nullable<object>; _depthStencilTextureArray?: Nullable<object> };
         if (aGL._depthStencilBuffer || bGL._depthStencilBuffer) {
             return aGL._depthStencilBuffer != null && aGL._depthStencilBuffer === bGL._depthStencilBuffer && a._generateStencilBuffer === b._generateStencilBuffer;
         }
-        if (aGL._depthStencilTextureArray || bGL._depthStencilTextureArray) {
-            return aGL._depthStencilTextureArray != null && aGL._depthStencilTextureArray === bGL._depthStencilTextureArray;
+        const aDepth = a._depthStencilTexture;
+        const bDepth = b._depthStencilTexture;
+        if (aDepth || bDepth) {
+            if (a._depthStencilTextureWithStencil !== b._depthStencilTextureWithStencil) {
+                return false;
+            }
+            if (a.samples > 1) {
+                if (aGL._MSAAFramebuffer || bGL._MSAAFramebuffer) {
+                    return aGL._MSAAFramebuffer != null && aGL._MSAAFramebuffer === bGL._MSAAFramebuffer && Scene._SameInternalTexture(aDepth, bDepth);
+                }
+                return Scene._SameMsaaTexture(aDepth, bDepth);
+            }
+            return Scene._SameInternalTexture(aDepth, bDepth);
         }
         // Two wrappers that each generate their own depth/stencil storage without a backend-confirmed shared buffer cannot share depth/stencil
         return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
@@ -5714,20 +5755,32 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         backBuffer: boolean,
         depth: boolean,
         stencil: boolean
-    ): { clearBackBuffer: boolean; clearDepth: boolean; clearStencil: boolean } {
+    ): number {
         if (layer !== targetLayer || lodLevel !== targetLodLevel) {
-            return { clearBackBuffer: false, clearDepth: false, clearStencil: false };
+            return 0;
         }
+        const canClearDepth = depth && !renderTarget?.depthReadOnly;
+        const canClearStencil = stencil && !renderTarget?.stencilReadOnly;
         if (renderTarget === target) {
-            return { clearBackBuffer: backBuffer, clearDepth: depth, clearStencil: stencil };
+            return (
+                (backBuffer ? Scene._DeferredClearMaskBackBuffer : 0) |
+                (canClearDepth ? Scene._DeferredClearMaskDepth : 0) |
+                (canClearStencil ? Scene._DeferredClearMaskStencil : 0)
+            );
         }
-        const clearBackBuffer = backBuffer && Scene._SharesColorAttachments(renderTarget, target);
-        const sharesDepthStencil = (depth || stencil) && Scene._SharesDepthStencilAttachment(renderTarget, target);
-        return {
-            clearBackBuffer,
-            clearDepth: depth && sharesDepthStencil,
-            clearStencil: stencil && sharesDepthStencil,
-        };
+        let mask = 0;
+        if (backBuffer && Scene._SharesColorAttachments(renderTarget, target)) {
+            mask |= Scene._DeferredClearMaskBackBuffer;
+        }
+        if ((canClearDepth || canClearStencil) && Scene._SharesDepthStencilAttachment(renderTarget, target)) {
+            if (canClearDepth) {
+                mask |= Scene._DeferredClearMaskDepth;
+            }
+            if (canClearStencil) {
+                mask |= Scene._DeferredClearMaskStencil;
+            }
+        }
+        return mask;
     }
 
     private _chainFramebufferBoundListener(
@@ -5749,7 +5802,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (record.consumed) {
                 continue;
             }
-            const { clearBackBuffer, clearDepth, clearStencil } = Scene._MatchDeferredClearAttachments(
+            const mask = Scene._MatchDeferredClearAttachments(
                 renderTarget,
                 layer,
                 lodLevel,
@@ -5760,8 +5813,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 record.depth,
                 record.stencil
             );
-            if (clearBackBuffer || clearDepth || clearStencil) {
-                this._issueSuspendedDeferredClear(record, clearBackBuffer, clearDepth, clearStencil);
+            if (mask !== 0) {
+                this._issueSuspendedDeferredClear(
+                    record,
+                    (mask & Scene._DeferredClearMaskBackBuffer) !== 0,
+                    (mask & Scene._DeferredClearMaskDepth) !== 0,
+                    (mask & Scene._DeferredClearMaskStencil) !== 0
+                );
             }
         }
     };
@@ -5785,7 +5843,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             return;
         }
         if (this._clearDeferred) {
-            const { clearBackBuffer, clearDepth, clearStencil } = Scene._MatchDeferredClearAttachments(
+            const mask = Scene._MatchDeferredClearAttachments(
                 renderTarget,
                 layer,
                 lodLevel,
@@ -5796,9 +5854,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._recordedClearDepth,
                 this._recordedClearStencil
             );
-            if (!clearBackBuffer && !clearDepth && !clearStencil) {
+            if (mask === 0) {
                 return;
             }
+            const clearBackBuffer = (mask & Scene._DeferredClearMaskBackBuffer) !== 0;
+            const clearDepth = (mask & Scene._DeferredClearMaskDepth) !== 0;
+            const clearStencil = (mask & Scene._DeferredClearMaskStencil) !== 0;
             const remainingBackBuffer = this._recordedClearBackBuffer && !clearBackBuffer;
             const remainingDepth = this._recordedClearDepth && !clearDepth;
             const remainingStencil = this._recordedClearStencil && !clearStencil;
@@ -6294,17 +6355,19 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._intermediateRendering = false;
             }
 
-            // Restore framebuffer after rendering to targets
+            // Restore framebuffer after rendering to targets (independent of whether a nested render already consumed the deferred clear)
             if (this._clearDeferred) {
-                if (needRebind || this._mustBindCameraFrameBufferAgain(camera)) {
+                if (needRebind || (bindFrameBuffer && this._mustBindCameraFrameBufferAgain(camera))) {
                     this._bindFrameBuffer(this._activeCamera, false);
                 }
                 if (needRebind) {
                     this.updateTransformMatrix();
                 }
-            } else if (needRebind && !this.prePass) {
+            } else if (!this.prePass && (needRebind || (bindFrameBuffer && this._mustBindCameraFrameBufferAgain(camera)))) {
                 this._bindFrameBuffer(this._activeCamera, false);
-                this.updateTransformMatrix();
+                if (needRebind) {
+                    this.updateTransformMatrix();
+                }
             }
 
             this._onRenderTargetsRenderedObservable.notifyObservers(this);
