@@ -1403,3 +1403,110 @@ it("orders the entries of a mesh with many reversed submesh candidates in a boun
         dispose();
     }
 });
+
+// Calling freezeActiveMeshes a second time while a Frame Graph object renderer is already frozen preserves its captured
+// instance (I -> S) and custom-selected LOD associations so a subsequent reindex continues drawing both.
+it("keeps instance and custom LOD associations after a second freezeActiveMeshes call on a frozen frame graph renderer", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, batches, draws } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("transparent");
+        const source = world.box("source", 0, 0, 0, material);
+        const instance = source.createInstance("instance");
+        instance.position.set(0, 2, 0);
+        world.meshes.push(instance);
+
+        const master = world.box("master", 2, 0, 0, material);
+        const lod = CreateBox("customLod", { size: 0.5 }, world.scene);
+        lod.material = material;
+        lod.isVisible = false;
+        world.scene.customLODSelector = (mesh, camera) => (mesh === master ? lod : mesh.getLOD(camera));
+
+        await addFrameGraphAsync(1);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+
+        await freezeAsync();
+        // Second freeze while already frozen must not overwrite the recorded I -> S / master -> customLod mapping.
+        await freezeAsync();
+
+        Reverse(source);
+        Reverse(lod);
+        frame();
+
+        expect(batches).toContainEqual(expect.objectContaining({ text: "batch of source 0+36: self true, instances [instance]" }));
+        expect(draws).toContain("customLod 0+36");
+    } finally {
+        dispose();
+    }
+});
+
+// With freezeMeshes = false and keepFrustumCulling = true, moving both a mesh and the camera before subdividing keeps the
+// replacement submeshes in the queue for draw-time clipping instead of rejecting them against the stale freeze-time frustum.
+it("keeps replacement submeshes for draw-time clipping when both mesh and camera moved under freezeMeshes=false and keepFrustumCulling=true", async () => {
+    const { world, frame, dispose, draws } = CreateWorld("the scene");
+    try {
+        const material = world.material("opaque");
+        const mesh = world.box("moving", 0, 0, 0, material);
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, true));
+
+        // Move both mesh and camera far outside the original freeze-time frustum while keeping the mesh in front of the moved camera.
+        mesh.position.set(100, 0, 0);
+        mesh.computeWorldMatrix(true);
+        world.camera.position.set(100, 0, -10);
+        world.camera.setTarget(new Vector3(100, 0, 0));
+        world.scene.updateTransformMatrix(true);
+
+        // Subdivide into 2 submeshes (len > 1) so frustum culling would run if forcePush were false.
+        mesh.subdivide(2);
+        frame();
+
+        expect(draws.filter((draw) => draw.startsWith("moving "))).toHaveLength(2);
+    } finally {
+        dispose();
+    }
+});
+
+// Shared edges (edgesShareWithInstances = true) rebuild customInstances from readiness-accepted sources on refresh so
+// readiness-rejected instances do not keep drawing edges, and reappear once ready.
+it("excludes readiness-rejected instances from shared edges customInstances on frozen refresh", async () => {
+    const { world, frame, freezeAsync, dispose } = CreateWorld("the scene");
+    try {
+        const material = world.material("opaque");
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const readyInst = source.createInstance("readyInst");
+        readyInst.position.set(1, 0, 0);
+        const rejectedInst = source.createInstance("rejectedInst");
+        rejectedInst.position.set(2, 0, 0);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        const sharedEdges = source._edgesRenderer!;
+        expect(sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length)).toContain(rejectedInst.getWorldMatrix());
+
+        let rejectedReady = false;
+        const origIsReady = rejectedInst.isReady.bind(rejectedInst);
+        rejectedInst.isReady = (completeCheck?: boolean) => (rejectedReady ? origIsReady(completeCheck) : false);
+
+        Reverse(source);
+        frame();
+        expect(sharedEdges.customInstances.length).toBe(2);
+        const keptMatrices = sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length);
+        expect(keptMatrices).toContain(source.getWorldMatrix());
+        expect(keptMatrices).toContain(readyInst.getWorldMatrix());
+        expect(keptMatrices).not.toContain(rejectedInst.getWorldMatrix());
+
+        rejectedReady = true;
+        frame();
+        expect(sharedEdges.customInstances.length).toBe(3);
+        expect(sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length)).toContain(rejectedInst.getWorldMatrix());
+    } finally {
+        dispose();
+    }
+});

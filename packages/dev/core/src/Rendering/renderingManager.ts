@@ -1214,6 +1214,12 @@ export class RenderingManager {
             groupEdges.reset();
         }
 
+        for (const mesh of evaluated) {
+            const sharedEdges = (mesh as Mesh).edgesShareWithInstances ? mesh._edgesRenderer : null;
+            if (sharedEdges?.isEnabled) {
+                sharedEdges.customInstances.reset();
+            }
+        }
         const order = this._dispatchOrder;
         const orderSources = this._dispatchSources;
         const ranks = this._dispatchRanks;
@@ -1285,16 +1291,29 @@ export class RenderingManager {
         const { evaluated, edgeGroups } = frozen;
         let owner = source as Mesh;
         let edgesRenderer: Nullable<IEdgesRenderer> = null;
+        let isShared = false;
         if (source.isAnInstance) {
             owner = (source as InstancedMesh).sourceMesh;
             const shared = owner.edgesShareWithInstances ? owner._edgesRenderer : null;
             if (evaluated.has(owner)) {
-                edgesRenderer = shared?.isEnabled ? shared : source._edgesRenderer?.isEnabled ? source._edgesRenderer : null;
+                if (shared?.isEnabled) {
+                    edgesRenderer = shared;
+                    isShared = true;
+                } else if (source._edgesRenderer?.isEnabled) {
+                    edgesRenderer = source._edgesRenderer;
+                }
             } else {
                 edgesRenderer = shared && edgeGroups.has(shared) ? shared : source._edgesRenderer;
             }
-        } else if (owner.edgesShareWithInstances && !evaluated.has(owner)) {
-            edgesRenderer = owner._edgesRenderer;
+        } else if (owner.edgesShareWithInstances) {
+            if (evaluated.has(owner)) {
+                if (owner._edgesRenderer?.isEnabled) {
+                    edgesRenderer = owner._edgesRenderer;
+                    isShared = true;
+                }
+            } else {
+                edgesRenderer = owner._edgesRenderer;
+            }
         }
         if (!edgesRenderer) {
             return;
@@ -1302,9 +1321,12 @@ export class RenderingManager {
         const group = owner._renderingGroup;
         if (evaluated.has(owner)) {
             const rendered = frozen.rendered[index];
-            const accepted = !rendered || !evaluated.has(rendered) || frozen.ready[index];
+            const accepted = (!rendered || !evaluated.has(rendered) || frozen.ready[index]) && (source.isAnInstance || (owner.isEnabled() && owner.isVisible));
             if (accepted && group && this._renderingGroups[group.index] === group) {
                 group._edgesRenderers.pushNoDuplicate(edgesRenderer);
+                if (isShared) {
+                    edgesRenderer.customInstances.push(source.getWorldMatrix());
+                }
             }
             return;
         }

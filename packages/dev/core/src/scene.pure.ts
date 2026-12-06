@@ -4888,7 +4888,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // the evaluation records itself before its observers run (see RenderingManager._freezeQueues), or the queues are claimed as they are
             const renderingManager = this._renderingManager;
-            renderingManager._recordsEvaluation = true;
+            if (!renderingManager._refreshesReleases) {
+                renderingManager._recordsEvaluation = true;
+            }
             // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._preActivate)
             this.incrementRenderId();
             try {
@@ -5287,6 +5289,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 sourceMesh.isAnInstance ||
                 this.dispatchAllSubMeshesOfActiveMeshes ||
                 this._skipFrustumClipping ||
+                this._activeMeshesFrozenButKeepClipping ||
                 mesh.alwaysSelectAsActiveMesh ||
                 !frustumPlanes ||
                 len === 1;

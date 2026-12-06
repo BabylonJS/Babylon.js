@@ -415,20 +415,20 @@ export class ObjectRenderer {
                         this._activeMeshes.data[index]._freeze();
                     }
                 }
-                // the evaluation records the mesh it draws for each mesh it activates (see RenderingManager._freezeQueues)
-                this._renderingManager._recordsEvaluation = true;
-                // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._registerInstanceForRenderId)
-                this._scene.incrementRenderId();
-                try {
-                    this._prepareRenderingManager(0, true);
-                } catch (e) {
-                    if (!this._isFrozen) {
+                if (!this._isFrozen) {
+                    // the evaluation records the mesh it draws for each mesh it activates (see RenderingManager._freezeQueues)
+                    this._renderingManager._recordsEvaluation = true;
+                    // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._registerInstanceForRenderId)
+                    this._scene.incrementRenderId();
+                    try {
+                        this._prepareRenderingManager(0, true);
+                    } catch (e) {
                         this._renderingManager._unfreezeQueues();
+                        throw e;
                     }
-                    throw e;
+                    this._renderingManager._freezeQueues(this._activeMeshes);
+                    this._isFrozen = true;
                 }
-                this._renderingManager._freezeQueues(this._activeMeshes);
-                this._isFrozen = true;
             },
             (err, isTimeout) => {
                 this._freezeActiveMeshesCancel = null;
