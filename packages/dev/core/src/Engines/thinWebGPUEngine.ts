@@ -36,6 +36,8 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
     public _occlusionQuery: WebGPUOcclusionQuery;
     /** @internal */
     public _occlusionQueryActive = false;
+    /** @internal Whether an occlusion query is begun and not ended, in compatibility mode or not: a clear is then issued at once (see lazyClear) */
+    public _lazyClearQueryOpen = false;
 
     // Frame Life Cycle (recreated each frame)
     /** @internal */
@@ -154,6 +156,10 @@ export abstract class ThinWebGPUEngine extends AbstractEngine {
 
         if (!gpuHardwareTexture) {
             return;
+        }
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
         }
 
         if (commandEncoder === this._renderEncoder) {

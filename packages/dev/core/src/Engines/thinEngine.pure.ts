@@ -123,6 +123,8 @@ export interface EngineOptions extends AbstractEngineOptions, WebGLContextAttrib
  * The base engine class (root of all engines)
  */
 export class ThinEngine extends AbstractEngine {
+    /** @internal Whether the lazy-clear hooks have seen this engine's texture bindings since construction. */
+    public readonly _tracksLazyClearBindings = "_lazyClearBeforeDraw" in this;
     private static _TempClearColorUint32 = /*#__PURE__*/ new Uint32Array(4);
     private static _TempClearColorInt32 = /*#__PURE__*/ new Int32Array(4);
     private static _TempClearColorFloat32 = /*#__PURE__*/ new Float32Array(4);
@@ -1158,11 +1160,16 @@ export class ThinEngine extends AbstractEngine {
         layer = 0
     ): void {
         const webglRtWrapper = rtWrapper as WebGLRenderTargetWrapper;
+        const subTarget = AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer);
 
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeBind(rtWrapper, subTarget);
+        }
         if (this._currentRenderTarget) {
             this._resolveAndGenerateMipMapsFramebuffer(this._currentRenderTarget);
         }
         this._currentRenderTarget = rtWrapper;
+        this._currentSubTarget = subTarget;
         this._integerMRTAttachmentsMask = !rtWrapper.isMulti && rtWrapper.texture && IsIntegerTextureFormat(rtWrapper.texture.format) ? 1 : 0;
         this._bindUnboundFramebuffer(webglRtWrapper._framebuffer);
 
@@ -1370,9 +1377,18 @@ export class ThinEngine extends AbstractEngine {
             return;
         }
 
+        if (this._lazyClearArmed) {
+            // the framebuffers bound below are not tracked
+            this._flushLazyClear();
+        }
+
         let bufferBits = rtWrapper.resolveMSAAColors ? gl.COLOR_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
 
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rtWrapper._MSAAFramebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, rtWrapper._framebuffer);
@@ -4105,6 +4121,11 @@ export class ThinEngine extends AbstractEngine {
         }
         this._gl.uniform1i(uniform, destination);
         uniform._currentState = destination;
+        // the unit the lazy clear checks the sampler on (see WebGLPipelineContext._samplerUnits)
+        const units = uniform._samplerUnits;
+        if (units) {
+            units[uniform._samplerIndex!] = destination;
+        }
     }
 
     private _getTextureWrapMode(mode: number): number {
@@ -4165,6 +4186,11 @@ export class ThinEngine extends AbstractEngine {
 
         if (!isPartOfTextureArray && internalTexture) {
             internalTexture._associatedChannel = channel;
+        }
+
+        if (this._lazyClearTarget) {
+            // the texture is about to be sampled: it may be bound already
+            this._flushLazyClearOfTexture(internalTexture);
         }
 
         let needToBind = true;

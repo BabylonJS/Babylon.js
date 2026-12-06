@@ -61,6 +61,11 @@ export function RegisterEnginesExtensionsEngineMultiRender(): void {
 
     ThinEngine.prototype.bindAttachments = function (attachments: number[]): void {
         const gl = this._gl;
+
+        if (this._lazyClearArmed) {
+            // a clear writes the draw buffers
+            this._flushLazyClear();
+        }
         const textures = this._currentRenderTarget?.textures;
 
         this._integerMRTAttachmentsMask = 0;
@@ -568,9 +573,18 @@ export function RegisterEnginesExtensionsEngineMultiRender(): void {
             return;
         }
 
+        if (this._lazyClearArmed) {
+            // the framebuffers bound below are not tracked
+            this._flushLazyClear();
+        }
+
         let bufferBits = rtWrapper.resolveMSAAColors ? gl.COLOR_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateDepthBuffer && rtWrapper.resolveMSAADepth ? gl.DEPTH_BUFFER_BIT : 0;
         bufferBits |= rtWrapper._generateStencilBuffer && rtWrapper.resolveMSAAStencil ? gl.STENCIL_BUFFER_BIT : 0;
+
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfResolve(rtWrapper, bufferBits);
+        }
 
         const attachments = rtWrapper._attachments!;
         const count = attachments.length;

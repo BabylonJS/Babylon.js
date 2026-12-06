@@ -1827,7 +1827,7 @@
         },
         {
             "title": "GLTF Serializer KHR materials clearcoat",
-            "playgroundId": "#9N6CLU#23",
+            "playgroundId": "#9N6CLU#29",
             "referenceImage": "glTFSerializerKhrMaterialsClearcoat.png",
             "excludedEngines": ["webgl1"],
             "dependsOn": ["Loaders", "Meshes", "PBR", "PostProcesses", "Serializers", "Textures", "glTF"]

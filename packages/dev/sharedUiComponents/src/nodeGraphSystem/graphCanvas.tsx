@@ -865,8 +865,8 @@ export class GraphCanvasComponent extends React.Component<IGraphCanvasComponentP
         this._stickyNotes = [];
         this._selectedStickyNotes = [];
         this._links = [];
-        this._graphCanvas.innerHTML = "";
-        this._svgCanvas.innerHTML = "";
+        this._graphCanvas.replaceChildren();
+        this._svgCanvas.replaceChildren();
     }
 
     connectPorts(pointA: IPortData, pointB: IPortData) {

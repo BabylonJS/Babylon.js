@@ -369,6 +369,7 @@ void main(void) {
     #if defined(LIGHT0)
         float aggShadow = 0.;
         #include<openpbrDirectLightingInit>[0..maxSimultaneousLights]
+        #include<openpbrDirectLightingShadow>[0..maxSimultaneousLights]
         #include<openpbrDirectLighting>[0..maxSimultaneousLights]
         
     #endif
