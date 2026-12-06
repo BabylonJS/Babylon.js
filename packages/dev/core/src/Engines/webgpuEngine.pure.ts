@@ -912,9 +912,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         resolve: () => void;
         reject: (reason?: unknown) => void;
         settled: boolean;
-        originalInitAsync: Nullable<(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions) => Promise<void>>;
-        ownInitAsyncDescriptor: PropertyDescriptor | undefined;
-        recoveryGateFn: Nullable<(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions) => Promise<void>>;
+        activeAttempt: Nullable<{
+            lost: boolean;
+            lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+            notifyLost: () => void;
+            initGen: number;
+            baseInitPromise: Nullable<Promise<void>>;
+            syncEntryActive: boolean;
+            recoveryEnteredSuper: boolean;
+        }>;
         attemptGlslangOptions: GlslangOptions | undefined;
         attemptTwgslOptions: TwgslOptions | undefined;
         callerGlslangOptionsOverride: { applied: boolean; value: GlslangOptions | undefined };
@@ -940,12 +946,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         notifyLost: () => void;
         initGen: number;
     }> = null;
-    private _pendingRecoveryAttempt: Nullable<{
-        lost: boolean;
-        lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
-        notifyLost: () => void;
-        initGen: number;
-    }> = null;
     private _lostDevices = new WeakSet<GPUDevice>();
 
     private _createContextLostRecovery() {
@@ -963,9 +963,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             resolve,
             reject,
             settled: false,
-            originalInitAsync: null as Nullable<(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions) => Promise<void>>,
-            ownInitAsyncDescriptor: undefined as PropertyDescriptor | undefined,
-            recoveryGateFn: null as Nullable<(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions) => Promise<void>>,
+            activeAttempt: null as Nullable<{
+                lost: boolean;
+                lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
+                notifyLost: () => void;
+                initGen: number;
+                baseInitPromise: Nullable<Promise<void>>;
+                syncEntryActive: boolean;
+                recoveryEnteredSuper: boolean;
+            }>,
             attemptGlslangOptions: undefined as GlslangOptions | undefined,
             attemptTwgslOptions: undefined as TwgslOptions | undefined,
             callerGlslangOptionsOverride: { applied: false, value: undefined as GlslangOptions | undefined },
@@ -973,51 +979,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         };
     }
 
-    private _installRecoveryInitAsyncGate(recovery: NonNullable<WebGPUEngine["_contextLostRecovery"]>): void {
-        const currentInitAsync = this.initAsync;
-        if (currentInitAsync === WebGPUEngine.prototype.initAsync) {
-            return;
-        }
-        const ownDescriptor = Object.getOwnPropertyDescriptor(this, "initAsync");
-        recovery.originalInitAsync = currentInitAsync;
-        recovery.ownInitAsyncDescriptor = ownDescriptor;
-        const canInstallOwnGate = ownDescriptor ? !!ownDescriptor.configurable : Object.isExtensible(this);
-        if (!canInstallOwnGate) {
-            return;
-        }
-        const gateAsync = async (glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> => {
-            await this._joinContextLostRecoveryAsync(glslangOptions, twgslOptions);
-        };
-        recovery.recoveryGateFn = gateAsync;
-        Object.defineProperty(this, "initAsync", {
-            value: gateAsync,
-            writable: true,
-            configurable: true,
-            enumerable: ownDescriptor ? !!ownDescriptor.enumerable : false,
-        });
-    }
-
-    private _restoreRecoveryInitAsyncGate(recovery: NonNullable<WebGPUEngine["_contextLostRecovery"]>): void {
-        const gateFn = recovery.recoveryGateFn;
-        if (!gateFn) {
-            return;
-        }
-        recovery.recoveryGateFn = null;
-        const currentOwn = Object.getOwnPropertyDescriptor(this, "initAsync");
-        if (currentOwn && currentOwn.value === gateFn) {
-            if (recovery.ownInitAsyncDescriptor) {
-                Object.defineProperty(this, "initAsync", recovery.ownInitAsyncDescriptor);
-            } else {
-                delete (this as { initAsync?: unknown }).initAsync;
-            }
-        }
-    }
-
     private _settleContextLostRecovery(recovery: WebGPUEngine["_contextLostRecovery"], error?: unknown): void {
         if (!recovery) {
             return;
         }
-        this._restoreRecoveryInitAsyncGate(recovery);
         if (this._contextLostRecovery === recovery) {
             this._contextLostRecovery = null;
         }
@@ -1097,6 +1062,42 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         return this._workingGlslangAndTintPromise;
     }
 
+    private _validateOrApplyRecoveryCompilerOptions(
+        recovery: NonNullable<WebGPUEngine["_contextLostRecovery"]>,
+        glslangOptions?: GlslangOptions,
+        twgslOptions?: TwgslOptions,
+        preserveCallerOverrideForAttemptDefaults = false
+    ): void {
+        // Validate against this engine's loaded compiler AND the process-wide shared WebGPUTintWASM._Twgsl module
+        // so callers never silently succeed with compiler options that cannot take effect.
+        if (glslangOptions !== undefined) {
+            if (this._workingGlslangAndTintPromise) {
+                if (!this._areGlslangOptionsCompatible(glslangOptions, this._loadedGlslangOptions)) {
+                    throw new Error(
+                        "Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized."
+                    );
+                }
+            } else if (!preserveCallerOverrideForAttemptDefaults || !recovery.callerGlslangOptionsOverride.applied || glslangOptions !== recovery.attemptGlslangOptions) {
+                this._glslangOptions = glslangOptions;
+                recovery.callerGlslangOptionsOverride = { applied: true, value: glslangOptions };
+            }
+        }
+        if (twgslOptions !== undefined) {
+            if (this._workingGlslangAndTintPromise) {
+                if (!this._areTwgslOptionsCompatible(twgslOptions, this._loadedTwgslOptions)) {
+                    throw new Error(
+                        "Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized."
+                    );
+                }
+            } else if (WebGPUTintWASM._IsTwgslLoaded() && !WebGPUTintWASM._AreTwgslOptionsCompatibleWithLoaded(twgslOptions)) {
+                throw new Error("Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized.");
+            } else if (!preserveCallerOverrideForAttemptDefaults || !recovery.callerTwgslOptionsOverride.applied || twgslOptions !== recovery.attemptTwgslOptions) {
+                this._twgslOptions = twgslOptions;
+                recovery.callerTwgslOptionsOverride = { applied: true, value: twgslOptions };
+            }
+        }
+    }
+
     /**
      * Initializes the WebGPU context and dependencies, including the effect used for scissored clears.
      * @param glslangOptions Defines the GLSLang compiler options if necessary
@@ -1104,22 +1105,43 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @returns a promise notifying the readiness of the engine.
      */
     public async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
-        const pendingRecoveryAttempt = this._pendingRecoveryAttempt;
-        if (pendingRecoveryAttempt) {
-            this._pendingRecoveryAttempt = null;
-            const activeRecovery = this._contextLostRecovery;
-            const effectiveGlslangOptions =
-                activeRecovery?.callerGlslangOptionsOverride.applied && (glslangOptions === undefined || glslangOptions === activeRecovery.attemptGlslangOptions)
-                    ? activeRecovery.callerGlslangOptionsOverride.value
-                    : glslangOptions;
-            const effectiveTwgslOptions =
-                activeRecovery?.callerTwgslOptionsOverride.applied && (twgslOptions === undefined || twgslOptions === activeRecovery.attemptTwgslOptions)
-                    ? activeRecovery.callerTwgslOptionsOverride.value
-                    : twgslOptions;
-            await this._initOnceAsync(effectiveGlslangOptions, effectiveTwgslOptions, pendingRecoveryAttempt, false);
-            return;
-        }
-        if (this._contextLostRecovery) {
+        const activeRecovery = this._contextLostRecovery;
+        if (activeRecovery) {
+            const activeAttempt = activeRecovery.activeAttempt;
+            if (activeAttempt && (activeAttempt.syncEntryActive || !activeAttempt.recoveryEnteredSuper)) {
+                const isSyncRecoveryEntry = activeAttempt.syncEntryActive;
+                if (isSyncRecoveryEntry) {
+                    activeAttempt.recoveryEnteredSuper = true;
+                } else {
+                    // Preserve virtual dispatch on public/retained-reference calls while coalescing the base
+                    // device initialization onto a single attempt promise so neither call can steal the attempt
+                    // or leave recovery waiting on itself.
+                    this._validateOrApplyRecoveryCompilerOptions(activeRecovery, glslangOptions, twgslOptions, true);
+                }
+                if (!activeAttempt.baseInitPromise) {
+                    const effectiveGlslangOptions =
+                        activeRecovery.callerGlslangOptionsOverride.applied && (glslangOptions === undefined || glslangOptions === activeRecovery.attemptGlslangOptions)
+                            ? activeRecovery.callerGlslangOptionsOverride.value
+                            : glslangOptions;
+                    const effectiveTwgslOptions =
+                        activeRecovery.callerTwgslOptionsOverride.applied && (twgslOptions === undefined || twgslOptions === activeRecovery.attemptTwgslOptions)
+                            ? activeRecovery.callerTwgslOptionsOverride.value
+                            : twgslOptions;
+                    const baseInitPromise = this._initOnceAsync(effectiveGlslangOptions, effectiveTwgslOptions, activeAttempt, false);
+                    // eslint-disable-next-line github/no-then
+                    baseInitPromise.catch(() => {});
+                    activeAttempt.baseInitPromise = baseInitPromise;
+                }
+                try {
+                    await activeAttempt.baseInitPromise;
+                } catch (err) {
+                    if (!isSyncRecoveryEntry && err === WebGPUEngine._RecoveryAttemptLost) {
+                        throw new Error("WebGPU device was lost during initialization.", { cause: err });
+                    }
+                    throw err;
+                }
+                return;
+            }
             await this._joinContextLostRecoveryAsync(glslangOptions, twgslOptions);
             return;
         }
@@ -1134,25 +1156,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             await this._initWithStartupRetryAsync(glslangOptions, twgslOptions, publicWaiterGen);
             return;
         }
-        // Validate or apply explicit shader compiler options before joining recovery so callers
-        // never silently succeed with ignored options.
-        if (this._workingGlslangAndTintPromise) {
-            if (
-                (glslangOptions !== undefined && !this._areGlslangOptionsCompatible(glslangOptions, this._loadedGlslangOptions)) ||
-                (twgslOptions !== undefined && !this._areTwgslOptionsCompatible(twgslOptions, this._loadedTwgslOptions))
-            ) {
-                throw new Error("Cannot change WebGPU shader compiler options while context-lost recovery is in progress after the shader compiler has already been initialized.");
-            }
-        } else {
-            if (glslangOptions !== undefined) {
-                this._glslangOptions = glslangOptions;
-                initialRecovery.callerGlslangOptionsOverride = { applied: true, value: glslangOptions };
-            }
-            if (twgslOptions !== undefined) {
-                this._twgslOptions = twgslOptions;
-                initialRecovery.callerTwgslOptionsOverride = { applied: true, value: twgslOptions };
-            }
-        }
+        this._validateOrApplyRecoveryCompilerOptions(initialRecovery, glslangOptions, twgslOptions, false);
 
         const publicWaiterGen = ++this._publicInitWaiterGeneration;
         // Join an active context-lost recovery instead of superseding or replacing the recovered device:
@@ -1182,10 +1186,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (recoverySucceeded && !this._contextWasLost && this._device && !this._lostDevices.has(this._device)) {
             const effectiveGlslang = this._workingGlslangAndTintPromise ? this._loadedGlslangOptions : (this._glslangOptions ?? this._options?.glslangOptions);
             const effectiveTwgsl = this._workingGlslangAndTintPromise ? this._loadedTwgslOptions : (this._twgslOptions ?? this._options?.twgslOptions);
-            if (
-                (glslangOptions !== undefined && !this._areGlslangOptionsCompatible(glslangOptions, effectiveGlslang)) ||
-                (twgslOptions !== undefined && !this._areTwgslOptionsCompatible(twgslOptions, effectiveTwgsl))
-            ) {
+            const twgslIncompatible =
+                twgslOptions !== undefined &&
+                (!this._areTwgslOptionsCompatible(twgslOptions, effectiveTwgsl) ||
+                    (WebGPUTintWASM._IsTwgslLoaded() && !WebGPUTintWASM._AreTwgslOptionsCompatibleWithLoaded(twgslOptions)));
+            if ((glslangOptions !== undefined && !this._areGlslangOptionsCompatible(glslangOptions, effectiveGlslang)) || twgslIncompatible) {
                 throw new Error("Cannot apply requested WebGPU shader compiler options during context-lost recovery.");
             }
             return;
@@ -1250,7 +1255,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
                 notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
             });
-            const recoveryAttempt = { lost: false, lostPromise, notifyLost, initGen: 0 };
+            const recoveryAttempt = {
+                lost: false,
+                lostPromise,
+                notifyLost,
+                initGen: 0,
+                baseInitPromise: null as Nullable<Promise<void>>,
+                syncEntryActive: false,
+                recoveryEnteredSuper: false,
+            };
             this._recoveryAttempt = recoveryAttempt;
             this._activeInitAttempts.add(recoveryAttempt);
 
@@ -1260,28 +1273,28 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             recovery.attemptTwgslOptions = attemptTwgslOptions;
 
             try {
-                // Invoke the subclass/instance `initAsync` override directly on the real `this` receiver so
-                // ECMAScript private fields, WeakMap identity, and arrow-function class fields work normally.
-                // Public `engine.initAsync()` calls during recovery are routed through the temporary own-property
-                // gate installed on `this`, preventing them from re-entering the override or stealing the attempt.
+                // Invoke the subclass/instance `initAsync` override directly on the real `this` receiver without
+                // replacing `this.initAsync`, preserving ECMAScript private fields, WeakMap identity, arrow-field
+                // overrides, and virtual dispatch for concurrent public calls.
                 const currentInitAsync = this.initAsync;
-                const overrideInitAsync =
-                    recovery.recoveryGateFn && currentInitAsync === recovery.recoveryGateFn
-                        ? recovery.originalInitAsync
-                        : currentInitAsync !== WebGPUEngine.prototype.initAsync
-                          ? currentInitAsync
-                          : null;
-                if (!overrideInitAsync) {
+                if (currentInitAsync === WebGPUEngine.prototype.initAsync) {
                     // eslint-disable-next-line no-await-in-loop
                     await this._initOnceAsync(attemptGlslangOptions, attemptTwgslOptions, recoveryAttempt, false);
                 } else {
-                    this._pendingRecoveryAttempt = recoveryAttempt;
+                    recovery.activeAttempt = recoveryAttempt;
+                    recoveryAttempt.syncEntryActive = true;
+                    let overridePromise: Promise<void>;
+                    try {
+                        overridePromise = currentInitAsync.call(this, attemptGlslangOptions, attemptTwgslOptions);
+                    } finally {
+                        recoveryAttempt.syncEntryActive = false;
+                    }
                     try {
                         // eslint-disable-next-line no-await-in-loop
-                        await overrideInitAsync.call(this, attemptGlslangOptions, attemptTwgslOptions);
+                        await overridePromise;
                     } finally {
-                        if (this._pendingRecoveryAttempt === recoveryAttempt) {
-                            this._pendingRecoveryAttempt = null;
+                        if (recovery.activeAttempt === recoveryAttempt) {
+                            recovery.activeAttempt = null;
                         }
                     }
                 }
@@ -1509,7 +1522,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 }
                 const recovery = this._createContextLostRecovery();
                 this._contextLostRecovery = recovery;
-                this._installRecoveryInitAsyncGate(recovery);
                 try {
                     this.onContextLostObservable.notifyObservers(this);
                     if (this._isDisposed) {
@@ -6529,7 +6541,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this._activeInitAttempts.clear();
         }
         this._recoveryAttempt = null;
-        this._pendingRecoveryAttempt = null;
         this._publicInitWaiterGeneration++;
         this._settleContextLostRecovery?.(this._contextLostRecovery);
         this._clearQuad?.dispose();

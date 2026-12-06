@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { Effect } from "../../Materials/effect.pure";
+import { type Effect } from "../../Materials/effect.pure";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type IColor4Like } from "../../Maths/math.like";
 import { type VertexBuffer } from "../../Buffers/buffer.pure";
@@ -54,23 +54,13 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setDepthTestEnabled(false);
         this._cacheRenderPipeline.setStencilReadMask(0xff);
 
-        // Construct an engine-uncached Effect owned solely by this clear quad so `_rebuildEffects()`
-        // does not double-rebuild it after recovery creates a new clear quad and `dispose()` can retire it cleanly.
-        this._effect = new Effect(
-            "clearQuad",
-            {
-                attributes: [],
-                uniformsNames: ["color", "depthValue"],
-                uniformBuffersNames: [],
-                samplers: [],
-                defines: "",
-                fallbacks: null,
-                onCompiled: null,
-                onError: null,
-                shaderLanguage: ShaderLanguage.WGSL,
-            },
-            engine
-        );
+        this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
+        // Remove from the engine's shared effect cache so this clear quad owns its Effect lifecycle exclusively
+        // (preventing `_rebuildEffects()` from double-rebuilding it after recovery creates a new clear quad).
+        const compiledEffects = (engine as unknown as { _compiledEffects?: { [key: string]: Effect } })._compiledEffects;
+        if (compiledEffects && compiledEffects[this._effect.key] === this._effect) {
+            delete compiledEffects[this._effect.key];
+        }
     }
 
     public async whenReadyAsync(): Promise<void> {
