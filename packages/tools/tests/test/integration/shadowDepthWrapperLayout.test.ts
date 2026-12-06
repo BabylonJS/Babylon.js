@@ -28,7 +28,11 @@ async function drawShadowMap(page: Page, testCase: (typeof cases)[number]) {
 
     const result = await page.evaluate(async ({ source, bound }) => {
         const B = window.BABYLON;
-        const engine = window.engine!;
+        const engine = window.engine;
+        if (!(engine instanceof B.Engine) || engine.webGLVersion !== 2) {
+            throw new Error("The shadow map layout test needs a WebGL2 engine");
+        }
+        const gl = engine._gl;
         const scene = new B.Scene(engine);
         const camera = new B.FreeCamera("camera", new B.Vector3(0, 4, -6), scene);
         camera.setTarget(B.Vector3.Zero());
@@ -74,7 +78,7 @@ async function drawShadowMap(page: Page, testCase: (typeof cases)[number]) {
         generator.onBeforeShadowMapRenderObservable.add(() => draws++);
         let mismatches = 0;
         const warn = B.Logger.Warn;
-        B.Logger.Warn = (message: string, limit?: number) => {
+        B.Logger.Warn = (message: string | any[], limit?: number) => {
             if (String(message).includes("does not match")) {
                 mismatches++;
             }
@@ -93,9 +97,9 @@ async function drawShadowMap(page: Page, testCase: (typeof cases)[number]) {
             await render();
         }
 
-        const glError = (engine as any)._gl.getError();
-        const pixels = await shadowMap.readPixels();
-        const readError = (engine as any)._gl.getError();
+        const glError = gl.getError();
+        const pixels = (await shadowMap.readPixels()) as ArrayLike<number> | null;
+        const readError = gl.getError();
         const material = (m: InstanceType<typeof B.Material>) => (m as any)._uniformBuffer;
         const sameOffsetAndSize =
             material(boundMaterial)._uniformLocations["pair"] === material(sourceMaterial)._uniformLocations["pair"] &&
@@ -106,23 +110,21 @@ async function drawShadowMap(page: Page, testCase: (typeof cases)[number]) {
         if (pixels) {
             const stride = pixels.length / (64 * 64);
             for (let index = stride; index < pixels.length; index += stride) {
-                if ((pixels as any)[index] !== (pixels as any)[0]) {
+                if (pixels[index] !== pixels[0]) {
                     covered++;
                 }
             }
-            centerCovered = (pixels as any)[(32 * 64 + 32) * stride] !== (pixels as any)[0];
+            centerCovered = pixels[(32 * 64 + 32) * stride] !== pixels[0];
         }
 
         B.Logger.Warn = warn;
-        const webGLVersion = engine.webGLVersion;
         scene.dispose();
         engine.dispose();
         window.engine = null;
 
-        return { draws, mismatches, read: !!pixels, covered, centerCovered, glError, readError, sameOffsetAndSize, webGLVersion };
+        return { draws, mismatches, read: !!pixels, covered, centerCovered, glError, readError, sameOffsetAndSize };
     }, testCase);
 
-    expect(result.webGLVersion).toBe(2);
     expect(result.sameOffsetAndSize).toBe(true);
     expect(result.glError).toBe(0);
     expect(result.readError).toBe(0);

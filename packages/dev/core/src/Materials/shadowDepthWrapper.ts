@@ -537,15 +537,15 @@ export class ShadowDepthWrapper {
      * Ends the check started by _startMaterialBlockCheck, after the material and the observers of the draw have run: without a buffer
      * bound to the Material block, the depth effect would read the buffer of another draw, so the sub mesh must not be drawn
      * @param subMesh the sub mesh drawn
+     * @param material the material bound for the draw, selected before the observers ran (they can change the material of the sub mesh)
      * @param effect the depth effect it is drawn with
      * @returns true if a buffer is bound to the Material block of the effect
      * @internal
      */
-    public _endMaterialBlockCheck(subMesh: SubMesh, effect: Effect): boolean {
+    public _endMaterialBlockCheck(subMesh: SubMesh, material: Material, effect: Effect): boolean {
         if (effect._getBoundUniformBuffer("Material")) {
             return true;
         }
-        const material = subMesh.getMaterial()!;
         if (!this._unboundMaterials.has(material)) {
             this._unboundMaterials.add(material);
             Logger.Warn(

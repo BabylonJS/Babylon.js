@@ -8,6 +8,7 @@ import { BackgroundMaterial } from "core/Materials/Background/backgroundMaterial
 import { type Effect } from "core/Materials/effect";
 import { type Material } from "core/Materials/material";
 import { MaterialPluginBase } from "core/Materials/materialPluginBase";
+import { MultiMaterial } from "core/Materials/multiMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { type PushMaterial } from "core/Materials/pushMaterial";
 import { ShaderMaterial } from "core/Materials/shaderMaterial";
@@ -897,6 +898,49 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
             expect(errors).not.toHaveBeenCalled();
         }
     );
+
+    it("checks the binding of the material selected for the draw when an observer clears its MultiMaterial slot without binding a buffer", async () => {
+        const { sphere, wrapper, generator, shadowMap } = await createDisplacedCaster();
+        shadowMap.refreshRate = 0;
+
+        // a ShaderMaterial without a Material buffer, in a MultiMaterial slot of the shadow map pass
+        const boundMaterial = new ShaderMaterial("bound", scene, { vertexSource: "", fragmentSource: "" }, { attributes: ["position"], uniforms: ["world"] });
+        boundMaterial.shadowDepthWrapper = wrapper;
+        const multiMaterial = new MultiMaterial("multi", scene);
+        multiMaterial.subMaterials.push(boundMaterial);
+        sphere.setMaterialForRenderPass(shadowMap.renderPassId, multiMaterial);
+        // the observer of the draw clears the slot and binds no buffer: the sub mesh then has no material in the shadow map pass
+        let cleared = 0;
+        generator.onBeforeShadowMapRenderObservable.add(() => {
+            if (multiMaterial.subMaterials[0]) {
+                multiMaterial.subMaterials[0] = null;
+                cleared++;
+            }
+        });
+
+        const warnings = vi.spyOn(Logger, "Warn").mockImplementation(() => {});
+        const errors = vi.spyOn(Logger, "Error");
+        let inShadowMap = false;
+        shadowMap.onBeforeRenderObservable.add(() => (inShadowMap = true));
+        shadowMap.onAfterRenderObservable.add(() => (inShadowMap = false));
+        let draws = 0;
+        const processRendering = sphere._processRendering.bind(sphere);
+        vi.spyOn(sphere, "_processRendering").mockImplementation((...args) => {
+            draws += inShadowMap ? 1 : 0;
+            return processRendering(...args);
+        });
+        shadowMap.resetRefreshCounter();
+        for (let i = 0; i < 5; ++i) {
+            scene.render();
+        }
+
+        expect(cleared).toBe(1);
+        expect(draws).toBe(0);
+        const wrapperWarnings = warnings.mock.calls.map(([message]) => String(message)).filter((message) => message.includes("ShadowDepthWrapper"));
+        expect(wrapperWarnings).toHaveLength(1);
+        expect(wrapperWarnings[0]).toContain(`"${boundMaterial.name}"`);
+        expect(errors).not.toHaveBeenCalled();
+    });
 
     it("draws a render pass material once the explicit Material uniform buffer it binds is completed after the first check", async () => {
         const { sphere, wrapper, shadowMap, drawnSources } = await createDisplacedCaster();

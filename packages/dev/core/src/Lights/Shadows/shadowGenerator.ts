@@ -1581,7 +1581,7 @@ export class ShadowGenerator implements IShadowGenerator {
             this.onBeforeShadowMapRenderObservable.notifyObservers(effect);
 
             // without a buffer bound to its Material block, the depth effect would read the one of another draw
-            const drawn = !checkMaterialBlock || shadowDepthWrapper!._endMaterialBlockCheck(subMesh, effect);
+            const drawn = !checkMaterialBlock || shadowDepthWrapper!._endMaterialBlockCheck(subMesh, material, effect);
 
             // Draw
             if (drawn) {
