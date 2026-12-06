@@ -18,7 +18,7 @@ describe("GetBabylonTypingSet", () => {
 
         expect(typingSet.declarationUrls[0]).toBe("https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/123/merge/babylon.d.ts");
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
-        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { import Package = require("@babylonjs/core"); export = Package; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { export = BABYLON; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/gui" { export = BABYLON.GUI; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/node-editor" { export = BABYLON.NodeEditor; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/accessibility" { export = BABYLON.Accessibility; }');
@@ -26,8 +26,12 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain('declare module "babylonjs-gltf2interface" { export = BABYLON.GLTF2; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/Extensions/*" { export = BABYLON.GLTF2.Loader.Extensions; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer.js" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index.js" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces" { export = BABYLON.GLTF2.Loader; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces.js" { export = BABYLON.GLTF2.Loader; }');
         expect(typingSet.runtimeDeclarations).not.toContain("declare var engine:");
     });
 
@@ -60,7 +64,20 @@ describe("GetBabylonTypingSet", () => {
         expect(known.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
         expect(override.runtimeDeclarations).toContain("declare var engine: BABYLON.Engine;");
         expect(override.runtimeDeclarations).not.toContain('declare module "@babylonjs/core"');
+        expect(override.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { export = BABYLON; }');
         expect(override.key).not.toBe(known.key);
+    });
+
+    test("excludes only the exact overridden Classic deep import", () => {
+        const typingSet = GetBabylonTypingSet(
+            "classic",
+            { channel: "stable", version: "9.1.2" },
+            { "@babylonjs/core/Meshes/meshBuilder": "https://example.com/mesh-builder-shim.js" }
+        )!;
+
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { export = BABYLON; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Meshes/meshBuilder" {}');
     });
 
     test("does not load Babylon declarations for generic ESM or an incomplete framework pin", () => {

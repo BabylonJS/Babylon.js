@@ -60,15 +60,36 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
     }
 }
 
-function GetEnabledPackageKey(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>, baseUrl: string): string {
-    if (runtime !== "classic") {
-        return "";
+function NormalizeModuleSpecifier(specifier: string): string {
+    return specifier.replace(/\.js$/, "").replace(/\/index$/, "");
+}
+
+function GetModuleSpecifierVariants(specifier: string): readonly string[] {
+    const normalized = NormalizeModuleSpecifier(specifier);
+    return [normalized, `${normalized}.js`, `${normalized}/index`, `${normalized}/index.js`];
+}
+
+function IsKnownBabylonMapping(specifier: string, mapping: string, baseUrl: string): boolean {
+    const babylonPackage = BabylonPackages.find(([packageName]) => packageName === specifier);
+    if (!babylonPackage) {
+        return false;
     }
-    return BabylonPackages.map(([packageName, _devPackageName, bundleName]) => {
-        const override = imports[packageName];
-        const mapping = baseUrl.startsWith("//") ? override?.replace(/^https?:/, "") : override;
-        return mapping === undefined || mapping === `${baseUrl}/${bundleName}` || mapping === `${baseUrl}/esm/${bundleName}` ? "1" : "0";
-    }).join("");
+    const normalizedMapping = baseUrl.startsWith("//") ? mapping.replace(/^https?:/, "") : mapping;
+    const bundleName = babylonPackage[2];
+    return normalizedMapping === `${baseUrl}/${bundleName}` || normalizedMapping === `${baseUrl}/esm/${bundleName}`;
+}
+
+function GetExcludedModuleSpecifiers(runtime: RuntimeProfile, imports: Readonly<Record<string, string>>, baseUrl: string): readonly string[] {
+    if (runtime !== "classic") {
+        return [];
+    }
+    return Object.entries(imports)
+        .filter(
+            ([specifier, mapping]) =>
+                BabylonPackages.some(([packageName]) => specifier === packageName || specifier.startsWith(`${packageName}/`)) && !IsKnownBabylonMapping(specifier, mapping, baseUrl)
+        )
+        .map(([specifier]) => specifier)
+        .sort();
 }
 
 /**
@@ -91,25 +112,44 @@ export function GetBabylonTypingSetKey(
     if (runtime === "esm-module" || baseUrl === undefined) {
         return undefined;
     }
-    return `${runtime}:${baseUrl}:${GetEnabledPackageKey(runtime, imports, baseUrl)}`;
+    return `${runtime}:${baseUrl}:${GetExcludedModuleSpecifiers(runtime, imports, baseUrl).map(encodeURIComponent).join(",")}`;
 }
 
-function CreateModuleDeclarations(enabledPackages: string): string {
-    const declarations = BabylonPackages.flatMap(([packageName, devPackageName], index) => {
-        if (enabledPackages[index] === "0") {
-            return [];
+function GetModuleNamespace(packageName: string, devPackageName: Parameters<typeof GetPackageNamespace>[0], specifier: string): string {
+    const normalizedSpecifier = NormalizeModuleSpecifier(specifier);
+    const packagePath = normalizedSpecifier === packageName ? undefined : normalizedSpecifier.slice(packageName.length + 1);
+    return GetPackageNamespace(devPackageName, packagePath);
+}
+
+function CreateModuleDeclarations(excludedModuleSpecifiers: readonly string[]): string {
+    const excluded = new Set(excludedModuleSpecifiers);
+    const declarations = BabylonPackages.flatMap(([packageName, devPackageName]) => {
+        const namespace = GetModuleNamespace(packageName, devPackageName, packageName);
+        const packageDeclarations = [`declare module "${packageName}/*" { export = ${namespace}; }`];
+        if (!excluded.has(packageName)) {
+            packageDeclarations.unshift(`declare module "${packageName}" { export = ${namespace}; }`);
         }
-        const namespace = GetPackageNamespace(devPackageName);
-        const packageDeclarations = [
-            `declare module "${packageName}" { export = ${namespace}; }`,
-            `declare module "${packageName}/*" { import Package = require("${packageName}"); export = Package; }`,
-        ];
         for (const override of GetPackageNamespaceOverrides(devPackageName)) {
-            const wildcard = override.prefix ? (override.path.endsWith("/") ? "*" : "/*") : "";
-            packageDeclarations.push(`declare module "${packageName}/${override.path}${wildcard}" { export = ${override.namespace}; }`);
+            const specifier = `${packageName}/${override.path}`;
+            if (override.prefix) {
+                packageDeclarations.push(
+                    `declare module "${specifier}${override.path.endsWith("/") ? "*" : "/*"}" { export = ${GetModuleNamespace(packageName, devPackageName, specifier)}; }`
+                );
+            } else {
+                for (const variant of GetModuleSpecifierVariants(specifier)) {
+                    if (!excluded.has(variant)) {
+                        packageDeclarations.push(`declare module "${variant}" { export = ${GetModuleNamespace(packageName, devPackageName, variant)}; }`);
+                    }
+                }
+            }
         }
         return packageDeclarations;
     });
+    for (const specifier of excluded) {
+        if (BabylonPackages.some(([packageName]) => specifier.startsWith(`${packageName}/`))) {
+            declarations.push(`declare module "${specifier}" {}`);
+        }
+    }
     return declarations.join("\n");
 }
 
@@ -133,13 +173,13 @@ export function GetBabylonTypingSet(
     if (runtime === "esm-module" || baseUrl === undefined) {
         return undefined;
     }
-    const enabledPackages = GetEnabledPackageKey(runtime, imports, baseUrl);
+    const excludedModuleSpecifiers = GetExcludedModuleSpecifiers(runtime, imports, baseUrl);
     const declarationUrls = DeclarationPaths.map((path) => `${baseUrl}/${path}`);
     declarationUrls.push("https://assets.babylonjs.com/generated/Assets.d.ts");
     return {
-        key: `${runtime}:${baseUrl}:${enabledPackages}`,
+        key: `${runtime}:${baseUrl}:${excludedModuleSpecifiers.map(encodeURIComponent).join(",")}`,
         declarationUrls,
-        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(enabledPackages)}`,
+        runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(excludedModuleSpecifiers)}`,
         local: framework.channel === "local",
     };
 }
