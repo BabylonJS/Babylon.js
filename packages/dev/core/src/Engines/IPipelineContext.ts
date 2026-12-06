@@ -56,7 +56,10 @@ export interface IPipelineContext {
     /** Releases the resources associated with the pipeline. */
     dispose(): void;
 
-    /** set the engine, in case it is not a part of the constructor */
+    /**
+     * Sets the engine, in case it is not a part of the constructor.
+     * @param engine The engine to use.
+     */
     setEngine<T extends AbstractEngine>(engine: T): void;
 
     /**
