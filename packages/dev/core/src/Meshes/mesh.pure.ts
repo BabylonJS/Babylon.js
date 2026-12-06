@@ -111,6 +111,8 @@ class _InstanceDataStorageRenderPass {
     public previousBatch: Nullable<_InstancesBatch>;
     /** @internal */
     public previousRenderId: number;
+    /** @internal */
+    public _forceFrozenInstanceUpdate = false;
 }
 
 /**
@@ -1654,6 +1656,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return this;
     }
 
+    /** @internal */
+    public _resetPreActivateId(): void {
+        this._internalMeshDataInfo._preActivateId = -1;
+    }
+
     /**
      * @internal
      */
@@ -2284,8 +2291,9 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             !instancesBuffer ||
             currentInstancesBufferSize !== instanceStorage.instancesBufferSize ||
             (this._scene.needsPreviousWorldMatrices && !instanceStorage.instancesPreviousBuffer);
+        const forceFrozenUpdate = instanceStorage._forceFrozenInstanceUpdate;
 
-        if (!this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer)) {
+        if (!this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || forceFrozenUpdate)) {
             const world = this.getWorldMatrix();
             if (renderSelf) {
                 if (this._scene.needsPreviousWorldMatrices) {
@@ -2404,12 +2412,16 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._invalidateInstanceVertexArrayObject();
             this._invalidateVertexBufferBindings();
         } else {
-            if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) {
+            if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || forceFrozenUpdate) {
                 instancesBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
                 if (this._scene.needsPreviousWorldMatrices && (!this._instanceDataStorage.manualUpdate || this._instanceDataStorage.previousManualUpdate)) {
                     instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesPreviousData, 0, instancesCount);
                 }
             }
+        }
+
+        if (forceFrozenUpdate) {
+            instanceStorage._forceFrozenInstanceUpdate = false;
         }
 
         this._processInstancedBuffers(visibleInstances, renderSelf);
@@ -2433,7 +2445,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             this._scene.needsPreviousWorldMatrices &&
             !needUpdateBuffer &&
             this._instanceDataStorage.manualUpdate &&
-            (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) &&
+            (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates || forceFrozenUpdate) &&
             !this._instanceDataStorage.previousManualUpdate
         ) {
             instancesPreviousBuffer!.updateDirectly(instanceStorage.instancesData, 0, instancesCount);

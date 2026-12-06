@@ -4934,6 +4934,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _evaluatedColorRenderPassId = -1;
     private _settledColorRenderPassId: Nullable<number> = null;
+    private _settledOutputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined;
+    private _settledOutputCamera: Nullable<Camera> = null;
+
+    /** @internal */
+    public _getSettledCameraOutputRenderTarget(camera: Nullable<Camera>): Nullable<RenderTargetTexture> {
+        if (this._settledOutputRenderTarget !== undefined && camera === this._settledOutputCamera) {
+            return this._settledOutputRenderTarget;
+        }
+        return camera?.outputRenderTarget ?? null;
+    }
 
     private _rebuildActiveMeshesForRenderPass(): void {
         if (!this.activeCamera || this._activeMeshes.length === 0) {
@@ -4974,11 +4984,20 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             mesh._internalAbstractMeshDataInfo._isActive = false;
             meshToRender._internalAbstractMeshDataInfo._isActive = false;
             meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+            const instanceSource = mesh.isAnInstance ? ((mesh as any).sourceMesh as Nullable<Mesh>) : null;
             if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
                 meshToRender._unFreeze();
                 frozenMeshes.push(meshToRender);
             }
+            if (this._activeMeshesFrozen && instanceSource?._instanceDataStorage?.isFrozen) {
+                instanceSource._unFreeze();
+                frozenMeshes.push(instanceSource);
+            }
             const asMesh = mesh as Mesh;
+            asMesh._resetPreActivateId?.();
+            const asMeshToRender = meshToRender as Mesh;
+            asMeshToRender._resetPreActivateId?.();
+            instanceSource?._resetPreActivateId?.();
             if (asMesh.edgesShareWithInstances && asMesh.edgesRenderer) {
                 asMesh.edgesRenderer.customInstances.reset();
             }
@@ -5010,7 +5029,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         for (let i = 0; i < frozenMeshes.length; i++) {
-            frozenMeshes[i]._freeze();
+            const frozenMesh = frozenMeshes[i] as Mesh;
+            frozenMesh._freeze();
+            // Force a one-shot instance buffer repack/upload on the newly active render pass in case it already
+            // holds a same-sized GPU buffer from an earlier visible instance set.
+            if (frozenMesh._instanceDataStorage) {
+                frozenMesh._getInstanceDataStorage()._forceFrozenInstanceUpdate = true;
+            }
         }
 
         this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
@@ -5329,7 +5354,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         const engine = this._engine;
         const prevSettledColorRenderPassId = this._settledColorRenderPassId;
+        const prevSettledOutputRenderTarget = this._settledOutputRenderTarget;
+        const prevSettledOutputCamera = this._settledOutputCamera;
         this._settledColorRenderPassId = null;
+        this._settledOutputRenderTarget = undefined;
+        this._settledOutputCamera = null;
 
         try {
             // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
@@ -5393,6 +5422,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._rebuildActiveMeshesForRenderPass();
             }
             this._settledColorRenderPassId = colorRenderPassId;
+            this._settledOutputRenderTarget = settledOutputRenderTarget;
+            this._settledOutputCamera = camera;
 
             this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
 
@@ -5534,6 +5565,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
         } finally {
             this._settledColorRenderPassId = prevSettledColorRenderPassId;
+            this._settledOutputRenderTarget = prevSettledOutputRenderTarget;
+            this._settledOutputCamera = prevSettledOutputCamera;
         }
     }
 

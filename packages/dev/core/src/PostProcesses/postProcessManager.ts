@@ -158,7 +158,11 @@ export class PostProcessManager {
                 postProcesses[index + 1].activate(this._scene.activeCamera || this._scene, targetTexture?.texture);
             } else {
                 if (presentToCamera) {
-                    this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady());
+                    if (output !== undefined && output !== this._scene.activeCamera?.outputRenderTarget) {
+                        this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady(), output);
+                    } else {
+                        this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady());
+                    }
                 } else if (output) {
                     output._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
                 } else if (targetTexture) {

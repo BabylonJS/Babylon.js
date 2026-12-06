@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { Constants } from "core/Engines/constants";
 import { type Engine } from "core/Engines/engine";
 import "core/Engines/Extensions/engine.multiRender";
 import { NullEngine } from "core/Engines/nullEngine";
@@ -14,6 +15,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { FreeCamera } from "core/Cameras/freeCamera";
+import { Color4 } from "core/Maths/math.color";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { Mesh } from "core/Meshes/mesh";
@@ -601,6 +603,8 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         engine.getCaps().maxDrawBuffers = 8;
         engine.getCaps().drawBuffersExtension = true;
         vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
         vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
             const target = new RenderTargetWrapper(true, false, size, engine);
             target.setTextures(
@@ -668,6 +672,177 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             renderSpy.mockRestore();
         } finally {
             scene.unfreezeActiveMeshes();
+            scene.disablePrePassRenderer();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("refreshes a previously used output pass's frozen instance buffer once when its visible instance changes without a buffer resize", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -20), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+
+            const outputTarget = new RenderTargetTexture("outputA", 64, scene);
+            const sourceMesh = CreatePlane("source", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("instMat", scene);
+            // Enable per-pass instance storage (as in WebGPU) so canvas and outputTarget own separate GPU instance buffers.
+            (sourceMesh as any)._instanceDataStorage.useMonoDataStorageRenderPass = false;
+
+            const instA = sourceMesh.createInstance("instA");
+            instA.position.x = 1;
+            const instB = sourceMesh.createInstance("instB");
+            instB.position.x = 5;
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 on outputTarget with only instA enabled: allocates outputTarget's instance buffer with instA (tx = 1).
+            instA.setEnabled(true);
+            instB.setEnabled(false);
+            camera.outputRenderTarget = outputTarget;
+            scene.render();
+
+            const outputPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
+            expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(1);
+
+            // Switch to canvas, swap visible instance to instB (same count -> no buffer resize), and freeze active meshes + meshes.
+            camera.outputRenderTarget = null;
+            instA.setEnabled(false);
+            instB.setEnabled(true);
+            scene.render();
+
+            let frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+            expect((sourceMesh as any)._instanceDataStorage.isFrozen).toBe(true);
+
+            // Switch back to the previously used outputTarget pass while frozen: must repack and upload instB (tx = 5) once.
+            const updateDirectlySpy = vi.spyOn(outputPassStorage.instancesBuffer, "updateDirectly");
+            camera.outputRenderTarget = outputTarget;
+            scene.render();
+            expect(updateDirectlySpy).toHaveBeenCalledTimes(1);
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(5);
+
+            // Subsequent frozen frame on the same pass must not re-upload.
+            scene.render();
+            expect(updateDirectlySpy).toHaveBeenCalledTimes(1);
+
+            updateDirectlySpy.mockRestore();
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("uses the settled output render target in PrePassRenderer clear, shared-output detection, and composition paths on a post-settle swap", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().maxDrawBuffers = 8;
+        engine.getCaps().drawBuffersExtension = true;
+        vi.spyOn(engine, "buildTextureLayout").mockImplementation((textureStatus) => textureStatus.map((enabled, index) => (enabled ? index + 1 : 0)));
+        vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+        vi.spyOn(engine, "restoreSingleAttachment").mockImplementation(() => {});
+        vi.spyOn(engine, "createMultipleRenderTarget").mockImplementation((size, options) => {
+            const target = new RenderTargetWrapper(true, false, size, engine);
+            target.setTextures(
+                Array.from(
+                    { length: (options.textureCount ?? 1) + (options.generateDepthTexture ? 1 : 0) },
+                    () => new InternalTexture(engine, InternalTextureSource.MultiRenderTarget)
+                )
+            );
+            return target;
+        });
+
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("camera1", new Vector3(0, 0, -5), scene);
+            const camera2 = new FreeCamera("camera2", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("outputA", 64, scene);
+            const outputB = new RenderTargetTexture("outputB", 64, scene);
+            outputA.clearColor = new Color4(0.1, 0.2, 0.3, 1);
+            outputB.clearColor = new Color4(0.9, 0.8, 0.7, 1);
+
+            camera1.outputRenderTarget = outputA;
+            camera2.outputRenderTarget = outputA;
+            scene.activeCameras = [camera1, camera2];
+
+            const prePass = scene.enablePrePassRenderer()!;
+            expect(prePass).toBeTruthy();
+            prePass.addEffectConfiguration({
+                name: "testPrePass",
+                enabled: true,
+                texturesRequired: [Constants.PREPASS_COLOR_TEXTURE_TYPE],
+            });
+            prePass.disableGammaTransform = true;
+            prePass.markAsDirty();
+            const composePP = new PassPostProcess("prePassCompose", 1.0, null, undefined, engine, false);
+            prePass.defaultRT._beforeCompositionPostProcesses.push(composePP);
+
+            const mesh = CreatePlane("plane", { size: 1 }, scene);
+            const mat = new StandardMaterial("std", scene);
+            mat.setPrePassRenderer = () => true;
+            mesh.material = mat;
+            await vi.waitFor(() => expect(scene.isReady() && composePP.isReady()).toBe(true));
+
+            const clearColors: Array<Color4 | undefined> = [];
+            const clearSpy = vi.spyOn(scene, "_clear").mockImplementation((color?: Color4) => {
+                clearColors.push(color);
+            });
+            const bindFrameBufferTargets: Array<RenderTargetTexture | null> = [];
+            const origBindA = outputA._bindFrameBuffer.bind(outputA);
+            const origBindB = outputB._bindFrameBuffer.bind(outputB);
+            vi.spyOn(outputA, "_bindFrameBuffer").mockImplementation((...args) => {
+                bindFrameBufferTargets.push(outputA);
+                return origBindA(...args);
+            });
+            vi.spyOn(outputB, "_bindFrameBuffer").mockImplementation((...args) => {
+                bindFrameBufferTargets.push(outputB);
+                return origBindB(...args);
+            });
+
+            // Swap camera1.outputRenderTarget from outputA -> outputB in onAfterRenderTargetsRenderObservable (after settle).
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
+                    camera1.outputRenderTarget = outputB;
+                });
+            });
+
+            // Frame 1 (swap frame): camera1 settles on outputA, clears with outputA.clearColor, composes to outputA,
+            // and records outputA.uniqueId so overlay camera2 (also on outputA) shares the target without re-clearing!
+            scene.render();
+            expect(clearColors).toHaveLength(1);
+            expect(clearColors[0]).toBe(outputA.clearColor);
+            expect(bindFrameBufferTargets.length).toBeGreaterThan(0);
+            expect(bindFrameBufferTargets.every((t) => t === outputA)).toBe(true);
+
+            // Frame 2: camera1 now settles on outputB (distinct from camera2's outputA), so camera1 clears with
+            // outputB.clearColor and composes to outputB, and camera2 clears with outputA.clearColor and composes to outputA.
+            clearColors.length = 0;
+            bindFrameBufferTargets.length = 0;
+            scene.render();
+            expect(clearColors).toEqual([outputB.clearColor, outputA.clearColor]);
+            expect(bindFrameBufferTargets).toContain(outputB);
+            expect(bindFrameBufferTargets).toContain(outputA);
+
+            clearSpy.mockRestore();
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
             scene.disablePrePassRenderer();
             vi.restoreAllMocks();
             scene.dispose();
