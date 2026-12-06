@@ -2206,6 +2206,23 @@ describe("Clear of a camera's target", () => {
             ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
             engine.endFrame();
 
+            // Single-sample WebGL: if the sibling replaces its depth via setDepthStencilTexture while leaving the stale
+            // shared _depthStencilBuffer pointer behind from an earlier shareDepth, bindFramebuffer binds _depthStencilTexture
+            // instead of _depthStencilBuffer — so the sibling must NOT consume the camera's depth/stencil clear.
+            const siblingDepthTex = new InternalTexture(engine, InternalTextureSource.DepthStencil);
+            siblingDepthTex._hardwareTexture = { underlyingResource: { id: "sibling-depth-tex" } } as any;
+            (siblingWrapper as any)._depthStencilTexture = siblingDepthTex;
+            (siblingWrapper as any)._depthStencilTextureWithStencil = true;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (C--)", "paint into sibling", "clear output (-DS)", "draw texture camera into output"]);
+            (siblingWrapper as any)._depthStencilTexture = null;
+            (siblingWrapper as any)._depthStencilTextureWithStencil = false;
+            siblingDepthTex.dispose();
+            engine.endFrame();
+
             // Read-only depth on a shared-depth sibling (WebGPU depthReadOnly) must not consume the camera's depth clear.
             siblingWrapper.depthReadOnly = true;
             expect(
@@ -2216,7 +2233,7 @@ describe("Clear of a camera's target", () => {
             siblingWrapper.depthReadOnly = false;
             engine.endFrame();
 
-            // Shared resolve texture + equal sample count (> 1) with distinct multisample color renderbuffers must not consume
+            // Shared resolve texture + equal sample count (> 1) with distinct WebGL multisample color renderbuffers must not consume
             // the camera's color clear on the sibling (nor clear the sibling's multisample color).
             (outputWrapper as any)._samples = 4;
             (siblingWrapper as any)._samples = 4;
@@ -2229,6 +2246,97 @@ describe("Clear of a camera's target", () => {
                     (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
                 )
             ).toEqual(["render background for texture camera", "paint into sibling", "clear output (CDS)", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // Distinct WebGL _MSAAFramebuffers that share an auto-managed MSAA color + depth renderbuffer DO share attachments.
+            const sharedGlColorRb = { id: "gl-msaa-color-rb" };
+            const sharedGlDepthRb = { id: "gl-msaa-depth-rb" };
+            const origColorHw = outputWrapper.texture!._hardwareTexture;
+            const origSiblingColorHw = siblingWrapper.texture!._hardwareTexture;
+            const sharedGlColorHw = {
+                underlyingResource: { id: "gl-resolve-color" },
+                getMSAARenderBuffer: () => sharedGlColorRb,
+            } as any;
+            outputWrapper.texture!._autoMSAAManagement = true;
+            outputWrapper.texture!._hardwareTexture = sharedGlColorHw;
+            siblingWrapper.texture!._autoMSAAManagement = true;
+            siblingWrapper.texture!._hardwareTexture = sharedGlColorHw;
+            const sharedGlDepthTex = new InternalTexture(engine, InternalTextureSource.DepthStencil);
+            sharedGlDepthTex._autoMSAAManagement = true;
+            sharedGlDepthTex._hardwareTexture = {
+                underlyingResource: { id: "gl-resolve-depth" },
+                getMSAARenderBuffer: () => sharedGlDepthRb,
+            } as any;
+            (outputWrapper as any)._depthStencilTexture = sharedGlDepthTex;
+            (outputWrapper as any)._depthStencilTextureWithStencil = true;
+            (siblingWrapper as any)._depthStencilTexture = sharedGlDepthTex;
+            (siblingWrapper as any)._depthStencilTextureWithStencil = true;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // WebGPU MSAA (samples > 1, no _MSAAFramebuffer): two wrappers sharing the same WebGPUHardwareTexture
+            // for color and depth bind the same MSAA GPUTexture per layer/index and DO consume the camera's clear.
+            delete (outputWrapper as any)._MSAAFramebuffer;
+            delete (siblingWrapper as any)._MSAAFramebuffer;
+            const webgpuColorMsaaTex = { id: "webgpu-msaa-color" };
+            const webgpuDepthMsaaTex = { id: "webgpu-msaa-depth" };
+            const sharedWebGpuColorHw = {
+                underlyingResource: { id: "webgpu-resolve-color" },
+                getMSAATexture: () => webgpuColorMsaaTex,
+                _getExistingMSAATexture: (idx = 0) => (idx === 0 ? webgpuColorMsaaTex : null),
+            };
+            const sharedWebGpuDepthHw = {
+                underlyingResource: { id: "webgpu-resolve-depth" },
+                getMSAATexture: () => webgpuDepthMsaaTex,
+                _getExistingMSAATexture: (idx = 0) => (idx === 0 ? webgpuDepthMsaaTex : null),
+            };
+            outputWrapper.texture!._autoMSAAManagement = false;
+            outputWrapper.texture!._hardwareTexture = sharedWebGpuColorHw as any;
+            siblingWrapper.texture!._autoMSAAManagement = false;
+            siblingWrapper.texture!._hardwareTexture = sharedWebGpuColorHw as any;
+            sharedGlDepthTex._autoMSAAManagement = false;
+            sharedGlDepthTex._hardwareTexture = sharedWebGpuDepthHw as any;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // WebGPU MSAA with distinct WebGPUHardwareTexture wrappers (and distinct MSAA textures) sharing only
+            // the resolve underlyingResource must NOT consume each other's MSAA clears.
+            const siblingSeparateColorTex = new InternalTexture(engine, InternalTextureSource.RenderTarget);
+            siblingSeparateColorTex._hardwareTexture = {
+                underlyingResource: sharedWebGpuColorHw.underlyingResource,
+                getMSAATexture: () => ({ id: "webgpu-msaa-color-other" }),
+                _getExistingMSAATexture: () => ({ id: "webgpu-msaa-color-other" }),
+            } as any;
+            const siblingSeparateDepthTex = new InternalTexture(engine, InternalTextureSource.DepthStencil);
+            siblingSeparateDepthTex._hardwareTexture = {
+                underlyingResource: sharedWebGpuDepthHw.underlyingResource,
+                getMSAATexture: () => ({ id: "webgpu-msaa-depth-other" }),
+                _getExistingMSAATexture: () => ({ id: "webgpu-msaa-depth-other" }),
+            } as any;
+            const origSiblingColorTex = siblingWrapper.textures![0];
+            siblingWrapper.textures![0] = siblingSeparateColorTex;
+            (siblingWrapper as any)._depthStencilTexture = siblingSeparateDepthTex;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "paint into sibling", "clear output (CDS)", "draw texture camera into output"]);
+            siblingWrapper.textures![0] = origSiblingColorTex;
+            outputWrapper.texture!._hardwareTexture = origColorHw;
+            siblingWrapper.texture!._hardwareTexture = origSiblingColorHw;
+            (outputWrapper as any)._depthStencilTexture = null;
+            (siblingWrapper as any)._depthStencilTexture = null;
+            sharedGlDepthTex.dispose();
+            siblingSeparateColorTex.dispose();
+            siblingSeparateDepthTex.dispose();
             engine.endFrame();
         });
 
@@ -2273,6 +2381,72 @@ describe("Clear of a camera's target", () => {
                 engine.endFrame();
             }
             strayTarget.dispose();
+        });
+
+        // When a gather-stage nested render consumes the outer deferred clear and leaves the same wrapper bound on a
+        // different LOD level, the outer camera still remembers its recorded subresource and rebinds LOD 0 before drawing.
+        it("restores the outer camera's recorded subresource when a nested render consumes its clear and changes the bound LOD on the same wrapper", () => {
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [];
+            const innerCamera = new FreeCamera("gather lod inner camera", new Vector3(0, 0, -5), scene);
+            const observedDrawLods: number[] = [];
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                if (scene.activeCamera === textureCamera) {
+                    observedDrawLods.push(engine._currentRenderTargetLodLevel);
+                }
+            });
+            scene._gatherActiveCameraRenderTargetsStage.registerStep(0, scene as any, () => {
+                if (scene.activeCamera === textureCamera) {
+                    const prevAutoClear = scene.autoClear;
+                    scene.autoClear = false;
+                    try {
+                        scene._renderForCamera(innerCamera, undefined, false);
+                        // Leave the same output wrapper bound at a different LOD level with no later RTTs
+                        (engine as AbstractEngine).bindFramebuffer(output.renderTarget!, 0, undefined, undefined, undefined, 1, 0);
+                    } finally {
+                        scene.autoClear = prevAutoClear;
+                        scene._activeCamera = textureCamera;
+                    }
+                }
+            });
+
+            for (let frame = 0; frame < 2; frame++) {
+                observedDrawLods.length = 0;
+                const frameEvents = RenderFrame().filter((event) => event.startsWith("clear output") || event.startsWith("draw"));
+                expect(frameEvents).toEqual(["draw canvas camera into canvas", "clear output", "draw gather lod inner camera into output", "draw texture camera into output"]);
+                expect(observedDrawLods).toEqual([0, 0]);
+                engine.endFrame();
+            }
+        });
+
+        // On the eager-clear path (no clear was deferred and no render target ran), a scratch target left bound by
+        // onBeforeCameraRenderObservable stays bound into onAfterRenderTargetsRenderObservable so a second observer can restore it.
+        it("preserves a scratch framebuffer bound in onBeforeCameraRenderObservable into onAfterRenderTargetsRenderObservable on the eager-clear path", () => {
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [];
+            const scratch = Name(new RenderTargetTexture("scratch", 32, scene), "scratch");
+            const seenInAfterRenderTargets: string[] = [];
+            // Deliberately not registered as NotDrawing so the camera takes the eager-clear path (deferClear = false).
+            scene.onBeforeCameraRenderObservable.add((camera) => {
+                if (camera === textureCamera) {
+                    engine.bindFramebuffer(scratch.renderTarget!);
+                }
+            });
+            scene.onAfterRenderTargetsRenderObservable.add(() => {
+                if (scene.activeCamera === textureCamera) {
+                    seenInAfterRenderTargets.push(Bound());
+                    engine.bindFramebuffer(output.renderTarget!);
+                }
+            });
+
+            for (let frame = 0; frame < 2; frame++) {
+                seenInAfterRenderTargets.length = 0;
+                const frameEvents = RenderFrame().filter((event) => event.startsWith("clear output") || event.includes("texture camera"));
+                expect(seenInAfterRenderTargets).toEqual(["scratch", "scratch"]);
+                expect(frameEvents).toEqual(["clear output", "draw texture camera into output"]);
+                engine.endFrame();
+            }
+            scratch.dispose();
         });
 
         // A particle system's stop observers and animation end callback run in the evaluation of the active meshes, when the system
