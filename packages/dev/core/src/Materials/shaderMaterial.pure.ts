@@ -2,6 +2,8 @@
 
 import { SerializationHelper } from "../Misc/decorators.serialization";
 import { type Nullable } from "../types";
+import { type Observer } from "../Misc/observable.pure";
+import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { Scene } from "../scene.pure";
 import { Matrix, Quaternion } from "../Maths/math.vector.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
@@ -144,8 +146,12 @@ export class ShaderMaterial extends PushMaterial {
     // the effects this material holds in its own draw wrapper, one reference each: meshes sharing the material can need different
     // defines, and the material switches between their variants. Each switch takes the variant from the cache of the engine, which
     // adds a reference: the reference is given back when the material already holds that effect. The effects are released when the
-    // material is disposed
+    // material is disposed, or by the engine when it releases its effect cache (engine.releaseEffects)
     private _heldEffects = new Set<Effect>();
+    // set while the material holds effects: engine.releaseEffects disposes every effect of its cache, the held ones included. The
+    // observer only reaches the held set, not the material: a material removed from its scene without being disposed is not kept by
+    // the engine
+    private _onReleaseEffects: { observer: Nullable<Observer<AbstractEngine>> } = { observer: null };
     // the draw wrapper the material was created with. A renderer can lend it another one (_setDrawWrapper, EdgesRenderer on WebGPU),
     // whose effects the renderer releases itself
     private _ownDrawWrapper: DrawWrapper;
@@ -1583,13 +1589,25 @@ export class ShaderMaterial extends PushMaterial {
             effect.dispose();
             return;
         }
-        // the effects disposed elsewhere (by engine.releaseEffects, for instance) are no longer held
+        // the effects disposed elsewhere are no longer held
         for (const held of this._heldEffects) {
             if (held.isDisposed) {
                 this._heldEffects.delete(held);
             }
         }
         this._heldEffects.add(effect);
+        const release = this._onReleaseEffects;
+        if (!release.observer) {
+            // the engine disposes the effects of its cache itself: forgetting them is enough, a material that is not rendered
+            // again (paused, hidden) no longer keeps them reachable
+            const held = this._heldEffects;
+            release.observer = this.getScene()
+                .getEngine()
+                .onReleaseEffectsObservable.addOnce(() => {
+                    release.observer = null;
+                    held.clear();
+                });
+        }
     }
 
     /**
@@ -1626,6 +1644,10 @@ export class ShaderMaterial extends PushMaterial {
             }
         }
         this._heldEffects.clear();
+        if (this._onReleaseEffects.observer) {
+            this.getScene().getEngine().onReleaseEffectsObservable.remove(this._onReleaseEffects.observer);
+            this._onReleaseEffects.observer = null;
+        }
         super.dispose(forceDisposeEffect, forceDisposeTextures, notBoundToMesh);
     }
 

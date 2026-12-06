@@ -15,6 +15,7 @@ import { ShadowDepthWrapper } from "core/Materials/shadowDepthWrapper";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { BaseTexture } from "core/Materials/Textures/baseTexture";
 import { DrawWrapper } from "core/Materials/drawWrapper";
+import { WebGPUDrawContext } from "core/Engines/WebGPU/webgpuDrawContext";
 import { UniformBuffer } from "core/Materials/uniformBuffer";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreateGround } from "core/Meshes/Builders/groundBuilder";
@@ -523,6 +524,60 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         lent[1].dispose(true);
         expect(effect.isDisposed).toBe(true);
         material.dispose();
+    });
+
+    it("forgets the variants a ShaderMaterial holds when the engine releases its effect cache, while it is not made ready again", async () => {
+        const material = createScaledShaderMaterial(scene, "1.0", false);
+        const plain: Mesh = CreateSphere("plain", { diameter: 1, segments: 4 }, scene);
+        const colored: Mesh = CreateSphere("colored", { diameter: 1, segments: 4 }, scene);
+        colored.setVerticesData("color", new Array(colored.getTotalVertices() * 4).fill(1));
+        const variantOf = async (mesh: Mesh) => {
+            await vi.waitFor(() => expect(material.isReady(mesh)).toBe(true));
+            return material.getEffect()!;
+        };
+        const variants = [await variantOf(plain), await variantOf(colored)];
+        expect(variants[0]).not.toBe(variants[1]);
+        // switched back: the reference the cache added is given back
+        expect(await variantOf(plain)).toBe(variants[0]);
+        expect(variants.map((effect) => effect._refCount)).toEqual([1, 1]);
+        const internals = material as unknown as { _heldEffects: Set<Effect>; _onReleaseEffects: { observer: unknown } };
+        const held = internals._heldEffects;
+        expect(held.size).toBe(2);
+
+        // the NullEngine releases nothing: flush the cache as ThinEngine.releaseEffects does, the effects disposing themselves
+        (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
+        engine.onReleaseEffectsObservable.notifyObservers(engine);
+        expect(variants.map((effect) => effect.isDisposed)).toEqual([true, true]);
+        // the material is not made ready again (paused, hidden): it keeps none of them, and no longer watches the engine
+        expect(held.size).toBe(0);
+        expect(internals._onReleaseEffects.observer).toBe(null);
+        const disposals = variants.map((effect) => vi.spyOn(effect, "dispose"));
+        material.dispose();
+        // Material.dispose releases the current effect, as on master; the material releases nothing else
+        expect(disposals.map((spy) => spy.mock.calls.length)).toEqual([1, 0]);
+    });
+
+    it("holds the variants a ShaderMaterial compiles again after the engine released its effect cache, released with the material", async () => {
+        const material = createScaledShaderMaterial(scene, "1.0", false);
+        const plain: Mesh = CreateSphere("plain", { diameter: 1, segments: 4 }, scene);
+        await vi.waitFor(() => expect(material.isReady(plain)).toBe(true));
+        const flushed = material.getEffect()!;
+        (engine as unknown as { _compiledEffects: object })._compiledEffects = {};
+        engine.onReleaseEffectsObservable.notifyObservers(engine);
+        expect(flushed.isDisposed).toBe(true);
+
+        // made ready for a mesh of another variant: the material compiles it into the emptied cache, and holds it
+        const colored: Mesh = CreateSphere("colored", { diameter: 1, segments: 4 }, scene);
+        colored.setVerticesData("color", new Array(colored.getTotalVertices() * 4).fill(1));
+        await vi.waitFor(() => expect(material.isReady(colored)).toBe(true));
+        const compiled = material.getEffect()!;
+        expect(compiled).not.toBe(flushed);
+        await vi.waitFor(() => expect(material.isReady(colored)).toBe(true));
+        expect(compiled._refCount).toBe(1);
+        // watching the engine again while it holds an effect
+        expect((material as unknown as { _onReleaseEffects: { observer: unknown } })._onReleaseEffects.observer).not.toBe(null);
+        material.dispose();
+        expect(compiled.isDisposed).toBe(true);
     });
 
     it("does not build the depth effect of a caster from the variant of another mesh while a source that keeps its effect itself is not ready", async () => {
@@ -1588,6 +1643,74 @@ describe("ShadowDepthWrapper (lifetime of the depth effects, layout identity)", 
         wrapper.dispose();
         expect(depthEntries(wrapper).size).toBe(0);
         expect(depthEffect._refCount).toBe(refCount - 1);
+    });
+
+    it("gives the uniform buffer slot of a removed caster's draw context to the caster that replaces it", async () => {
+        // WebGPU: the draw contexts of the depth effects take owner-keyed slots of the left-over uniform buffer of the pipeline, as
+        // WebGPUEngine._draw does (_updateOwnerKeyed) when a caster is drawn; a disposed context gives its slot back
+        vi.spyOn(engine, "createDrawContext").mockImplementation(() => new WebGPUDrawContext({ releaseBuffer: () => true } as never, null as never) as never);
+        const leftOver = new UniformBuffer(engine, undefined, true, "leftOver", false, true);
+        leftOver.addUniform("value", 4);
+        const slots = leftOver as unknown as { _buffers: unknown[]; _ownerCount: number; _slotByOwner: WeakMap<object, number> };
+        const cameraMaterial = new StandardMaterial("camera", scene);
+        const sourceMaterial = createScaledShaderMaterial(scene, "1.0", false);
+        const wrapper = new ShadowDepthWrapper(sourceMaterial, scene, { standalone: true });
+        cameraMaterial.shadowDepthWrapper = wrapper;
+        const generator = createGenerator();
+        const renderPassId = generator.getShadowMap()!.renderPassId;
+        const contextOf = (mesh: Mesh) => wrapper.getEffect(mesh.subMeshes[0], generator, renderPassId)?.drawContext as unknown as WebGPUDrawContext | undefined;
+        const drawn = new Set<Mesh>();
+        generator.onBeforeShadowMapRenderMeshObservable.add((mesh) => {
+            const context = contextOf(mesh as Mesh);
+            if (context) {
+                leftOver._updateOwnerKeyed(context);
+                drawn.add(mesh as Mesh);
+            }
+        });
+
+        const first: Mesh = CreateSphere("first", { diameter: 2, segments: 4 }, scene);
+        first.material = cameraMaterial;
+        generator.addShadowCaster(first);
+        await vi.waitFor(() => {
+            frame();
+            expect(drawn.has(first)).toBe(true);
+        });
+        const firstSlot = slots._slotByOwner.get(contextOf(first)!);
+
+        const taken: (number | undefined)[] = [];
+        const sizes: number[] = [];
+        for (let i = 0; i < 3; ++i) {
+            const caster: Mesh = CreateSphere(`caster${i}`, { diameter: 1, segments: 4 }, scene);
+            caster.position.x = 2;
+            caster.material = cameraMaterial;
+            generator.addShadowCaster(caster);
+            await vi.waitFor(() => {
+                frame();
+                expect(drawn.has(caster)).toBe(true);
+            });
+            const context = contextOf(caster)!;
+            const slot = slots._slotByOwner.get(context);
+            // the casters share one depth effect, hence one left-over buffer of the pipeline on WebGPU
+            expect(wrapper.getEffect(caster.subMeshes[0], generator, renderPassId)?.effect).toBe(wrapper.getEffect(first.subMeshes[0], generator, renderPassId)?.effect);
+            expect(slot).toBeTypeOf("number");
+            expect(slot).not.toBe(firstSlot);
+            taken.push(slot);
+            sizes.push(slots._buffers.length);
+            expect(slots._ownerCount).toBe(2);
+
+            caster.dispose();
+            // the entry of the caster is removed with its draw context, which gives its slot back at once
+            expect(slots._slotByOwner.has(context)).toBe(false);
+            expect(slots._ownerCount).toBe(1);
+            frame();
+        }
+        // each replacement reuses the slot the previous caster gave back, and the buffer grows no further
+        expect(taken).toEqual([taken[0], taken[0], taken[0]]);
+        expect(sizes).toEqual([sizes[0], sizes[0], sizes[0]]);
+        expect(slots._slotByOwner.get(contextOf(first)!)).toBe(firstSlot);
+        wrapper.dispose();
+        expect(slots._ownerCount).toBe(0);
+        leftOver.dispose();
     });
 
     it("stops watching the release of render passes once the meshes holding depth effects are disposed", async () => {
