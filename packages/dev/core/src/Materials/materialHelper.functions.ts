@@ -485,11 +485,18 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
                 effect.setMatrices("mBones", matrices);
                 const scene = mesh.getScene();
                 const prePassRenderer = scene.prePassRenderer;
+                const currentPrePassRT = prePassRenderer?.getRenderTarget?.();
+                const effectWritesSkinnedVelocity =
+                    typeof effect.defines === "string"
+                        ? EffectHasDefine(effect, "BONES_VELOCITY_ENABLED") && (EffectHasDefine(effect, "PREPASS_VELOCITY") || EffectHasDefine(effect, "PREPASS_VELOCITY_LINEAR"))
+                        : true;
                 if (
                     prePassConfiguration &&
                     prePassRenderer &&
                     prePassRenderer.enabled &&
-                    prePassRenderer.currentRTisSceneRT &&
+                    (!currentPrePassRT || currentPrePassRT.enabled) &&
+                    (!prePassRenderer.excludedSkinnedMesh || prePassRenderer.excludedSkinnedMesh.indexOf(mesh) === -1) &&
+                    effectWritesSkinnedVelocity &&
                     (prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1 || prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1)
                 ) {
                     // the bones of the view being rendered (each eye of a rig has its own)
@@ -1443,7 +1450,7 @@ const EffectDefineCaches = /*#__PURE__*/ new Map<string, WeakMap<Effect, boolean
  * @returns whether the effect was compiled with the define
  */
 export function EffectHasDefine(effect: Nullable<Effect>, define: string): boolean {
-    if (!effect) {
+    if (!effect || typeof effect.defines !== "string") {
         return false;
     }
     let cache = EffectDefineCaches.get(define);
@@ -1453,7 +1460,19 @@ export function EffectHasDefine(effect: Nullable<Effect>, define: string): boole
     }
     let hasDefine = cache.get(effect);
     if (hasDefine === undefined) {
-        hasDefine = effect.defines.indexOf(`#define ${define}\n`) !== -1;
+        const needle = `#define ${define}`;
+        const defines = effect.defines;
+        let index = defines.indexOf(needle);
+        hasDefine = false;
+        while (index !== -1) {
+            const prevChar = index > 0 ? defines.charCodeAt(index - 1) : 10;
+            const nextChar = defines.charCodeAt(index + needle.length);
+            if ((prevChar === 10 || prevChar === 13) && (Number.isNaN(nextChar) || nextChar === 10 || nextChar === 13)) {
+                hasDefine = true;
+                break;
+            }
+            index = defines.indexOf(needle, index + needle.length);
+        }
         cache.set(effect, hasDefine);
     }
     return hasDefine;

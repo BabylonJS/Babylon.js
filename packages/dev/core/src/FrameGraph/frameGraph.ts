@@ -400,13 +400,15 @@ export class FrameGraph implements IDisposable {
             return;
         }
 
-        const engineFrameId = this._engine.frameId;
-        const sceneFrameId = this._scene.getFrameId();
-        if (engineFrameId === this._lastExecutedEngineFrameId && sceneFrameId === this._lastExecutedSceneFrameId) {
-            this._scene._standaloneFrameGraphFrameId++;
-        } else {
-            this._lastExecutedEngineFrameId = engineFrameId;
-            this._lastExecutedSceneFrameId = sceneFrameId;
+        if (!this._scene._isRenderingFrame) {
+            const engineFrameId = this._engine.frameId;
+            const sceneFrameId = this._scene.getFrameId();
+            if (engineFrameId === this._lastExecutedEngineFrameId && sceneFrameId === this._lastExecutedSceneFrameId) {
+                this._scene._standaloneFrameGraphFrameId++;
+            } else {
+                this._lastExecutedEngineFrameId = engineFrameId;
+                this._lastExecutedSceneFrameId = sceneFrameId;
+            }
         }
 
         this._renderContext.restoreDefaultFramebuffer();

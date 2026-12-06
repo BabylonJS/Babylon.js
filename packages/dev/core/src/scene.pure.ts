@@ -1901,8 +1901,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _renderId = 0;
     private _frameId = 0;
+    private _renderFrameDepth = 0;
     /** @internal */
     public _standaloneFrameGraphFrameId = 0;
+    /** @internal */
+    public get _isRenderingFrame(): boolean {
+        return this._renderFrameDepth > 0;
+    }
     private _renderingMeshEvaluationDepth = 0;
     private _executeWhenReadyTimeoutId: Nullable<ReturnType<typeof setTimeout>> = null;
     /** @internal */
@@ -5839,9 +5844,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         const renderingMeshEvaluationDepth = this._renderingMeshEvaluationDepth;
+        this._renderFrameDepth++;
         try {
             this._renderFrame(updateCameras, ignoreAnimations);
         } finally {
+            this._renderFrameDepth--;
             this._renderingMeshEvaluationDepth = renderingMeshEvaluationDepth;
         }
     }

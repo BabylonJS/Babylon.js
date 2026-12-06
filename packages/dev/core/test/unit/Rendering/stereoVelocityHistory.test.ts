@@ -20,6 +20,7 @@ import { PrePassConfiguration } from "core/Materials/prePassConfiguration";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { type IMatrixLike } from "core/Maths/math.like";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
@@ -32,6 +33,7 @@ import { SmartArray } from "core/Misc/smartArray";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import { MotionBlurPostProcess } from "core/PostProcesses/motionBlurPostProcess";
 import "core/Rendering/geometryBufferRendererSceneComponent";
+import "core/Rendering/prePassRendererSceneComponent";
 import { Scene } from "core/scene";
 import { type FloatArray } from "core/types";
 import "core/Shaders/default.fragment";
@@ -181,9 +183,10 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
     }
 
     // an effect recording what a holder binds
-    const recordingEffect = () => {
+    const recordingEffect = (defines?: string) => {
         const effect = {
             shaderLanguage: ShaderLanguage.GLSL,
+            defines,
             _bonesComputationForcedToCPU: false,
             getUniformIndex: () => -1,
             setMatrix: (name: string, matrix: Matrix) => (record(name, matrix), effect),
@@ -912,6 +915,104 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
                 thinMesh.dispose();
             }
         );
+
+        // An auxiliary FrameGraph executing twice between the left and right eyes of an in-progress Scene.render()
+        // must not advance the scene-wide instance history token and overwrite the right eye's previous matrices
+        it("keeps stereo eyes on the same previous instance matrices when an auxiliary FrameGraph executes twice between eyes during Scene.render()", async () => {
+            engine.getCaps().instancedArrays = true;
+            scene.needsPreviousWorldMatrices = true;
+            const held = TrackBuffers();
+
+            const thinMesh = CreateBox("auxThinBox", {}, scene);
+            thinMesh.material = new StandardMaterial("auxThinMat", scene);
+            thinMesh.thinInstanceAdd([Matrix.Translation(0, 0, 0), Matrix.Translation(10, 0, 0)]);
+
+            const manualMesh = CreateBox("auxManualBox", {}, scene);
+            manualMesh.material = new StandardMaterial("auxManualMat", scene);
+            manualMesh.manualUpdateOfWorldMatrixInstancedBuffer = true;
+            const manualInstance = manualMesh.createInstance("auxManualInst");
+            manualInstance.alwaysSelectAsActiveMesh = true;
+
+            const { camera, left, right } = CreateOffAxisStereoCamera(scene);
+            scene.activeCamera = camera;
+
+            const auxGraph = new FrameGraph(scene);
+            await auxGraph.buildAsync(false);
+
+            const thinDraws: { frame: number; eye: string; previous: number; current: number }[] = [];
+            const manualDraws: { frame: number; eye: string; previous: number; current: number }[] = [];
+            let currentFrame = -1;
+            let auxExecutions = 0;
+
+            vi.spyOn(thinMesh, "_draw").mockImplementation(() => {
+                const storage = thinMesh._thinInstanceDataStorage;
+                const previous = held.get(storage.previousMatrixBuffer!.getBuffer()!)!;
+                const current = held.get(storage.matrixBuffer!.getBuffer()!)!;
+                thinDraws.push({ frame: currentFrame, eye: scene.activeCamera!.name, previous: previous[12], current: current[12] });
+                return thinMesh;
+            });
+            vi.spyOn(manualMesh, "_draw").mockImplementation(() => {
+                const instanceStorage = (manualMesh as any)._instanceDataStorage.dataStorageRenderPass;
+                const previous = held.get(instanceStorage.instancesPreviousBuffer.getBuffer())!;
+                const current = held.get(instanceStorage.instancesBuffer.getBuffer())!;
+                manualDraws.push({ frame: currentFrame, eye: scene.activeCamera!.name, previous: previous[12], current: current[12] });
+                return manualMesh;
+            });
+
+            const observer = scene.onAfterCameraRenderObservable.add((renderedCamera) => {
+                if (renderedCamera === left) {
+                    // Execute the same auxiliary graph twice between left and right eyes within Scene.render()
+                    auxGraph.execute();
+                    auxGraph.execute();
+                    auxExecutions += 2;
+                }
+            });
+
+            // Warm up effects and allocate manual instance world-matrix buffer
+            await vi.waitFor(() => {
+                engine.beginFrame();
+                scene.render();
+                engine.endFrame();
+                expect(thinDraws.length).toBeGreaterThan(0);
+                expect(manualDraws.length).toBeGreaterThan(0);
+            });
+            thinDraws.length = 0;
+            manualDraws.length = 0;
+            auxExecutions = 0;
+
+            const positions = [0, 1, 2, 2];
+            for (let frame = 0; frame < positions.length; frame++) {
+                currentFrame = frame;
+                thinMesh.thinInstanceSetMatrixAt(0, Matrix.Translation(positions[frame], 0, 0));
+                Matrix.Translation(positions[frame], 0, 0).copyToArray(manualMesh.worldMatrixInstancedBuffer, 0);
+                engine.beginFrame();
+                scene.render();
+                engine.endFrame();
+            }
+
+            expect(auxExecutions).toBe(positions.length * 2);
+            for (let frame = 1; frame < positions.length; frame++) {
+                const thinOfFrame = thinDraws.filter((draw) => draw.frame === frame);
+                const manualOfFrame = manualDraws.filter((draw) => draw.frame === frame);
+                expect(thinOfFrame.map((d) => d.eye)).toEqual([left.name, right.name]);
+                expect(manualOfFrame.map((d) => d.eye)).toEqual([left.name, right.name]);
+                for (const draw of thinOfFrame) {
+                    expect(draw.current).toBe(positions[frame]);
+                    expect(draw.previous).toBe(positions[frame - 1]);
+                }
+                for (const draw of manualOfFrame) {
+                    expect(draw.current).toBe(positions[frame]);
+                    expect(draw.previous).toBe(positions[frame - 1]);
+                }
+            }
+
+            scene.onAfterCameraRenderObservable.remove(observer);
+            auxGraph.dispose();
+            camera.dispose();
+            manualInstance.dispose();
+            manualMesh.dispose();
+            thinMesh.dispose();
+        });
     });
 
     describe("first draw seeding and prepass bone gating", () => {
@@ -1045,6 +1146,89 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
                 expect(bound.previousBones![12]).toBe(1);
             }
 
+            camera.dispose();
+        });
+
+        // Offscreen RenderTargetTextures with their own prepass enabled for object motion blur must still upload
+        // mPreviousBones, while non-prepass RTTs and effects that do not write skinned velocity must not
+        it("binds previous bones for offscreen prepass velocity targets and skips non-velocity passes or effects", () => {
+            vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            const camera = new FreeCamera("rttCam", Vector3.Zero(), scene);
+            scene.activeCamera = camera;
+
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            const velocityRtt = new RenderTargetTexture("velocityRtt", 128, scene);
+            const motionBlur = new MotionBlurPostProcess("rttMotionBlur", scene, 1, camera, undefined, engine, undefined, undefined, undefined, false);
+            camera.detachPostProcess(motionBlur);
+            motionBlur.isObjectBased = true;
+            velocityRtt.addPostProcess(motionBlur);
+            velocityRtt._prePassRenderTarget = prePassRenderer._createRenderTarget("velocityRtt_prePass", velocityRtt);
+
+            const plainRtt = new RenderTargetTexture("plainRtt", 128, scene);
+            plainRtt._prePassRenderTarget = prePassRenderer._createRenderTarget("plainRtt_prePass", plainRtt);
+
+            // Force prepass layout update so velocityRtt._prePassRenderTarget is enabled with velocity while plainRtt is disabled
+            prePassRenderer.markAsDirty();
+            prePassRenderer._updateForFrame();
+            expect(velocityRtt._prePassRenderTarget.enabled).toBe(true);
+            expect(plainRtt._prePassRenderTarget.enabled).toBe(false);
+            expect(
+                prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1 || prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1
+            ).toBe(true);
+
+            const config = new PrePassConfiguration();
+            const velocityEffect = recordingEffect("#define PREPASS_VELOCITY\n#define BONES_VELOCITY_ENABLED\n");
+            const nonVelocityEffect = recordingEffect("#define PREPASS\n#define BONES_VELOCITY_ENABLED\n");
+            const nonSkinnedVelocityEffect = recordingEffect("#define PREPASS_VELOCITY\n");
+
+            // Active pass is the offscreen velocity RTT (currentRTisSceneRT === false)
+            prePassRenderer._setRenderTarget(velocityRtt._prePassRenderTarget);
+            expect(prePassRenderer.currentRTisSceneRT).toBe(false);
+
+            // Non-velocity effect and effect without BONES_VELOCITY_ENABLED must not upload or allocate bone history
+            Matrix.Translation(1, 0, 0).copyToArray(bones);
+            bound = {};
+            BindBonesParameters(mesh, nonVelocityEffect, config);
+            expect(bound.previousBones).toBeUndefined();
+            BindBonesParameters(mesh, nonSkinnedVelocityEffect, config);
+            expect(bound.previousBones).toBeUndefined();
+            expect(Object.keys(config.previousBones)).toHaveLength(0);
+
+            // Frame 0 on offscreen velocity RTT with velocity-writing effect: seeds and binds previous bones
+            bound = {};
+            BindBonesParameters(mesh, velocityEffect, config);
+            expect(bound.previousBones).toEqual(Array.from(bones));
+
+            // Plain offscreen RTT without its own prepass enabled must not upload or overwrite bone history
+            prePassRenderer._setRenderTarget(plainRtt._prePassRenderTarget);
+            Matrix.Translation(99, 0, 0).copyToArray(bones);
+            bound = {};
+            BindBonesParameters(mesh, velocityEffect, config);
+            expect(bound.previousBones).toBeUndefined();
+
+            // Frame 1 on offscreen velocity RTT with animated bones: must upload Frame 0's bones (x=1), not 99 or 3
+            prePassRenderer._setRenderTarget(velocityRtt._prePassRenderTarget);
+            Matrix.Translation(3, 0, 0).copyToArray(bones);
+            bound = {};
+            BindBonesParameters(mesh, velocityEffect, config);
+            expect(bound.previousBones![12]).toBe(1);
+
+            // Frame 2: uploads Frame 1's bones (x=3)
+            Matrix.Translation(5, 0, 0).copyToArray(bones);
+            bound = {};
+            BindBonesParameters(mesh, velocityEffect, config);
+            expect(bound.previousBones![12]).toBe(3);
+
+            // Excluded skinned mesh must skip upload even on active velocity pass
+            prePassRenderer.excludedSkinnedMesh.push(mesh);
+            bound = {};
+            BindBonesParameters(mesh, velocityEffect, config);
+            expect(bound.previousBones).toBeUndefined();
+
+            motionBlur.dispose();
+            velocityRtt.dispose();
+            plainRtt.dispose();
             camera.dispose();
         });
     });
