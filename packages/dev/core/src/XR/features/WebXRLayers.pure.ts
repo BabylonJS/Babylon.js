@@ -239,6 +239,18 @@ export class WebXRLayers extends WebXRAbstractFeature {
      * @returns true if successful.
      */
     public override attach(): boolean {
+        if (this.isDisposed || this.attached) {
+            return false;
+        }
+        if (
+            !this._xrSessionManager.isNative &&
+            this.xrNativeFeatureName &&
+            this._xrSessionManager.enabledFeatures &&
+            this._xrSessionManager.enabledFeatures.indexOf(this.xrNativeFeatureName) === -1
+        ) {
+            return false;
+        }
+
         const engine = this._xrSessionManager.scene.getEngine();
         const isWebGPU = engine.isWebGPU;
         const webGPUProjectionTextureUsage = isWebGPU ? GetRenderableLayerTextureUsage(this._options.projectionLayerInit?.textureUsage) : undefined;

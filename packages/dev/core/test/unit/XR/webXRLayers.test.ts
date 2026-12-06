@@ -347,6 +347,38 @@ describe("WebXRLayers", () => {
             expect(sessionManager.onXRFrameObservable.observers.length).toBe(frameObserversBefore);
             expect(createProjectionLayer).not.toHaveBeenCalled();
         });
+
+        it("returns false without throwing for an invalid textureUsage when layers are not enabled, feature is disposed, or already attached", () => {
+            const createProjectionLayer = vi.fn(() => ({ textureWidth: 1024, textureHeight: 512 }));
+            testGlobals.XRGPUBinding = vi.fn().mockImplementation(function () {
+                return { createProjectionLayer, getPreferredColorFormat: () => "rgba8unorm" };
+            }) as unknown as LayerBindingConstructor;
+            (engine as any)._isWebGPU = true;
+            (engine as any)._device = {};
+            initializeSession();
+            (sessionManager.session as any).enabledFeatures = [];
+
+            // Ineligible session (layers not enabled): returns false without validating or throwing
+            const ineligible = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage: -1 } });
+            expect(ineligible.attach()).toBe(false);
+            expect(ineligible.attached).toBe(false);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
+
+            // Eligible session: disposed feature returns false without throwing
+            (sessionManager.session as any).enabledFeatures = ["layers"];
+            const disposed = new WebXRLayers(sessionManager, { projectionLayerInit: { textureUsage: -1 } });
+            disposed.dispose();
+            expect(disposed.attach()).toBe(false);
+            expect(createProjectionLayer).not.toHaveBeenCalled();
+
+            // Already-attached feature returns false without re-validating or throwing
+            const options: { projectionLayerInit: { textureUsage?: number } } = { projectionLayerInit: { textureUsage: TextureUsage.RenderAttachment } };
+            const attached = new WebXRLayers(sessionManager, options);
+            expect(attached.attach()).toBe(true);
+            options.projectionLayerInit.textureUsage = -1;
+            expect(attached.attach()).toBe(false);
+            expect(createProjectionLayer).toHaveBeenCalledTimes(1);
+        });
     });
 
     describe("projection fixed foveation", () => {
