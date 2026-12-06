@@ -1362,6 +1362,46 @@ it("preserves an outer frozen renderer's batch when a rendering-group observer r
                 expect(count).toBe(2);
             }
         }
+
+        // Steady frame where inner B throws during shared-edge world-matrix setup and A catches it:
+        // A must resume with A's own renderPassId, batch, and edge list instead of inheriting B's pass ID.
+        let throwOnceInB = false;
+        let caughtInnerError = false;
+        let passAfterCatch = -1;
+        instance.onAfterWorldMatrixUpdateObservable.add(() => {
+            if (throwOnceInB && world.engine.currentRenderPassId === rendererB.renderPassId) {
+                throwOnceInB = false;
+                throw new Error("inner B shared-edge matrix read failed");
+            }
+        });
+        world.scene.onBeforeRenderingGroupObservable.clear();
+        world.scene.onBeforeRenderingGroupObservable.add((info) => {
+            if (nest && info.renderingManager === rendererA.renderingManager) {
+                nest = false;
+                try {
+                    rendererB.initRender(64, 64);
+                    rendererB.render();
+                    rendererB.finishRender();
+                } catch (err) {
+                    if ((err as Error).message === "inner B shared-edge matrix read failed") {
+                        caughtInnerError = true;
+                        passAfterCatch = world.engine.currentRenderPassId;
+                        rendererB.finishRender();
+                    } else {
+                        throw err;
+                    }
+                }
+            }
+        });
+        edgeDraws.length = 0;
+        instance.position.set(0, 3, 0);
+        throwOnceInB = true;
+        nest = true;
+        frame();
+        expect(caughtInnerError).toBe(true);
+        expect(passAfterCatch).toBe(rendererA.renderPassId);
+        expect(batches.filter((b) => b.pass === rendererA.renderPassId).map((b) => b.text)).toEqual(["batch of source 0+36: self true, instances []"]);
+        expect(edgeDraws.filter((e) => e.pass === rendererA.renderPassId).map((e) => e.count)).toEqual([1]);
     } finally {
         dispose();
     }
@@ -1682,6 +1722,204 @@ it("excludes readiness-rejected instances from shared edges customInstances on f
         frame();
         expect(sharedEdges.customInstances.length).toBe(3);
         expect(sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length)).toContain(rejectedInst.getWorldMatrix());
+    } finally {
+        dispose();
+    }
+});
+
+// When a nested inner draw's shared-edge world-matrix observer unfreezes the scene, the active scopes must unwind in call order
+// (inner B before outer A) and stop writing edges once invalidated so original selectors and edge matrices are restored.
+it("unwinds nested frozen draw state in call order when a world-matrix observer unfreezes the scene", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("transparent");
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const instance = source.createInstance("instance");
+        instance.position.set(0, 2, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(2);
+        const [rendererA, rendererB] = tasks.map((t) => t.objectRenderer);
+        rendererA.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        // Differing readiness so A skips instance (leaving instance's world matrix dirty until B reads it) while B accepts both
+        rendererA.customIsReadyFunction = (mesh) => mesh !== instance && mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        Reverse(source);
+        frame();
+
+        const sharedEdges = source._edgesRenderer!;
+        const storage = source._getInstanceDataStorage();
+        const originalOnlyForInstancesIntermediate = source._internalAbstractMeshDataInfo._onlyForInstancesIntermediate;
+        const originalIntermediateDefaultRenderId = storage.visibleInstances!.intermediateDefaultRenderId;
+        const originalEdgeMatrices = sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length);
+
+        let unfreezeOnceInB = true;
+        let nest = true;
+        instance.onAfterWorldMatrixUpdateObservable.add(() => {
+            if (unfreezeOnceInB && world.engine.currentRenderPassId === rendererB.renderPassId) {
+                unfreezeOnceInB = false;
+                world.scene.unfreezeActiveMeshes();
+            }
+        });
+        world.scene.onBeforeRenderingGroupObservable.add((info) => {
+            if (nest && info.renderingManager === rendererA.renderingManager) {
+                nest = false;
+                rendererB.initRender(64, 64);
+                rendererB.render();
+                rendererB.finishRender();
+            }
+        });
+
+        instance.position.set(0, 3, 0);
+        world.scene.incrementRenderId();
+        // Run rendererA directly (wrapping inner rendererB) without the subsequent frame-graph task rebuilding edges
+        rendererA.initRender(64, 64);
+        rendererA.render();
+        rendererA.finishRender();
+
+        expect(unfreezeOnceInB).toBe(false);
+        expect(source._internalAbstractMeshDataInfo._onlyForInstancesIntermediate).toBe(originalOnlyForInstancesIntermediate);
+        expect(storage.visibleInstances!.intermediateDefaultRenderId).toBe(originalIntermediateDefaultRenderId);
+        expect(sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length)).toEqual(originalEdgeMatrices);
+    } finally {
+        dispose();
+    }
+});
+
+// Frozen-space replacement culling must not construct bounds on bounds-less replacement submeshes or overwrite live bounds
+// when a moved mesh opts out of bounds synchronization.
+it("preserves missing submesh bounds and doNotSyncBoundingInfo during frozen-space replacement culling", async () => {
+    const { world, frame, dispose, draws } = CreateWorld("the scene");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const boundsLessMesh = world.box("boundsLess", 0, 0, 0, material);
+        const optOutMesh = world.box("optOut", 0, 0, 0, material);
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, false));
+
+        // Move both meshes (opting out of bounds synchronization) and the camera outside the freeze-time frustum
+        boundsLessMesh.doNotSyncBoundingInfo = true;
+        boundsLessMesh.position.set(100, 0, 0);
+        boundsLessMesh.computeWorldMatrix(true);
+        optOutMesh.doNotSyncBoundingInfo = true;
+        optOutMesh.position.set(100, 0, 0);
+        optOutMesh.computeWorldMatrix(true);
+
+        world.camera.position.set(100, 0, -10);
+        world.camera.setTarget(new Vector3(100, 0, 0));
+        world.scene.updateTransformMatrix(true);
+
+        // Replace boundsLessMesh's submeshes with two submeshes deliberately created without bounding boxes
+        const totalVertices = boundsLessMesh.getTotalVertices();
+        const totalIndices = boundsLessMesh.getTotalIndices();
+        const halfIndices = totalIndices / 2;
+        boundsLessMesh.releaseSubMeshes();
+        const sub0 = new SubMesh(0, 0, totalVertices, 0, halfIndices, boundsLessMesh, undefined, false);
+        const sub1 = new SubMesh(0, 0, totalVertices, halfIndices, totalIndices - halfIndices, boundsLessMesh, undefined, false);
+        expect((sub0 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
+        expect((sub1 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
+
+        // Also subdivide optOutMesh whose bounds were not synced with its moved world matrix
+        optOutMesh.subdivide(2);
+        const optOutCenterBefore = optOutMesh.getBoundingInfo().boundingBox.centerWorld.clone();
+        const optOutSub0CenterBefore = optOutMesh.subMeshes[0].getBoundingInfo().boundingBox.centerWorld.clone();
+
+        frame();
+
+        // Bounds-less replacement submeshes must remain bounds-less and excluded from the queue
+        expect((sub0 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
+        expect((sub1 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
+        expect(draws.filter((draw) => draw.startsWith("boundsLess "))).toHaveLength(0);
+        // Opted-out mesh keeps its live bounds untouched
+        expect(optOutMesh.getBoundingInfo().boundingBox.centerWorld.equals(optOutCenterBefore)).toBe(true);
+        expect(optOutMesh.subMeshes[0].getBoundingInfo().boundingBox.centerWorld.equals(optOutSub0CenterBefore)).toBe(true);
+    } finally {
+        dispose();
+    }
+});
+
+// When renderOpaqueMeshes is false, RenderingGroup.render skips the entire edge loop, so steady frozen draws must not read
+// world matrices or copy/restore shared-edge instance lists.
+it("skips shared-edge world-matrix reads when renderOpaqueMeshes is false on a refreshed frozen renderer", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const instance = source.createInstance("instance");
+        instance.position.set(1, 0, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(1);
+        const [renderer] = tasks.map((t) => t.objectRenderer);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        // Trigger a frozen refresh so shared-edge sources are recorded for this renderer
+        Reverse(source);
+        frame();
+
+        renderer.renderOpaqueMeshes = false;
+        const sourceMatrixSpy = vi.spyOn(source, "getWorldMatrix");
+        const instanceMatrixSpy = vi.spyOn(instance, "getWorldMatrix");
+        renderer.initRender(64, 64);
+        renderer.render();
+        renderer.finishRender();
+
+        expect(sourceMatrixSpy).not.toHaveBeenCalled();
+        expect(instanceMatrixSpy).not.toHaveBeenCalled();
+    } finally {
+        dispose();
+    }
+});
+
+// Nesting a second frozen renderer from a mesh's onBeforeRenderObservable must not clobber the outer draw's in-flight batchCache.
+it("preserves the outer frozen renderer's batchCache when onBeforeRenderObservable nests another frozen renderer", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, batches, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("opaque");
+        const source = world.box("source", 0, 0, 0, material);
+        const instance = source.createInstance("instance");
+        instance.position.set(1, 0, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(2);
+        const [rendererA, rendererB] = tasks.map((t) => t.objectRenderer);
+        rendererA.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        rendererA.customIsReadyFunction = (mesh) => mesh !== instance && mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        Reverse(source);
+        frame();
+
+        let nest = true;
+        source.onBeforeRenderObservable.add(() => {
+            if (nest && world.engine.currentRenderPassId === rendererA.renderPassId) {
+                nest = false;
+                rendererB.initRender(64, 64);
+                rendererB.render();
+                rendererB.finishRender();
+            }
+        });
+
+        frame();
+        expect(nest).toBe(false);
+        expect(batches.filter((b) => b.pass === rendererA.renderPassId).map((b) => b.text)).toEqual(["batch of source 0+36: self true, instances []"]);
+        expect(batches.filter((b) => b.pass === rendererB.renderPassId).map((b) => b.text)).toContain("batch of source 0+36: self true, instances [instance]");
     } finally {
         dispose();
     }

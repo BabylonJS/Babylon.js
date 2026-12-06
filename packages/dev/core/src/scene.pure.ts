@@ -102,6 +102,7 @@ import { type FrameGraphObjectRendererTask } from "./FrameGraph/Tasks/Rendering/
 import { type ObjectRenderer } from "./Rendering/objectRenderer";
 import { type BoundingBoxRenderer } from "./Rendering/boundingBoxRenderer.pure";
 import { type BoundingBox } from "./Culling/boundingBox";
+import { type BoundingInfo } from "./Culling/boundingInfo";
 import { RegisterClass } from "./Misc/typeStore";
 
 /**
@@ -4779,6 +4780,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     // frustum planes and mesh world matrices captured at the frozen evaluation so replacement submesh culling uses the frozen selection's coordinate space
     private _frozenFrustumPlanes: Nullable<Plane[]> = null;
     private _frozenMeshWorldMatrices: Nullable<WeakMap<AbstractMesh, Matrix>> = null;
+    private _frozenCullBoundingInfo: Nullable<BoundingInfo> = null;
     // set when a frozen refresh changed the queues until the derived material/stage lists have been rebuilt
     private _frozenDerivedStateDirty = false;
     /** @internal */
@@ -5303,7 +5305,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 len === 1;
             const transformMesh = mesh._masterMesh ?? mesh;
             const currentWorldMatrix = transformMesh.worldMatrixFromCache;
-            const frozenWorldMatrix = !forcePush ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
+            const frozenWorldMatrix = !forcePush && !mesh.doNotSyncBoundingInfo && !transformMesh.doNotSyncBoundingInfo ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
             const useFrozenWorldSpace = !!frozenWorldMatrix && !frozenWorldMatrix.equals(currentWorldMatrix);
             for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
@@ -5312,12 +5314,28 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const wasDispatched = subMesh._wasDispatched;
                     subMesh._wasDispatched = false;
                     if (useFrozenWorldSpace && frustumPlanes) {
-                        subMesh.updateBoundingInfo(frozenWorldMatrix);
+                        const boundingInfo = subMesh.getBoundingInfo();
                         let inFrozenFrustum: boolean;
-                        try {
+                        if (!boundingInfo) {
+                            // Preserve missing-bounds submeshes without constructing live bounds
+                            inFrozenFrustum = false;
+                        } else if (boundingInfo.isLocked) {
                             inFrozenFrustum = subMesh.isInFrustum(frustumPlanes);
-                        } finally {
-                            subMesh.updateBoundingInfo(currentWorldMatrix);
+                        } else {
+                            // Cull against scratch bounds in frozen world space without mutating live submesh/mesh bounds
+                            let scratch = this._frozenCullBoundingInfo;
+                            if (!scratch) {
+                                const boundingInfoCtor = boundingInfo.constructor as new (
+                                    minimum: DeepImmutable<Vector3>,
+                                    maximum: DeepImmutable<Vector3>,
+                                    worldMatrix?: DeepImmutable<Matrix>
+                                ) => BoundingInfo;
+                                scratch = new boundingInfoCtor(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+                                this._frozenCullBoundingInfo = scratch;
+                            } else {
+                                scratch.reConstruct(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+                            }
+                            inFrozenFrustum = scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
                         }
                         if (inFrozenFrustum) {
                             this._evaluateSubMesh(subMesh, mesh, sourceMesh, true, frustumPlanes);

@@ -816,61 +816,66 @@ export class ObjectRenderer {
         const currentRenderPassId = this._engine.currentRenderPassId;
 
         this._engine.currentRenderPassId = this._renderPassIds[passIndex];
+        try {
+            this.onBeforeRenderObservable.notifyObservers(passIndex);
 
-        this.onBeforeRenderObservable.notifyObservers(passIndex);
+            const fastPath = this._engine.snapshotRendering && this._engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
 
-        const fastPath = this._engine.snapshotRendering && this._engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+            if (!fastPath) {
+                const currentRenderList = this._prepareRenderingManager(passIndex);
 
-        if (!fastPath) {
-            const currentRenderList = this._prepareRenderingManager(passIndex);
+                // The cast to "any" is to avoid an error in ES6 in case you don't import outlineRenderer
+                const outlineRenderer = (this._scene as any).getOutlineRenderer?.();
+                const outlineRendererIsEnabled = outlineRenderer?.enabled;
 
-            // The cast to "any" is to avoid an error in ES6 in case you don't import outlineRenderer
-            const outlineRenderer = (this._scene as any).getOutlineRenderer?.();
-            const outlineRendererIsEnabled = outlineRenderer?.enabled;
-
-            if (outlineRenderer) {
-                outlineRenderer.enabled = this.enableOutlineRendering;
-            }
-
-            this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
-
-            // Scope the renderer's refreshed batch selection and shared-edge instances to its draw without allocating on steady frames
-            const frozenDrawDepth = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._pushFrozenDrawState() : -1;
-            try {
-                this._renderingManager.render(
-                    this.customRenderFunction,
-                    currentRenderList,
-                    this.renderParticles,
-                    this.renderSprites,
-                    this.renderDepthOnlyMeshes,
-                    this.renderOpaqueMeshes,
-                    this.renderAlphaTestMeshes,
-                    this.renderTransparentMeshes,
-                    this.customRenderTransparentSubMeshes,
-                    this.spriteManagerList
-                );
-            } finally {
-                if (frozenDrawDepth >= 0) {
-                    this._renderingManager._popFrozenDrawState(frozenDrawDepth);
+                if (outlineRenderer) {
+                    outlineRenderer.enabled = this.enableOutlineRendering;
                 }
+
+                try {
+                    this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
+
+                    // Scope the renderer's refreshed batch selection and (when opaque edges can render) shared-edge instances
+                    // to its draw without allocating on steady frames
+                    const includeSharedEdges = !this.customRenderFunction && this.renderOpaqueMeshes;
+                    const frozenDrawDepth = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._pushFrozenDrawState(includeSharedEdges) : -1;
+                    try {
+                        this._renderingManager.render(
+                            this.customRenderFunction,
+                            currentRenderList,
+                            this.renderParticles,
+                            this.renderSprites,
+                            this.renderDepthOnlyMeshes,
+                            this.renderOpaqueMeshes,
+                            this.renderAlphaTestMeshes,
+                            this.renderTransparentMeshes,
+                            this.customRenderTransparentSubMeshes,
+                            this.spriteManagerList
+                        );
+                    } finally {
+                        if (frozenDrawDepth >= 0) {
+                            this._renderingManager._popFrozenDrawState(frozenDrawDepth);
+                        }
+                    }
+                    this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
+                } finally {
+                    if (outlineRenderer) {
+                        outlineRenderer.enabled = outlineRendererIsEnabled;
+                    }
+                }
+            } else {
+                this.onFastPathRenderObservable.notifyObservers(passIndex);
+                // the engine plays the draws it recorded: only the clears it recorded between the rendering groups are left to issue,
+                // after the initial clear of a render target, which an observer above issues
+                this._engine._issueRenderingGroupClearsAgain();
             }
-            this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
 
-            if (outlineRenderer) {
-                outlineRenderer.enabled = outlineRendererIsEnabled;
+            if (!skipOnAfterRenderObservable) {
+                this.onAfterRenderObservable.notifyObservers(passIndex);
             }
-        } else {
-            this.onFastPathRenderObservable.notifyObservers(passIndex);
-            // the engine plays the draws it recorded: only the clears it recorded between the rendering groups are left to issue,
-            // after the initial clear of a render target, which an observer above issues
-            this._engine._issueRenderingGroupClearsAgain();
+        } finally {
+            this._engine.currentRenderPassId = currentRenderPassId;
         }
-
-        if (!skipOnAfterRenderObservable) {
-            this.onAfterRenderObservable.notifyObservers(passIndex);
-        }
-
-        this._engine.currentRenderPassId = currentRenderPassId;
     }
 
     /** @internal */

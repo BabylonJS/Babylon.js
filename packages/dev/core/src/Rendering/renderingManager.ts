@@ -11,7 +11,7 @@ import { type Camera } from "../Cameras/camera";
 import { type Material } from "../Materials/material";
 import { type SubMesh } from "../Meshes/subMesh";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
-import { type Mesh } from "../Meshes/mesh";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh";
 import { type InstancedMesh } from "../Meshes/instancedMesh";
 import { type IEdgesRenderer } from "./edgesRenderer";
 import { type Matrix } from "../Maths/math.vector";
@@ -202,6 +202,7 @@ export class RenderingManager {
         batchStorages: Array<ReturnType<Mesh["_getInstanceDataStorage"]>>;
         batchInstances: InstancedMesh[][];
         batchSelf: boolean[];
+        batchCaches: _InstancesBatch[];
         batchIndex: Map<AbstractMesh, number>;
         // per-pass shared-edge sources (edgesShareWithInstances = true) collected during refresh so each consuming pass populates its
         // own customInstances at draw time without clobbering sibling passes or reading notifying world matrices during queue publication
@@ -209,6 +210,9 @@ export class RenderingManager {
         sharedEdgeRenderers: IEdgesRenderer[];
         sharedEdgeSources: AbstractMesh[][];
         sharedEdgeIndex: Map<Mesh, number>;
+        // monotonic generation incremented on _clearFrozenState so an active shared-edge pass stops writing if unfrozen mid-read
+        drawStateGeneration: number;
+        clearSavedOnUnwind: boolean;
         // reusable save/restore stacks keyed by nesting depth so steady frozen draws allocate nothing
         savedTokenDepth: number;
         savedTokenBatchStarts: number[];
@@ -220,6 +224,8 @@ export class RenderingManager {
         savedBatchOnlyForInstances: boolean[];
         savedBatchDefaultRenderIds: number[];
         savedBatchHadVisible: boolean[];
+        savedBatchCaches: Array<Nullable<_InstancesBatch>>;
+        savedBatchPrevious: Array<Nullable<_InstancesBatch>>;
         savedEdgeCount: number;
         savedEdgeMatrixCount: number;
         savedEdgeRenderers: Array<Nullable<IEdgesRenderer>>;
@@ -604,11 +610,14 @@ export class RenderingManager {
             batchStorages: [],
             batchInstances: [],
             batchSelf: [],
+            batchCaches: [],
             batchIndex: new Map(),
             sharedEdgeOwners: [],
             sharedEdgeRenderers: [],
             sharedEdgeSources: [],
             sharedEdgeIndex: new Map(),
+            drawStateGeneration: 0,
+            clearSavedOnUnwind: false,
             savedTokenDepth: 0,
             savedTokenBatchStarts: [],
             savedTokenEdgeStarts: [],
@@ -619,6 +628,8 @@ export class RenderingManager {
             savedBatchOnlyForInstances: [],
             savedBatchDefaultRenderIds: [],
             savedBatchHadVisible: [],
+            savedBatchCaches: [],
+            savedBatchPrevious: [],
             savedEdgeCount: 0,
             savedEdgeMatrixCount: 0,
             savedEdgeRenderers: [],
@@ -694,9 +705,7 @@ export class RenderingManager {
         this._dispatchOrder.length = this._dispatchSources.length = 0;
         const frozen = this._frozen;
         if (frozen) {
-            if (frozen.savedTokenDepth > 0) {
-                this._popFrozenDrawState(0);
-            }
+            frozen.drawStateGeneration++;
             frozen.sources.length = frozen.rendered.length = frozen.next.length = frozen.added.length = frozen.kept.length = 0;
             frozen.ready.length = frozen.rejected.length = frozen.edgeMasks.length = 0;
             frozen.first.clear();
@@ -707,14 +716,12 @@ export class RenderingManager {
             frozen.incomplete = null;
             this._releaseFrozenBatches();
             this._releaseFrozenSharedEdges();
-            frozen.savedTokenBatchStarts.length = frozen.savedTokenEdgeStarts.length = frozen.savedTokenEdgeMatrixStarts.length = 0;
-            frozen.savedBatchMeshes.length =
-                frozen.savedBatchStorages.length =
-                frozen.savedBatchOnlyForInstances.length =
-                frozen.savedBatchDefaultRenderIds.length =
-                frozen.savedBatchHadVisible.length =
-                    0;
-            frozen.savedEdgeRenderers.length = frozen.savedEdgeLengths.length = frozen.savedEdgeMatrices.length = 0;
+            if (frozen.savedTokenDepth > 0) {
+                // Leave restoration to each active draw's finally so nested draws unwind in call order (inner before outer)
+                frozen.clearSavedOnUnwind = true;
+            } else {
+                this._resetSavedDrawState();
+            }
             frozen.changed = false;
             if (frozen.claimDeferred) {
                 // a refresh that did not end (an exception in a readiness check) deferred a claim
@@ -722,6 +729,21 @@ export class RenderingManager {
                 this._claimQueues();
             }
         }
+    }
+
+    private _resetSavedDrawState(): void {
+        const frozen = this._frozen!;
+        frozen.clearSavedOnUnwind = false;
+        frozen.savedTokenBatchStarts.length = frozen.savedTokenEdgeStarts.length = frozen.savedTokenEdgeMatrixStarts.length = 0;
+        frozen.savedBatchMeshes.length =
+            frozen.savedBatchStorages.length =
+            frozen.savedBatchOnlyForInstances.length =
+            frozen.savedBatchDefaultRenderIds.length =
+            frozen.savedBatchHadVisible.length =
+            frozen.savedBatchCaches.length =
+            frozen.savedBatchPrevious.length =
+                0;
+        frozen.savedEdgeRenderers.length = frozen.savedEdgeLengths.length = frozen.savedEdgeMatrices.length = 0;
     }
 
     /**
@@ -963,15 +985,22 @@ export class RenderingManager {
 
     /**
      * @internal
-     * Installs this intermediate renderer's refreshed batch selections and shared-edge instance lists in reusable depth-indexed storage
-     * so nested draws restore the outer pass's state without allocating on steady frozen frames.
+     * Installs this intermediate renderer's refreshed batch selections and (when edges can draw) shared-edge instance lists in
+     * reusable depth-indexed storage so nested draws restore the outer pass's state without allocating on steady frozen frames.
+     * @param includeSharedEdges whether this pass can execute the rendering groups' edge loop
      * @returns the nesting depth token to pass to _popFrozenDrawState, or -1 if nothing was installed
      */
-    public _pushFrozenDrawState(): number {
+    public _pushFrozenDrawState(includeSharedEdges = true): number {
         const frozen = this._frozen;
-        if (!frozen || (frozen.batchMeshes.length === 0 && frozen.sharedEdgeRenderers.length === 0)) {
+        if (!frozen) {
             return -1;
         }
+        const batchCount = frozen.batchMeshes.length;
+        const edgeCount = includeSharedEdges ? frozen.sharedEdgeRenderers.length : 0;
+        if (batchCount === 0 && edgeCount === 0) {
+            return -1;
+        }
+        const generation = frozen.drawStateGeneration;
         const depth = frozen.savedTokenDepth;
         const batchStart = frozen.savedBatchCount;
         const edgeStart = frozen.savedEdgeCount;
@@ -981,7 +1010,6 @@ export class RenderingManager {
         frozen.savedTokenEdgeMatrixStarts[depth] = edgeMatrixStart;
         frozen.savedTokenDepth = depth + 1;
 
-        const batchCount = frozen.batchMeshes.length;
         for (let batch = 0; batch < batchCount; batch++) {
             const mesh = frozen.batchMeshes[batch];
             const storage = frozen.batchStorages[batch];
@@ -992,11 +1020,14 @@ export class RenderingManager {
             frozen.savedBatchOnlyForInstances[slot] = mesh._internalAbstractMeshDataInfo._onlyForInstancesIntermediate;
             frozen.savedBatchDefaultRenderIds[slot] = visible ? visible.intermediateDefaultRenderId : -1;
             frozen.savedBatchHadVisible[slot] = !!visible;
+            frozen.savedBatchCaches[slot] = storage.batchCache;
+            frozen.savedBatchPrevious[slot] = storage.previousBatch;
+            storage.batchCache = frozen.batchCaches[batch];
+            storage.previousBatch = null;
             this._applyFrozenBatch(batch, true);
         }
         frozen.savedBatchCount = batchStart + batchCount;
 
-        const edgeCount = frozen.sharedEdgeRenderers.length;
         let matrixWrite = edgeMatrixStart;
         for (let edge = 0; edge < edgeCount; edge++) {
             const edgesRenderer = frozen.sharedEdgeRenderers[edge];
@@ -1012,11 +1043,18 @@ export class RenderingManager {
         frozen.savedEdgeCount = edgeStart + edgeCount;
         frozen.savedEdgeMatrixCount = matrixWrite;
 
-        try {
-            this._applyFrozenSharedEdges();
-        } catch (error) {
-            this._popFrozenDrawState(depth);
-            throw error;
+        if (edgeCount > 0) {
+            try {
+                this._applyFrozenSharedEdges(generation);
+            } catch (error) {
+                this._popFrozenDrawState(depth);
+                throw error;
+            }
+            if (frozen.drawStateGeneration !== generation) {
+                // Unfrozen during a world-matrix observer: unwind this inner scope now before returning to the unfrozen draw
+                this._popFrozenDrawState(depth);
+                return -1;
+            }
         }
 
         return depth;
@@ -1060,24 +1098,36 @@ export class RenderingManager {
             if (frozen.savedBatchHadVisible[slot] && storage.visibleInstances) {
                 storage.visibleInstances.intermediateDefaultRenderId = frozen.savedBatchDefaultRenderIds[slot];
             }
+            storage.batchCache = frozen.savedBatchCaches[slot]!;
+            storage.previousBatch = frozen.savedBatchPrevious[slot];
             frozen.savedBatchMeshes[slot] = null;
             frozen.savedBatchStorages[slot] = null;
+            frozen.savedBatchCaches[slot] = null;
+            frozen.savedBatchPrevious[slot] = null;
         }
         frozen.savedBatchCount = batchStart;
         frozen.savedTokenDepth = depth;
+        if (depth === 0 && frozen.clearSavedOnUnwind) {
+            this._resetSavedDrawState();
+        }
     }
 
     /**
      * @internal
      * Populates each refreshed shared-edge renderer's customInstances from the accepted sources recorded for this pass.
      * Runs at draw time rather than during queue commit so notifying world-matrix observers cannot interrupt queue publication.
+     * @param expectedGeneration optional draw-state generation; aborts immediately if unfrozen/cleared during a matrix read
      */
-    public _applyFrozenSharedEdges(): void {
+    public _applyFrozenSharedEdges(expectedGeneration?: number): void {
         const frozen = this._frozen;
         if (!frozen || frozen.sharedEdgeRenderers.length === 0) {
             return;
         }
+        const generation = expectedGeneration ?? frozen.drawStateGeneration;
         for (let slot = 0; slot < frozen.sharedEdgeRenderers.length; slot++) {
+            if (frozen.drawStateGeneration !== generation) {
+                return;
+            }
             const owner = frozen.sharedEdgeOwners[slot];
             const edgesRenderer = frozen.sharedEdgeRenderers[slot];
             if (owner.isDisposed() || !owner.edgesShareWithInstances || !edgesRenderer.isEnabled) {
@@ -1089,7 +1139,11 @@ export class RenderingManager {
             for (let i = 0; i < sources.length; i++) {
                 const source = sources[i];
                 if (!source.isDisposed()) {
-                    customInstances.push(source.getWorldMatrix());
+                    const worldMatrix = source.getWorldMatrix();
+                    if (frozen.drawStateGeneration !== generation) {
+                        return;
+                    }
+                    customInstances.push(worldMatrix);
                 }
             }
         }
@@ -1149,12 +1203,15 @@ export class RenderingManager {
         const frozen = this._frozen!;
         let batch = frozen.batchIndex.get(mesh);
         if (batch === undefined) {
+            const storage = (mesh as Mesh)._getInstanceDataStorage();
+            const batchCacheCtor = storage.batchCache.constructor as new (parent: typeof storage) => _InstancesBatch;
             batch = frozen.batchMeshes.length;
             frozen.batchIndex.set(mesh, batch);
             frozen.batchMeshes.push(mesh as Mesh);
-            frozen.batchStorages.push((mesh as Mesh)._getInstanceDataStorage());
+            frozen.batchStorages.push(storage);
             frozen.batchInstances.push([]);
             frozen.batchSelf.push(true);
+            frozen.batchCaches.push(new batchCacheCtor(storage));
         }
         return batch;
     }
@@ -1195,7 +1252,7 @@ export class RenderingManager {
                 visible[this._batchKey] = null;
             }
         }
-        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = 0;
+        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = frozen.batchCaches.length = 0;
         frozen.batchIndex.clear();
     }
 
@@ -1217,9 +1274,10 @@ export class RenderingManager {
             frozen.batchStorages[batch] = frozen.batchStorages[last];
             frozen.batchInstances[batch] = frozen.batchInstances[last];
             frozen.batchSelf[batch] = frozen.batchSelf[last];
+            frozen.batchCaches[batch] = frozen.batchCaches[last];
             frozen.batchIndex.set(frozen.batchMeshes[batch], batch);
         }
-        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = last;
+        frozen.batchMeshes.length = frozen.batchStorages.length = frozen.batchInstances.length = frozen.batchSelf.length = frozen.batchCaches.length = last;
     }
 
     /**
