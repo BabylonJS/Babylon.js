@@ -489,9 +489,6 @@ describe("GUI and a pointer up whose press was canceled", () => {
             const manager = new GUI3DManager(scene);
             const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
             const control = new TouchButton3D("nestedToggleButton", createBox("nestedToggleBox", utilityLayerScene));
-            control.isToggleButton = true;
-            manager.addControl(control);
-            control.node!.computeWorldMatrix(true);
 
             let toggles = 0;
             control.onToggleObservable.add(() => toggles++);
@@ -500,13 +497,24 @@ describe("GUI and a pointer up whose press was canceled", () => {
             const mousePointer = { pointerId: 1, pointerType: "mouse" };
             const onControl = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
 
+            let triggerNestedClick = false;
+            // Register BEFORE setting isToggleButton = true so the nested click runs BEFORE TouchButton3D's toggle callback
+            // (verifying that an unconditional reset of _cancelNextToggle would toggle twice instead of once).
+            const nestedObserver = control.onPointerUpObservable.add(() => {
+                if (triggerNestedClick) {
+                    triggerNestedClick = false;
+                    scene.simulatePointerDown(onControl, mousePointer);
+                    scene.simulatePointerUp(onControl, mousePointer);
+                }
+            });
+            control.isToggleButton = true;
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+
             // Press with XR pointer, then during its canceled release synchronously click with mouse
             scene.simulatePointerMove(onControl, xrPointer);
             scene.simulatePointerDown(onControl, xrPointer);
-            const nestedObserver = control.onPointerUpObservable.addOnce(() => {
-                scene.simulatePointerDown(onControl, mousePointer);
-                scene.simulatePointerUp(onControl, mousePointer);
-            });
+            triggerNestedClick = true;
 
             scene._inputManager._simulatePointerCancel(new PickingInfo(), xrPointer);
             control.onPointerUpObservable.remove(nestedObserver);
@@ -605,7 +613,7 @@ describe("GUI and a pointer up whose press was canceled", () => {
         function frame() {
             sessionManager.inXRFrameLoop = true;
             try {
-                sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+                sessionManager.onXRFrameObservable.notifyObservers({} as any);
             } finally {
                 sessionManager.inXRFrameLoop = false;
             }
@@ -849,7 +857,7 @@ describe("GUI and a pointer up whose press was canceled", () => {
 
             // Frame 1: hover sphere hits the button in front (within hover radius, outside touch radius)
             let hoverHits = true;
-            vi.spyOn(near as any, "_pickWithSphere").mockImplementation((_cd: any, radius: number, targetScene: Scene) => {
+            vi.spyOn(near as any, "_pickWithSphere").mockImplementation((_cd: any, radius: any, targetScene: any) => {
                 const pick = new PickingInfo();
                 // Only hit on the hover pass (larger radius) in the utility scene, never the touch pass
                 if (hoverHits && targetScene === utilityLayerScene && radius > 0.05) {
@@ -975,6 +983,40 @@ describe("GUI and a pointer up whose press was canceled", () => {
             }
 
             far.dispose();
+            manager.dispose();
+        });
+
+        it("forwards pickless simulated pointer-out to UtilityLayerRenderer.onPointerOutObservable and mesh-bound 2D ADT controls on utility-layer meshes", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
+            const adtMesh = createBox("utilityAdtMesh", utilityLayerScene);
+            adtMesh.computeWorldMatrix(true);
+            const adt = AdvancedDynamicTexture.CreateForMesh(adtMesh, 128, 128, true);
+            adt.rootContainer._currentMeasure.copyFromFloats(0, 0, 128, 128);
+            const button = Button.CreateSimpleButton("utilityBtn", "Utility");
+            adt.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 128, 128);
+
+            const layerPointerOuts: number[] = [];
+            utilityLayer.onPointerOutObservable.add((id) => layerPointerOuts.push(id));
+            const adtEvents: string[] = [];
+            button.onPointerEnterObservable.add(() => adtEvents.push("enter"));
+            button.onPointerOutObservable.add(() => adtEvents.push("out"));
+
+            const xrPointer = { pointerId: 309, pointerType: "xr" };
+            const hit = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            expect(hit.pickedMesh).toBe(adtMesh);
+            scene.simulatePointerMove(hit, xrPointer);
+            expect(adtEvents).toEqual(["enter"]);
+
+            // Pickless simulated pointer-out on originalScene must notify both layer.onPointerOutObservable and the mesh-bound 2D ADT
+            scene._inputManager._simulatePointerOut(xrPointer.pointerId);
+            expect(layerPointerOuts).toEqual([xrPointer.pointerId]);
+            expect(adtEvents).toEqual(["enter", "out"]);
+            expect((adt as any)._lastControlOver[xrPointer.pointerId]).toBeUndefined();
+
+            adt.dispose();
             manager.dispose();
         });
     });

@@ -121,6 +121,9 @@ export class InputManager {
     // it) until the simulated pointer up or cancel that ends it: its pointer type and its owner, the object that dispatched
     // it, if any (see _simulatePointerDown). The record's identity tells the press apart from a later press of the same pointer.
     private _simulatedPresses = new Map<number, { pointerType: string; owner: Nullable<object> }>();
+    // Latest simulated hover owner and optional session for each pointer id so retiring an XR controller or ending a
+    // session only ends hover it still owns (never a handoff to another XR feature or an app reusing the same pointer id).
+    private _simulatedHovers = new Map<number, { owner: Nullable<object>; session: Nullable<object> }>();
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -412,9 +415,23 @@ export class InputManager {
      * @param pointerEventInit - pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
      */
     public simulatePointerMove(pickResult: PickingInfo, pointerEventInit?: PointerEventInit): void {
+        this._simulatePointerMove(pickResult, pointerEventInit, null, null);
+    }
+
+    /**
+     * Simulates a pointer move (see simulatePointerMove) whose hover belongs to an owner and optional session so later
+     * retirement via {@link _simulatePointerOut} only retires hover still owned by that input or session.
+     * @param pickResult - pickingInfo of the object wished to simulate pointer event on
+     * @param pointerEventInit - pointer event state to be used when simulating the pointer event
+     * @param owner - the input/controller owner of this hover, or null for an application-level move
+     * @param session - optional session owner grouping multiple inputs (e.g. WebXRSessionManager)
+     * @internal
+     */
+    public _simulatePointerMove(pickResult: PickingInfo, pointerEventInit?: PointerEventInit, owner: Nullable<object> = null, session: Nullable<object> = null): void {
         const evt = new PointerEvent("pointermove", pointerEventInit);
         evt.inputIndex = PointerInput.Move;
 
+        this._simulatedHovers.set(evt.pointerId, { owner, session });
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE)) {
             return;
         }
@@ -455,6 +472,9 @@ export class InputManager {
         this._endSimulatedPress(evt.pointerId);
         const press = { pointerType: evt.pointerType, owner };
         this._simulatedPresses.set(evt.pointerId, press);
+        if (owner !== null && !this._simulatedHovers.has(evt.pointerId)) {
+            this._simulatedHovers.set(evt.pointerId, { owner: null, session: owner });
+        }
         onPressCreated?.(press);
 
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
@@ -671,21 +691,54 @@ export class InputManager {
      * Ends a simulated pointer's hover everywhere, without a pick (Pointer Events: pointerout): the mesh it is over hears that
      * it left (OnPointerOutTrigger), and so does every other hover owner (see _onSimulatedPointerOutObservable). Used when an
      * input stops driving a pointer that hovers something, e.g. an XR controller that pulls away, detaches, or ends its session.
+     * When `owner` is supplied, retires hover only if the pointer's current hover still belongs to that owner or session.
      * Each owner is told even if an earlier one throws; the first error surfaces afterwards.
      * @param pointerId the pointer
+     * @param owner optional hover owner or session; when set, skips retirement if another owner took over `pointerId`
      * @internal
      */
-    public _simulatePointerOut(pointerId: number): void {
+    public _simulatePointerOut(pointerId: number, owner?: object): void {
+        if (owner !== undefined) {
+            const currentHover = this._simulatedHovers.get(pointerId);
+            if (!currentHover || (currentHover.owner !== owner && currentHover.session !== owner)) {
+                return;
+            }
+        }
+        this._simulatedHovers.delete(pointerId);
         let failure: Nullable<{ error: unknown }> = null;
-        if (this._meshUnderPointerId[pointerId]) {
+        const underPointerMesh = this._meshUnderPointerId[pointerId];
+        if (underPointerMesh) {
+            // Detach before running OnPointerOutTrigger so a throwing action cannot leave a stale hovered mesh
+            // and a synchronous same-ID replacement move inside the action is neither redispatched nor clobbered.
+            delete this._meshUnderPointerId[pointerId];
+            if (this._pointerOverMesh === underPointerMesh) {
+                this._pointerOverMesh = null;
+            }
             try {
-                this.setPointerOverMesh(null, pointerId);
+                const actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
+                if (actionManager) {
+                    actionManager.processTrigger(
+                        Constants.ACTION_OnPointerOutTrigger,
+                        new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, null, undefined, { pointerId })
+                    );
+                }
             } catch (error) {
                 failure = { error };
             }
+            if (!this._meshUnderPointerId[pointerId] && this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
+                try {
+                    this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
+                        mesh: null,
+                        pointerId,
+                    });
+                } catch (error) {
+                    failure ||= { error };
+                }
+            }
         }
+        // If an OnPointerOutTrigger listener synchronously moved this pointer onto a new target, do not retire that new hover.
         const observable = this._onSimulatedPointerOutObservable;
-        if (observable.hasObservers()) {
+        if (!this._simulatedHovers.has(pointerId) && observable.hasObservers()) {
             const state = new EventState(-1);
             state.lastReturnValue = pointerId;
             for (const observer of observable.observers.slice()) {
@@ -729,6 +782,7 @@ export class InputManager {
         this._simulatedPressedMeshes.clear();
         this._simulatedPressedSpritePicks.clear();
         this._simulatedPresses.clear();
+        this._simulatedHovers.clear();
         this._onSimulatedPointerOutObservable.clear();
     }
 
@@ -1091,6 +1145,9 @@ export class InputManager {
             if (engine.isPointerLock) {
                 engine._verifyPointerLock();
             }
+
+            // A real DOM pointer move takes ownership of this pointer id away from any prior simulated hover owner.
+            this._simulatedHovers.delete((evt as IPointerEvent).pointerId);
 
             // PreObservable support
             if (

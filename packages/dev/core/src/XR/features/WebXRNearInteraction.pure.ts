@@ -890,7 +890,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 controllerData.activePress = null;
                 this._scene._inputManager._simulatePointerCancel(new PickingInfo(), pointerEventInit);
             } else if (type === PointerEventTypes.POINTERMOVE) {
-                this._scene.simulatePointerMove(pick, pointerEventInit);
+                this._scene._inputManager._simulatePointerMove(pick, pointerEventInit, controllerData, this._xrSessionManager);
             } else if (type === PointerEventTypes.POINTERDOWN) {
                 // The press belongs to the session: if it ends while the press is held, its cleanup cancels the press, even
                 // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down. Record the press token before
@@ -934,7 +934,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.dispatching++;
         let failure: Nullable<{ error: unknown }> = null;
         try {
-            this._scene._inputManager._simulatePointerOut(controllerData.id);
+            this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
         } catch (error) {
             failure = { error };
         } finally {
@@ -992,7 +992,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             }
             if (hadHover) {
                 try {
-                    this._scene._inputManager._simulatePointerOut(controllerData.id);
+                    this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
                 } catch (error) {
                     failure ||= { error };
                 }

@@ -185,9 +185,28 @@ export class UtilityLayerRenderer implements IDisposable {
 
         if (handleEvents) {
             // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) is no longer over this
-            // layer; its consumer (e.g. GUI3DManager) retires the hover it tracks itself.
+            // layer: forward the hover exit into the utility layer scene (so utility meshes and mesh-bound 2D ADTs hear
+            // pointer-out) and notify onPointerOutObservable with a hover-only marker so GUI3DManager retires hover without
+            // releasing any held press while other layer subscribers still observe the exit.
             this._simulatedPointerOutObserver = originalScene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+                const wasOverUtilityLayer = !!this._lastPointerEvents[pointerId];
                 delete this._lastPointerEvents[pointerId];
+                let failure: Nullable<{ error: unknown }> = null;
+                try {
+                    this.utilityLayerScene._inputManager._simulatePointerOut(pointerId);
+                } catch (error) {
+                    failure = { error };
+                }
+                if (wasOverUtilityLayer) {
+                    try {
+                        this.onPointerOutObservable.notifyObservers(pointerId, -1, undefined, undefined, { _hoverOnly: true });
+                    } catch (error) {
+                        failure ||= { error };
+                    }
+                }
+                if (failure) {
+                    throw failure.error;
+                }
             });
             this._originalPointerObserver = originalScene.onPrePointerObservable.add((prePointerInfo) => {
                 if (!this.utilityLayerScene.activeCamera) {

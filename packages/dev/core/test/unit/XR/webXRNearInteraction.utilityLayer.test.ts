@@ -400,7 +400,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 events.push(type + " " + (pick?.pickedMesh?.name ?? "nothing"));
                 return scene;
             };
-            vi.spyOn(scene, "simulatePointerMove").mockImplementation(record("move"));
+            vi.spyOn(scene._inputManager, "_simulatePointerMove").mockImplementation(record("move"));
             vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation((pick: any, _init, _owner, onPressCreated) => {
                 const press = {};
                 onPressCreated?.(press);

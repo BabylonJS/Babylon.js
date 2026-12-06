@@ -625,4 +625,80 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         xrInput.dispose();
         featuresManager.dispose();
     });
+
+    it("schedules far controller mesh disposal even when inline mid-frame _simulatePointerOut throws during detach", async () => {
+        const { end } = await startSession();
+        const { input, trigger } = createInput("far-throw-detach");
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const controllerData = (far as any)._controllers["far-throw-detach"];
+        const laserPointer = controllerData.laserPointer;
+        const selectionMesh = controllerData.selectionMesh;
+
+        // Hover and press down on the target
+        frame();
+        trigger(true);
+
+        const outError = new Error("pointer-out listener boom");
+        const outObs = scene._inputManager._onSimulatedPointerOutObservable.addOnce(() => {
+            throw outError;
+        });
+
+        // Detach mid-frame so runInXRFrame runs inline: pointer-up succeeds, pointer-out throws, meshes must still be disposed
+        sessionManager.inXRFrameLoop = true;
+        try {
+            expect(() => far.detach()).toThrow(outError);
+        } finally {
+            sessionManager.inXRFrameLoop = false;
+            scene._inputManager._onSimulatedPointerOutObservable.remove(outObs);
+        }
+
+        // Next render frame runs the scheduled teardown observer and disposes both controller meshes
+        scene.onBeforeRenderObservable.notifyObservers(scene);
+        expect(laserPointer.isDisposed()).toBe(true);
+        expect(selectionMesh.isDisposed()).toBe(true);
+
+        end();
+        far.dispose();
+    });
+
+    it("does not retire an application hover that reuses an XR pointer id in onXRSessionEnded", async () => {
+        const { end } = await startSession();
+        const { input } = createInput("reuse-hover-input");
+        const far = new WebXRControllerPointerSelection(sessionManager, {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        });
+        far.attach();
+        const xrPointerId: number = (far as any)._controllers["reuse-hover-input"].id;
+        frame();
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(target);
+
+        const appTarget = MeshBuilder.CreateBox("appTarget", { size: 1 }, scene);
+        appTarget.position.set(0, 5, 0);
+        appTarget.computeWorldMatrix(true);
+        const appPick = new PickingInfo();
+        appPick.hit = true;
+        appPick.pickedMesh = appTarget;
+        appPick.pickedPoint = appTarget.position.clone();
+
+        sessionManager.onXRSessionEnded.addOnce(() => {
+            far.detach();
+            // Application takes over the retired pointer id for its own hover before session cleanup finishes
+            scene.simulatePointerMove(appPick, { pointerId: xrPointerId, pointerType: "mouse" });
+        });
+
+        end();
+        expect((scene._inputManager as any)._meshUnderPointerId[xrPointerId]).toBe(appTarget);
+
+        far.dispose();
+        appTarget.dispose();
+    });
 });

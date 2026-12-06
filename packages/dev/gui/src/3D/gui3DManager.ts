@@ -129,9 +129,20 @@ export class GUI3DManager implements IDisposable {
 
         // Events
         this._pointerOutObserver = this._utilityLayer.onPointerOutObservable.add((pointerId, eventState) => {
+            // A pickless hover-only exit (from InputManager._simulatePointerOut via UtilityLayerRenderer) retires hover
+            // without releasing any held press.
+            const userInfo = eventState.userInfo as Nullable<PointerInfoBase | { _hoverOnly?: boolean }>;
+            if (userInfo && "_hoverOnly" in userInfo && userInfo._hoverOnly) {
+                if (this._lastControlOver[pointerId]) {
+                    this._handlePointerOut(pointerId, false);
+                } else {
+                    delete this._lastControlOverGeneration[pointerId];
+                }
+                return;
+            }
             // The layer notifies this before it forwards the pointer event that moved the pointer out. If that event is the
             // pointer up of a canceled press, the control the pointer holds is released here: without a click or a toggle.
-            const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
+            const pointerInfo = userInfo as Nullable<PointerInfoBase>;
             this._handlePointerOut(pointerId, true, !pointerInfo || !(pointerInfo.event as IPointerEvent)._pressCanceled);
         });
 

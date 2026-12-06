@@ -759,4 +759,64 @@ describe("InputManager simulated presses", () => {
             expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
         });
     });
+
+    describe("simulated pointer out detachment and hover ownership", () => {
+        it("detaches _meshUnderPointerId before OnPointerOutTrigger so throwing actions leave no stale hover and nested same-ID moves are preserved", () => {
+            // 1. Throwing OnPointerOutTrigger still clears _meshUnderPointerId and notifies _onSimulatedPointerOutObservable
+            const throwError = new Error("out trigger boom");
+            meshes.A.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    throw throwError;
+                })
+            );
+            const simulatedOutHeard: number[] = [];
+            const outObs = scene._inputManager._onSimulatedPointerOutObservable.add((id) => simulatedOutHeard.push(id));
+
+            scene.simulatePointerMove(picks.A, { pointerId: 401, pointerType: "xr" });
+            expect(scene.meshUnderPointer).toBe(meshes.A);
+            expect(() => scene._inputManager._simulatePointerOut(401)).toThrow(throwError);
+            expect((scene._inputManager as any)._meshUnderPointerId[401]).toBeUndefined();
+            expect(simulatedOutHeard).toEqual([401]);
+
+            // 2. Synchronous same-ID move inside OnPointerOutTrigger neither redispatches out on B nor clobbers the new hover
+            let bOutCount = 0;
+            meshes.B.actionManager!.registerAction(
+                new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                    bOutCount++;
+                    scene.simulatePointerMove(picks.A, { pointerId: 402, pointerType: "xr" });
+                })
+            );
+            simulatedOutHeard.length = 0;
+            scene.simulatePointerMove(picks.B, { pointerId: 402, pointerType: "xr" });
+            expect((scene._inputManager as any)._meshUnderPointerId[402]).toBe(meshes.B);
+            scene._inputManager._simulatePointerOut(402);
+
+            expect(bOutCount).toBe(1);
+            expect((scene._inputManager as any)._meshUnderPointerId[402]).toBe(meshes.A);
+            expect(simulatedOutHeard).toEqual([]);
+            scene._inputManager._onSimulatedPointerOutObservable.remove(outObs);
+        });
+
+        it("only retires hover still owned by the retiring input or session across feature handoff and app pointer-id reuse", () => {
+            const session = { kind: "xr-session" };
+            const nearOwner = { kind: "near-controller" };
+            const farOwner = { kind: "far-controller" };
+
+            // Near hovers A, then hands off to far on the same pointer id: near retirement must not end far's hover
+            scene._inputManager._simulatePointerMove(picks.A, { pointerId: 403, pointerType: "xr-near" }, nearOwner, session);
+            scene._inputManager._simulatePointerMove(picks.B, { pointerId: 403, pointerType: "xr" }, farOwner, session);
+            scene._inputManager._simulatePointerOut(403, nearOwner);
+            expect((scene._inputManager as any)._meshUnderPointerId[403]).toBe(meshes.B);
+
+            // Session retirement still retires far's hover because far belongs to the same session
+            scene._inputManager._simulatePointerOut(403, session);
+            expect((scene._inputManager as any)._meshUnderPointerId[403]).toBeUndefined();
+
+            // App reuses the same pointer id via public simulatePointerMove: session retirement must not end app's hover
+            scene._inputManager._simulatePointerMove(picks.A, { pointerId: 404, pointerType: "xr" }, farOwner, session);
+            scene.simulatePointerMove(picks.B, { pointerId: 404, pointerType: "mouse" });
+            scene._inputManager._simulatePointerOut(404, session);
+            expect((scene._inputManager as any)._meshUnderPointerId[404]).toBe(meshes.B);
+        });
+    });
 });

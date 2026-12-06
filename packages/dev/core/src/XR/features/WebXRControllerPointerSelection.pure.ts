@@ -709,7 +709,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
 
             controllerData.hoverPointerActive = true;
-            this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+            this._scene._inputManager._simulatePointerMove(controllerData.pick, pointerEventInit, controllerData, this._xrSessionManager);
 
             oldPick = controllerData.pick;
         });
@@ -749,7 +749,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 }
             } else {
                 controllerData.hoverPointerActive = true;
-                this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+                this._scene._inputManager._simulatePointerMove(controllerData.pick, pointerEventInit, controllerData, this._xrSessionManager);
             }
         });
         xrController.onDisposeObservable.addOnce(() => {
@@ -779,7 +779,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             if (controllerData.pick) {
                 controllerData.hoverPointerActive = true;
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
+                this._scene._inputManager._simulatePointerMove(controllerData.pick, pointerEventInit, controllerData, this._xrSessionManager);
             }
         });
         if (xrController.inputSource.gamepad) {
@@ -918,32 +918,36 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 pointerId: controllerData.id,
                 pointerType: "xr",
             };
-            this._xrSessionManager.runInXRFrame(() => {
-                this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                let frameFailure: Nullable<{ error: unknown }> = null;
-                try {
-                    this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
-                } catch (error) {
-                    frameFailure = { error };
-                }
-                controllerData.finalPointerUpTriggered = true;
-                if (controllerData.hoverPointerActive) {
-                    controllerData.hoverPointerActive = false;
+            try {
+                this._xrSessionManager.runInXRFrame(() => {
+                    this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
+                    let frameFailure: Nullable<{ error: unknown }> = null;
                     try {
-                        this._scene._inputManager._simulatePointerOut(controllerData.id);
+                        this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
                     } catch (error) {
-                        frameFailure ||= { error };
+                        frameFailure = { error };
                     }
-                }
-                if (frameFailure) {
-                    throw frameFailure.error;
-                }
-            });
+                    controllerData.finalPointerUpTriggered = true;
+                    if (controllerData.hoverPointerActive) {
+                        controllerData.hoverPointerActive = false;
+                        try {
+                            this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
+                        } catch (error) {
+                            frameFailure ||= { error };
+                        }
+                    }
+                    if (frameFailure) {
+                        throw frameFailure.error;
+                    }
+                });
+            } catch (error) {
+                failure ||= { error };
+            }
         }
         if (controllerData.hoverPointerActive && (!controllerData.pointerDownTriggered || controllerData.finalPointerUpTriggered)) {
             controllerData.hoverPointerActive = false;
             try {
-                this._scene._inputManager._simulatePointerOut(controllerData.id);
+                this._scene._inputManager._simulatePointerOut(controllerData.id, controllerData);
             } catch (error) {
                 failure ||= { error };
             }
