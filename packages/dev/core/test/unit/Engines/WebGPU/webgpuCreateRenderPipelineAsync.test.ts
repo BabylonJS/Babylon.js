@@ -73,7 +73,7 @@ function createEngine(textureFloatLinearFiltering: boolean) {
         _alphaMode: [Constants.ALPHA_DISABLE],
         _depthCullingState: depthCullingState,
         _stencilStateComposer: { enabled: false },
-        _colorWrite: true,
+        _colorWriteLocal: true,
         _currentVertexBuffers: {},
         _currentIndexBuffer: indexBuffer,
         _currentOverrideVertexBuffers: null,
@@ -198,7 +198,7 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(renderPass.setPipeline).toHaveBeenLastCalledWith(prewarmedPipeline);
     });
 
-    it("restores the live cache blend state when a later batch entry throws", async () => {
+    it("restores the live cache blend state and color write mask when a later batch entry throws", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();
         const { engine, device, mesh, draw } = createEngine(true);
@@ -206,21 +206,24 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         const meshWithoutGeometry = { geometry: null } as unknown as AbstractMesh;
 
         engine.setAlphaMode(Constants.ALPHA_COMBINE, true);
+        engine.setColorWrite(false);
 
         expect(() =>
             engine.createRenderPipelineAsync([
-                { effect, mesh, alphaMode: Constants.ALPHA_ADD },
-                { effect, mesh: meshWithoutGeometry, alphaMode: Constants.ALPHA_ADD },
+                { effect, mesh, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
+                { effect, mesh: meshWithoutGeometry, alphaMode: Constants.ALPHA_ADD, writeMask: 0xf },
             ])
         ).toThrow("mesh has no geometry");
 
         expect(engine.getAlphaMode()).toBe(Constants.ALPHA_COMBINE);
+        expect(engine.getColorWrite()).toBe(false);
         draw(effect, {});
 
         expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
         const drawDescriptor = device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor;
-        const drawBlend = (drawDescriptor.fragment?.targets?.[0] as GPUColorTargetState | undefined)?.blend;
-        expect(drawBlend?.color).toEqual({ srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" });
+        const drawTarget = drawDescriptor.fragment?.targets?.[0] as GPUColorTargetState | undefined;
+        expect(drawTarget?.writeMask).toBe(0);
+        expect(drawTarget?.blend?.color).toEqual({ srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" });
     });
 
     it("preserves secondary-target blending in MRT batches mixing ALPHA_DISABLE and blended primary entries", async () => {
@@ -246,6 +249,14 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(engine.getAlphaMode(0)).toBe(Constants.ALPHA_COMBINE);
         expect(engine.getAlphaMode(1)).toBe(Constants.ALPHA_ADD);
 
+        const disabledPrimaryDescriptor = device.createRenderPipelineAsync.mock.calls[0][0] as GPURenderPipelineDescriptor;
+        const disabledPrimaryTargets = disabledPrimaryDescriptor.fragment?.targets as GPUColorTargetState[];
+        expect(disabledPrimaryTargets[0].blend).toBeUndefined();
+        expect(disabledPrimaryTargets[1].blend).toEqual({
+            color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+        });
+
         engine.setAlphaMode(Constants.ALPHA_DISABLE, true, 0);
         draw(effect, {});
         expect(renderPass.setPipeline).toHaveBeenLastCalledWith(warmed[0]);
@@ -260,6 +271,39 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
 
         expect(device.createRenderPipeline).not.toHaveBeenCalled();
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(3);
+    });
+
+    it("keys the full channel writeMask and MRT attachment-enable mask in the pipeline cache", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw, cache } = createEngine(true);
+        const effect = createEffect([]);
+        const mrtTarget0 = { _hardwareTexture: { format: "bgra8unorm" } } as unknown as InternalTexture;
+        const mrtTarget1 = { _hardwareTexture: { format: "rgba8unorm" } } as unknown as InternalTexture;
+        cache.setMRT([mrtTarget0, mrtTarget1]);
+
+        engine.setAlphaMode(Constants.ALPHA_DISABLE, true, 0);
+        engine.setAlphaMode(Constants.ALPHA_ADD, true, 1);
+
+        // Prewarm with red-only writeMask (0x1); subsequent full-write draw must not reuse it
+        await Promise.all(engine.createRenderPipelineAsync({ effect, mesh, alphaMode: Constants.ALPHA_DISABLE, writeMask: 0x1 }));
+        const warmedTargets = (device.createRenderPipelineAsync.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(warmedTargets[0].writeMask).toBe(0x1);
+        expect(warmedTargets[1].writeMask).toBe(0x1);
+
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const fullWriteTargets = (device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(fullWriteTargets[0].writeMask).toBe(0xf);
+        expect(fullWriteTargets[1].writeMask).toBe(0xf);
+
+        // Changing MRT attachment-enable mask must produce a distinct pipeline
+        cache.setMRTAttachments([1, 0]);
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(2);
+        const maskedMrtTargets = (device.createRenderPipeline.mock.calls[1][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(maskedMrtTargets[0].writeMask).toBe(0xf);
+        expect(maskedMrtTargets[1].writeMask).toBe(0);
     });
 
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {
