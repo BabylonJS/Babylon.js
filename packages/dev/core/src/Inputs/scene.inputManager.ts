@@ -137,8 +137,10 @@ export class InputManager {
         owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
         accepted: boolean;
         superseded: boolean;
+        sceneMeshUpdated: boolean;
     }> = [];
     private _activeMoveDepth = 0;
+    private _hoverGeneration = 0;
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -465,13 +467,14 @@ export class InputManager {
         const depth = this._activeMoveDepth++;
         let slot = this._activeMoves[depth];
         if (!slot) {
-            slot = { pointerId, owner, accepted: false, superseded: false };
+            slot = { pointerId, owner, accepted: false, superseded: false, sceneMeshUpdated: false };
             this._activeMoves[depth] = slot;
         } else {
             slot.pointerId = pointerId;
             slot.owner = owner;
             slot.accepted = false;
             slot.superseded = false;
+            slot.sceneMeshUpdated = false;
         }
         return depth;
     }
@@ -484,12 +487,93 @@ export class InputManager {
         this._activeMoveDepth = depth;
     }
 
-    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number): void {
+    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number, sceneMeshUpdated = false): void {
         for (let i = 0; i < exclusiveEndDepth; i++) {
-            if (this._activeMoves[i].pointerId === pointerId) {
-                this._activeMoves[i].superseded = true;
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                slot.superseded = true;
+                if (sceneMeshUpdated) {
+                    slot.sceneMeshUpdated = true;
+                }
             }
         }
+    }
+
+    private _markActiveMovesSceneMeshUpdated(pointerId: number): void {
+        for (let i = 0; i < this._activeMoveDepth; i++) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                slot.sceneMeshUpdated = true;
+            }
+        }
+    }
+
+    /**
+     * Advances and returns the monotonic hover-generation counter for this InputManager so hover consumers
+     * can distinguish hovers captured before a simulated pointer-out from hovers established by synchronous reentry.
+     * @returns the new hover generation
+     * @internal
+     */
+    public _advanceHoverGeneration(): number {
+        return ++this._hoverGeneration;
+    }
+
+    /**
+     * Reports whether the innermost in-flight move for `pointerId` has already been superseded by an accepted
+     * nested same-ID move.
+     * @param pointerId the pointer
+     * @returns true if the current in-flight move for `pointerId` is superseded
+     * @internal
+     */
+    public _isActiveMoveSuperseded(pointerId: number): boolean {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
+            const slot = this._activeMoves[i];
+            if (slot.pointerId === pointerId) {
+                return slot.superseded;
+            }
+        }
+        return false;
+    }
+
+    private _isHoverOwnedByRecord(pointerId: number, record: { owner: Nullable<object>; session: Nullable<object> }): boolean {
+        const current = this._simulatedHovers.get(pointerId);
+        if (!current) {
+            return false;
+        }
+        return (record.owner !== null && current.owner === record.owner) || (record.session !== null && current.session === record.session);
+    }
+
+    private _retireSceneMeshHover(pointerId: number, evt?: IPointerEvent, checkOutEntry?: { pointerId: number; superseded: boolean }): Nullable<{ error: unknown }> {
+        const underPointerMesh = this._meshUnderPointerId[pointerId];
+        if (!underPointerMesh) {
+            return null;
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        // Detach before running OnPointerOutTrigger so a throwing action cannot leave a stale hovered mesh
+        // and a synchronous same-ID replacement move inside the action is neither redispatched nor clobbered.
+        delete this._meshUnderPointerId[pointerId];
+        if (this._pointerOverMesh === underPointerMesh) {
+            this._pointerOverMesh = null;
+        }
+        try {
+            const actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
+            if (actionManager) {
+                actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, null, evt, { pointerId }));
+            }
+        } catch (error) {
+            failure = { error };
+        }
+        if ((!checkOutEntry || !checkOutEntry.superseded) && !this._meshUnderPointerId[pointerId] && this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
+            try {
+                this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
+                    mesh: null,
+                    pointerId,
+                });
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        return failure;
     }
 
     private _updateHoverOwnership(pointerId: number, record: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>, hasLiveHover: boolean): void {
@@ -612,22 +696,37 @@ export class InputManager {
         evt.inputIndex = PointerInput.Move;
 
         const moveOwner = this._getHoverOwnerRecord(owner, session);
+        const ownedBeforePrePointer = moveOwner !== null && this._isHoverOwnedByRecord(evt.pointerId, moveOwner);
         const moveDepth = this._pushActiveMove(evt.pointerId, moveOwner);
         let skipped: boolean;
         let wasSuperseded: boolean;
+        let wasSupersededBySceneMesh: boolean;
         let wasAccepted: boolean;
         try {
             skipped = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE);
         } finally {
             const slot = this._activeMoves[moveDepth];
             wasSuperseded = slot.superseded;
+            wasSupersededBySceneMesh = slot.sceneMeshUpdated;
             wasAccepted = slot.accepted;
             this._popActiveMove(moveDepth);
         }
-        if (skipped || wasSuperseded) {
+        if (skipped) {
             return;
         }
-        this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth);
+        if (wasSuperseded) {
+            // If a nested same-ID move was claimed only by a pre-pointer consumer (e.g. a utility layer overlay)
+            // without updating this scene's hovered mesh, retire the stale main-scene hover without touching the
+            // replacement consumer's hover or ownership.
+            if (!wasSupersededBySceneMesh && (!pickResult?.hit || ownedBeforePrePointer) && this._meshUnderPointerId[evt.pointerId]) {
+                const failure = this._retireSceneMeshHover(evt.pointerId, evt);
+                if (failure) {
+                    throw failure.error;
+                }
+            }
+            return;
+        }
+        this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth, true);
         this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || wasAccepted);
         this._processPointerMove(pickResult, evt);
     }
@@ -916,42 +1015,17 @@ export class InputManager {
         }
         let failure: Nullable<{ error: unknown }> = null;
         let wasSuperseded: boolean;
+        const outGeneration = this._advanceHoverGeneration();
         try {
-            const underPointerMesh = retireSceneMesh ? this._meshUnderPointerId[pointerId] : undefined;
-            if (underPointerMesh) {
-                // Detach before running OnPointerOutTrigger so a throwing action cannot leave a stale hovered mesh
-                // and a synchronous same-ID replacement move inside the action is neither redispatched nor clobbered.
-                delete this._meshUnderPointerId[pointerId];
-                if (this._pointerOverMesh === underPointerMesh) {
-                    this._pointerOverMesh = null;
-                }
-                try {
-                    const actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
-                    if (actionManager) {
-                        actionManager.processTrigger(
-                            Constants.ACTION_OnPointerOutTrigger,
-                            new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, null, undefined, { pointerId })
-                        );
-                    }
-                } catch (error) {
-                    failure = { error };
-                }
-                if (!outEntry.superseded && !this._meshUnderPointerId[pointerId] && this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
-                    try {
-                        this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
-                            mesh: null,
-                            pointerId,
-                        });
-                    } catch (error) {
-                        failure ||= { error };
-                    }
-                }
+            if (retireSceneMesh) {
+                failure = this._retireSceneMeshHover(pointerId, undefined, outEntry);
             }
             // If an OnPointerOutTrigger listener synchronously moved this pointer onto a new target, do not retire that new hover.
             const observable = this._onSimulatedPointerOutObservable;
             if (!outEntry.superseded && observable.hasObservers()) {
                 const state = new EventState(-1);
                 state.lastReturnValue = pointerId;
+                state.userInfo = outGeneration;
                 for (const observer of observable.observers.slice()) {
                     if (observer._willBeUnregistered) {
                         continue;
@@ -968,6 +1042,61 @@ export class InputManager {
                     } catch (error) {
                         failure ||= { error };
                     }
+                }
+            }
+        } finally {
+            wasSuperseded = outEntry.superseded;
+            this._activePointerOutDepth = outDepth;
+        }
+        if (failure) {
+            throw failure.error;
+        }
+        return !wasSuperseded;
+    }
+
+    /**
+     * Notifies every `_onSimulatedPointerOutObservable` consumer to retire hover captured before `maxHoverGeneration`
+     * without disturbing hover ownership or replacement hovers established at or after `maxHoverGeneration`.
+     * @param pointerId the pointer
+     * @param maxHoverGeneration the generation captured before pointer-out callbacks ran
+     * @returns true if no synchronous replacement move occurred on this scene while notifying observers
+     * @internal
+     */
+    public _retireSimulatedPointerOutObservers(pointerId: number, maxHoverGeneration: number): boolean {
+        const observable = this._onSimulatedPointerOutObservable;
+        if (!observable.hasObservers()) {
+            return true;
+        }
+        const outDepth = this._activePointerOutDepth++;
+        let outEntry = this._activePointerOuts[outDepth];
+        if (!outEntry) {
+            outEntry = { pointerId, superseded: false };
+            this._activePointerOuts[outDepth] = outEntry;
+        } else {
+            outEntry.pointerId = pointerId;
+            outEntry.superseded = false;
+        }
+        let failure: Nullable<{ error: unknown }> = null;
+        let wasSuperseded: boolean;
+        try {
+            const state = new EventState(-1);
+            state.lastReturnValue = pointerId;
+            state.userInfo = maxHoverGeneration;
+            for (const observer of observable.observers.slice()) {
+                if (observer._willBeUnregistered) {
+                    continue;
+                }
+                if (observer.unregisterOnNextCall) {
+                    observable.remove(observer);
+                }
+                try {
+                    if (observer.scope) {
+                        state.lastReturnValue = observer.callback.apply(observer.scope, [pointerId, state]);
+                    } else {
+                        state.lastReturnValue = observer.callback(pointerId, state);
+                    }
+                } catch (error) {
+                    failure ||= { error };
                 }
             }
         } finally {
@@ -1737,6 +1866,9 @@ export class InputManager {
      * @param evt - optional pointer event
      */
     public setPointerOverMesh(mesh: Nullable<AbstractMesh>, pointerId: number = 0, pickResult?: Nullable<PickingInfo>, evt?: IPointerEvent): void {
+        if (this._activeMoveDepth > 0) {
+            this._markActiveMovesSceneMeshUpdated(pointerId);
+        }
         if (this._meshUnderPointerId[pointerId] === mesh && (!mesh || !mesh._internalAbstractMeshDataInfo._pointerOverDisableMeshTesting)) {
             return;
         }

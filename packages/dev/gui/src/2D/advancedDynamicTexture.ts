@@ -81,6 +81,14 @@ export class AdvancedDynamicTexture extends DynamicTexture {
     /** @internal */
     public _lastControlOver: { [pointerId: number]: Control } = {};
     /** @internal */
+    public _lastControlOverGeneration: { [pointerId: number]: number } = {};
+
+    /** @internal */
+    public _recordControlOverGeneration(pointerId: number): void {
+        const scene = this.getScene();
+        this._lastControlOverGeneration[pointerId] = scene?._inputManager?._advanceHoverGeneration?.() ?? 0;
+    }
+    /** @internal */
     public _lastControlDown: { [pointerId: number]: Control } = {};
     /** @internal */
     public _capturingControl: { [pointerId: number]: Control } = {};
@@ -717,6 +725,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         this.onBeginLayoutObservable.clear();
         this.onEndLayoutObservable.clear();
         this.onGuiReadyObservable.clear();
+        this._lastControlOver = {};
+        this._lastControlOverGeneration = {};
         super.dispose();
     }
 
@@ -979,6 +989,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 if (this._lastControlOver[pointerId]) {
                     this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], pi);
                     delete this._lastControlOver[pointerId];
+                    delete this._lastControlOverGeneration[pointerId];
                 }
             }
         }
@@ -1007,7 +1018,15 @@ export class AdvancedDynamicTexture extends DynamicTexture {
      */
     public _cleanControlAfterRemoval(control: Control) {
         this._cleanControlAfterRemovalFromList(this._lastControlDown, control);
-        this._cleanControlAfterRemovalFromList(this._lastControlOver, control);
+        for (const pointerId in this._lastControlOver) {
+            if (!Object.prototype.hasOwnProperty.call(this._lastControlOver, pointerId)) {
+                continue;
+            }
+            if (this._lastControlOver[pointerId] === control) {
+                delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
+            }
+        }
     }
 
     /**
@@ -1355,6 +1374,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                     this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], pi, true);
                 }
                 delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
             }
         });
         mesh.enablePointerMoveEvents = supportPointerMove;
@@ -1375,6 +1395,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                         this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], null, true);
                     }
                     delete this._lastControlOver[pointerId];
+                    delete this._lastControlOverGeneration[pointerId];
                 }
             },
             true
@@ -1435,6 +1456,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         delete this._lastControlDown[pointerId];
         delete this._capturingControl[pointerId];
         delete this._lastControlOver[pointerId];
+        delete this._lastControlOverGeneration[pointerId];
         this._capturedPointerIds.delete((pi.event as IPointerEvent).pointerId);
 
         let failed = false;
@@ -1487,13 +1509,23 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
         }
         // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
-        this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+        this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId, eventState) => {
+            const maxGeneration = typeof eventState.userInfo === "number" ? eventState.userInfo : undefined;
             const controlOver = this._lastControlOver[pointerId];
             if (controlOver) {
+                if (maxGeneration !== undefined) {
+                    const controlGeneration = this._lastControlOverGeneration[pointerId];
+                    if (controlGeneration !== undefined && controlGeneration >= maxGeneration) {
+                        return;
+                    }
+                }
                 delete this._lastControlOver[pointerId];
+                delete this._lastControlOverGeneration[pointerId];
                 if (!this._hasOtherPointerOverControl(controlOver, pointerId)) {
                     controlOver._onPointerOut(controlOver, null);
                 }
+            } else {
+                delete this._lastControlOverGeneration[pointerId];
             }
         });
         this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
@@ -1501,6 +1533,7 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);
             }
             delete this._lastControlOver[pointerEvent.pointerId];
+            delete this._lastControlOverGeneration[pointerEvent.pointerId];
             if (this._lastControlDown[pointerEvent.pointerId] && this._lastControlDown[pointerEvent.pointerId] !== this._capturingControl[pointerEvent.pointerId]) {
                 this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(pointerEvent.pointerId);
                 delete this._lastControlDown[pointerEvent.pointerId];

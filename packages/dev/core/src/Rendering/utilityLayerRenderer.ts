@@ -208,10 +208,17 @@ export class UtilityLayerRenderer implements IDisposable {
                 if (!ownsUtilityHover) {
                     return;
                 }
+                // Release this layer's old forwarded hover ownership and capture a generation boundary before any out
+                // callback runs so each captured hover (GUI3D, mesh-bound 2D ADTs, etc.) retires independently of
+                // layer-wide reentry while any replacement hover established at/after `outGeneration` is preserved.
+                this.utilityLayerScene._inputManager._releaseForwardedHover(pointerId, this);
+                const outGeneration = this.utilityLayerScene._inputManager._advanceHoverGeneration();
                 let failure: Nullable<{ error: unknown }> = null;
                 // Retire built-in utility-layer hover consumers (e.g. GUI3DManager) before utility-scene or public
                 // out callbacks can synchronously re-enter this layer onto an ordinary utility mesh with no GUI3D control.
                 if (this._onSimulatedPointerOutObservable.hasObservers()) {
+                    const state = new EventState(-1);
+                    state.userInfo = outGeneration;
                     for (const observer of this._onSimulatedPointerOutObservable.observers.slice()) {
                         if (observer._willBeUnregistered) {
                             continue;
@@ -221,9 +228,9 @@ export class UtilityLayerRenderer implements IDisposable {
                         }
                         try {
                             if (observer.scope) {
-                                observer.callback.apply(observer.scope, [pointerId, new EventState(-1)]);
+                                observer.callback.apply(observer.scope, [pointerId, state]);
                             } else {
-                                observer.callback(pointerId, new EventState(-1));
+                                observer.callback(pointerId, state);
                             }
                         } catch (error) {
                             failure ||= { error };
@@ -231,14 +238,12 @@ export class UtilityLayerRenderer implements IDisposable {
                     }
                 }
                 let utilityOutCompleted = true;
-                if (!this._lastPointerEvents[pointerId] && !this._forwardedHoverPointers.has(pointerId)) {
-                    try {
-                        // Do not touch utilityLayerScene._inputManager._meshUnderPointerId: direct utility-scene hover is
-                        // independent of forwarded onPointerObservable / onPrePointerObservable hover.
-                        utilityOutCompleted = this.utilityLayerScene._inputManager._simulatePointerOut(pointerId, this, false);
-                    } catch (error) {
-                        failure ||= { error };
-                    }
+                try {
+                    // Always retire utility-scene consumers whose hover predates `outGeneration`, even if an earlier
+                    // consumer's out callback re-entered this layer onto a different consumer (e.g. a fullscreen ADT).
+                    utilityOutCompleted = this.utilityLayerScene._inputManager._retireSimulatedPointerOutObservers(pointerId, outGeneration);
+                } catch (error) {
+                    failure ||= { error };
                 }
                 // If an earlier out listener synchronously moved this pointer back onto this layer, do not notify exit.
                 if (utilityOutCompleted && !this._lastPointerEvents[pointerId] && !this._forwardedHoverPointers.has(pointerId)) {
@@ -273,6 +278,9 @@ export class UtilityLayerRenderer implements IDisposable {
                 this.utilityLayerScene.pointerX = originalScene.pointerX;
                 this.utilityLayerScene.pointerY = originalScene.pointerY;
                 const pointerEvent = <IPointerEvent>prePointerInfo.event;
+                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE && originalScene._inputManager._isActiveMoveSuperseded(pointerEvent.pointerId)) {
+                    return;
+                }
                 if (originalScene.isPointerCaptured(pointerEvent.pointerId)) {
                     delete this._pointerCaptures[pointerEvent.pointerId];
                     return;
@@ -410,7 +418,9 @@ export class UtilityLayerRenderer implements IDisposable {
                             if (this._forwardedHoverPointers.has(pointerEvent.pointerId)) {
                                 this._forwardedHoverPointers.delete(pointerEvent.pointerId);
                                 if (this.utilityLayerScene._inputManager._isHoverOwnedBy(pointerEvent.pointerId, this)) {
-                                    this.utilityLayerScene._inputManager._simulatePointerOut(pointerEvent.pointerId, this, false);
+                                    this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
+                                    const outGeneration = this.utilityLayerScene._inputManager._advanceHoverGeneration();
+                                    this.utilityLayerScene._inputManager._retireSimulatedPointerOutObservers(pointerEvent.pointerId, outGeneration);
                                 }
                             } else {
                                 this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);

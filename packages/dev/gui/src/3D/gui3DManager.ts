@@ -139,8 +139,15 @@ export class GUI3DManager implements IDisposable {
             // pointer up of a canceled press, the control the pointer holds is released here: without a click or a toggle.
             this._handlePointerOut(pointerId, true, !(pointerInfo.event as IPointerEvent)._pressCanceled);
         });
-        this._simulatedPointerOutObserver = this._utilityLayer._onSimulatedPointerOutObservable.add((pointerId) => {
+        this._simulatedPointerOutObserver = this._utilityLayer._onSimulatedPointerOutObservable.add((pointerId, eventState) => {
+            const maxGeneration = typeof eventState.userInfo === "number" ? eventState.userInfo : undefined;
             if (this._lastControlOver[pointerId]) {
+                if (maxGeneration !== undefined) {
+                    const controlGeneration = this._lastControlOverGeneration[pointerId];
+                    if (controlGeneration !== undefined && controlGeneration >= maxGeneration) {
+                        return;
+                    }
+                }
                 this._handlePointerOut(pointerId, false);
             } else {
                 delete this._lastControlOverGeneration[pointerId];

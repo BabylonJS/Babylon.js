@@ -1448,6 +1448,115 @@ describe("GUI and a pointer up whose press was canceled", () => {
             far.dispose();
             manager.dispose();
         });
+
+        it("retires an old mesh-bound 2D ADT hover on XR detach even when a GUI3D control's out callback re-enters onto a fullscreen ADT, while preserving the fullscreen hover", async () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
+
+            const buttonMesh = createBox("gui3dAndMeshAdtBtn", utilityLayerScene);
+            buttonMesh.computeWorldMatrix(true);
+            const button3d = new MeshButton3D(buttonMesh, "gui3dAndMeshAdtControl");
+            manager.addControl(button3d);
+
+            // Mesh-bound 2D ADT sharing the same utility-scene mesh as the GUI3D button
+            const meshAdt = AdvancedDynamicTexture.CreateForMesh(buttonMesh, 128, 128, true);
+            meshAdt.rootContainer._currentMeasure.copyFromFloats(0, 0, 128, 128);
+            const meshBtn = Button.CreateSimpleButton("meshAdtBtn", "Mesh");
+            meshAdt.addControl(meshBtn);
+            meshBtn._currentMeasure.copyFromFloats(0, 0, 128, 128);
+
+            // Fullscreen 2D ADT on the same utility layer scene; starts invisible so frame 1 hovers button3d + meshBtn
+            const fsAdt = AdvancedDynamicTexture.CreateFullscreenUI("utilityFsReplacement", true, utilityLayerScene);
+            const fsSize = fsAdt.getSize();
+            fsAdt.rootContainer._currentMeasure.copyFromFloats(0, 0, fsSize.width, fsSize.height);
+            const fsBtn = Button.CreateSimpleButton("fsReplacementBtn", "FS");
+            fsBtn.isPointerBlocker = true;
+            fsBtn.isVisible = false;
+            fsAdt.addControl(fsBtn);
+            fsBtn._currentMeasure.copyFromFloats(0, 0, fsSize.width, fsSize.height);
+
+            const heard3d: string[] = [];
+            button3d.onPointerEnterObservable.add(() => heard3d.push("enter"));
+            button3d.onPointerOutObservable.add(() => heard3d.push("out"));
+            const heardMesh2d = observe2D(meshBtn);
+            const heardFs2d = observe2D(fsBtn);
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("farGui3dControlReentryPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "far-gui3d-control-reentry-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                customUtilityLayerScene: utilityLayerScene,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["far-gui3d-control-reentry-input"].id;
+
+            // Frame 1: XR far selection hovers both button3d (GUI3D) and meshBtn (mesh-bound 2D ADT).
+            scene.pointerX = 64;
+            scene.pointerY = 64;
+            frame();
+            expect(heard3d).toEqual(["enter"]);
+            expect(heardMesh2d).toEqual(["enter"]);
+            expect(heardFs2d).toEqual([]);
+            expect((manager as any)._lastControlOver[pointerId]).toBe(button3d);
+            expect((meshAdt as any)._lastControlOver[pointerId]).toBe(meshBtn);
+
+            // Re-enter from button3d's own out callback onto the fullscreen ADT, restoring the layer's routing marker
+            // without reaching meshAdt (because fsBtn is a pointer blocker in utilityLayerScene.onPrePointerObservable).
+            let publicLayerOuts = 0;
+            utilityLayer.onPointerOutObservable.add(() => {
+                publicLayerOuts++;
+            });
+            button3d.onPointerOutObservable.add(() => {
+                fsBtn.isVisible = true;
+                scene.simulatePointerMove(new PickingInfo(), { pointerId, pointerType: "mouse", clientX: 64, clientY: 64 });
+            });
+
+            // Detach XR controller: old mesh-bound 2D control gets exactly one out, replacement fullscreen control gets no out.
+            far.detach();
+            end();
+            expect(heard3d).toEqual(["enter", "out"]);
+            expect(heardMesh2d).toEqual(["enter", "out"]);
+            expect(heardFs2d).toEqual(["enter"]);
+            expect((manager as any)._lastControlOver[pointerId]).toBeUndefined();
+            expect((meshAdt as any)._lastControlOver[pointerId]).toBeUndefined();
+            expect((meshAdt as any)._lastControlOverGeneration[pointerId]).toBeUndefined();
+            expect((fsAdt as any)._lastControlOver[pointerId]).toBe(fsBtn);
+            expect(publicLayerOuts).toBe(0);
+
+            far.dispose();
+            fsAdt.dispose();
+            meshAdt.dispose();
+            manager.dispose();
+        });
     });
 
     describe("a parsed virtual keyboard", () => {
