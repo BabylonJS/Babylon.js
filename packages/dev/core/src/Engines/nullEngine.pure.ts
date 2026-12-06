@@ -1117,7 +1117,7 @@ export class NullEngine extends Engine {
             this.setViewport(this._cachedViewport, requiredWidth, requiredHeight);
         }
         // the layer as WebGPU binds it
-        this._onFramebufferBound?.(rtWrapper, rtWrapper?.isCube ? layer * 6 + faceIndex : layer, lodLevel);
+        this._notifyFramebufferBound(rtWrapper, rtWrapper?.isCube ? layer * 6 + faceIndex : layer, lodLevel);
     }
 
     /**

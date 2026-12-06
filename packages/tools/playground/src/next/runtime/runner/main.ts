@@ -2,7 +2,7 @@ import { CreateRunnerHostBridge, ParseRunnerBootstrap } from "../bridge";
 
 const Bootstrap = ParseRunnerBootstrap(window.location.hash);
 
-if (Bootstrap) {
+if (Bootstrap && window.parent !== window) {
     const bridge = CreateRunnerHostBridge({
         ...Bootstrap,
         eventWindow: window,

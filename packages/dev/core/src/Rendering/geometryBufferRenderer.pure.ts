@@ -81,6 +81,7 @@ export const Uniforms = [
     "viewProjection",
     "diffuseMatrix",
     "alphaCutOff",
+    "alphaTestFactor",
     "view",
     "previousWorld",
     "previousViewProjection",
@@ -842,9 +843,20 @@ export class GeometryBufferRenderer {
         if (material) {
             let needUv = false;
             // Alpha test
-            if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+            const needAlphaTest = material.needAlphaTestingForMesh(mesh);
+            const redChannelAlphaTexture = needAlphaTest ? material._getRedChannelAlphaTestTexture() : null;
+            const alphaTexture = needAlphaTest ? (redChannelAlphaTexture ?? material.getAlphaTestTexture()) : null;
+            if (alphaTexture) {
                 defines.push("#define ALPHATEST");
-                defines.push(`#define ALPHATEST_UV${material.getAlphaTestTexture().coordinatesIndex + 1}`);
+                // Only the first two UV sets are available: a texture on a later set is sampled, untransformed, with the second
+                // set if the mesh has one, or else the first, as for every material.
+                defines.push(`#define ALPHATEST_UV${alphaTexture.coordinatesIndex + 1}`);
+                if (redChannelAlphaTexture) {
+                    defines.push("#define ALPHAFROMRED");
+                }
+                if (material._alphaTestsAllPassesAlike()) {
+                    defines.push("#define ALPHATESTFACTOR");
+                }
                 needUv = true;
             }
 
@@ -1543,11 +1555,14 @@ export class GeometryBufferRenderer {
 
                 // Alpha test
                 if (material.needAlphaTestingForMesh(effectiveMesh)) {
-                    const alphaTexture = material.getAlphaTestTexture();
+                    const alphaTexture = material._getRedChannelAlphaTestTexture() ?? material.getAlphaTestTexture();
                     if (alphaTexture) {
                         effect.setTexture("diffuseSampler", alphaTexture);
                         effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
                         effect.setFloat("alphaCutOff", material.alphaCutOff ?? 0.4);
+                        if (material._alphaTestsAllPassesAlike()) {
+                            effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
+                        }
                     }
                 }
 

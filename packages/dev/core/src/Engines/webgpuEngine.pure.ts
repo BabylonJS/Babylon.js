@@ -198,6 +198,15 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
     setMaximumLimits?: boolean;
 
     /**
+     * Size in bytes of the largest raw data texture upload (such as a level of a compressed mip chain) written with queue.writeTexture
+     * when its rows could also be copied from a staging buffer. Larger uploads with rows aligned to 256 bytes use a mapped staging buffer
+     * and a submission. Default: 65536, which suits browsers, where the main-thread cost of writeTexture grows with the size of the data.
+     * Native hosts whose writeTexture copies the data in-process can pass Infinity, which always uses writeTexture.
+     * 0 uses the staging buffer for every upload with aligned rows. Finite limits must be non-negative safe integers.
+     */
+    maxWriteTextureUploadSize?: number;
+
+    /**
      * Defines the requested Swap Chain Format.
      */
     swapChainFormat?: GPUTextureFormat;
@@ -4203,7 +4212,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
         this.wipeCaches();
 
-        this._onFramebufferBound?.(texture, texture.isCube ? layer * 6 + faceIndex : layer, lodLevel);
+        this._notifyFramebufferBound(texture, texture.isCube ? layer * 6 + faceIndex : layer, lodLevel);
     }
 
     /**

@@ -315,6 +315,38 @@ describe("Clear of a camera's target", () => {
             }
         });
 
+        // A camera draw render-target step that binds layer 0 of the right-eye wrapper and reports it rendered no target
+        // must still trigger a rebind of layer 1 before the deferred clear runs, so the clear never hits layer 0.
+        it("rebinds layer 1 before clearing when a camera draw render-target step leaves layer 0 of the right eye bound and returns false", () => {
+            const rightCamera = scene.activeCamera!._rigCameras[1];
+            const right = rightCamera.outputRenderTarget!;
+            // No camera render target runs, so needRebind stays false unless the subresource check catches the layer change
+            rightCamera.customRenderTargets = [];
+            const Eye = () => `${Bound()} layer ${boundLayer}`;
+            vi.mocked(engine.clear).mockImplementation(() => {
+                if (Bound() === "left" || Bound() === "right") {
+                    events.push(`clear ${Eye()}`);
+                }
+            });
+            scene.onBeforeDrawPhaseObservable.add(() => events.push(`draw ${scene.activeCamera!.name} into ${Eye()}`));
+            scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                if (camera === rightCamera) {
+                    engine.bindFramebuffer(right.renderTarget!);
+                    events.push(`paint into ${Eye()}`);
+                }
+                return false;
+            });
+
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame().filter((event) => event.includes("right layer"))).toEqual([
+                    "paint into right layer 0",
+                    "clear right layer 1",
+                    "draw right into right layer 1",
+                ]);
+                engine.endFrame();
+            }
+        });
+
         // The eyes' color writes are on when their clears are issued: the scene does not set them (each call is a command on Native)
         it("sets no color writes for the eyes' clears when they are on", () => {
             const setColorWrite = vi.spyOn(engine, "setColorWrite");
@@ -1348,9 +1380,11 @@ describe("Clear of a camera's target", () => {
             armed = false;
             // the aborted frame left the flag of the render targets set, as it does on master
             scene._intermediateRendering = false;
+            expect((scene as any)._clearDeferred).toBe(false);
 
             const binds = (engine.bindFramebuffer as any).mock.calls.length;
             const restores = vi.spyOn(engine, "restoreDefaultFramebuffer");
+            const nestedSpy = vi.spyOn(scene as any, "_renderForCameraInDeferredClear");
             events.length = 0;
             const callback = vi.fn();
             mesh.onLODLevelSelection = callback;
@@ -1361,10 +1395,11 @@ describe("Clear of a camera's target", () => {
             expect((engine.bindFramebuffer as any).mock.calls.length).toBe(binds);
             expect(restores).toHaveBeenCalledTimes(0);
 
-            // the next frames render as before
+            // the next frames render as top-level cameras without entering the nested deferred-clear path
             mesh.onLODLevelSelection = undefined as any;
             engine.endFrame();
             expect(RenderFrame()).toEqual(deferred);
+            expect(nestedSpy).not.toHaveBeenCalled();
         });
 
         // The clear that a LOD level selection callback brings forward runs while the active meshes are evaluated: the time of their
@@ -1968,6 +2003,43 @@ describe("Clear of a camera's target", () => {
                     "clear inner with 0.5",
                     "draw inner camera into inner",
                     "clear output with 0.25",
+                    "draw texture camera into output",
+                ]);
+                engine.endFrame();
+            }
+        });
+
+        // A step that renders another camera sharing the outer camera's output subresource consumes the outer deferred clear
+        // when it binds that attachment so the outer clear runs before the inner draw and does not erase it afterwards.
+        it("consumes the outer deferred clear before a nested camera draws into the same output subresource", () => {
+            const textureCamera = scene.activeCameras![1];
+            const innerCamera = new FreeCamera("inner camera", new Vector3(0, 0, -5), scene);
+            innerCamera.outputRenderTarget = output;
+            output.clearColor = new Color4(0.25, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                if (Bound() === "output") {
+                    events.push(`clear output with ${color?.r}`);
+                }
+            });
+            scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                if (camera === textureCamera) {
+                    const prevAutoClear = scene.autoClear;
+                    scene.autoClear = false;
+                    try {
+                        scene._renderForCamera(innerCamera);
+                    } finally {
+                        scene.autoClear = prevAutoClear;
+                        scene._activeCamera = textureCamera;
+                    }
+                }
+                return camera === textureCamera;
+            });
+
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"))).toEqual([
+                    "draw canvas camera into canvas",
+                    "clear output with 0.25",
+                    "draw inner camera into output",
                     "draw texture camera into output",
                 ]);
                 engine.endFrame();

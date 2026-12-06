@@ -1431,6 +1431,23 @@ export abstract class AbstractEngine {
      * as this engine binds it (0 when it binds none in particular), and the level is the mip level.
      */
     public _onFramebufferBound: Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void> = null;
+    /** @internal The array layer, cube face, or 3D slice of the currently bound render target */
+    public _currentRenderTargetLayer = 0;
+    /** @internal The mip level of the currently bound render target */
+    public _currentRenderTargetLodLevel = 0;
+
+    /**
+     * @internal
+     * Updates the currently bound subresource tracking and notifies {@link _onFramebufferBound} if installed.
+     * @param renderTarget the bound render target wrapper
+     * @param layer the bound array layer, cube face, or 3D slice
+     * @param lodLevel the bound mip level
+     */
+    public _notifyFramebufferBound(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void {
+        this._currentRenderTargetLayer = layer;
+        this._currentRenderTargetLodLevel = lodLevel;
+        this._onFramebufferBound?.(renderTarget, layer, lodLevel);
+    }
 
     /**
      * @internal
