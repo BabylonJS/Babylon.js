@@ -361,6 +361,15 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
         expect(() => engine.createRenderPipelineAsync({ effect, mesh, writeMask: 0x10 })).toThrow(RangeError);
         expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
+
+        // Mixed valid/invalid batch: validate every entry synchronously before starting any GPU compilation.
+        expect(() =>
+            engine.createRenderPipelineAsync([
+                { effect, mesh, writeMask: 0xf },
+                { effect, mesh, writeMask: 0x10 },
+            ])
+        ).toThrow(RangeError);
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
     });
 
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {

@@ -5030,12 +5030,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * (e.g. streaming content, predicted material changes, pre-loading the next level).
      *
      * When passing an array, cache state is set once per entry and restored only at the end,
-     * making batch pre-warming efficient.
+     * making batch pre-warming efficient. All structured entries are validated synchronously before
+     * starting any compilation (throwing a {@link RangeError} if `writeMask` is not an integer in `0..15`).
      *
      * @param options - a single options object, an array of options objects,
      *                  or a raw GPURenderPipelineDescriptor for complete control
      * @returns an array of Promises for the pipelines that had cache misses (empty if all were cached).
      *          When a raw GPURenderPipelineDescriptor is provided, always returns a single-element array.
+     * @throws RangeError synchronously when any structured entry has a `writeMask` outside integer `0..15`
      */
     // eslint-disable-next-line no-restricted-syntax
     public createRenderPipelineAsync(
@@ -5047,6 +5049,15 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
 
         const entries = Array.isArray(options) ? options : [options];
+        for (const entry of entries) {
+            if (!entry.mesh.geometry) {
+                throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
+            }
+            const writeMask = entry.writeMask ?? 0xf;
+            if (!Number.isInteger(writeMask) || writeMask < 0 || writeMask > 0xf) {
+                throw new RangeError(`WebGPUEngine.createRenderPipelineAsync: writeMask must be an integer between 0 and 15 (0x0..0xF), received ${writeMask}.`);
+            }
+        }
         const promises: Promise<GPURenderPipeline>[] = [];
         const cache = this._cacheRenderPipeline;
         let prewarmAlphaState: Nullable<AlphaState> = null;
@@ -5057,11 +5068,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
                 cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
 
-                // Vertex / index buffers from mesh
-                const geometry = entry.mesh.geometry;
-                if (!geometry) {
-                    throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
-                }
+                // Vertex / index buffers from mesh (already validated across the batch above)
+                const geometry = entry.mesh.geometry!;
                 cache.setBuffers(geometry.getVertexBuffers(), geometry.getIndexBuffer(), null);
 
                 // Alpha / blend state
@@ -5104,12 +5112,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 cache.setCullFace(entry.cullFace ?? 1);
                 cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
 
-                // Write mask (validate RGBA bitmask 0x0..0xF at the prewarm boundary before cache lookup)
-                const writeMask = entry.writeMask ?? 0xf;
-                if (!Number.isInteger(writeMask) || writeMask < 0 || writeMask > 0xf) {
-                    throw new RangeError(`WebGPUEngine.createRenderPipelineAsync: writeMask must be an integer between 0 and 15 (0x0..0xF), received ${writeMask}.`);
-                }
-                cache.setWriteMask(writeMask);
+                // Write mask (validated across the batch above)
+                cache.setWriteMask(entry.writeMask ?? 0xf);
 
                 // Stencil
                 cache.setStencilEnabled(entry.stencilEnabled ?? false);
