@@ -4776,8 +4776,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public _releaseBitsShared = false;
     // the count of the bit of the rendering manager of the scene when its queues were last filled or completed
     private _evaluatedReleasedSubMeshCount = 0;
-    // frustum planes captured at the frozen evaluation so replacement submesh culling uses the frozen view rather than the current camera
+    // frustum planes and mesh world matrices captured at the frozen evaluation so replacement submesh culling uses the frozen selection's coordinate space
     private _frozenFrustumPlanes: Nullable<Plane[]> = null;
+    private _frozenMeshWorldMatrices: Nullable<WeakMap<AbstractMesh, Matrix>> = null;
     // set when a frozen refresh changed the queues until the derived material/stage lists have been rebuilt
     private _frozenDerivedStateDirty = false;
     /** @internal */
@@ -4902,8 +4903,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 throw e;
             }
             if (!renderingManager._refreshesReleases) {
-                this._captureFrozenFrustum();
                 renderingManager._freezeQueues(this._activeMeshes);
+                this._captureFrozenFrustum();
             }
             this._activeMeshesFrozen = true;
             this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
@@ -4948,6 +4949,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
         this._renderingManager._unfreezeQueues();
         this._frozenFrustumPlanes = null;
+        this._frozenMeshWorldMatrices = null;
         this._frozenDerivedStateDirty = false;
 
         this._activeMeshesFrozen = false;
@@ -5115,8 +5117,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (this._renderingManager._recordsEvaluation && this._activeMeshes.length) {
             // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
             // evaluation on, as it dispatched, whatever its observers change after (the camera)
-            this._captureFrozenFrustum();
             this._renderingManager._freezeQueues(this._activeMeshes);
+            this._captureFrozenFrustum();
         }
 
         this.onAfterActiveMeshesEvaluationObservable.notifyObservers(this);
@@ -5246,6 +5248,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     private _captureFrozenFrustum(): void {
         this._frozenFrustumPlanes = this._frustumPlanes ? this._frustumPlanes.map((plane) => plane.clone()) : null;
+        const frozenWorldMatrices = new WeakMap<AbstractMesh, Matrix>();
+        this._renderingManager._forEachFrozenRenderedMesh((mesh) => {
+            const transformMesh = mesh._masterMesh ?? mesh;
+            frozenWorldMatrices.set(mesh, transformMesh.worldMatrixFromCache.clone());
+        });
+        this._frozenMeshWorldMatrices = frozenWorldMatrices;
     }
 
     private _rebuildFrozenDerivedLists(): void {
@@ -5278,7 +5286,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     }
 
     // _activeMesh for a mesh a frozen refresh evaluates again, for one of its sources: each submesh once per refresh (RenderingManager._claimReplacement).
-    // Culls replacement submeshes against the frustum of the frozen evaluation (while keepFrustumCulling retains draw-time clipping).
+    // Culls replacement submeshes in the frozen selection's coordinate space (while keepFrustumCulling retains draw-time clipping).
     private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, source: number): void {
         if (mesh.subMeshes && mesh.subMeshes.length > 0) {
             const subMeshes = this.getActiveSubMeshCandidates(mesh);
@@ -5293,13 +5301,30 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 mesh.alwaysSelectAsActiveMesh ||
                 !frustumPlanes ||
                 len === 1;
+            const transformMesh = mesh._masterMesh ?? mesh;
+            const currentWorldMatrix = transformMesh.worldMatrixFromCache;
+            const frozenWorldMatrix = !forcePush ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
+            const useFrozenWorldSpace = !!frozenWorldMatrix && !frozenWorldMatrix.equals(currentWorldMatrix);
             for (let i = 0; i < len; i++) {
                 const subMesh = subMeshes.data[i];
                 if (this._renderingManager._claimReplacement(subMesh, source)) {
                     // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
                     const wasDispatched = subMesh._wasDispatched;
                     subMesh._wasDispatched = false;
-                    this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush, frustumPlanes ?? this._frustumPlanes);
+                    if (useFrozenWorldSpace && frustumPlanes) {
+                        subMesh.updateBoundingInfo(frozenWorldMatrix);
+                        let inFrozenFrustum: boolean;
+                        try {
+                            inFrozenFrustum = subMesh.isInFrustum(frustumPlanes);
+                        } finally {
+                            subMesh.updateBoundingInfo(currentWorldMatrix);
+                        }
+                        if (inFrozenFrustum) {
+                            this._evaluateSubMesh(subMesh, mesh, sourceMesh, true, frustumPlanes);
+                        }
+                    } else {
+                        this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush, frustumPlanes ?? this._frustumPlanes);
+                    }
                     subMesh._wasDispatched ||= wasDispatched;
                 }
             }
@@ -5536,6 +5561,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // also while a snapshot records: draws encoded again from their recorded commands do not bind the materials that finalize it
         if (engine.snapshotRendering) {
             this.finalizeSceneUbo();
+        }
+        if (this._activeMeshesFrozen) {
+            this._renderingManager._applyFrozenSharedEdges();
         }
         this._renderingManager.render(null, null, true, !fastSnapshotMode);
         this.onAfterDrawPhaseObservable.notifyObservers(this);

@@ -834,8 +834,8 @@ export class ObjectRenderer {
 
             this.onBeforeRenderingManagerRenderObservable.notifyObservers(passIndex);
 
-            // Scope the renderer's refreshed batch selection to its draw so nested draws do not leak theirs back into this renderer
-            const restoreFrozenBatches = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._applyFrozenBatches() : null;
+            // Scope the renderer's refreshed batch selection and shared-edge instances to its draw without allocating on steady frames
+            const frozenDrawDepth = this._scene._activeMeshesFrozen && this._isFrozen ? this._renderingManager._pushFrozenDrawState() : -1;
             try {
                 this._renderingManager.render(
                     this.customRenderFunction,
@@ -850,7 +850,9 @@ export class ObjectRenderer {
                     this.spriteManagerList
                 );
             } finally {
-                restoreFrozenBatches?.();
+                if (frozenDrawDepth >= 0) {
+                    this._renderingManager._popFrozenDrawState(frozenDrawDepth);
+                }
             }
             this.onAfterRenderingManagerRenderObservable.notifyObservers(passIndex);
 

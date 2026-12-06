@@ -1286,8 +1286,90 @@ it("clears staged LOD recording references when an initial freeze throws after r
     }
 });
 
-// Two frozen object renderers whose readiness checks answer differently on the frame of the refresh: each one's batch draws its own accepted
-// sources (renderSelf, instances), on that frame and on the steady frames after it, whatever the order of the renderers.
+// Nested ObjectRenderer draw from a rendering-group observer: A rejects an instance, A installs its selector before rendering groups,
+// and A's rendering-group observer triggers B's first refresh (which accepts the instance). B's refresh must not clobber A's installed
+// selector before saving it, and steady draws must reuse save/restore storage without allocating.
+it("preserves an outer frozen renderer's batch when a rendering-group observer renders a first-refresh inner renderer", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, batches, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("transparent");
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const instance = source.createInstance("instance");
+        instance.position.set(0, 2, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(2);
+        const [rendererA, rendererB] = tasks.map((t) => t.objectRenderer);
+        rendererA.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        rendererB.customIsReadyFunction = (mesh) => mesh.isReady(true);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        rendererA.customIsReadyFunction = (mesh) => mesh !== instance && mesh.isReady(true);
+        const sharedEdges = source._edgesRenderer!;
+        const edgeDraws: Array<{ pass: number; count: number }> = [];
+        const origEdgeRender = sharedEdges.render.bind(sharedEdges);
+        vi.spyOn(sharedEdges, "render").mockImplementation(() => {
+            edgeDraws.push({ pass: world.engine.currentRenderPassId, count: sharedEdges.customInstances.length });
+            origEdgeRender();
+        });
+
+        let nest = false;
+        let insideOuterGroupObserver = false;
+        let innerRefreshedInsideObserver = false;
+        rendererB.customIsReadyFunction = (mesh) => {
+            if (insideOuterGroupObserver) {
+                innerRefreshedInsideObserver = true;
+            }
+            return mesh.isReady(true);
+        };
+        world.scene.onBeforeRenderingGroupObservable.add((info) => {
+            if (nest && info.renderingManager === rendererA.renderingManager) {
+                nest = false;
+                insideOuterGroupObserver = true;
+                try {
+                    rendererB.initRender(64, 64);
+                    rendererB.render();
+                    rendererB.finishRender();
+                } finally {
+                    insideOuterGroupObserver = false;
+                }
+            }
+        });
+
+        Reverse(source);
+        // Frame 0 exercises B's very first refresh nested inside A's rendering-group observer; frames 1-2 exercise steady nested draws
+        for (let index = 0; index < 3; index++) {
+            edgeDraws.length = 0;
+            nest = true;
+            frame();
+            expect(innerRefreshedInsideObserver).toBe(true);
+            const batchesA = batches.filter((b) => b.pass === rendererA.renderPassId).map((b) => b.text);
+            const batchesB = batches.filter((b) => b.pass === rendererB.renderPassId).map((b) => b.text);
+            expect(batchesA).toEqual(["batch of source 0+36: self true, instances []"]);
+            expect(batchesB.length).toBeGreaterThanOrEqual(1);
+            for (const text of batchesB) {
+                expect(text).toBe("batch of source 0+36: self true, instances [instance]");
+            }
+            const edgesA = edgeDraws.filter((e) => e.pass === rendererA.renderPassId).map((e) => e.count);
+            const edgesB = edgeDraws.filter((e) => e.pass === rendererB.renderPassId).map((e) => e.count);
+            expect(edgesA).toEqual([1]);
+            expect(edgesB.length).toBeGreaterThanOrEqual(1);
+            for (const count of edgesB) {
+                expect(count).toBe(2);
+            }
+        }
+    } finally {
+        dispose();
+    }
+});
+
+// Two frozen object renderers whose readiness checks answer differently on the frame of the refresh: each one's batch and shared-edge
+// instance list draws its own accepted sources (renderSelf, instances, customInstances), on that frame and on the steady frames after it,
+// whatever the order of the renderers.
 it.each((["the instance", "the source"] as const).flatMap((rejected) => (["first", "second"] as const).map((renderer) => ({ rejected, renderer }))))(
     "submits the batch of each of two frozen frame graph renderers when $rejected of a replaced mesh is rejected by the $renderer one",
     async ({ rejected, renderer }) => {
@@ -1295,6 +1377,8 @@ it.each((["the instance", "the source"] as const).flatMap((rejected) => (["first
         try {
             const material = world.material("transparent");
             const source = world.box("source", 0, 0, 0, material);
+            source.enableEdgesRendering();
+            source.edgesShareWithInstances = true;
             const instance = source.createInstance("instance");
             instance.position.set(0, 2, 0);
             world.meshes.push(instance);
@@ -1309,16 +1393,34 @@ it.each((["the instance", "the source"] as const).flatMap((rejected) => (["first
             const rejecting = tasks[renderer === "first" ? 0 : 1].objectRenderer;
             const rejectedMesh = rejected === "the instance" ? instance : source;
             rejecting.customIsReadyFunction = (mesh) => mesh !== rejectedMesh && mesh.isReady(true);
+            const sharedEdges = source._edgesRenderer!;
+            const edgeDraws: Array<{ pass: number; matrices: unknown[] }> = [];
+            const origEdgeRender = sharedEdges.render.bind(sharedEdges);
+            vi.spyOn(sharedEdges, "render").mockImplementation(() => {
+                edgeDraws.push({
+                    pass: world.engine.currentRenderPassId,
+                    matrices: sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length),
+                });
+                origEdgeRender();
+            });
             const expected = (pass: number) =>
                 pass !== rejecting.renderPassId
                     ? "batch of source 0+36: self true, instances [instance]"
                     : rejected === "the instance"
                       ? "batch of source 0+36: self true, instances []"
                       : "batch of source 0+36: self false, instances [instance]";
+            const expectedEdges = (pass: number) =>
+                pass !== rejecting.renderPassId
+                    ? [source.getWorldMatrix(), instance.getWorldMatrix()]
+                    : rejected === "the instance"
+                      ? [source.getWorldMatrix()]
+                      : [instance.getWorldMatrix()];
             Reverse(source);
             for (let index = 0; index < 3; index++) {
+                edgeDraws.length = 0;
                 frame();
                 expect(batches).toEqual(tasks.map((added) => ({ pass: added.objectRenderer.renderPassId, text: expected(added.objectRenderer.renderPassId) })));
+                expect(edgeDraws).toEqual(tasks.map((added) => ({ pass: added.objectRenderer.renderPassId, matrices: expectedEdges(added.objectRenderer.renderPassId) })));
             }
         } finally {
             dispose();
@@ -1441,16 +1543,16 @@ it("keeps instance and custom LOD associations after a second freezeActiveMeshes
     }
 });
 
-// With freezeMeshes = false and keepFrustumCulling = true, moving both a mesh and the camera before subdividing keeps the
-// replacement submeshes in the queue for draw-time clipping instead of rejecting them against the stale freeze-time frustum.
-it("keeps replacement submeshes for draw-time clipping when both mesh and camera moved under freezeMeshes=false and keepFrustumCulling=true", async () => {
+// With freezeMeshes = false (both keepFrustumCulling = false and true), moving both a mesh and the camera before subdividing preserves
+// the frozen selection by evaluating replacement visibility in the frozen selection's coordinate space.
+it.each([false, true])("keeps replacement submeshes when both mesh and camera moved under freezeMeshes=false and keepFrustumCulling=%s", async (keepFrustumCulling) => {
     const { world, frame, dispose, draws } = CreateWorld("the scene");
     try {
         const material = world.material("opaque");
         const mesh = world.box("moving", 0, 0, 0, material);
         frame();
         await world.scene.whenReadyAsync();
-        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, true));
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, keepFrustumCulling));
 
         // Move both mesh and camera far outside the original freeze-time frustum while keeping the mesh in front of the moved camera.
         mesh.position.set(100, 0, 0);
@@ -1459,7 +1561,7 @@ it("keeps replacement submeshes for draw-time clipping when both mesh and camera
         world.camera.setTarget(new Vector3(100, 0, 0));
         world.scene.updateTransformMatrix(true);
 
-        // Subdivide into 2 submeshes (len > 1) so frustum culling would run if forcePush were false.
+        // Subdivide into 2 submeshes (len > 1) so frustum culling runs when keepFrustumCulling is false.
         mesh.subdivide(2);
         frame();
 
@@ -1468,6 +1570,80 @@ it("keeps replacement submeshes for draw-time clipping when both mesh and camera
         dispose();
     }
 });
+
+// Shared-edge world-matrix reads happen at draw time, never inside queue commit: if a world-matrix observer throws once on a replacement
+// frame, the next frame still has both the updated material render target and the shared edge registrations/instances.
+it.each([false, true])(
+    "keeps edge registrations and material targets consistent on the next frame when a shared-edge world-matrix observer throws once (skipEvaluateActiveMeshes=%s)",
+    async (skipEvaluateActiveMeshes) => {
+        const { world, frame, dispose, draws } = CreateWorld("the scene");
+        try {
+            const oldMat = world.material("oldTarget");
+            const oldRtt = new RenderTargetTexture("oldMatTarget", 64, world.scene);
+            Object.defineProperty(oldMat, "hasRenderTargetTextures", { get: () => true });
+            oldMat.getRenderTargetTextures = () => {
+                const arr = new SmartArray<RenderTargetTexture>(1);
+                arr.push(oldRtt);
+                return arr;
+            };
+            const newMat = world.material("newTarget");
+            const newRtt = new RenderTargetTexture("newMatTarget", 64, world.scene);
+            Object.defineProperty(newMat, "hasRenderTargetTextures", { get: () => true });
+            newMat.getRenderTargetTextures = () => {
+                const arr = new SmartArray<RenderTargetTexture>(1);
+                arr.push(newRtt);
+                return arr;
+            };
+
+            const source = world.box("source", 0, 0, 0, oldMat);
+            source.enableEdgesRendering();
+            source.edgesShareWithInstances = true;
+            const inst = source.createInstance("inst");
+            inst.position.set(1, 0, 0);
+
+            frame();
+            await world.scene.whenReadyAsync();
+            frame();
+            await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(skipEvaluateActiveMeshes, resolve, (msg) => reject(new Error(msg)), false, false));
+            const materialsRenderTargets = () => {
+                const targets = (world.scene as unknown as { _materialsRenderTargets: SmartArray<RenderTargetTexture> })._materialsRenderTargets;
+                return targets.data.slice(0, targets.length);
+            };
+            expect(materialsRenderTargets()).toContain(oldRtt);
+            expect(materialsRenderTargets()).not.toContain(newRtt);
+
+            // Change material target, dirty the instance's world matrix, and arm a throw-once world-matrix observer before replacing submeshes
+            source.material = newMat;
+            inst.position.set(2, 0, 0);
+            let armed = true;
+            inst.onAfterWorldMatrixUpdateObservable.add(() => {
+                if (armed) {
+                    armed = false;
+                    throw new Error("world-matrix observer failed");
+                }
+            });
+            Reverse(source);
+
+            expect(() => frame()).toThrow("world-matrix observer failed");
+
+            // Next frame must draw the replacement with the new material target (not the old one) and full shared-edge registrations/instances
+            frame();
+            const scheduledTargets = materialsRenderTargets();
+            expect(scheduledTargets).toContain(newRtt);
+            expect(scheduledTargets).not.toContain(oldRtt);
+            const sharedEdges = source._edgesRenderer!;
+            const groupEdges = source._renderingGroup!._edgesRenderers;
+            expect(groupEdges.data.slice(0, groupEdges.length)).toContain(sharedEdges);
+            const edgeMatrices = sharedEdges.customInstances.data.slice(0, sharedEdges.customInstances.length);
+            expect(edgeMatrices).toHaveLength(2);
+            expect(edgeMatrices).toContain(source.getWorldMatrix());
+            expect(edgeMatrices).toContain(inst.getWorldMatrix());
+            expect(draws).toContain("source 0+36");
+        } finally {
+            dispose();
+        }
+    }
+);
 
 // Shared edges (edgesShareWithInstances = true) rebuild customInstances from readiness-accepted sources on refresh so
 // readiness-rejected instances do not keep drawing edges, and reappear once ready.
