@@ -79,6 +79,7 @@ import { type TransformNode } from "./Meshes/transformNode.pure";
 import { type AbstractMesh } from "./Meshes/abstractMesh.pure";
 import { type MultiMaterial } from "./Materials/multiMaterial.pure";
 import { type Effect } from "./Materials/effect.pure";
+import { type InternalTexture } from "./Materials/Textures/internalTexture";
 import { type RenderTargetTexture } from "./Materials/Textures/renderTargetTexture.pure";
 import { type Mesh } from "./Meshes/mesh.pure";
 import { type SubMesh } from "./Meshes/subMesh.pure";
@@ -5564,7 +5565,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         stencil: boolean;
         colorWrite: boolean;
         depthMask: boolean;
-        stencilMask: boolean;
+        stencilMask: number;
         scissorEnabled: boolean;
         scissorX: number;
         scissorY: number;
@@ -5632,10 +5633,70 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    private static _SameInternalTexture(a: Nullable<InternalTexture>, b: Nullable<InternalTexture>): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b) {
+            return false;
+        }
+        const aResource = a._hardwareTexture?.underlyingResource;
+        return aResource != null && aResource === b._hardwareTexture?.underlyingResource;
+    }
+
+    private static _SameRenderTargetAttachment(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b) {
+            return false;
+        }
+        const aTextures = a.textures;
+        const bTextures = b.textures;
+        const aCount = aTextures?.length ?? 0;
+        const bCount = bTextures?.length ?? 0;
+        if (aCount !== bCount) {
+            return false;
+        }
+        let hasAttachment = false;
+        for (let i = 0; i < aCount; i++) {
+            const aTex = aTextures![i];
+            const bTex = bTextures![i];
+            if (!Scene._SameInternalTexture(aTex, bTex)) {
+                return false;
+            }
+            if (aTex) {
+                hasAttachment = true;
+            }
+        }
+        const aDepth = a._depthStencilTexture;
+        const bDepth = b._depthStencilTexture;
+        if (!Scene._SameInternalTexture(aDepth, bDepth)) {
+            return false;
+        }
+        if (aDepth) {
+            hasAttachment = true;
+        }
+        return hasAttachment && a._generateDepthBuffer === b._generateDepthBuffer && a._generateStencilBuffer === b._generateStencilBuffer;
+    }
+
+    private _chainFramebufferBoundListener(
+        previous: Nullable<(renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void>,
+        listener: (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void
+    ): (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => void {
+        if (!previous || previous === listener || previous === this._issueDeferredClearOnBind || previous === this._issueSuspendedClearOnBind) {
+            return listener;
+        }
+        return (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number) => {
+            previous(renderTarget, layer, lodLevel);
+            listener(renderTarget, layer, lodLevel);
+        };
+    }
+
     private _issueSuspendedClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void => {
         for (let index = 0; index < this._suspendedDeferredClears.length; index++) {
             const record = this._suspendedDeferredClears[index];
-            if (!record.consumed && renderTarget === record.target && layer === record.layer && lodLevel === record.lodLevel) {
+            if (!record.consumed && Scene._SameRenderTargetAttachment(renderTarget, record.target) && layer === record.layer && lodLevel === record.lodLevel) {
                 this._issueSuspendedDeferredClear(record);
             }
         }
@@ -5659,7 +5720,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             return;
         }
-        if (this._clearDeferred && renderTarget === this._deferredClearTarget && layer === this._deferredClearLayer && lodLevel === this._deferredClearLodLevel) {
+        if (
+            this._clearDeferred &&
+            Scene._SameRenderTargetAttachment(renderTarget, this._deferredClearTarget) &&
+            layer === this._deferredClearLayer &&
+            lodLevel === this._deferredClearLodLevel
+        ) {
             this._clearDeferred = false;
             const observable = this._onCameraClearInRenderTargetsObservable;
             const timed = observable.hasObservers();
@@ -5735,7 +5801,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _renderRenderTargetBeforeCameraClear(renderTarget: RenderTargetTexture, useCameraPostProcess: boolean): boolean {
         const engine = this._engine;
         const onFramebufferBound = engine._onFramebufferBound;
-        engine._onFramebufferBound = this._issueDeferredClearOnBind;
+        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
         try {
             renderTarget.render(useCameraPostProcess, this.dumpNextRenderTargets);
             return this._clearDeferred;
@@ -5863,11 +5929,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._deferredClearTarget = null;
         // Keep the outer deferred clear eligible to run if the nested camera binds or reuses the same output subresource
         this._suspendedDeferredClears.push(record);
-        engine._onFramebufferBound = this._issueSuspendedClearOnBind;
+        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueSuspendedClearOnBind);
         try {
             if (
                 (!bindFrameBuffer || this._useCurrentFrameBuffer) &&
-                engine._currentRenderTarget === record.target &&
+                Scene._SameRenderTargetAttachment(engine._currentRenderTarget, record.target) &&
                 engine._currentRenderTargetLayer === record.layer &&
                 engine._currentRenderTargetLodLevel === record.lodLevel
             ) {
@@ -5942,6 +6008,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         let clearPending = false;
         // Whether the camera's target must be bound again before the camera draws
         let needRebind = false;
+        if ((!bindFrameBuffer || this._useCurrentFrameBuffer) && engine._onFramebufferBound) {
+            engine._onFramebufferBound(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
+        }
         if (!this.prePass && bindFrameBuffer) {
             const deferClear = !(
                 engine.snapshotRendering ||
@@ -5972,7 +6041,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             const onFramebufferBound = engine._onFramebufferBound;
             if (deferClear) {
                 // records the target, layer and level the camera binds
-                engine._onFramebufferBound = this._issueDeferredClearOnBind;
+                engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
             }
             try {
                 this._bindFrameBuffer(this._activeCamera);
@@ -6130,7 +6199,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
                     const onFramebufferBound = engine._onFramebufferBound;
                     if (clearPending) {
-                        engine._onFramebufferBound = this._issueDeferredClearOnBind;
+                        engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
                     }
                     try {
                         for (const step of this._cameraDrawRenderTargetStage) {

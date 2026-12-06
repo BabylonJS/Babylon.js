@@ -2046,6 +2046,95 @@ describe("Clear of a camera's target", () => {
             }
         });
 
+        // A nested _renderForCamera from a second scene sharing the same engine and output (with autoClear = false) chains onto
+        // the outer scene's _onFramebufferBound listener during its recording bind, so the outer deferred clear runs before the
+        // inner scene draws and does not overwrite it afterwards.
+        it("consumes the outer scene's deferred clear before a nested camera from another scene draws into the same output", () => {
+            const textureCamera = scene.activeCameras![1];
+            const innerScene = new Scene(engine);
+            innerScene.autoClear = false;
+            const innerCamera = new FreeCamera("inner scene camera", new Vector3(0, 0, -5), innerScene);
+            innerCamera.outputRenderTarget = output;
+            const innerBox = CreateBox("inner box", { size: 1 }, innerScene);
+            innerBox.material = new StandardMaterial("inner mat", innerScene);
+            innerBox.onBeforeDrawObservable.add(() => {
+                events.push(`draw ${innerScene.activeCamera?.name} into ${Bound()}`);
+            });
+            output.clearColor = new Color4(0.25, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                if (Bound() === "output") {
+                    events.push(`clear output with ${color?.r}`);
+                }
+            });
+            scene._cameraDrawRenderTargetStage.registerStep(0, scene as any, (camera: Camera) => {
+                if (camera === textureCamera) {
+                    innerScene._renderForCamera(innerCamera);
+                }
+                return camera === textureCamera;
+            });
+
+            try {
+                for (let frame = 0; frame < 3; frame++) {
+                    expect(RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"))).toEqual([
+                        "draw canvas camera into canvas",
+                        "clear output with 0.25",
+                        "draw inner scene camera into output",
+                        "draw texture camera into output",
+                    ]);
+                    engine.endFrame();
+                }
+            } finally {
+                innerScene.dispose();
+            }
+        });
+
+        // Sibling RenderTargetWrappers wrapping the same underlying GPU texture (such as WebGPU XR per-eye wrappers over one
+        // projection-layer texture array) consume the deferred clear when bound to the same layer/lod, but leave it deferred when
+        // bound to a different layer.
+        it("consumes the deferred clear when a sibling wrapper over the same underlying texture binds the same layer", () => {
+            const textureCamera = scene.activeCameras![1];
+            const sharedColorResource = { id: "xr-color-array" };
+            const sharedDepthResource = { id: "xr-depth-array" };
+            output.renderTarget!.texture!._hardwareTexture = { underlyingResource: sharedColorResource } as any;
+            const sharedDepthA = new RenderTargetTexture("depthA", 16, scene).renderTarget!.texture!;
+            sharedDepthA._hardwareTexture = { underlyingResource: sharedDepthResource } as any;
+            output.renderTarget!.setDepthStencilTexture(sharedDepthA, false);
+
+            const sibling = Name(new RenderTargetTexture("sibling", 32, scene), "sibling");
+            sibling.renderTarget!.texture!._hardwareTexture = { underlyingResource: sharedColorResource } as any;
+            const sharedDepthB = new RenderTargetTexture("depthB", 16, scene).renderTarget!.texture!;
+            sharedDepthB._hardwareTexture = { underlyingResource: sharedDepthResource } as any;
+            sibling.renderTarget!.setDepthStencilTexture(sharedDepthB, false);
+
+            let bindSiblingLayer = 1;
+            const obs = background.onBeforeRenderObservable.add(() => {
+                if (scene.activeCamera === textureCamera) {
+                    const passTarget = engine._currentRenderTarget!;
+                    (engine as AbstractEngine).bindFramebuffer(sibling.renderTarget!, 0, undefined, undefined, undefined, 0, bindSiblingLayer);
+                    events.push(`paint into ${Bound()} layer ${bindSiblingLayer}`);
+                    (engine as AbstractEngine).bindFramebuffer(passTarget, 0, undefined, undefined, undefined, 0, 0);
+                }
+            });
+            NotDrawing(obs);
+
+            // Binding the sibling wrapper to a different layer (1) leaves layer 0's clear deferred until after render targets.
+            expect(
+                RenderFrame()
+                    .filter((event) => !event.startsWith("clear background") && !event.startsWith("clear depth"))
+                    .slice(2)
+            ).toEqual(["render background for texture camera", "paint into sibling layer 1", "clear output", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // Binding the sibling wrapper to the same layer (0) consumes the deferred clear before the sibling paints into it.
+            bindSiblingLayer = 0;
+            expect(
+                RenderFrame()
+                    .filter((event) => !event.startsWith("clear background") && !event.startsWith("clear depth"))
+                    .slice(2)
+            ).toEqual(["render background for texture camera", "clear sibling", "paint into sibling layer 0", "draw texture camera into output"]);
+            engine.endFrame();
+        });
+
         // A particle system's stop observers and animation end callback run in the evaluation of the active meshes, when the system
         // stops or has no particle left: the camera's target is cleared before them, in that frame only
         it.each([
