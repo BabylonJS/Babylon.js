@@ -306,6 +306,63 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(maskedMrtTargets[1].writeMask).toBe(0);
     });
 
+    it("preserves target-0 blend inheritance for untouched trailing MRT attachments alongside secondary-target overrides", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw, cache } = createEngine(true);
+        const effect = createEffect([]);
+        const mrtTarget0 = { _hardwareTexture: { format: "bgra8unorm" } } as unknown as InternalTexture;
+        const mrtTarget1 = { _hardwareTexture: { format: "rgba8unorm" } } as unknown as InternalTexture;
+        const mrtTarget2 = { _hardwareTexture: { format: "rgba8unorm" } } as unknown as InternalTexture;
+        cache.setMRT([mrtTarget0, mrtTarget1, mrtTarget2]);
+
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, true, 0);
+        engine.setAlphaMode(Constants.ALPHA_ADD, true, 1);
+
+        // Target 2 was not explicitly configured and must inherit target 0's COMBINE blend on both live draw and prewarm.
+        draw(effect, {});
+        expect(device.createRenderPipeline).toHaveBeenCalledTimes(1);
+        const drawTargets = (device.createRenderPipeline.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(drawTargets[0].blend).toEqual({
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        });
+        expect(drawTargets[1].blend).toEqual({
+            color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+        });
+        expect(drawTargets[2].blend).toEqual(drawTargets[0].blend);
+
+        // Prewarming with a different primary blend mode preserves target 1's ADD and inherits target 0's new blend on target 2.
+        await Promise.all(engine.createRenderPipelineAsync({ effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY }));
+        const prewarmTargets = (device.createRenderPipelineAsync.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        expect(prewarmTargets[0].blend).toEqual({
+            color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        });
+        expect(prewarmTargets[1].blend).toEqual(drawTargets[1].blend);
+        expect(prewarmTargets[2].blend).toEqual(prewarmTargets[0].blend);
+    });
+
+    it("rejects out-of-range writeMask values at the prewarm boundary regardless of cache state", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh } = createEngine(true);
+        const effect = createEffect([]);
+
+        // Cold cache: invalid writeMask values reject before invoking WebGPU.
+        for (const invalidMask of [0x10, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+            expect(() => engine.createRenderPipelineAsync({ effect, mesh, writeMask: invalidMask })).toThrow(RangeError);
+        }
+        expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+
+        // Warm cache with writeMask: 0: writeMask: 0x10 must still throw instead of hitting the masked 0 key.
+        await Promise.all(engine.createRenderPipelineAsync({ effect, mesh, writeMask: 0 }));
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
+        expect(() => engine.createRenderPipelineAsync({ effect, mesh, writeMask: 0x10 })).toThrow(RangeError);
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
+    });
+
     it("prewarms the pipeline of the draws that bind a depth texture, like the shadow map of a light with percentage closer filtering", async () => {
         const { engine, device, mesh, draw } = createEngine(true);
         const effect = createEffect(["albedoSampler", "shadowTexture0"]);
