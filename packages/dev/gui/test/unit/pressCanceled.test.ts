@@ -2110,6 +2110,94 @@ describe("GUI and a pointer up whose press was canceled", () => {
 
             far.dispose();
         });
+
+        it("lets an incoming application move onto B succeed when its pre-pointer callback detaches the old XR owner hovering A", async () => {
+            const meshA = createBox("detachDuringAppMoveA", scene);
+            meshA.computeWorldMatrix(true);
+            const heardA: string[] = [];
+            meshA.actionManager = new ActionManager(scene);
+            meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => heardA.push("over")));
+            meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => heardA.push("out")));
+
+            const meshB = createBox("detachDuringAppMoveB", scene);
+            meshB.position.x = 4;
+            meshB.computeWorldMatrix(true);
+            const heardB: string[] = [];
+            meshB.actionManager = new ActionManager(scene);
+            meshB.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => heardB.push("over")));
+            meshB.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => heardB.push("out")));
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("detachDuringAppMovePointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "detach-during-app-move-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["detach-during-app-move-input"].id;
+
+            // Tracked frame establishes XR hover on A.
+            frame();
+            expect(heardA).toEqual(["over"]);
+            expect(heardB).toEqual([]);
+            expect(scene.meshUnderPointer).toBe(meshA);
+
+            const pickB = scene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+            expect(pickB.pickedMesh).toBe(meshB);
+
+            // Detaching `far` from the pre-pointer callback of a same-ID application move onto B must retire A once
+            // without suppressing the incoming application move onto B.
+            let detached = false;
+            const preObs = scene.onPrePointerObservable.add((pi) => {
+                if (!detached && pi.type === PointerEventTypes.POINTERMOVE && (pi.event as IPointerEvent).pointerId === pointerId) {
+                    detached = true;
+                    far.detach();
+                }
+            });
+
+            scene.simulatePointerMove(pickB, { pointerId, pointerType: "mouse" });
+            scene.onPrePointerObservable.remove(preObs);
+
+            expect(detached).toBe(true);
+            expect(heardA).toEqual(["over", "out"]);
+            expect(heardB).toEqual(["over"]);
+            expect(scene.meshUnderPointer).toBe(meshB);
+            expect(scene._inputManager._hasHoverOwner(pointerId)).toBe(false);
+
+            end();
+            expect(heardA).toEqual(["over", "out"]);
+            expect(heardB).toEqual(["over"]);
+            expect(scene.meshUnderPointer).toBe(meshB);
+
+            far.dispose();
+        });
     });
 
     describe("a parsed virtual keyboard", () => {

@@ -503,10 +503,16 @@ export class InputManager {
         this._activeMoveDepth = depth;
     }
 
-    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number, sceneMeshUpdated = false): void {
+    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number, sceneMeshUpdated = false, matchOwner?: object): void {
         for (let i = 0; i < exclusiveEndDepth; i++) {
             const slot = this._activeMoves[i];
             if (slot.pointerId === pointerId) {
+                if (matchOwner !== undefined) {
+                    const slotOwner = slot.owner;
+                    if (!slotOwner || (slotOwner.owner !== matchOwner && slotOwner.session !== matchOwner)) {
+                        continue;
+                    }
+                }
                 slot.superseded = true;
                 if (sceneMeshUpdated) {
                     slot.sceneMeshUpdated = true;
@@ -1048,7 +1054,7 @@ export class InputManager {
             }
         }
         this._simulatedHovers.delete(pointerId);
-        this._markOuterActiveMovesSuperseded(pointerId, this._activeMoveDepth);
+        this._markOuterActiveMovesSuperseded(pointerId, this._activeMoveDepth, false, owner);
         const outDepth = this._activePointerOutDepth++;
         let outEntry = this._activePointerOuts[outDepth];
         if (!outEntry) {
