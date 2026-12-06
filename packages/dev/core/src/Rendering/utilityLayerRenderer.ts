@@ -1,6 +1,6 @@
 import { type IDisposable, Scene } from "../scene.pure";
 import { type Nullable } from "../types";
-import { type Observer, Observable } from "../Misc/observable";
+import { type Observer, EventState, Observable } from "../Misc/observable";
 import { type PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
 import { PickingInfo } from "../Collisions/pickingInfo";
 import { type AbstractMesh } from "../Meshes/abstractMesh";
@@ -154,6 +154,13 @@ export class UtilityLayerRenderer implements IDisposable {
      */
     public onPointerOutObservable = new Observable<number>();
 
+    /**
+     * Internal observable raised once on a pickless simulated pointer-out (independent of public `onPointerOutObservable`
+     * subscribers throwing or setting `skipNextObservers`) so built-in consumers like `GUI3DManager` always clean up hover.
+     * @internal
+     */
+    public _onSimulatedPointerOutObservable = new Observable<number>();
+
     /** Gets or sets a predicate that will be used to indicate utility meshes present in the main scene */
     public mainSceneTrackerPredicate: (mesh: Nullable<AbstractMesh>) => boolean;
 
@@ -204,7 +211,9 @@ export class UtilityLayerRenderer implements IDisposable {
                 let failure: Nullable<{ error: unknown }> = null;
                 let utilityOutCompleted = true;
                 try {
-                    utilityOutCompleted = this.utilityLayerScene._inputManager._simulatePointerOut(pointerId, this);
+                    // Do not touch utilityLayerScene._inputManager._meshUnderPointerId: direct utility-scene hover is
+                    // independent of forwarded onPointerObservable / onPrePointerObservable hover.
+                    utilityOutCompleted = this.utilityLayerScene._inputManager._simulatePointerOut(pointerId, this, false);
                 } catch (error) {
                     failure = { error };
                 }
@@ -214,6 +223,27 @@ export class UtilityLayerRenderer implements IDisposable {
                         this.onPointerOutObservable.notifyObservers(pointerId);
                     } catch (error) {
                         failure ||= { error };
+                    }
+                    // Deliver internal pickless hover cleanup (e.g. GUI3DManager) once, isolated from any public subscriber
+                    // throwing or setting skipNextObservers, unless a public listener synchronously re-entered this layer.
+                    if (!this._lastPointerEvents[pointerId] && !this._forwardedHoverPointers.has(pointerId) && this._onSimulatedPointerOutObservable.hasObservers()) {
+                        for (const observer of this._onSimulatedPointerOutObservable.observers.slice()) {
+                            if (observer._willBeUnregistered) {
+                                continue;
+                            }
+                            if (observer.unregisterOnNextCall) {
+                                this._onSimulatedPointerOutObservable.remove(observer);
+                            }
+                            try {
+                                if (observer.scope) {
+                                    observer.callback.apply(observer.scope, [pointerId, new EventState(-1)]);
+                                } else {
+                                    observer.callback(pointerId, new EventState(-1));
+                                }
+                            } catch (error) {
+                                failure ||= { error };
+                            }
+                        }
                     }
                 }
                 if (failure) {
@@ -294,15 +324,32 @@ export class UtilityLayerRenderer implements IDisposable {
                     utilityScenePick.gripTransform = prePointerInfo.originalPickingInfo.gripTransform;
                 }
 
-                // always fire the prepointer observable
-                this.utilityLayerScene.onPrePointerObservable.notifyObservers(prePointerInfo);
+                // always fire the prepointer observable; for moves, carry a forwarded move context into utilityLayerScene
+                // so a fullscreen ADT attached to utilityLayerScene can claim hover ownership cleanly on both scenes.
+                let claimedByUtilityPrePointer = false;
+                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE) {
+                    claimedByUtilityPrePointer = this.utilityLayerScene._inputManager._runWithForwardedMoveContext(pointerEvent.pointerId, this, () => {
+                        this.utilityLayerScene.onPrePointerObservable.notifyObservers(prePointerInfo);
+                    });
+                    if (claimedByUtilityPrePointer) {
+                        this._forwardedHoverPointers.add(pointerEvent.pointerId);
+                        originalScene._inputManager._claimSimulatedHover(pointerEvent.pointerId);
+                    }
+                } else {
+                    this.utilityLayerScene.onPrePointerObservable.notifyObservers(prePointerInfo);
+                }
 
                 // allow every non pointer down event to flow to the utility layer
                 if (this.onlyCheckPointerDownEvents && prePointerInfo.type != PointerEventTypes.POINTERDOWN) {
                     if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
                         this._overlayPresses.delete(pointerEvent.pointerId);
                         delete this._pointerCaptures[pointerEvent.pointerId];
-                        if (!utilityScenePick?.hit || pointerEvent._pressCanceled) {
+                        if (
+                            !utilityScenePick?.hit ||
+                            pointerEvent._pressCanceled ||
+                            pointerEvent.pointerType === "touch" ||
+                            !originalScene._inputManager._hasHoverOwner(pointerEvent.pointerId)
+                        ) {
                             this._forwardedHoverPointers.delete(pointerEvent.pointerId);
                             this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
                         }
@@ -313,7 +360,7 @@ export class UtilityLayerRenderer implements IDisposable {
                                 this._forwardedHoverPointers.add(pointerEvent.pointerId);
                                 originalScene._inputManager._claimSimulatedHover(pointerEvent.pointerId);
                                 this.utilityLayerScene._inputManager._claimForwardedHover(pointerEvent.pointerId, this);
-                            } else {
+                            } else if (!claimedByUtilityPrePointer) {
                                 this._forwardedHoverPointers.delete(pointerEvent.pointerId);
                                 this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
                             }
@@ -340,7 +387,13 @@ export class UtilityLayerRenderer implements IDisposable {
                         this._overlayPresses.add(pointerEvent.pointerId);
                     } else if (prePointerInfo.type === PointerEventTypes.POINTERDOWN || prePointerInfo.type === PointerEventTypes.POINTERUP) {
                         this._overlayPresses.delete(pointerEvent.pointerId);
-                        if (prePointerInfo.type === PointerEventTypes.POINTERUP && (!forwarded || pointerEvent._pressCanceled)) {
+                        if (
+                            prePointerInfo.type === PointerEventTypes.POINTERUP &&
+                            (!forwarded ||
+                                pointerEvent._pressCanceled ||
+                                pointerEvent.pointerType === "touch" ||
+                                !originalScene._inputManager._hasHoverOwner(pointerEvent.pointerId))
+                        ) {
                             this._forwardedHoverPointers.delete(pointerEvent.pointerId);
                             this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
                         }
@@ -349,9 +402,17 @@ export class UtilityLayerRenderer implements IDisposable {
                             this._forwardedHoverPointers.add(pointerEvent.pointerId);
                             originalScene._inputManager._claimSimulatedHover(pointerEvent.pointerId);
                             this.utilityLayerScene._inputManager._claimForwardedHover(pointerEvent.pointerId, this);
-                        } else if (!forwarded && !prePointerInfo.skipOnPointerObservable) {
-                            this._forwardedHoverPointers.delete(pointerEvent.pointerId);
-                            this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
+                        } else if (!forwarded && !prePointerInfo.skipOnPointerObservable && !claimedByUtilityPrePointer) {
+                            // A miss on a hit-only overlay does not notify utilityLayerScene.onPointerObservable, so retire
+                            // any forwarded hover (e.g. a mesh-bound 2D ADT) before dropping this layer's provenance.
+                            if (this._forwardedHoverPointers.has(pointerEvent.pointerId)) {
+                                this._forwardedHoverPointers.delete(pointerEvent.pointerId);
+                                if (this.utilityLayerScene._inputManager._isHoverOwnedBy(pointerEvent.pointerId, this)) {
+                                    this.utilityLayerScene._inputManager._simulatePointerOut(pointerEvent.pointerId, this, false);
+                                }
+                            } else {
+                                this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
+                            }
                         }
                     }
                     if (forwarded || endsLayerPress) {
@@ -396,14 +457,14 @@ export class UtilityLayerRenderer implements IDisposable {
                                         delete this._lastPointerEvents[pointerEvent.pointerId];
                                         this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
                                     }
-                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent, false);
+                                    this._notifyObservers(prePointerInfo, originalScenePick, pointerEvent, claimedByUtilityPrePointer);
                                 }
                             } else if (
                                 !this._pointerCaptures[pointerEvent.pointerId] &&
                                 (utilityScenePick.distance < originalScenePick.distance || originalScenePick.distance === 0)
                             ) {
                                 // We pick something in utility scene or the pick in utility is closer than the one in main scene
-                                this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent, utilityScenePick.hit);
+                                this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent, utilityScenePick.hit || claimedByUtilityPrePointer);
                                 // If a previous utility layer set this, do not unset this
                                 if (!prePointerInfo.skipOnPointerObservable) {
                                     prePointerInfo.skipOnPointerObservable = utilityScenePick.distance > 0;
@@ -423,12 +484,7 @@ export class UtilityLayerRenderer implements IDisposable {
                                             this.onPointerOutObservable.notifyObservers(pointerEvent.pointerId, -1, undefined, undefined, prePointerInfo);
                                         }
                                     }
-                                    this._notifyObservers(
-                                        prePointerInfo,
-                                        utilityScenePick,
-                                        pointerEvent,
-                                        utilityScenePick.hit && originalScenePick.pickedMesh?.getScene() === this.utilityLayerScene
-                                    );
+                                    this._notifyObservers(prePointerInfo, utilityScenePick, pointerEvent, utilityScenePick.hit || claimedByUtilityPrePointer);
                                 }
                             }
                         } catch (error) {
@@ -436,6 +492,10 @@ export class UtilityLayerRenderer implements IDisposable {
                         }
                         if (prePointerInfo.type === PointerEventTypes.POINTERUP) {
                             delete this._pointerCaptures[pointerEvent.pointerId];
+                            if (pointerEvent._pressCanceled || pointerEvent.pointerType === "touch" || !originalScene._inputManager._hasHoverOwner(pointerEvent.pointerId)) {
+                                this._forwardedHoverPointers.delete(pointerEvent.pointerId);
+                                this.utilityLayerScene._inputManager._releaseForwardedHover(pointerEvent.pointerId, this);
+                            }
                             // Unless an observer of the pointer up moved the pointer onto the layer again: that hover is a new one.
                             // A pointer that is still there enters again with its next move.
                             if (leavesLayer && !this._lastPointerEvents[pointerEvent.pointerId]) {
@@ -540,6 +600,7 @@ export class UtilityLayerRenderer implements IDisposable {
         this._disposing = true;
         try {
             this.onPointerOutObservable.clear();
+            this._onSimulatedPointerOutObservable.clear();
 
             if (this._afterRenderObserver) {
                 this.originalScene.onAfterRenderCameraObservable.remove(this._afterRenderObserver);

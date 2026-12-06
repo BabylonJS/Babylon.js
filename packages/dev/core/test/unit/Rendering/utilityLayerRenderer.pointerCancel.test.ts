@@ -556,7 +556,54 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect((overlayLayer as any)._forwardedHoverPointers.size).toBe(0);
         expect((overlayLayer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
 
+        // Case 4 (reverse order): direct utility-scene hover on mesh A, then forwarded XR move to utility mesh B,
+        // then XR exit must NOT detach mesh A or fire mesh A's OnPointerOutTrigger.
+        const layerMeshB = createBox("layerMeshB", layer.utilityLayerScene);
+        layerMeshB.position.x = 4;
+        layerMeshB.computeWorldMatrix(true);
+        const rayOnLayerB = new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100);
+        const mainMissOnLayerBRay = scene.pickWithRay(rayOnLayerB)!;
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 604, pointerType: "mouse" });
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[604]).toBe(layerMesh);
+        scene._inputManager._simulatePointerMove(mainMissOnLayerBRay, { pointerId: 604, pointerType: "xr" }, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(604, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[604]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+
         overlayLayer.dispose();
         layer.dispose();
     });
+
+    it.each([
+        ["an overlay layer (the default)", false],
+        ["an overlay layer (the default)", true],
+        ["a depth-tested layer (as GUI3D sets it up)", false],
+    ] as const)(
+        "%s (onlyCheckPointerDownEvents %s) retires forwarded hover state on unowned touch forwarded move -> hit-up -> terminal miss",
+        (kind, onlyCheckPointerDownEvents) => {
+            const layer = createLayer(kind);
+            layer.onlyCheckPointerDownEvents = onlyCheckPointerDownEvents;
+            createBox("touchLayerMesh", layer.utilityLayerScene);
+
+            const hitRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const missRay = new Ray(new Vector3(10, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnHitRay = scene.pickWithRay(hitRay)!;
+            const mainMissOnMissRay = scene.pickWithRay(missRay)!;
+
+            const touchInit = { pointerId: 710, pointerType: "touch" };
+            // Forwarded unowned touch move -> ordinary hit-up -> terminal miss with the same pointer ID
+            scene.simulatePointerMove(mainMissOnHitRay, touchInit);
+            scene.simulatePointerUp(mainMissOnHitRay, touchInit);
+            expect((layer as any)._forwardedHoverPointers.size).toBe(0);
+            expect((layer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            scene.simulatePointerMove(mainMissOnMissRay, touchInit);
+            expect((layer as any)._forwardedHoverPointers.size).toBe(0);
+            expect((layer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            layer.dispose();
+        }
+    );
 });

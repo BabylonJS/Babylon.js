@@ -15,6 +15,7 @@ import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Observable } from "core/Misc/observable";
 import { TransformNode } from "core/Meshes/transformNode";
+import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
 import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
@@ -1103,7 +1104,177 @@ describe("GUI and a pointer up whose press was canceled", () => {
             scene._inputManager._simulatePointerOut(321, xrOwner);
             expect((adt as any)._lastControlOver[321]).toBe(button);
 
+            // 3. Nested same-ID replacement app move inside the blocking button's move listener: outer XR dispatch must NOT reclaim ownership
+            button.onPointerMoveObservable.addOnce(() => {
+                scene.simulatePointerMove(emptyPick, { pointerId: 322, pointerType: "mouse", clientX: 10, clientY: 10 });
+            });
+            scene._inputManager._simulatePointerMove(emptyPick, { pointerId: 322, pointerType: "xr", clientX: 10, clientY: 10 }, xrOwner, xrSession);
+            expect(scene._inputManager._isHoverOwnedBy(322, xrOwner)).toBe(false);
+            scene._inputManager._simulatePointerOut(322, xrOwner);
+            expect((adt as any)._lastControlOver[322]).toBe(button);
+
             adt.dispose();
+        });
+
+        it("clears GUI3D hover on pickless XR exit even when an inserted-first public onPointerOutObservable listener skips or throws", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
+            const mesh = createBox("gui3dPublicGuard", utilityLayerScene);
+            mesh.computeWorldMatrix(true);
+            const button = new MeshButton3D(mesh, "guardBtn");
+            manager.addControl(button);
+
+            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnButton = scene.pickWithRay(ray)!;
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+            let outCount = 0;
+            button.onPointerOutObservable.add(() => outCount++);
+
+            // 1. Inserted-first public listener sets skipNextObservers = true
+            const skipObs = utilityLayer.onPointerOutObservable.add(
+                (_id, state) => {
+                    state.skipNextObservers = true;
+                },
+                -1,
+                true
+            );
+            scene._inputManager._simulatePointerMove(mainMissOnButton, { pointerId: 325, pointerType: "xr" }, xrOwner, xrSession);
+            expect((manager as any)._lastControlOver[325]).toBe(button);
+            scene._inputManager._simulatePointerOut(325, xrOwner);
+            expect(outCount).toBe(1);
+            expect((manager as any)._lastControlOver[325]).toBeUndefined();
+            utilityLayer.onPointerOutObservable.remove(skipObs);
+
+            // 2. Inserted-first public listener throws
+            const boom = new Error("public layer out boom");
+            const throwObs = utilityLayer.onPointerOutObservable.add(
+                () => {
+                    throw boom;
+                },
+                -1,
+                true
+            );
+            scene._inputManager._simulatePointerMove(mainMissOnButton, { pointerId: 326, pointerType: "xr" }, xrOwner, xrSession);
+            expect((manager as any)._lastControlOver[326]).toBe(button);
+            expect(() => scene._inputManager._simulatePointerOut(326, xrOwner)).toThrow(boom);
+            expect(outCount).toBe(2);
+            expect((manager as any)._lastControlOver[326]).toBeUndefined();
+            utilityLayer.onPointerOutObservable.remove(throwObs);
+
+            manager.dispose();
+        });
+
+        it("retires GUI3D hover on XR detach after a closer main-scene hit delivers the depth-tested fallback utility hit", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const buttonMesh = createBox("occludedGui3dBtn", utilityLayerScene);
+            buttonMesh.position.z = 0;
+            buttonMesh.computeWorldMatrix(true);
+            const button = new MeshButton3D(buttonMesh, "occludedBtn");
+            manager.addControl(button);
+
+            // Closer main-scene mesh occludes buttonMesh along the same ray
+            const mainBox = createBox("closerMainBox", scene);
+            mainBox.position.z = -2;
+            mainBox.computeWorldMatrix(true);
+
+            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainPick = scene.pickWithRay(ray)!;
+            expect(mainPick.pickedMesh).toBe(mainBox);
+
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+            let outCount = 0;
+            button.onPointerOutObservable.add(() => outCount++);
+
+            scene._inputManager._simulatePointerMove(mainPick, { pointerId: 327, pointerType: "xr" }, xrOwner, xrSession);
+            expect((manager as any)._lastControlOver[327]).toBe(button);
+
+            scene._inputManager._simulatePointerOut(327, xrOwner);
+            expect(outCount).toBe(1);
+            expect((manager as any)._lastControlOver[327]).toBeUndefined();
+
+            mainBox.dispose();
+            manager.dispose();
+        });
+
+        it("retires a mesh-bound 2D ADT on a hit-only overlay layer across hit -> miss -> detach without a press", () => {
+            const overlay = new UtilityLayerRenderer(scene);
+            overlay.onlyCheckPointerDownEvents = false;
+            overlay.pickUtilitySceneFirst = true;
+            const overlayMesh = createBox("overlayAdtMesh", overlay.utilityLayerScene);
+            overlayMesh.computeWorldMatrix(true);
+            const adt = AdvancedDynamicTexture.CreateForMesh(overlayMesh, 128, 128, true);
+            adt.rootContainer._currentMeasure.copyFromFloats(0, 0, 128, 128);
+            const button = Button.CreateSimpleButton("overlayBtn", "Overlay");
+            adt.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 128, 128);
+
+            const events: string[] = [];
+            button.onPointerEnterObservable.add(() => events.push("enter"));
+            button.onPointerOutObservable.add(() => events.push("out"));
+
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+            const hitRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const missRay = new Ray(new Vector3(10, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnHitRay = scene.pickWithRay(hitRay)!;
+            const mainMissOnMissRay = scene.pickWithRay(missRay)!;
+
+            // Hit -> miss (misses both scenes) -> detach without any press
+            scene._inputManager._simulatePointerMove(mainMissOnHitRay, { pointerId: 328, pointerType: "xr" }, xrOwner, xrSession);
+            expect(events).toEqual(["enter"]);
+            expect((adt as any)._lastControlOver[328]).toBe(button);
+
+            scene._inputManager._simulatePointerMove(mainMissOnMissRay, { pointerId: 328, pointerType: "xr" }, xrOwner, xrSession);
+            scene._inputManager._simulatePointerOut(328, xrOwner);
+            expect(events).toEqual(["enter", "out"]);
+            expect((adt as any)._lastControlOver[328]).toBeUndefined();
+            expect((overlay as any)._forwardedHoverPointers.size).toBe(0);
+            expect((overlay.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            adt.dispose();
+            overlay.dispose();
+        });
+
+        it("tracks hover ownership for a pointer-blocking fullscreen 2D ADT attached to a utility layer scene", () => {
+            const layer = new UtilityLayerRenderer(scene);
+            const adt = AdvancedDynamicTexture.CreateFullscreenUI("utilityFsAdt", true, layer.utilityLayerScene);
+            const size = adt.getSize();
+            adt.rootContainer._currentMeasure.copyFromFloats(0, 0, size.width, size.height);
+            const button = Button.CreateSimpleButton("utilFsBtn", "UtilFS");
+            button.isPointerBlocker = true;
+            adt.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, size.width, size.height);
+
+            const events: string[] = [];
+            button.onPointerEnterObservable.add(() => events.push("enter"));
+            button.onPointerOutObservable.add(() => events.push("out"));
+
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+            const emptyPick = new PickingInfo();
+
+            // 1. XR hovers blocking fullscreen ADT on utilityLayerScene: originalScene records ownership and retires hover on XR exit
+            scene._inputManager._simulatePointerMove(emptyPick, { pointerId: 330, pointerType: "xr", clientX: 10, clientY: 10 }, xrOwner, xrSession);
+            expect(events).toEqual(["enter"]);
+            expect(scene._inputManager._isHoverOwnedBy(330, xrOwner)).toBe(true);
+
+            scene._inputManager._simulatePointerOut(330, xrOwner);
+            expect(events).toEqual(["enter", "out"]);
+            expect((adt as any)._lastControlOver[330]).toBeUndefined();
+
+            // 2. App takes over the same pointer id on the utility-scene fullscreen ADT: XR retirement leaves app hover intact
+            scene._inputManager._simulatePointerMove(emptyPick, { pointerId: 331, pointerType: "xr", clientX: 10, clientY: 10 }, xrOwner, xrSession);
+            scene.simulatePointerMove(emptyPick, { pointerId: 331, pointerType: "mouse", clientX: 10, clientY: 10 });
+            expect(scene._inputManager._isHoverOwnedBy(331, xrOwner)).toBe(false);
+            scene._inputManager._simulatePointerOut(331, xrOwner);
+            expect((adt as any)._lastControlOver[331]).toBe(button);
+
+            adt.dispose();
+            layer.dispose();
         });
     });
 

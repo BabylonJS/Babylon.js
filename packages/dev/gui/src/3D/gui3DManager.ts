@@ -25,6 +25,7 @@ export class GUI3DManager implements IDisposable {
     private _rootContainer: Container3D;
     private _pointerObserver: Nullable<Observer<PointerInfo>>;
     private _pointerOutObserver: Nullable<Observer<number>>;
+    private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     private _customControlScaling = 1.0;
     /** @internal */
     public _lastPickedControl: Control3D;
@@ -130,17 +131,20 @@ export class GUI3DManager implements IDisposable {
         this._pointerOutObserver = this._utilityLayer.onPointerOutObservable.add((pointerId, eventState) => {
             const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
             if (!pointerInfo) {
-                // A pickless simulated pointer-out (no pointer event) retires hover without releasing any held press.
-                if (this._lastControlOver[pointerId]) {
-                    this._handlePointerOut(pointerId, false);
-                } else {
-                    delete this._lastControlOverGeneration[pointerId];
-                }
+                // Pickless simulated pointer-out is handled once via _utilityLayer._onSimulatedPointerOutObservable so
+                // public onPointerOutObservable subscribers throwing or setting skipNextObservers cannot block cleanup.
                 return;
             }
             // The layer notifies this before it forwards the pointer event that moved the pointer out. If that event is the
             // pointer up of a canceled press, the control the pointer holds is released here: without a click or a toggle.
             this._handlePointerOut(pointerId, true, !(pointerInfo.event as IPointerEvent)._pressCanceled);
+        });
+        this._simulatedPointerOutObserver = this._utilityLayer._onSimulatedPointerOutObservable.add((pointerId) => {
+            if (this._lastControlOver[pointerId]) {
+                this._handlePointerOut(pointerId, false);
+            } else {
+                delete this._lastControlOverGeneration[pointerId];
+            }
         });
 
         this._pointerObserver = utilityLayerScene.onPointerObservable.add((pi) => {
@@ -329,6 +333,10 @@ export class GUI3DManager implements IDisposable {
         if (this._pointerOutObserver && this._utilityLayer) {
             this._utilityLayer.onPointerOutObservable.remove(this._pointerOutObserver);
             this._pointerOutObserver = null;
+        }
+        if (this._simulatedPointerOutObserver && this._utilityLayer) {
+            this._utilityLayer._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
+            this._simulatedPointerOutObserver = null;
         }
 
         this.onPickedPointChangedObservable.clear();

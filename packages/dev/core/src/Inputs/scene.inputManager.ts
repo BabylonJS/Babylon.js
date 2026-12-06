@@ -129,11 +129,15 @@ export class InputManager {
     // Transient stack of in-flight _simulatePointerOut calls so a synchronous same-ID replacement move inside an
     // OnPointerOutTrigger listener prevents retiring the newly established hover without leaving persistent entries.
     private _activePointerOuts: Array<{ pointerId: number; superseded: boolean }> = [];
-    // Active pointer-move routing context used to defer hover ownership updates until pre-pointer acceptance or
-    // GUI / utility-layer routing (so a vetoed move never steals ownership from an existing hover).
-    private _activeMoveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null;
-    private _activeMovePointerId = -1;
-    private _activeMoveAccepted = false;
+    // Active pointer-move routing stack used to defer hover ownership updates until pre-pointer acceptance or
+    // GUI / utility-layer routing (so a vetoed move never steals ownership, and an outer move superseded by a
+    // nested same-ID move cannot reclaim ownership when it unwinds).
+    private _activeMoves: Array<{
+        pointerId: number;
+        owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
+        accepted: boolean;
+        superseded: boolean;
+    }> = [];
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -456,6 +460,14 @@ export class InputManager {
         }
     }
 
+    private _markActiveMovesSuperseded(pointerId: number): void {
+        for (let i = 0; i < this._activeMoves.length; i++) {
+            if (this._activeMoves[i].pointerId === pointerId) {
+                this._activeMoves[i].superseded = true;
+            }
+        }
+    }
+
     private _updateHoverOwnership(pointerId: number, record: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>, hasLiveHover: boolean): void {
         this._markPointerOutSuperseded(pointerId);
         if (hasLiveHover && record !== null) {
@@ -467,16 +479,58 @@ export class InputManager {
 
     /**
      * Marks an in-flight pointer move as accepted by a pre-pointer hover consumer (such as a UtilityLayerRenderer or
-     * AdvancedDynamicTexture), updating simulated hover ownership without waiting for `_processPointerMove`.
+     * AdvancedDynamicTexture), updating simulated hover ownership unless a newer nested move on the same pointer id
+     * has already superseded the active move.
      * @param pointerId the pointer whose move established or updated hover
      * @internal
      */
     public _claimSimulatedHover(pointerId: number): void {
-        if (this._activeMovePointerId !== pointerId) {
-            return;
+        for (let i = this._activeMoves.length - 1; i >= 0; i--) {
+            const entry = this._activeMoves[i];
+            if (entry.pointerId === pointerId) {
+                if (entry.superseded) {
+                    return;
+                }
+                entry.accepted = true;
+                this._updateHoverOwnership(pointerId, entry.owner, true);
+                return;
+            }
         }
-        this._activeMoveAccepted = true;
-        this._updateHoverOwnership(pointerId, this._activeMoveOwner, true);
+    }
+
+    /**
+     * Runs `callback` while propagating a forwarded pointer-move context owned by `owner` in this scene's InputManager,
+     * returning true if a pre-pointer hover consumer claimed the move without being superseded by a nested same-ID move.
+     * @param pointerId the pointer whose move is being forwarded
+     * @param owner the forwarding UtilityLayerRenderer
+     * @param callback the utility-scene pre-pointer dispatch to run
+     * @returns true if a pre-pointer consumer claimed hover for this move
+     * @internal
+     */
+    public _runWithForwardedMoveContext(pointerId: number, owner: object, callback: () => void): boolean {
+        this._markActiveMovesSuperseded(pointerId);
+        const record = this._getHoverOwnerRecord(owner, null);
+        const moveEntry = { pointerId, owner: record, accepted: false, superseded: false };
+        this._activeMoves.push(moveEntry);
+        try {
+            callback();
+        } finally {
+            const idx = this._activeMoves.lastIndexOf(moveEntry);
+            if (idx !== -1) {
+                this._activeMoves.splice(idx, 1);
+            }
+        }
+        return moveEntry.accepted && !moveEntry.superseded;
+    }
+
+    /**
+     * Reports whether `pointerId` currently has an owned simulated hover in this InputManager.
+     * @param pointerId the pointer
+     * @returns true if `pointerId` has an owned simulated hover entry
+     * @internal
+     */
+    public _hasHoverOwner(pointerId: number): boolean {
+        return this._simulatedHovers.has(pointerId);
     }
 
     /**
@@ -530,26 +584,24 @@ export class InputManager {
         evt.inputIndex = PointerInput.Move;
 
         const moveOwner = this._getHoverOwnerRecord(owner, session);
-        const prevOwner = this._activeMoveOwner;
-        const prevPointerId = this._activeMovePointerId;
-        const prevAccepted = this._activeMoveAccepted;
-        this._activeMoveOwner = moveOwner;
-        this._activeMovePointerId = evt.pointerId;
-        this._activeMoveAccepted = false;
-        let accepted: boolean;
+        this._markActiveMovesSuperseded(evt.pointerId);
+        const moveEntry = { pointerId: evt.pointerId, owner: moveOwner, accepted: false, superseded: false };
+        this._activeMoves.push(moveEntry);
         let skipped: boolean;
         try {
             skipped = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE);
-            accepted = this._activeMoveAccepted;
         } finally {
-            this._activeMoveOwner = prevOwner;
-            this._activeMovePointerId = prevPointerId;
-            this._activeMoveAccepted = prevAccepted;
+            const idx = this._activeMoves.lastIndexOf(moveEntry);
+            if (idx !== -1) {
+                this._activeMoves.splice(idx, 1);
+            }
         }
         if (skipped) {
             return;
         }
-        this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || accepted);
+        if (!moveEntry.superseded) {
+            this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || moveEntry.accepted);
+        }
         this._processPointerMove(pickResult, evt);
     }
 
@@ -813,10 +865,12 @@ export class InputManager {
      * Each owner is told even if an earlier one throws; the first error surfaces afterwards.
      * @param pointerId the pointer
      * @param owner optional hover owner or session; when set, skips retirement if another owner took over `pointerId`
+     * @param retireSceneMesh whether to also detach and fire `OnPointerOutTrigger` on this scene's `_meshUnderPointerId`
+     * (pass false when retiring hover forwarded through a UtilityLayerRenderer so independently driven direct mesh hover is untouched)
      * @returns true if hover retirement ran without being skipped or superseded by a synchronous replacement move
      * @internal
      */
-    public _simulatePointerOut(pointerId: number, owner?: object): boolean {
+    public _simulatePointerOut(pointerId: number, owner?: object, retireSceneMesh = true): boolean {
         if (owner !== undefined) {
             const currentHover = this._simulatedHovers.get(pointerId);
             if (!currentHover || (currentHover.owner !== owner && currentHover.session !== owner)) {
@@ -828,7 +882,7 @@ export class InputManager {
         this._activePointerOuts.push(outEntry);
         let failure: Nullable<{ error: unknown }> = null;
         try {
-            const underPointerMesh = this._meshUnderPointerId[pointerId];
+            const underPointerMesh = retireSceneMesh ? this._meshUnderPointerId[pointerId] : undefined;
             if (underPointerMesh) {
                 // Detach before running OnPointerOutTrigger so a throwing action cannot leave a stale hovered mesh
                 // and a synchronous same-ID replacement move inside the action is neither redispatched nor clobbered.
@@ -1284,28 +1338,32 @@ export class InputManager {
             const moveType =
                 evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE;
             const domPointerId = (evt as IPointerEvent).pointerId;
-            const prevOwner = this._activeMoveOwner;
-            const prevPointerId = this._activeMovePointerId;
-            const prevAccepted = this._activeMoveAccepted;
+            let domMoveEntry: Nullable<{
+                pointerId: number;
+                owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
+                accepted: boolean;
+                superseded: boolean;
+            }> = null;
             if (moveType === PointerEventTypes.POINTERMOVE) {
-                this._activeMoveOwner = null;
-                this._activeMovePointerId = domPointerId;
-                this._activeMoveAccepted = false;
+                this._markActiveMovesSuperseded(domPointerId);
+                domMoveEntry = { pointerId: domPointerId, owner: null, accepted: false, superseded: false };
+                this._activeMoves.push(domMoveEntry);
             }
             let skipped: boolean;
             try {
                 skipped = this._checkPrePointerObservable(null, evt as IPointerEvent, moveType);
             } finally {
-                if (moveType === PointerEventTypes.POINTERMOVE) {
-                    this._activeMoveOwner = prevOwner;
-                    this._activeMovePointerId = prevPointerId;
-                    this._activeMoveAccepted = prevAccepted;
+                if (domMoveEntry) {
+                    const idx = this._activeMoves.lastIndexOf(domMoveEntry);
+                    if (idx !== -1) {
+                        this._activeMoves.splice(idx, 1);
+                    }
                 }
             }
             if (skipped) {
                 return;
             }
-            if (moveType === PointerEventTypes.POINTERMOVE) {
+            if (domMoveEntry && !domMoveEntry.superseded) {
                 this._updateHoverOwnership(domPointerId, null, false);
             }
 
