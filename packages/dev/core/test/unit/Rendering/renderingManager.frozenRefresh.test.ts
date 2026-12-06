@@ -11,6 +11,7 @@ import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
+import { type Plane } from "core/Maths/math.plane";
 import { type Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { AbstractMesh } from "core/Meshes/abstractMesh";
@@ -1806,16 +1807,19 @@ it("preserves missing submesh bounds and doNotSyncBoundingInfo during frozen-spa
         await world.scene.whenReadyAsync();
         await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, false));
 
-        // Move both meshes (opting out of bounds synchronization) and the camera outside the freeze-time frustum
+        // Move both meshes (opting out of bounds synchronization) and the camera perpendicular to +X (outside the freeze-time frustum)
+        const savedFrustumPlanes = (world.scene as unknown as { _frozenFrustumPlanes: Plane[] })._frozenFrustumPlanes;
+        expect(savedFrustumPlanes).toBeTruthy();
+
         boundsLessMesh.doNotSyncBoundingInfo = true;
-        boundsLessMesh.position.set(100, 0, 0);
+        boundsLessMesh.position.set(0, 100, 0);
         boundsLessMesh.computeWorldMatrix(true);
         optOutMesh.doNotSyncBoundingInfo = true;
-        optOutMesh.position.set(100, 0, 0);
+        optOutMesh.position.set(0, 100, 0);
         optOutMesh.computeWorldMatrix(true);
 
-        world.camera.position.set(100, 0, -10);
-        world.camera.setTarget(new Vector3(100, 0, 0));
+        world.camera.position.set(-10, 100, 0);
+        world.camera.setTarget(new Vector3(0, 100, 0));
         world.scene.updateTransformMatrix(true);
 
         // Replace boundsLessMesh's submeshes with two submeshes deliberately created without bounding boxes
@@ -1828,10 +1832,13 @@ it("preserves missing submesh bounds and doNotSyncBoundingInfo during frozen-spa
         expect((sub0 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
         expect((sub1 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
 
-        // Also subdivide optOutMesh whose bounds were not synced with its moved world matrix
+        // Also subdivide optOutMesh whose bounds were not synced with its moved world matrix;
+        // verify its moved live bounds are genuinely outside the saved freeze-time frustum before refresh.
         optOutMesh.subdivide(2);
         const optOutCenterBefore = optOutMesh.getBoundingInfo().boundingBox.centerWorld.clone();
         const optOutSub0CenterBefore = optOutMesh.subMeshes[0].getBoundingInfo().boundingBox.centerWorld.clone();
+        expect(optOutMesh.subMeshes[0].isInFrustum(savedFrustumPlanes)).toBe(false);
+        expect(optOutMesh.subMeshes[1].isInFrustum(savedFrustumPlanes)).toBe(false);
 
         frame();
 
@@ -1881,24 +1888,34 @@ it("keeps custom BoundingInfo subclass culling scoped to its own replacement wit
         await world.scene.whenReadyAsync();
         await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, false));
 
-        // Move both meshes and camera outside freeze-time frustum
-        customMesh.position.set(100, 0, 0);
+        // Move both meshes and camera perpendicular to +X (outside the freeze-time frustum)
+        customMesh.position.set(0, 100, 0);
         customMesh.computeWorldMatrix(true);
-        ordinaryMesh.position.set(100, 0, 0);
+        ordinaryMesh.position.set(0, 100, 0);
         ordinaryMesh.computeWorldMatrix(true);
-        world.camera.position.set(100, 0, -10);
-        world.camera.setTarget(new Vector3(100, 0, 0));
+        world.camera.position.set(-10, 100, 0);
+        world.camera.setTarget(new Vector3(0, 100, 0));
         world.scene.updateTransformMatrix(true);
 
-        // Replace customMesh with 2 submeshes using CustomTagBoundingInfo (sub0 rejected, sub1 allowed)
+        // Replace customMesh with 2 submeshes using CustomTagBoundingInfo (sub0 rejected, sub1 allowed).
+        // Install customSub0Bounds with the mesh's un-cloned mutable world matrix before moving customMesh further
+        // with doNotSyncBoundingInfo=true so its stored box/sphere stay at (0, 100, 0) while the matrix moves to (0, 200, 0).
         customMesh.subdivide(2);
         const origSub0Bounds = customMesh.subMeshes[0].getBoundingInfo();
         const origSub1Bounds = customMesh.subMeshes[1].getBoundingInfo();
-        const customSub0Bounds = new CustomTagBoundingInfo(origSub0Bounds.minimum.clone(), origSub0Bounds.maximum.clone(), customMesh.getWorldMatrix().clone(), false);
-        const customSub1Bounds = new CustomTagBoundingInfo(origSub1Bounds.minimum.clone(), origSub1Bounds.maximum.clone(), customMesh.getWorldMatrix().clone(), true);
+        const customSub0Bounds = new CustomTagBoundingInfo(origSub0Bounds.minimum.clone(), origSub0Bounds.maximum.clone(), customMesh.getWorldMatrix(), false);
+        const customSub1Bounds = new CustomTagBoundingInfo(origSub1Bounds.minimum.clone(), origSub1Bounds.maximum.clone(), customMesh.getWorldMatrix(), true);
         customMesh.subMeshes[0].setBoundingInfo(customSub0Bounds);
         customMesh.subMeshes[1].setBoundingInfo(customSub1Bounds);
-        const sub0LiveCenterBefore = customSub0Bounds.boundingBox.centerWorld.clone();
+        customMesh.doNotSyncBoundingInfo = true;
+        customMesh.position.set(0, 200, 0);
+        customMesh.computeWorldMatrix(true);
+
+        const sub0BoxCenterBefore = customSub0Bounds.boundingBox.centerWorld.clone();
+        const sub0BoxMinBefore = customSub0Bounds.boundingBox.minimumWorld.clone();
+        const sub0BoxMaxBefore = customSub0Bounds.boundingBox.maximumWorld.clone();
+        const sub0SphereCenterBefore = customSub0Bounds.boundingSphere.centerWorld.clone();
+        const sub0SphereRadiusBefore = customSub0Bounds.boundingSphere.radiusWorld;
 
         // Also subdivide ordinaryMesh after customMesh
         ordinaryMesh.subdivide(2);
@@ -1907,7 +1924,12 @@ it("keeps custom BoundingInfo subclass culling scoped to its own replacement wit
 
         expect(customSub0Bounds.calls).toBe(1);
         expect(customSub1Bounds.calls).toBe(1);
-        expect(customSub0Bounds.boundingBox.centerWorld.equals(sub0LiveCenterBefore)).toBe(true);
+        // Custom culling must remain strictly read-only with respect to the installed boundingBox and boundingSphere
+        expect(customSub0Bounds.boundingBox.centerWorld.equals(sub0BoxCenterBefore)).toBe(true);
+        expect(customSub0Bounds.boundingBox.minimumWorld.equals(sub0BoxMinBefore)).toBe(true);
+        expect(customSub0Bounds.boundingBox.maximumWorld.equals(sub0BoxMaxBefore)).toBe(true);
+        expect(customSub0Bounds.boundingSphere.centerWorld.equals(sub0SphereCenterBefore)).toBe(true);
+        expect(customSub0Bounds.boundingSphere.radiusWorld).toBe(sub0SphereRadiusBefore);
         expect(draws.filter((draw) => draw.startsWith("custom "))).toHaveLength(1);
         expect(draws.filter((draw) => draw.startsWith("ordinary "))).toHaveLength(2);
     } finally {
@@ -1948,10 +1970,10 @@ it("keeps prior shared-edge customInstances intact on a classic scene draw when 
         // Dirty the instance in onBeforeDrawPhaseObservable and unfreeze inside its world-matrix observer
         let unfrozeDuringEdgeRead = false;
         let observedEdgeCountAtRender = -1;
-        const origEdgeRender = sharedEdges.render.bind(sharedEdges);
+        const origEdgeRender = sharedEdges.render;
         vi.spyOn(sharedEdges, "render").mockImplementation(() => {
             observedEdgeCountAtRender = sharedEdges.customInstances.length;
-            origEdgeRender();
+            origEdgeRender.call(sharedEdges);
         });
         world.scene.onBeforeDrawPhaseObservable.addOnce(() => {
             instance.position.set(2, 0, 0);
@@ -2045,6 +2067,99 @@ it("preserves the outer frozen renderer's batchCache when onBeforeRenderObservab
         expect(nest).toBe(false);
         expect(batches.filter((b) => b.pass === rendererA.renderPassId).map((b) => b.text)).toEqual(["batch of source 0+36: self true, instances []"]);
         expect(batches.filter((b) => b.pass === rendererB.renderPassId).map((b) => b.text)).toContain("batch of source 0+36: self true, instances [instance]");
+    } finally {
+        dispose();
+    }
+});
+
+// When a dirty instance's world-matrix observer recursively renders the same frozen ObjectRenderer during
+// _applyFrozenSharedEdges, depth-owned staging keeps both inner and outer draws' full edge matrix lists intact.
+it("preserves full shared-edge matrix lists for both inner and outer draws when an instance observer reenters the same frozen renderer", async () => {
+    const { world, addFrameGraphAsync, frame, freezeAsync, dispose, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const instance = source.createInstance("instance");
+        instance.position.set(1, 0, 0);
+        world.meshes.push(instance);
+        await addFrameGraphAsync(1);
+        const [renderer] = tasks.map((t) => t.objectRenderer);
+        frame();
+        await world.scene.whenReadyAsync();
+        frame();
+        await freezeAsync();
+
+        // Refresh so shared-edge sources [source, instance] are recorded on renderer's RenderingManager
+        Reverse(source);
+        frame();
+
+        const sharedEdges = source._edgesRenderer!;
+        const recordedDrawMatrices: number[][] = [];
+        const origEdgeRender = sharedEdges.render;
+        vi.spyOn(sharedEdges, "render").mockImplementation(() => {
+            const xs: number[] = [];
+            for (let i = 0; i < sharedEdges.customInstances.length; i++) {
+                xs.push(sharedEdges.customInstances.data[i].m[12]);
+            }
+            recordedDrawMatrices.push(xs);
+            origEdgeRender.call(sharedEdges);
+        });
+
+        let reentered = false;
+        instance.position.set(4, 0, 0);
+        world.scene.incrementRenderId();
+        instance.onAfterWorldMatrixUpdateObservable.addOnce(() => {
+            reentered = true;
+            renderer.initRender(64, 64);
+            renderer.render();
+            renderer.finishRender();
+        });
+
+        renderer.initRender(64, 64);
+        renderer.render();
+        renderer.finishRender();
+
+        expect(reentered).toBe(true);
+        // Both the inner reentrant draw and the outer resumed draw must see both source (x=0) and instance (x=4).
+        expect(recordedDrawMatrices).toEqual([
+            [0, 4],
+            [0, 4],
+        ]);
+    } finally {
+        dispose();
+    }
+});
+
+// Two frame-graph ObjectRenderers with disjoint culled instance lists freezing together under WebGL2 mono storage
+// (freezeMeshes = true) must keep instances from both cameras without wiping the first camera's instances or duplicating them.
+it("keeps instances from all frame-graph object renderers when freezing together under mono instance storage", async () => {
+    const { world, addFrameGraphAsync, frame, dispose, tasks } = CreateWorld("a frame graph object renderer");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const source = world.box("source", -50, 0, 0, material);
+        const instCam1 = source.createInstance("instCam1");
+        instCam1.position.set(0, 0, 0);
+        const instShared = source.createInstance("instShared");
+        instShared.position.set(-25, 0, 0);
+        const instCam2 = source.createInstance("instCam2");
+        instCam2.position.set(-50, 1, 0);
+        world.meshes.push(instCam1, instShared, instCam2);
+
+        await addFrameGraphAsync(2);
+        // Mirror FrameGraph nrge frozen meshes: task 0 sees instCam1 + instShared (source culled), task 1 sees source + instShared + instCam2.
+        tasks[0].objectList = { meshes: [instCam1, instShared], particleSystems: [] };
+        tasks[1].objectList = { meshes: [source, instShared, instCam2], particleSystems: [] };
+        world.scene.frameGraph!.buildAsync && (await world.scene.frameGraph!.buildAsync());
+
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(true, resolve, (msg) => reject(new Error(msg)), true, false));
+
+        const storage = source._getInstanceDataStorage();
+        const frozenVisible = storage.previousBatch?.visibleInstances[0] ?? [];
+        expect(frozenVisible).toEqual([instCam1, instShared, instCam2]);
     } finally {
         dispose();
     }

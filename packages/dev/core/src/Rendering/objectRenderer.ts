@@ -410,16 +410,19 @@ export class ObjectRenderer {
             },
             () => {
                 this._freezeActiveMeshesCancel = null;
-                if (freezeMeshes) {
-                    for (let index = 0; index < this._activeMeshes.length; index++) {
-                        this._activeMeshes.data[index]._freeze();
-                    }
-                }
                 if (!this._isFrozen) {
                     // the evaluation records the mesh it draws for each mesh it activates (see RenderingManager._freezeQueues)
                     this._renderingManager._recordsEvaluation = true;
-                    // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._registerInstanceForRenderId)
-                    this._scene.incrementRenderId();
+                    // a render of its own: the instances it activates are not added to those the last frame registered
+                    // (Mesh._registerInstanceForRenderId), while sibling frame-graph renderers freezing together share
+                    // the same fresh renderId so mono-storage meshes (WebGL2) keep instances from every camera's renderer.
+                    const freezeRenderId = this._scene._frameGraphFreezeRenderId;
+                    if (freezeRenderId === -1 || this._scene.getRenderId() !== freezeRenderId) {
+                        this._scene.incrementRenderId();
+                        if (this._scene.frameGraph) {
+                            this._scene._frameGraphFreezeRenderId = this._scene.getRenderId();
+                        }
+                    }
                     try {
                         this._prepareRenderingManager(0, true);
                     } catch (e) {
@@ -428,6 +431,11 @@ export class ObjectRenderer {
                     }
                     this._renderingManager._freezeQueues(this._activeMeshes);
                     this._isFrozen = true;
+                }
+                if (freezeMeshes) {
+                    for (let index = 0; index < this._activeMeshes.length; index++) {
+                        this._activeMeshes.data[index]._freeze();
+                    }
                 }
             },
             (err, isTimeout) => {

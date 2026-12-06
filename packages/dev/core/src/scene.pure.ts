@@ -4786,6 +4786,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     /** @internal */
     public _activeMeshesFrozenButKeepClipping = false;
     private _skipEvaluateActiveMeshesCompletely = false;
+    /** @internal */
+    public _frameGraphFreezeRenderId = -1;
+
     private _freezeActiveMeshesCancel: Nullable<() => void> = null;
 
     /**
@@ -4808,6 +4811,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // Executes the frame graph once to be sure the culling tasks (if any) are executed and generate the right culled lists
             // (it's possible freezeActiveMeshes is called before the frame graph has been executed for the first time)
             this._renderWithFrameGraph(true, false, true);
+
+            // Share a single fresh freeze renderId across all object renderers in this freeze pass so mono-storage
+            // instanced meshes (WebGL2) keep instances from every camera's renderer without duplicating the prior frame.
+            this._frameGraphFreezeRenderId = -1;
 
             // Freeze all active meshes of all object renderers in the graph
             const objectRendererTasks = this.frameGraph.getTasksByClassName<FrameGraphObjectRendererTask>(["FrameGraphObjectRendererTask", "FrameGraphGeometryRendererTask"]);
@@ -4836,6 +4843,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 () => {
                     // All meshes of all object renderers could be frozen correctly
                     this._freezeActiveMeshesCancel = null;
+                    this._frameGraphFreezeRenderId = -1;
                     this._activeMeshesFrozen = true;
                     this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
                     this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -4846,6 +4854,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     // An error occurred => not all meshes could be frozen
                     // Unfreezes all meshes so that we remain in a valid state
                     this._freezeActiveMeshesCancel = null;
+                    this._frameGraphFreezeRenderId = -1;
                     this.unfreezeActiveMeshes();
                     if (!isTimeout) {
                         const errMsg = "Scene: An unexpected error occurred while trying to freeze active meshes.";
@@ -5321,7 +5330,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                             inFrozenFrustum = false;
                         } else if (boundingInfo.isLocked) {
                             inFrozenFrustum = subMesh.isInFrustum(frustumPlanes);
-                        } else if (boundingInfo.constructor === BoundingInfo) {
+                        } else {
                             // Cull against engine-owned scratch bounds in frozen world space without mutating live submesh/mesh bounds
                             let scratch = this._frozenCullBoundingInfo;
                             if (!scratch) {
@@ -5330,15 +5339,25 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                             } else {
                                 scratch.reConstruct(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
                             }
-                            inFrozenFrustum = scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
-                        } else {
-                            // Custom BoundingInfo subclass: preserve its own isInFrustum override without invoking its constructor or leaking onto scene scratch
-                            const savedWorldMatrix = boundingInfo.boundingBox.getWorldMatrix().clone();
-                            boundingInfo.update(frozenWorldMatrix);
-                            try {
-                                inFrozenFrustum = boundingInfo.isInFrustum(frustumPlanes, mesh.cullingStrategy);
-                            } finally {
-                                boundingInfo.update(savedWorldMatrix);
+                            if (boundingInfo.constructor === BoundingInfo) {
+                                inFrozenFrustum = scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+                            } else {
+                                // Custom BoundingInfo subclass: invoke its isInFrustum override against frozen-space scratch
+                                // box/sphere while keeping the installed live boundingBox and boundingSphere read-only.
+                                const mutableBounds = boundingInfo as unknown as {
+                                    boundingBox: BoundingInfo["boundingBox"];
+                                    boundingSphere: BoundingInfo["boundingSphere"];
+                                };
+                                const savedBox = mutableBounds.boundingBox;
+                                const savedSphere = mutableBounds.boundingSphere;
+                                mutableBounds.boundingBox = scratch.boundingBox;
+                                mutableBounds.boundingSphere = scratch.boundingSphere;
+                                try {
+                                    inFrozenFrustum = boundingInfo.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+                                } finally {
+                                    mutableBounds.boundingBox = savedBox;
+                                    mutableBounds.boundingSphere = savedSphere;
+                                }
                             }
                         }
                         if (inFrozenFrustum) {

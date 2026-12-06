@@ -210,7 +210,8 @@ export class RenderingManager {
         sharedEdgeRenderers: IEdgesRenderer[];
         sharedEdgeSources: AbstractMesh[][];
         sharedEdgeIndex: Map<Mesh, number>;
-        stagedEdgeMatrices: Matrix[];
+        stagedEdgeMatrixStacks: Matrix[][];
+        stagedEdgeDepth: number;
         // monotonic generation incremented on _clearFrozenState so an active shared-edge pass stops writing if unfrozen mid-read
         drawStateGeneration: number;
         clearSavedOnUnwind: boolean;
@@ -616,7 +617,8 @@ export class RenderingManager {
             sharedEdgeRenderers: [],
             sharedEdgeSources: [],
             sharedEdgeIndex: new Map(),
-            stagedEdgeMatrices: [],
+            stagedEdgeMatrixStacks: [],
+            stagedEdgeDepth: 0,
             drawStateGeneration: 0,
             clearSavedOnUnwind: false,
             savedTokenDepth: 0,
@@ -715,7 +717,10 @@ export class RenderingManager {
             frozen.claimedSubMeshes.clear();
             frozen.edgeGroups.clear();
             frozen.partial.clear();
-            frozen.stagedEdgeMatrices.length = 0;
+            for (let i = 0; i < frozen.stagedEdgeMatrixStacks.length; i++) {
+                frozen.stagedEdgeMatrixStacks[i].length = 0;
+            }
+            frozen.stagedEdgeDepth = 0;
             frozen.incomplete = null;
             this._releaseFrozenBatches();
             this._releaseFrozenSharedEdges();
@@ -1128,7 +1133,12 @@ export class RenderingManager {
             return;
         }
         const generation = expectedGeneration ?? frozen.drawStateGeneration;
-        const staged = frozen.stagedEdgeMatrices;
+        const depth = frozen.stagedEdgeDepth++;
+        let staged = frozen.stagedEdgeMatrixStacks[depth];
+        if (!staged) {
+            staged = [];
+            frozen.stagedEdgeMatrixStacks[depth] = staged;
+        }
         staged.length = 0;
         try {
             for (let slot = 0; slot < frozen.sharedEdgeRenderers.length; slot++) {
@@ -1160,6 +1170,9 @@ export class RenderingManager {
             }
         } finally {
             staged.length = 0;
+            if (frozen.drawStateGeneration === generation && frozen.stagedEdgeDepth > 0) {
+                frozen.stagedEdgeDepth--;
+            }
         }
     }
 
