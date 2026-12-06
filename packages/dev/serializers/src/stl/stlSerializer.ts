@@ -28,7 +28,9 @@ function GetSafeSolidName(rawName: string): string {
         return rawName;
     }
     const suffix = rawName.substring(firstSpace);
-    if (suffix.indexOf("solid ") !== -1 || suffix.indexOf("endsolid") !== -1 || suffix.indexOf("facet") !== -1) {
+    const facetIndex = suffix.indexOf("facet");
+    const hasFacetData = facetIndex !== -1 && (suffix.indexOf("normal", facetIndex + 5) !== -1 || suffix.indexOf("endfacet", facetIndex + 5) !== -1);
+    if (suffix.indexOf("solid ") !== -1 || suffix.indexOf("endsolid") !== -1 || hasFacetData) {
         return rawName.substring(0, firstSpace);
     }
     return rawName;

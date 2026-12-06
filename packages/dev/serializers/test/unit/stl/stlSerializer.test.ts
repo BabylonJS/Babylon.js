@@ -76,6 +76,16 @@ describe("STLExport", () => {
         expect(delimiterLines).toEqual(["solid Panel Left", "endsolid Panel Left", "solid Panel Right", "endsolid Panel Right"]);
     });
 
+    it("preserves distinct full labels when facet appears without facet data", () => {
+        const left = CreateTriangleMesh("Bracket faceted left", scene);
+        const right = CreateTriangleMesh("Bracket faceted right", scene);
+
+        const stl = STLExport.CreateSTL([left, right], false, "out", false, false, true, false, true) as string;
+        const delimiterLines = stl.split("\r\n").filter((line) => line.startsWith("solid ") || line.startsWith("endsolid "));
+
+        expect(delimiterLines).toEqual(["solid Bracket faceted left", "endsolid Bracket faceted left", "solid Bracket faceted right", "endsolid Bracket faceted right"]);
+    });
+
     it("keeps label text containing facet keywords out of imported triangle normals", () => {
         const mesh = CreateTriangleMesh("Panel facet normal 1 0 0", scene);
 
