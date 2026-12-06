@@ -1166,41 +1166,86 @@ describe("GUI and a pointer up whose press was canceled", () => {
             manager.dispose();
         });
 
-        it("retires GUI3D hover on XR detach after a closer main-scene hit delivers the depth-tested fallback utility hit", () => {
+        it.each([
+            { label: "strictly closer main-scene hit caps the ray before utility repick", mainZ: -2, buttonZ: 0, expectEntered: false },
+            { label: "equal-distance main-scene hit reaches the depth-tested fallback utility hit", mainZ: -2, buttonZ: -2, expectEntered: true },
+        ])("handles GUI3D hover through far-selection frame and detach when a $label", async ({ mainZ, buttonZ, expectEntered }) => {
             const manager = new GUI3DManager(scene);
-            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
             const buttonMesh = createBox("occludedGui3dBtn", utilityLayerScene);
-            buttonMesh.position.z = 0;
+            buttonMesh.position.z = buttonZ;
             buttonMesh.computeWorldMatrix(true);
             const button = new MeshButton3D(buttonMesh, "occludedBtn");
             manager.addControl(button);
 
-            // Closer main-scene mesh occludes buttonMesh along the same ray
             const mainBox = createBox("closerMainBox", scene);
-            mainBox.position.z = -2;
+            mainBox.position.z = mainZ;
             mainBox.computeWorldMatrix(true);
 
-            const ray = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
-            const mainPick = scene.pickWithRay(ray)!;
-            expect(mainPick.pickedMesh).toBe(mainBox);
+            const events: string[] = [];
+            button.onPointerEnterObservable.add(() => events.push("enter"));
+            button.onPointerOutObservable.add(() => events.push("out"));
+            button.onPointerUpObservable.add(() => events.push("up"));
+            button.onPointerClickObservable.add(() => events.push("click"));
 
-            const xrOwner = { kind: "xr-controller" };
-            const xrSession = { kind: "xr-session" };
-            let outCount = 0;
-            button.onPointerOutObservable.add(() => outCount++);
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("farOccludedPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "far-occluded-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                customUtilityLayerScene: utilityLayerScene,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["far-occluded-input"].id;
 
-            scene._inputManager._simulatePointerMove(mainPick, { pointerId: 327, pointerType: "xr" }, xrOwner, xrSession);
-            expect((manager as any)._lastControlOver[327]).toBe(button);
+            frame();
+            expect(events).toEqual(expectEntered ? ["enter"] : []);
+            expect(manager._lastControlOver[pointerId]).toBe(expectEntered ? button : undefined);
 
-            scene._inputManager._simulatePointerOut(327, xrOwner);
-            expect(outCount).toBe(1);
-            expect((manager as any)._lastControlOver[327]).toBeUndefined();
+            far.detach();
+            end();
 
+            expect(events).toEqual(expectEntered ? ["enter", "out"] : []);
+            expect(manager._lastControlOver[pointerId]).toBeUndefined();
+            expect(Object.keys(manager._lastControlOver)).toEqual([]);
+            expect((utilityLayer as any)._forwardedHoverPointers.size).toBe(0);
+            expect((utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+            far.dispose();
             mainBox.dispose();
             manager.dispose();
         });
 
-        it("retires a mesh-bound 2D ADT on a hit-only overlay layer across hit -> miss -> detach without a press", () => {
+        it("retires a mesh-bound 2D ADT on a hit-only overlay layer across far-selection hit -> miss -> detach without a press", async () => {
             const overlay = new UtilityLayerRenderer(scene);
             overlay.onlyCheckPointerDownEvents = false;
             overlay.pickUtilitySceneFirst = true;
@@ -1212,29 +1257,68 @@ describe("GUI and a pointer up whose press was canceled", () => {
             adt.addControl(button);
             button._currentMeasure.copyFromFloats(0, 0, 128, 128);
 
-            const events: string[] = [];
-            button.onPointerEnterObservable.add(() => events.push("enter"));
-            button.onPointerOutObservable.add(() => events.push("out"));
+            const heard = observe2D(button);
 
-            const xrOwner = { kind: "xr-controller" };
-            const xrSession = { kind: "xr-session" };
-            const hitRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
-            const missRay = new Ray(new Vector3(10, 0, -5), new Vector3(0, 0, 1), 100);
-            const mainMissOnHitRay = scene.pickWithRay(hitRay)!;
-            const mainMissOnMissRay = scene.pickWithRay(missRay)!;
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("farOverlayPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            let rayX = 0;
+            const input = {
+                uniqueId: "far-overlay-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(rayX, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                customUtilityLayerScene: overlay.utilityLayerScene,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["far-overlay-input"].id;
 
-            // Hit -> miss (misses both scenes) -> detach without any press
-            scene._inputManager._simulatePointerMove(mainMissOnHitRay, { pointerId: 328, pointerType: "xr" }, xrOwner, xrSession);
-            expect(events).toEqual(["enter"]);
-            expect((adt as any)._lastControlOver[328]).toBe(button);
+            // Frame 1: far-selection ray hits overlay mesh -> button enters
+            rayX = 0;
+            frame();
+            expect(heard).toEqual(["enter"]);
+            expect((adt as any)._lastControlOver[pointerId]).toBe(button);
 
-            scene._inputManager._simulatePointerMove(mainMissOnMissRay, { pointerId: 328, pointerType: "xr" }, xrOwner, xrSession);
-            scene._inputManager._simulatePointerOut(328, xrOwner);
-            expect(events).toEqual(["enter", "out"]);
-            expect((adt as any)._lastControlOver[328]).toBeUndefined();
+            // Frame 2: far-selection ray misses both scenes -> button receives one out, no up or click
+            rayX = 10;
+            frame();
+            expect(heard).toEqual(["enter", "out"]);
+            expect((adt as any)._lastControlOver[pointerId]).toBeUndefined();
+
+            // Detach without pressing -> no duplicate out, no up, no click, and no hover state remains
+            far.detach();
+            end();
+            expect(heard).toEqual(["enter", "out"]);
+            expect((adt as any)._lastControlOver[pointerId]).toBeUndefined();
             expect((overlay as any)._forwardedHoverPointers.size).toBe(0);
             expect((overlay.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+            expect((scene._inputManager as any)._simulatedHovers.size).toBe(0);
 
+            far.dispose();
             adt.dispose();
             overlay.dispose();
         });
