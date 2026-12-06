@@ -890,7 +890,20 @@ export class WaterMaterial extends PushMaterial {
     }
 
     /** @internal */
-    public override _usesWorldViewProjectionForGeometryPass(): boolean {
+    public override _usesWorldViewProjectionForGeometryPass(subMesh?: SubMesh, renderPassId?: number, useInstances?: boolean): boolean {
+        if (this.isFrozen && subMesh) {
+            const drawWrapper = subMesh._drawWrapperOverride ?? subMesh._getDrawWrapper(renderPassId, false);
+            const defines = drawWrapper?.defines;
+            if (
+                drawWrapper?.effect &&
+                drawWrapper._wasPreviouslyReady &&
+                (useInstances === undefined || drawWrapper._wasPreviouslyUsingInstances === useInstances) &&
+                defines &&
+                typeof defines !== "string"
+            ) {
+                return !(defines as WaterMaterialDefines).USE_WORLD_COORDINATES;
+            }
+        }
         return !this._useWorldCoordinatesForWaveDeformation;
     }
 

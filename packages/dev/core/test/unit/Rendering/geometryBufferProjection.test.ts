@@ -12,6 +12,8 @@ import { OpenPBRMaterial } from "core/Materials/PBR/openpbrMaterial";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
+import { FreeCamera } from "core/Cameras/freeCamera";
+import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
@@ -240,13 +242,22 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         });
 
         const scene = new Scene(gbrEngine);
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+        scene.activeCamera = camera;
         const renderer = new GeometryBufferRenderer(scene);
         const mesh = CreatePlane("plane", { size: 1 }, scene);
         const subMesh = mesh.subMeshes[0];
+        const gbrPassId = renderer.getGBuffer().renderPassId;
 
         const waitForReady = async () => {
-            await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
-            return subMesh._getDrawWrapper()?.defines ?? "";
+            const prevPassId = gbrEngine.currentRenderPassId;
+            try {
+                gbrEngine.currentRenderPassId = gbrPassId;
+                await vi.waitFor(() => expect(renderer.isReady(subMesh, false)).toBe(true));
+                return subMesh._getDrawWrapper(gbrPassId)?.defines ?? "";
+            } finally {
+                gbrEngine.currentRenderPassId = prevPassId;
+            }
         };
 
         try {
@@ -263,7 +274,19 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
             // Switching back to a worldPos-projected material clears the define.
-            mesh.material = new StandardMaterial("std2", scene);
+            const std2 = new StandardMaterial("std2", scene);
+            mesh.material = std2;
+            expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // A camera-only BackgroundMaterial override selects PROJECT_WORLD_VIEW_PROJECTION for the G-buffer
+            // even while the G-buffer pass itself resolves mesh.material (StandardMaterial) for other defines.
+            camera.renderPassId = gbrEngine.createRenderPassId("cameraColorPass");
+            const bgOverride = new BackgroundMaterial("bgOverride", scene);
+            mesh.setMaterialForRenderPass(camera.renderPassId, bgOverride);
+            expect(await waitForReady()).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+            // Removing the camera-only override restores StandardMaterial's worldPos-first projection.
+            mesh.setMaterialForRenderPass(camera.renderPassId, undefined);
             expect(await waitForReady()).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
         } finally {
             vi.restoreAllMocks();
