@@ -4881,7 +4881,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.updateTransformMatrix();
             }
 
-            this._frozenSubMeshes = new Set<SubMesh>();
             this._capturingFrozenSubMeshes = true;
             try {
                 this._evaluateActiveMeshes();
@@ -5093,6 +5092,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         if (!this.activeCamera) {
             return;
+        }
+
+        if (this._capturingFrozenSubMeshes) {
+            this._frozenSubMeshes = new Set<SubMesh>();
         }
 
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);

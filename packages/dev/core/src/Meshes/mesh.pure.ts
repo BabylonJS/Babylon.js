@@ -112,11 +112,19 @@ class _InstanceDataStorageRenderPass {
     /** @internal */
     public previousRenderId: number;
     /** @internal */
+    public _batchRevision = 0;
+    /** @internal */
+    public _packedValidatedRevision = -1;
+    /** @internal */
+    public _packedValidatedArray: Nullable<Array<InstancedMesh>> = null;
+    /** @internal */
     public _packedRenderSelf = false;
     /** @internal */
     public _packedInstances: Nullable<Array<InstancedMesh>> = null;
     /** @internal */
     public _packedUnsortedInstances: Nullable<Array<InstancedMesh>> = null;
+    /** @internal */
+    public _packedUnsortedInstancesValid = false;
     /** @internal */
     public _packedMatrixFlags: Nullable<Array<number>> = null;
     /** @internal */
@@ -2288,6 +2296,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             batchCache.visibleInstances[subMeshId] !== null &&
             batchCache.visibleInstances[subMeshId] !== undefined;
         instanceDataStorage.previousBatch = batchCache;
+        instanceDataStorage._batchRevision++;
 
         return batchCache;
     }
@@ -2300,6 +2309,27 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         needsTransparentSort: boolean,
         floatingOriginOffset: Vector3
     ): boolean {
+        // Fast path for unchanged frozen draws: once this batch revision and array have been validated against the GPU
+        // buffer, avoid scanning instances on every submesh draw unless sort state or floating origin changed.
+        if (
+            instanceStorage._packedValidatedRevision === instanceStorage._batchRevision &&
+            instanceStorage._packedValidatedArray === visibleInstances &&
+            instanceStorage._packedRenderSelf === renderSelf &&
+            instanceStorage._packedFloatingOriginX === floatingOriginOffset.x &&
+            instanceStorage._packedFloatingOriginY === floatingOriginOffset.y &&
+            instanceStorage._packedFloatingOriginZ === floatingOriginOffset.z
+        ) {
+            if (!needsTransparentSort) {
+                return false;
+            }
+            if (instanceStorage._packedTransparentSorted) {
+                const camPos = this._scene.activeCamera!.globalPosition;
+                if (camPos.x === instanceStorage._packedSortCameraX && camPos.y === instanceStorage._packedSortCameraY && camPos.z === instanceStorage._packedSortCameraZ) {
+                    return false;
+                }
+            }
+        }
+
         const packedInstances = instanceStorage._packedInstances;
         if (
             !packedInstances ||
@@ -2323,7 +2353,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
         if (!exactMatch) {
             const unsorted = instanceStorage._packedUnsortedInstances;
-            if (!instanceStorage._packedTransparentSorted || !unsorted || unsorted.length !== visibleInstanceCount) {
+            if (!instanceStorage._packedTransparentSorted || !instanceStorage._packedUnsortedInstancesValid || !unsorted || unsorted.length !== visibleInstanceCount) {
                 return true;
             }
             for (let i = 0; i < visibleInstanceCount; i++) {
@@ -2366,6 +2396,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instanceStorage._packedInFrozenMode = true;
         }
 
+        instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
+        instanceStorage._packedValidatedArray = visibleInstances;
         return false;
     }
 
@@ -2399,7 +2431,6 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             !this._instanceDataStorage.manualUpdate &&
             instanceDataStorage.isFrozen &&
             !needUpdateBuffer &&
-            !instanceDataStorage.forceMatrixUpdates &&
             this._havePackedInstanceInputsChanged(instanceStorage, renderSelf, visibleInstances, visibleInstanceCount, needsTransparentSort, floatingOriginOffset);
 
         if (!this._instanceDataStorage.manualUpdate && (!instanceDataStorage.isFrozen || needUpdateBuffer || packedInputsChanged)) {
@@ -2433,6 +2464,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     // frozen pass rebuild in registration order can still match this sorted buffer without re-uploading.
                     let alreadyMatchesSorted =
                         instanceStorage._packedTransparentSorted &&
+                        instanceStorage._packedUnsortedInstancesValid &&
                         instanceStorage._packedUnsortedInstances !== null &&
                         instanceStorage._packedInstances !== null &&
                         instanceStorage._packedInstances.length === visibleInstanceCount;
@@ -2451,6 +2483,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                             unsorted[i] = visibleInstances[i];
                         }
                     }
+                    instanceStorage._packedUnsortedInstancesValid = true;
 
                     const cameraPosition = this._scene.activeCamera!.globalPosition;
                     for (let instanceIndex = 0; instanceIndex < visibleInstances.length; instanceIndex++) {
@@ -2464,7 +2497,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                     instanceStorage._packedSortCameraY = cameraPosition.y;
                     instanceStorage._packedSortCameraZ = cameraPosition.z;
                 } else {
-                    instanceStorage._packedUnsortedInstances = null;
+                    instanceStorage._packedUnsortedInstancesValid = false;
                 }
 
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);
@@ -2504,7 +2537,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
                 packedInstances.length = 0;
                 packedFlags.length = 0;
-                instanceStorage._packedUnsortedInstances = null;
+                instanceStorage._packedUnsortedInstancesValid = false;
             }
 
             instanceStorage._packedRenderSelf = renderSelf;
@@ -2514,6 +2547,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instanceStorage._packedFloatingOriginY = floatingOriginOffset.y;
             instanceStorage._packedFloatingOriginZ = floatingOriginOffset.z;
             instanceStorage._packedInFrozenMode = instanceDataStorage.isFrozen;
+            instanceStorage._packedValidatedRevision = instanceStorage._batchRevision;
+            instanceStorage._packedValidatedArray = visibleInstances;
         } else {
             instancesCount = (renderSelf ? 1 : 0) + visibleInstanceCount;
         }
@@ -2768,8 +2803,11 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             dataStorage.instancesPreviousBuffer = null;
         }
         if (dataStorage) {
+            dataStorage._packedValidatedRevision = -1;
+            dataStorage._packedValidatedArray = null;
             dataStorage._packedInstances = null;
             dataStorage._packedUnsortedInstances = null;
+            dataStorage._packedUnsortedInstancesValid = false;
             dataStorage._packedMatrixFlags = null;
             dataStorage._packedTransparentSorted = false;
             dataStorage._packedInFrozenMode = false;

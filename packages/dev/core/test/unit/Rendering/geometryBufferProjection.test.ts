@@ -668,6 +668,13 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             });
             expect(frozen).toBe(true);
 
+            // Calling freezeActiveMeshes() a second time while already frozen must preserve the captured submesh selection.
+            let frozenAgain = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozenAgain = true;
+            });
+            expect(frozenAgain).toBe(true);
+
             // Pass A (canvas): both front submeshes draw; clipped subBack does not.
             drawnSubMeshes.length = 0;
             drawnPasses.length = 0;
@@ -811,6 +818,37 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(outputUpdateSpy).toHaveBeenCalledTimes(1);
             expect(mainUpdateSpy).toHaveBeenCalledTimes(0);
 
+            // Enabling forceWorldMatrixInstancedBufferUpdate must still repack a warmed same-capacity frozen pass on A -> B,
+            // while preserving manualUpdateOfWorldMatrixInstancedBuffer when manual mode is enabled.
+            scene.unfreezeActiveMeshes();
+            scene.activeCameras = [camera];
+            instA.setEnabled(false);
+            instB.setEnabled(true);
+            scene.render();
+            frozen = false;
+            scene.freezeActiveMeshes(
+                false,
+                () => {
+                    frozen = true;
+                },
+                undefined,
+                true
+            );
+            expect(frozen).toBe(true);
+
+            sourceMesh.forceWorldMatrixInstancedBufferUpdate = true;
+            scene.activeCameras = [camera2];
+            scene.render();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(5);
+
+            // Manual-buffer mode must NOT be overwritten by automatic repacking even with forceWorldMatrixInstancedBufferUpdate.
+            sourceMesh.manualUpdateOfWorldMatrixInstancedBuffer = true;
+            outputPassStorage.instancesData[16 + 12] = 42;
+            scene.render();
+            expect(outputPassStorage.instancesData[16 + 12]).toBeCloseTo(42);
+            sourceMesh.manualUpdateOfWorldMatrixInstancedBuffer = false;
+            sourceMesh.forceWorldMatrixInstancedBufferUpdate = false;
+
             outputUpdateSpy.mockRestore();
             mainUpdateSpy.mockRestore();
             outputTarget.dispose();
@@ -863,6 +901,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
 
             // Warm outputTarget pass with [instAlt1, instAlt2] (same count as [instNear, instFar]).
+            // Rendering two unfrozen frames on a mixed opaque+transparent mesh must reuse the sort scratch array without reallocating.
             instNear.setEnabled(false);
             instFar.setEnabled(false);
             instAlt1.setEnabled(true);
@@ -872,6 +911,12 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const outputPassStorage = (sourceMesh as any)._instanceDataStorage.renderPasses[outputTarget.renderPassId];
             expect(outputPassStorage?.instancesBuffer).toBeTruthy();
+            const firstUnsortedScratch = outputPassStorage._packedUnsortedInstances;
+            expect(firstUnsortedScratch).toBeTruthy();
+
+            scene.render();
+            expect(outputPassStorage._packedUnsortedInstances).toBe(firstUnsortedScratch);
+            expect(outputPassStorage._packedUnsortedInstancesValid).toBe(true);
 
             // Switch to canvas, enable [instNear, instFar], and freeze active meshes + meshes.
             camera1.outputRenderTarget = null;
@@ -1344,6 +1389,13 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 frozen = true;
             });
             expect(frozen).toBe(true);
+
+            // Calling freezeActiveMeshes() a second time while already frozen must preserve the captured submesh selection.
+            let frozenAgain = false;
+            scene.freezeActiveMeshes(false, () => {
+                frozenAgain = true;
+            });
+            expect(frozenAgain).toBe(true);
 
             const initialCount = bbRenderer.renderList.length;
             expect(initialCount).toBe(1);
