@@ -5104,8 +5104,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 cache.setCullFace(entry.cullFace ?? 1);
                 cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
 
-                // Write mask
-                cache.setWriteMask(entry.writeMask ?? 0xf);
+                // Write mask (validate RGBA bitmask 0x0..0xF at the prewarm boundary before cache lookup)
+                const writeMask = entry.writeMask ?? 0xf;
+                if (!Number.isInteger(writeMask) || writeMask < 0 || writeMask > 0xf) {
+                    throw new RangeError(`WebGPUEngine.createRenderPipelineAsync: writeMask must be an integer between 0 and 15 (0x0..0xF), received ${writeMask}.`);
+                }
+                cache.setWriteMask(writeMask);
 
                 // Stencil
                 cache.setStencilEnabled(entry.stencilEnabled ?? false);

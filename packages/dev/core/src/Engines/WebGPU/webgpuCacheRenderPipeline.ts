@@ -172,6 +172,7 @@ export abstract class WebGPUCacheRenderPipeline {
     private _mrtFormats: (GPUTextureFormat | null)[];
     private _mrtEnabledMask: number;
     private _alphaBlendEnabled: boolean[];
+    private _numAlphaBlendTargetsEnabled: number;
     private _alphaBlendFuncParams: Array<Nullable<number>>;
     private _alphaBlendEqParams: Array<Nullable<number>>;
     private _writeMask: number;
@@ -478,8 +479,9 @@ export abstract class WebGPUCacheRenderPipeline {
         }
     }
 
-    public setAlphaBlendEnabled(enabled: boolean[], _numAlphaBlendTargetsEnabled: number): void {
+    public setAlphaBlendEnabled(enabled: boolean[], numAlphaBlendTargetsEnabled: number): void {
         this._alphaBlendEnabled = enabled;
+        this._numAlphaBlendTargetsEnabled = numAlphaBlendTargetsEnabled;
     }
 
     public setAlphaBlendFactors(factors: Array<Nullable<number>>, operations: Array<Nullable<number>>): void {
@@ -1181,13 +1183,6 @@ export abstract class WebGPUCacheRenderPipeline {
         }
 
         if (this._mrtAttachments > 0) {
-            let hasSecondaryTargetBlend = false;
-            for (let i = 1; i < this._alphaBlendEnabled.length; ++i) {
-                if (this._alphaBlendEnabled[i]) {
-                    hasSecondaryTargetBlend = true;
-                    break;
-                }
-            }
             for (let i = 0; i < this._mrtFormats.length; ++i) {
                 const format = this._mrtFormats[i];
                 if (format) {
@@ -1195,7 +1190,9 @@ export abstract class WebGPUCacheRenderPipeline {
                         format,
                         writeMask: (this._mrtEnabledMask & (1 << i)) !== 0 ? this._writeMask : 0,
                     };
-                    const blendTargetIndex = hasSecondaryTargetBlend ? i : 0;
+                    // Honor explicitly enabled secondary targets even when target 0 is disabled (so _numAlphaBlendTargetsEnabled <= i),
+                    // while preserving target-0 blend inheritance for untouched trailing MRT attachments.
+                    const blendTargetIndex = i < this._numAlphaBlendTargetsEnabled || this._alphaBlendEnabled[i] ? i : 0;
                     const alphaBlend = this._getAphaBlendState(blendTargetIndex);
                     const colorBlend = this._getColorBlendState(blendTargetIndex);
 
