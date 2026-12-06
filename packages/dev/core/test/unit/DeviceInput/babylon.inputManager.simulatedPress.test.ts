@@ -745,6 +745,44 @@ describe("InputManager simulated presses", () => {
         expect(scene._inputManager.getMeshUnderPointerByPointerId(8)).toBe(meshes.A);
     });
 
+    it("preserves the original pointer-out action error when onMeshUnderPointerUpdatedObservable also throws during retirement", () => {
+        const actionError = new Error("original out action error");
+        const observerError = new Error("mesh-under-pointer observer error");
+        meshes.A.actionManager!.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                throw actionError;
+            })
+        );
+        const observer = scene.onMeshUnderPointerUpdatedObservable.add((evt) => {
+            if (evt.pointerId === 11 && evt.mesh === null) {
+                throw observerError;
+            }
+        });
+
+        scene.simulatePointerMove(picks.A, { pointerId: 11, pointerType: "xr" });
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(11)).toBe(meshes.A);
+
+        expect(() => scene._inputManager._simulatePointerOut(11)).toThrow(actionError);
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(11)).toBeNull();
+        scene.onMeshUnderPointerUpdatedObservable.remove(observer);
+    });
+
+    it("preserves ordinary A-to-B move callback ordering so A's out action still reads A as hovered", () => {
+        let hoveredDuringAOut: unknown = "not-called";
+        meshes.A.actionManager!.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                hoveredDuringAOut = scene._inputManager.getMeshUnderPointerByPointerId(12);
+            })
+        );
+
+        scene.simulatePointerMove(picks.A, { pointerId: 12, pointerType: "mouse" });
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(12)).toBe(meshes.A);
+
+        scene.simulatePointerMove(picks.B, { pointerId: 12, pointerType: "mouse" });
+        expect(hoveredDuringAOut).toBe(meshes.A);
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(12)).toBe(meshes.B);
+    });
+
     it("does not deliver a superseded simulated down when a pre-pointer observer replaces or ends the press without skipping", () => {
         // Case 1: pre-pointer observer starts a same-ID down on B without setting skipOnPointerObservable
         let replaced = false;

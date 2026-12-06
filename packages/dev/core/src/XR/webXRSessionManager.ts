@@ -24,20 +24,28 @@ import { type AbstractEngine } from "../Engines/abstractEngine";
 
 // Notifies every observer of an observable in order while preserving Observable.notifyObservers dispatch semantics
 // (scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer; returns the first error thrown, if any.
-function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mask: number = -1): Nullable<{ error: unknown }> {
+function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mandatoryObservers?: WeakSet<Observer<any>>, mask: number = -1): Nullable<{ error: unknown }> {
     let failure: Nullable<{ error: unknown }> = null;
     if (!observable.hasObservers()) {
         return null;
     }
     const state = new EventState(mask);
     state.lastReturnValue = eventData;
+    let skipped = false;
     for (const observer of observable.observers.slice()) {
         if (observer._willBeUnregistered) {
+            continue;
+        }
+        const isMandatory = !!mandatoryObservers?.has(observer);
+        if (skipped && !isMandatory) {
             continue;
         }
         if (observer.mask & mask) {
             if (observer.unregisterOnNextCall) {
                 observable.remove(observer);
+            }
+            if (isMandatory) {
+                state.skipNextObservers = false;
             }
             try {
                 if (observer.scope) {
@@ -49,8 +57,8 @@ function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mask: n
                 failure ||= { error };
             }
         }
-        if (state.skipNextObservers) {
-            break;
+        if (!isMandatory && state.skipNextObservers) {
+            skipped = true;
         }
     }
     return failure;
@@ -71,6 +79,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     private _onEngineDisposedObserver: Nullable<Observer<AbstractEngine>>;
     private _sessionCleanup: Nullable<() => void> = null;
     private _referenceSpaceInitialized = false;
+    private readonly _mandatorySessionEndedObservers = new WeakSet<Observer<any>>();
 
     /**
      * The base reference space from which the session started. good if you want to reset your
@@ -174,6 +183,23 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     }
 
     /**
+     * @internal
+     * Registers a mandatory session-end teardown observer on {@link onXRSessionEnded} that still runs during session
+     * teardown even if an earlier public observer sets `eventState.skipNextObservers = true`.
+     */
+    public _addMandatorySessionEndedObserver(
+        callback: (eventData: any, eventState: EventState) => void,
+        mask?: number,
+        insertFirst?: boolean,
+        scope?: any,
+        unregisterOnFirstCall?: boolean
+    ): Observer<any> {
+        const observer = this.onXRSessionEnded.add(callback, mask, insertFirst, scope, unregisterOnFirstCall);
+        this._mandatorySessionEndedObservers.add(observer);
+        return observer;
+    }
+
+    /**
      * Constructs a WebXRSessionManager, this must be initialized within a user action before usage
      * @param scene The scene which the session should be created for
      */
@@ -189,7 +215,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
             this.dispose();
         });
 
-        this.onXRSessionEnded.add(() => {
+        this._addMandatorySessionEndedObserver(() => {
             // Set the scene's pointer camera to null to stop the XR camera being used for picking.
             scene.cameraToUseForPointers = null;
         });
@@ -469,7 +495,7 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 // Every end observer, then every cleanup observer, runs even after one throws: each releases what it holds
                 // for the session (the features manager detaches the features, the input removes its sources), and the ones
                 // after it would otherwise hold theirs. The first error surfaces once all have run.
-                const endFailure = NotifyEveryObserver(this.onXRSessionEnded, null);
+                const endFailure = NotifyEveryObserver(this.onXRSessionEnded, null, this._mandatorySessionEndedObservers);
                 const cleanupFailure = NotifyEveryObserver(this._onSessionCleanupObservable, undefined);
                 let failure = endFailure || cleanupFailure;
                 // No frame follows the end of the session: what waited for its next frame does not wait for a later

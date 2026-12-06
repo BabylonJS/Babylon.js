@@ -380,7 +380,7 @@ export class WebXRFeaturesManager implements IDisposable {
         });
 
         // when session ends - detach
-        this._xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
             // Every feature is detached even if an earlier one's detach throws (e.g. an application observer of a pointer up
             // the detach delivers): each releases what it holds for the session. The first error surfaces once all are.
             let failed = false;
@@ -404,7 +404,12 @@ export class WebXRFeaturesManager implements IDisposable {
             if (failed) {
                 throw firstError;
             }
-        });
+        };
+        if (this._xrSessionManager._addMandatorySessionEndedObserver) {
+            this._xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded);
+        } else {
+            this._xrSessionManager.onXRSessionEnded.add(onSessionEnded);
+        }
     }
 
     /**

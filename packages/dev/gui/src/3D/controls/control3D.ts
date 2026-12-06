@@ -362,7 +362,8 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     /**
      * @internal
      */
-    public _onPointerOut(target: Control3D): void {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    public _onPointerOut(target: Control3D, pointerId?: number): void {
         this._enterCount--;
 
         if (this._enterCount > 0) {
@@ -470,8 +471,9 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
      * @internal
      */
     public _processObservables(type: number, pickedPoint: Vector3, originMeshPosition: Nullable<Vector3>, pointerId: number, buttonIndex: number, notifyClick = true): boolean {
+        const originalType = type;
         if (this._isTouchButton3D(this) && originMeshPosition) {
-            type = this._generatePointerEventType(type, originMeshPosition, this._downCount);
+            type = this._generatePointerEventType(type, originMeshPosition, this._downCount, pointerId);
         }
 
         if (type === PointerEventTypes.POINTERMOVE) {
@@ -479,7 +481,7 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
 
             const previousControlOver = this._host._lastControlOver[pointerId];
             if (previousControlOver && previousControlOver !== this) {
-                previousControlOver._onPointerOut(this);
+                previousControlOver._onPointerOut(this, pointerId);
             }
 
             if (previousControlOver !== this) {
@@ -487,7 +489,9 @@ export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
             }
 
             this._host._lastControlOver[pointerId] = this;
-            this._host._lastControlOverGeneration[pointerId] = (this._host._lastControlOverGeneration[pointerId] || 0) + 1;
+            if (originalType === PointerEventTypes.POINTERMOVE) {
+                this._host._lastControlOverGeneration[pointerId] = ++this._host._nextControlOverGeneration;
+            }
             return true;
         }
 

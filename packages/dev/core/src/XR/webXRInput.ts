@@ -98,9 +98,12 @@ export class WebXRInput implements IDisposable {
         private readonly _options: IWebXRInputOptions = {}
     ) {
         // Remove controllers when exiting XR
-        this._sessionEndedObserver = this.xrSessionManager.onXRSessionEnded.add(() => {
+        const onSessionEnded = () => {
             this._removeAllControllers();
-        });
+        };
+        this._sessionEndedObserver = this.xrSessionManager._addMandatorySessionEndedObserver
+            ? this.xrSessionManager._addMandatorySessionEndedObserver(onSessionEnded)
+            : this.xrSessionManager.onXRSessionEnded.add(onSessionEnded);
         // The end observer above does not run if an earlier end observer throws (e.g. an application observer of a pointer up
         // that a feature delivers as it is detached). The session's cleanup, which runs whatever an end observer did, then
         // removes and disposes the controllers that are left. Once the end observer has run, there are none.

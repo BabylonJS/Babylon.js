@@ -34,6 +34,8 @@ export class GUI3DManager implements IDisposable {
     /** @internal */
     public _lastControlOverGeneration: { [pointerId: number]: number } = {};
     /** @internal */
+    public _nextControlOverGeneration = 0;
+    /** @internal */
     public _lastControlDown: { [pointerId: number]: Control3D } = {};
     /**
      * Set by a control that takes the pointer's press for the pointer up being picked (see Control3D._processObservables).
@@ -151,9 +153,10 @@ export class GUI3DManager implements IDisposable {
 
     private _handlePointerOut(pointerId: number, isPointerUp: boolean, notifyClick = true) {
         const previousControlOver = this._lastControlOver[pointerId];
+        delete this._lastControlOverGeneration[pointerId];
         if (previousControlOver) {
             delete this._lastControlOver[pointerId];
-            previousControlOver._onPointerOut(previousControlOver);
+            previousControlOver._onPointerOut(previousControlOver, pointerId);
         }
 
         if (isPointerUp) {
@@ -219,10 +222,11 @@ export class GUI3DManager implements IDisposable {
             if (!!control && !control._processObservables(pi.type, pickingInfo.pickedPoint!, pickingInfo.originMesh?.position || null, pointerId, buttonIndex, notifyClick)) {
                 if (pi.type === PointerEventTypes.POINTERMOVE) {
                     if (this._lastControlOver[pointerId]) {
-                        this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId]);
+                        this._lastControlOver[pointerId]._onPointerOut(this._lastControlOver[pointerId], pointerId);
                     }
 
                     delete this._lastControlOver[pointerId];
+                    delete this._lastControlOverGeneration[pointerId];
                 }
             }
         } finally {
@@ -306,6 +310,9 @@ export class GUI3DManager implements IDisposable {
         }
 
         this._sharedMaterials = {};
+        this._lastControlOver = {};
+        this._lastControlOverGeneration = {};
+        this._lastControlDown = {};
 
         for (const materialName in this._touchSharedMaterials) {
             if (!Object.prototype.hasOwnProperty.call(this._touchSharedMaterials, materialName)) {

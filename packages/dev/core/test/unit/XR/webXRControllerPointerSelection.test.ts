@@ -2884,16 +2884,22 @@ describe("WebXRControllerPointerSelection", () => {
                 utilMesh.computeWorldMatrix(true);
                 const utilOuts: number[] = [];
                 let detachNearOnOut = false;
-                utilMesh.actionManager = new ActionManager(utilityLayer.utilityLayerScene);
-                utilMesh.actionManager.registerAction(
-                    new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, (evt) => {
-                        const pointerId = (evt.additionalData as { pointerId?: number } | undefined)?.pointerId ?? farId;
+                // A real utility-layer consumer enters hover from the routed POINTERMOVE on utilityLayerScene
+                // (without seeding utilityLayerScene._inputManager) and retires hover on simulated pointer-out.
+                const hoveredByUtilityConsumer = new Map<number, unknown>();
+                utilityLayer.utilityLayerScene.onPointerObservable.add((pi) => {
+                    if (pi.type === PointerEventTypes.POINTERMOVE && pi.pickInfo?.hit && pi.pickInfo.pickedMesh) {
+                        hoveredByUtilityConsumer.set((pi.event as IPointerEvent).pointerId, pi.pickInfo.pickedMesh);
+                    }
+                });
+                utilityLayer.utilityLayerScene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+                    if (hoveredByUtilityConsumer.delete(pointerId)) {
                         utilOuts.push(pointerId);
                         if (detachNearOnOut && pointerId === farId) {
                             near.detach();
                         }
-                    })
-                );
+                    }
+                });
                 const utilPick = new PickingInfo();
                 utilPick.hit = true;
                 utilPick.pickedMesh = utilMesh;
@@ -2937,14 +2943,13 @@ describe("WebXRControllerPointerSelection", () => {
                     }
                 };
 
-                // Frame 1: near misses, far dispatches move with pick.hit === false, utility layer hovers utilMesh
+                // Frame 1: near misses, far dispatches move with pick.hit === false, routed move hovers utility consumer naturally
                 runFrame();
-                utilityLayer.utilityLayerScene.setPointerOverMesh(utilMesh, farId);
                 expect((utilityLayer as any)._lastPointerEvents[farId]).toBe(true);
-                expect(utilityLayer.utilityLayerScene._inputManager.getMeshUnderPointerByPointerId(farId)).toBe(utilMesh);
+                expect(hoveredByUtilityConsumer.get(farId)).toBe(utilMesh);
                 expect(utilOuts).toEqual([]);
 
-                // Frame 2: near takes over handoff-0 -> utility layer receives pointer-out even though far pick missed,
+                // Frame 2: near takes over handoff-0 -> utility consumer receives pointer-out even though far pick missed,
                 // and detaching near from pointer-out re-enables far selection for handoff-0 while keeping unrelated disabled
                 nearHits = true;
                 detachNearOnOut = true;
@@ -2952,7 +2957,7 @@ describe("WebXRControllerPointerSelection", () => {
 
                 expect(utilOuts).toEqual([farId]);
                 expect((utilityLayer as any)._lastPointerEvents[farId]).toBeUndefined();
-                expect(utilityLayer.utilityLayerScene._inputManager.getMeshUnderPointerByPointerId(farId)).toBeNull();
+                expect(hoveredByUtilityConsumer.has(farId)).toBe(false);
                 expect(near.attached).toBe(false);
                 expect((feature as any)._controllers["handoff-0"].disabledByNearInteraction).toBe(false);
                 expect((feature as any)._controllers["handoff-1"].disabledByNearInteraction).toBe(true);

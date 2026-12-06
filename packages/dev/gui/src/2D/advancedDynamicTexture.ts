@@ -689,11 +689,11 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             scene.onPreKeyboardObservable.remove(this._preKeyboardObserver);
         }
         if (this._canvasPointerOutObserver) {
-            this._canvasPointerOutObserver.remove();
+            scene.getEngine().onCanvasPointerOutObservable.remove(this._canvasPointerOutObserver);
             this._canvasPointerOutObserver = null;
         }
         if (this._simulatedPointerOutObserver) {
-            this._simulatedPointerOutObserver.remove();
+            scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
             this._simulatedPointerOutObserver = null;
         }
         if (this._canvasBlurObserver) {
@@ -1451,8 +1451,10 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
         }
-        // Unless an observer of the release moved the pointer onto that control again or another pointer still hovers it.
+        // Unless an observer of the release moved the pointer onto that control again or another pointer still reaches it.
         if (controlOver && this._lastControlOver[pointerId] !== controlOver && !this._hasOtherPointerOverControl(controlOver)) {
+            const prevChecking = this._checkingOtherPointersOnOut;
+            this._checkingOtherPointersOnOut = true;
             try {
                 controlOver._onPointerOut(controlOver, pi);
             } catch (error) {
@@ -1460,6 +1462,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                     failed = true;
                     firstError = error;
                 }
+            } finally {
+                this._checkingOtherPointersOnOut = prevChecking;
             }
         }
         if (failed) {
@@ -1467,10 +1471,28 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         }
     }
 
-    private _hasOtherPointerOverControl(control: Control): boolean {
+    /** @internal */
+    public _checkingOtherPointersOnOut = false;
+
+    private _pointerReachesControl(leaf: Control, target: Control): boolean {
+        let current: Nullable<Control> = leaf;
+        while (current) {
+            if (current === target) {
+                return true;
+            }
+            if (current.isPointerBlocker) {
+                return false;
+            }
+            current = current.parent;
+        }
+        return false;
+    }
+
+    /** @internal */
+    public _hasOtherPointerOverControl(control: Control): boolean {
         for (const key in this._lastControlOver) {
             const other = this._lastControlOver[key];
-            if (other === control || other.isAscendant(control)) {
+            if (other && this._pointerReachesControl(other, control)) {
                 return true;
             }
         }
@@ -1486,7 +1508,13 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 if (controlOver) {
                     delete this._lastControlOver[pointerId];
                     if (!this._hasOtherPointerOverControl(controlOver)) {
-                        controlOver._onPointerOut(controlOver, null);
+                        const prevChecking = this._checkingOtherPointersOnOut;
+                        this._checkingOtherPointersOnOut = true;
+                        try {
+                            controlOver._onPointerOut(controlOver, null);
+                        } finally {
+                            this._checkingOtherPointersOnOut = prevChecking;
+                        }
                     }
                 }
             });
