@@ -38,6 +38,7 @@ import {
     type PointerMoveStageAction,
     type PointerUpDownStageAction,
     type CameraStageFrameBufferAction,
+    SceneComponentConstants,
     Stage,
 } from "./sceneComponent";
 import { Constants } from "./Engines/constants";
@@ -5551,7 +5552,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 // Before Camera Draw
                 for (const step of this._beforeCameraDrawStage) {
-                    step.action(this.activeCamera);
+                    if (!settledOutputDisposed()) {
+                        step.action(this.activeCamera);
+                    }
                 }
 
                 // Render
@@ -5567,9 +5570,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
                 this.onAfterDrawPhaseObservable.notifyObservers(this);
 
-                // After Camera Draw
+                // After Camera Draw (if the settled output target was disposed mid-frame, skip drawing steps so they
+                // cannot fall back to the default framebuffer while still running stencil-state cleanup)
                 for (const step of this._afterCameraDrawStage) {
-                    step.action(this.activeCamera);
+                    if (
+                        !settledOutputDisposed() ||
+                        (step.component.name === SceneComponentConstants.NAME_EFFECTLAYER && step.index === SceneComponentConstants.STEP_AFTERCAMERADRAW_EFFECTLAYER)
+                    ) {
+                        step.action(this.activeCamera);
+                    }
                 }
 
                 // Finalize frame
@@ -5581,7 +5590,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 // After post process
                 for (const step of this._afterCameraPostProcessStage) {
-                    step.action(this.activeCamera);
+                    if (!settledOutputDisposed()) {
+                        step.action(this.activeCamera);
+                    }
                 }
             }
 

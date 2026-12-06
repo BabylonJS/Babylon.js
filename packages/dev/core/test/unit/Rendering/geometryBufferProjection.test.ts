@@ -16,7 +16,12 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { FreeCamera } from "core/Cameras/freeCamera";
-import { Color4 } from "core/Maths/math.color";
+import "core/Culling/ray";
+import { HighlightLayer } from "core/Layers/highlightLayer";
+import "core/Layers/effectLayerSceneComponent";
+import { LensFlare } from "core/LensFlares/lensFlare";
+import { LensFlareSystem } from "core/LensFlares/lensFlareSystem";
+import { Color3, Color4 } from "core/Maths/math.color";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import { Mesh } from "core/Meshes/mesh";
@@ -1242,20 +1247,20 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             let gbrDefinesAtDraw = "";
             let colorDrawPass = -1;
             let colorDrawMaterial: unknown = null;
-            const origIsReady = renderer.isReady;
-            vi.spyOn(renderer, "isReady").mockImplementation(function (this: GeometryBufferRenderer, sm: SubMesh, useInstances: boolean) {
-                const ready = origIsReady.call(this, sm, useInstances);
-                if (engine.currentRenderPassId === gbrPassId && sm === subMesh) {
-                    renderOrder.push("gbuffer");
-                    prePassAttachedAtGBufferDraw = Boolean(scene.prePassRenderer);
-                    gbrDefinesAtDraw = String(sm._getDrawWrapper(gbrPassId)?.defines ?? "");
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                if (sm === subMesh) {
+                    if (engine.currentRenderPassId === gbrPassId) {
+                        renderOrder.push("gbuffer");
+                        prePassAttachedAtGBufferDraw = Boolean(scene.prePassRenderer);
+                        gbrDefinesAtDraw = String(sm._getDrawWrapper(gbrPassId)?.defines ?? "");
+                    } else {
+                        renderOrder.push("color");
+                        colorDrawPass = engine.currentRenderPassId;
+                        colorDrawMaterial = sm.getMaterial();
+                    }
                 }
-                return ready;
-            });
-            mesh.onBeforeRenderObservable.add(() => {
-                renderOrder.push("color");
-                colorDrawPass = engine.currentRenderPassId;
-                colorDrawMaterial = subMesh.getMaterial();
+                return origDraw.call(this, sm, fillMode, instancesCount);
             });
 
             // Frame 1: settles on outputTarget.renderPassId (StandardMaterial); customTrigger runs after settle and BEFORE
@@ -1271,6 +1276,10 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             // Frame 2: PrePassRenderer is active before settle, so both G-buffer and color draw switch together to camera.renderPassId (BackgroundMaterial).
             renderOrder.length = 0;
+            prePassAttachedAtGBufferDraw = false;
+            gbrDefinesAtDraw = "";
+            colorDrawPass = -1;
+            colorDrawMaterial = null;
             scene.render();
             expect(renderOrder).toEqual(["gbuffer", "color"]);
             expect(prePassAttachedAtGBufferDraw).toBe(true);
@@ -1304,6 +1313,18 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             const passPostProcess = new PassPostProcess("pass", 1.0, camera);
             await vi.waitFor(() => expect(scene.isReady() && passPostProcess.isReady()).toBe(true));
 
+            const drawTargets: Array<RenderTargetWrapper | null> = [];
+            const origDrawElements = engine.drawElementsType;
+            const origDrawArrays = engine.drawArraysType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation(function (this: NullEngine, ...args) {
+                drawTargets.push(engine._currentRenderTarget);
+                return origDrawElements.apply(this, args);
+            });
+            vi.spyOn(engine, "drawArraysType").mockImplementation(function (this: NullEngine, ...args) {
+                drawTargets.push(engine._currentRenderTarget);
+                return origDrawArrays.apply(this, args);
+            });
+
             const presentedTargets: Array<RenderTargetWrapper | null> = [];
             passPostProcess.onBeforeRenderObservable.add(() => {
                 presentedTargets.push(engine._currentRenderTarget);
@@ -1321,45 +1342,72 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             });
 
             // Frame 1: outputA was replaced with outputB and disposed mid-frame -> must NOT draw or present to the backbuffer (null).
+            drawTargets.length = 0;
             scene.render();
             expect(presentedTargets).toEqual([]);
             expect(drawnToBackbuffer).toEqual([]);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
 
             // Frame 2: settles cleanly on outputB and presents to outputB.renderTarget without drawing to the backbuffer.
+            drawTargets.length = 0;
             scene.render();
             expect(presentedTargets).toEqual([outputB.renderTarget]);
             expect(drawnToBackbuffer).toEqual([false]);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
 
             // Without any camera post-process, swapping and disposing the settled output target in onBeforeDrawPhaseObservable
-            // must also skip mesh submission rather than drawing onto the default framebuffer.
+            // must skip mesh submission AND _afterCameraDrawStage drawing steps (such as lens flares and effect layers)
+            // rather than drawing onto the default framebuffer, while still running stencil-state cleanup.
             passPostProcess.dispose(camera);
             expect(camera._postProcesses.filter(Boolean)).toHaveLength(0);
+            const highlightLayer = new HighlightLayer("hl", scene);
+            highlightLayer.addMesh(mesh, Color3.Green());
+            const lensFlareSystem = new LensFlareSystem("lensFlare", mesh, scene);
+            const lensFlare = new LensFlare(0.2, 0, Color3.White(), "", lensFlareSystem);
+            await vi.waitFor(() => expect(scene.isReady() && lensFlare._drawWrapper?.effect?.isReady() && highlightLayer.isReady(mesh.subMeshes[0], false)).toBe(true));
+
             const outputC = new RenderTargetTexture("outputC", 64, scene);
-            drawnToBackbuffer.length = 0;
-            const directDrawTargets: Array<RenderTargetWrapper | null> = [];
-            const directDrawObs = mesh.onBeforeRenderObservable.add(() => {
-                directDrawTargets.push(engine._currentRenderTarget);
-            });
+            const lensFlareRenderSpy = vi.spyOn(lensFlareSystem, "render");
+            const highlightLayerRenderSpy = vi.spyOn(highlightLayer, "render");
+            let stencilEnabledBeforeDraw = false;
+            expect(engine.getStencilBuffer()).toBe(false);
 
             scene.onBeforeCameraRenderObservable.addOnce(() => {
                 scene.onBeforeDrawPhaseObservable.addOnce(() => {
+                    stencilEnabledBeforeDraw = engine.getStencilBuffer();
                     camera.outputRenderTarget = outputC;
                     outputB.dispose();
                 });
             });
 
-            // Frame 3: outputB was replaced with outputC and disposed in onBeforeDrawPhaseObservable -> must NOT submit to canvas.
+            // Frame 3: outputB was replaced with outputC and disposed in onBeforeDrawPhaseObservable -> zero draws may
+            // target the default framebuffer (null), lens flares and highlight layer must not compose, and stencil state must be restored.
+            drawTargets.length = 0;
+            lensFlareRenderSpy.mockClear();
+            highlightLayerRenderSpy.mockClear();
             scene.render();
-            expect(directDrawTargets).toEqual([]);
-            expect(drawnToBackbuffer).toEqual([]);
+            expect(stencilEnabledBeforeDraw).toBe(true);
+            expect(engine.getStencilBuffer()).toBe(false);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+            expect(lensFlareRenderSpy).not.toHaveBeenCalled();
+            expect(highlightLayerRenderSpy).not.toHaveBeenCalled();
 
-            // Frame 4: settles cleanly on outputC and draws directly into outputC.renderTarget.
+            // Frame 4: settles cleanly on outputC and draws mesh, highlight layer, and lens flare into outputC.renderTarget.
+            drawTargets.length = 0;
+            lensFlareRenderSpy.mockClear();
+            highlightLayerRenderSpy.mockClear();
             scene.render();
-            expect(directDrawTargets).toEqual([outputC.renderTarget]);
-            expect(drawnToBackbuffer).toEqual([false]);
+            expect(engine.getStencilBuffer()).toBe(false);
+            expect(drawTargets.filter((target) => target === null)).toEqual([]);
+            expect(lensFlareRenderSpy).toHaveBeenCalledTimes(1);
+            expect(lensFlareRenderSpy).toHaveReturnedWith(true);
+            expect(highlightLayerRenderSpy).toHaveBeenCalledTimes(1);
+            expect(drawTargets.filter((target) => target === outputC.renderTarget).length).toBeGreaterThanOrEqual(3);
 
-            mesh.onBeforeRenderObservable.remove(directDrawObs);
+            lensFlareSystem.dispose();
+            highlightLayer.dispose();
             outputC.dispose();
+            await vi.dynamicImportSettled();
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
