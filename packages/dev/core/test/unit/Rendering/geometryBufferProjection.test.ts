@@ -1179,35 +1179,59 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const customTrigger = new RenderTargetTexture("trigger", 32, scene);
             customTrigger.renderList = [];
+            const renderOrder: string[] = [];
             customTrigger.onBeforeRenderObservable.addOnce(() => {
+                renderOrder.push("trigger");
                 scene.enablePrePassRenderer();
             });
-            camera.customRenderTargets.push(customTrigger);
+            // Queue customTrigger ahead of GeometryBufferRenderer (which registers at step 5) so customTrigger runs
+            // after pass settlement in _renderForCamera and BEFORE the G-buffer renders.
+            scene._gatherRenderTargetsStage.registerStep(0, customTrigger as any, (renderTargets) => {
+                renderTargets.push(customTrigger);
+            });
 
             await vi.waitFor(() => expect(scene.isReady() && bgMat.isReadyForSubMesh(mesh, subMesh, false) && renderer.isReady(subMesh, false)).toBe(true));
 
             const gbrPassId = renderer.getGBuffer().renderPassId;
+            let prePassAttachedAtGBufferDraw = false;
+            let gbrDefinesAtDraw = "";
             let colorDrawPass = -1;
             let colorDrawMaterial: unknown = null;
-            mesh.onBeforeRenderObservable.add(() => {
-                if (engine.currentRenderPassId !== gbrPassId) {
-                    colorDrawPass = engine.currentRenderPassId;
-                    colorDrawMaterial = subMesh.getMaterial();
+            const origIsReady = renderer.isReady;
+            vi.spyOn(renderer, "isReady").mockImplementation(function (this: GeometryBufferRenderer, sm: SubMesh, useInstances: boolean) {
+                const ready = origIsReady.call(this, sm, useInstances);
+                if (engine.currentRenderPassId === gbrPassId && sm === subMesh) {
+                    renderOrder.push("gbuffer");
+                    prePassAttachedAtGBufferDraw = Boolean(scene.prePassRenderer);
+                    gbrDefinesAtDraw = String(sm._getDrawWrapper(gbrPassId)?.defines ?? "");
                 }
+                return ready;
+            });
+            mesh.onBeforeRenderObservable.add(() => {
+                renderOrder.push("color");
+                colorDrawPass = engine.currentRenderPassId;
+                colorDrawMaterial = subMesh.getMaterial();
             });
 
-            // Frame 1: settles on outputTarget.renderPassId (StandardMaterial); customTrigger re-enables PrePassRenderer
-            // before G-buffer runs. Both G-buffer and color draw must stay on outputTarget.renderPassId (StandardMaterial).
+            // Frame 1: settles on outputTarget.renderPassId (StandardMaterial); customTrigger runs after settle and BEFORE
+            // G-buffer to re-enable PrePassRenderer. At the G-buffer draw, prePassRenderer is already attached, yet both
+            // G-buffer and color draw stay on the settled outputTarget.renderPassId (StandardMaterial).
             scene.render();
+            expect(renderOrder).toEqual(["trigger", "gbuffer", "color"]);
+            expect(prePassAttachedAtGBufferDraw).toBe(true);
+            expect(gbrDefinesAtDraw).toContain("#define SCENE_MRT_COUNT");
+            expect(gbrDefinesAtDraw).not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
             expect(colorDrawPass).toBe(outputTarget.renderPassId);
             expect(colorDrawMaterial).toBe(stdMat);
-            expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
             // Frame 2: PrePassRenderer is active before settle, so both G-buffer and color draw switch together to camera.renderPassId (BackgroundMaterial).
+            renderOrder.length = 0;
             scene.render();
+            expect(renderOrder).toEqual(["gbuffer", "color"]);
+            expect(prePassAttachedAtGBufferDraw).toBe(true);
+            expect(gbrDefinesAtDraw).toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
             expect(colorDrawPass).toBe(camera.renderPassId);
             expect(colorDrawMaterial).toBe(bgMat);
-            expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
             customTrigger.dispose();
             outputTarget.dispose();
@@ -1261,8 +1285,36 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(presentedTargets).toEqual([outputB.renderTarget]);
             expect(drawnToBackbuffer).toEqual([false]);
 
+            // Without any camera post-process, swapping and disposing the settled output target in onBeforeDrawPhaseObservable
+            // must also skip mesh submission rather than drawing onto the default framebuffer.
             passPostProcess.dispose(camera);
-            outputB.dispose();
+            expect(camera._postProcesses.filter(Boolean)).toHaveLength(0);
+            const outputC = new RenderTargetTexture("outputC", 64, scene);
+            drawnToBackbuffer.length = 0;
+            const directDrawTargets: Array<RenderTargetWrapper | null> = [];
+            const directDrawObs = mesh.onBeforeRenderObservable.add(() => {
+                directDrawTargets.push(engine._currentRenderTarget);
+            });
+
+            scene.onBeforeCameraRenderObservable.addOnce(() => {
+                scene.onBeforeDrawPhaseObservable.addOnce(() => {
+                    camera.outputRenderTarget = outputC;
+                    outputB.dispose();
+                });
+            });
+
+            // Frame 3: outputB was replaced with outputC and disposed in onBeforeDrawPhaseObservable -> must NOT submit to canvas.
+            scene.render();
+            expect(directDrawTargets).toEqual([]);
+            expect(drawnToBackbuffer).toEqual([]);
+
+            // Frame 4: settles cleanly on outputC and draws directly into outputC.renderTarget.
+            scene.render();
+            expect(directDrawTargets).toEqual([outputC.renderTarget]);
+            expect(drawnToBackbuffer).toEqual([false]);
+
+            mesh.onBeforeRenderObservable.remove(directDrawObs);
+            outputC.dispose();
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
