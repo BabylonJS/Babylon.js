@@ -88,7 +88,7 @@ function createEngine(mesh: Mesh) {
         _alphaMode: [Constants.ALPHA_DISABLE],
         _depthCullingState: depthCullingState,
         _stencilStateComposer: { enabled: false },
-        _colorWrite: true,
+        _colorWriteLocal: true,
         _currentVertexBuffers: mesh.geometry!.getVertexBuffers(),
         _currentIndexBuffer: mesh.geometry!.getIndexBuffer(),
         _currentOverrideVertexBuffers: null,

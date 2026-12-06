@@ -5146,7 +5146,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             cache.setAlphaBlendEnabled(this._alphaState._alphaBlend, this._alphaState._numTargetEnabled);
             cache.setAlphaBlendFactors(this._alphaState._blendFunctionParameters, this._alphaState._blendEquationParameters);
             cache.setStencilEnabled(this._stencilStateComposer.enabled ?? false);
-            cache.setWriteMask(this._colorWrite ? 0xf : 0);
+            cache.setWriteMask(this.getColorWrite() ? 0xf : 0);
         }
 
         return promises;
