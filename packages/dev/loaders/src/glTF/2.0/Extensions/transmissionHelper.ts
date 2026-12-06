@@ -831,7 +831,7 @@ export class TransmissionHelper {
         objectRenderer.customIsReadyFunction = this._isMeshReadyForCapture;
         // The submeshes of the meshes drawn through LOD levels are swapped, and the selections of those skipped unset, only for the
         // target's dispatch (see _isMeshReadyForCapture).
-        objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
+        const onBeforeRenderingManagerRenderObserver = objectRenderer.onBeforeRenderingManagerRenderObservable.add(() => this._restoreLODSubMeshesAndSelections());
         this._opaqueRenderTarget.ignoreCameraViewport = true;
         this._opaqueRenderTarget.renderList = this._opaqueMeshesCache;
         // The opaque cache holds every opaque mesh of the scene, regardless of the camera currently rendering.
@@ -899,6 +899,7 @@ export class TransmissionHelper {
         // they set up and restore the capture and do not draw into the camera's target
         this._scene._observersDrawingIntoCameraTarget.set(onBeforeBindObserver, () => false);
         this._scene._observersDrawingIntoCameraTarget.set(onAfterUnbindObserver, () => false);
+        this._scene._observersDrawingIntoCameraTarget.set(onBeforeRenderingManagerRenderObserver, () => false);
 
         // Bind the new target to the translucent materials of the translucent and mixed meshes (see _bindCapture), once the
         // meshes without a material are classified with the current default material.

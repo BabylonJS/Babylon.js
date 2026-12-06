@@ -5574,8 +5574,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         consumed: boolean;
     }> = [];
 
-    private _issueSuspendedDeferredClear(record: (typeof this._suspendedDeferredClears)[number]): void {
-        record.consumed = true;
+    private _issueSuspendedDeferredClear(record: (typeof this._suspendedDeferredClears)[number], backBuffer: boolean, depth: boolean, stencil: boolean): void {
+        record.backBuffer = record.backBuffer && !backBuffer;
+        record.depth = record.depth && !depth;
+        record.stencil = record.stencil && !stencil;
+        record.consumed = !record.backBuffer && !record.depth && !record.stencil;
         const savedColor = this._recordedClearColor;
         const savedR = savedColor?.r ?? 0;
         const savedG = savedColor?.g ?? 0;
@@ -5592,12 +5595,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         const savedScissorY = this._recordedClearScissorY;
         const savedScissorWidth = this._recordedClearScissorWidth;
         const savedScissorHeight = this._recordedClearScissorHeight;
-        if (record.backBuffer) {
+        if (backBuffer) {
             (this._recordedClearColor ??= new Color4()).copyFromFloats(record.r, record.g, record.b, record.a);
         }
-        this._recordedClearBackBuffer = record.backBuffer;
-        this._recordedClearDepth = record.depth;
-        this._recordedClearStencil = record.stencil;
+        this._recordedClearBackBuffer = backBuffer;
+        this._recordedClearDepth = depth;
+        this._recordedClearStencil = stencil;
         this._recordedClearColorWrite = record.colorWrite;
         this._recordedClearDepthMask = record.depthMask;
         this._recordedClearStencilMask = record.stencilMask;
@@ -5644,21 +5647,26 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return aResource != null && aResource === b._hardwareTexture?.underlyingResource;
     }
 
-    private static _SameRenderTargetAttachment(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
+    private static _SharesColorAttachments(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
         if (a === b) {
             return true;
         }
-        if (!a || !b) {
+        if (!a || !b || a.samples !== b.samples) {
             return false;
+        }
+        const aColorArray = (a as { _colorTextureArray?: Nullable<object> })._colorTextureArray;
+        const bColorArray = (b as { _colorTextureArray?: Nullable<object> })._colorTextureArray;
+        if (aColorArray || bColorArray) {
+            return aColorArray != null && aColorArray === bColorArray;
         }
         const aTextures = a.textures;
         const bTextures = b.textures;
         const aCount = aTextures?.length ?? 0;
         const bCount = bTextures?.length ?? 0;
-        if (aCount !== bCount) {
+        if (aCount === 0 || aCount !== bCount) {
             return false;
         }
-        let hasAttachment = false;
+        let hasColor = false;
         for (let i = 0; i < aCount; i++) {
             const aTex = aTextures![i];
             const bTex = bTextures![i];
@@ -5666,18 +5674,60 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 return false;
             }
             if (aTex) {
-                hasAttachment = true;
+                hasColor = true;
             }
+        }
+        return hasColor;
+    }
+
+    private static _SharesDepthStencilAttachment(a: Nullable<RenderTargetWrapper>, b: Nullable<RenderTargetWrapper>): boolean {
+        if (a === b) {
+            return true;
+        }
+        if (!a || !b || a.samples !== b.samples) {
+            return false;
         }
         const aDepth = a._depthStencilTexture;
         const bDepth = b._depthStencilTexture;
-        if (!Scene._SameInternalTexture(aDepth, bDepth)) {
-            return false;
+        if (aDepth || bDepth) {
+            return Scene._SameInternalTexture(aDepth, bDepth) && a._depthStencilTextureWithStencil === b._depthStencilTextureWithStencil;
         }
-        if (aDepth) {
-            hasAttachment = true;
+        const aGL = a as { _depthStencilBuffer?: Nullable<object>; _depthStencilTextureArray?: Nullable<object> };
+        const bGL = b as { _depthStencilBuffer?: Nullable<object>; _depthStencilTextureArray?: Nullable<object> };
+        if (aGL._depthStencilBuffer || bGL._depthStencilBuffer) {
+            return aGL._depthStencilBuffer != null && aGL._depthStencilBuffer === bGL._depthStencilBuffer && a._generateStencilBuffer === b._generateStencilBuffer;
         }
-        return hasAttachment && a._generateDepthBuffer === b._generateDepthBuffer && a._generateStencilBuffer === b._generateStencilBuffer;
+        if (aGL._depthStencilTextureArray || bGL._depthStencilTextureArray) {
+            return aGL._depthStencilTextureArray != null && aGL._depthStencilTextureArray === bGL._depthStencilTextureArray;
+        }
+        // Two wrappers that each generate their own depth/stencil storage without a backend-confirmed shared buffer cannot share depth/stencil
+        return !a._generateDepthBuffer && !b._generateDepthBuffer && !a._generateStencilBuffer && !b._generateStencilBuffer;
+    }
+
+    private static _MatchDeferredClearAttachments(
+        renderTarget: Nullable<RenderTargetWrapper>,
+        layer: number,
+        lodLevel: number,
+        target: Nullable<RenderTargetWrapper>,
+        targetLayer: number,
+        targetLodLevel: number,
+        backBuffer: boolean,
+        depth: boolean,
+        stencil: boolean
+    ): { clearBackBuffer: boolean; clearDepth: boolean; clearStencil: boolean } {
+        if (layer !== targetLayer || lodLevel !== targetLodLevel) {
+            return { clearBackBuffer: false, clearDepth: false, clearStencil: false };
+        }
+        if (renderTarget === target) {
+            return { clearBackBuffer: backBuffer, clearDepth: depth, clearStencil: stencil };
+        }
+        const clearBackBuffer = backBuffer && Scene._SharesColorAttachments(renderTarget, target);
+        const sharesDepthStencil = (depth || stencil) && Scene._SharesDepthStencilAttachment(renderTarget, target);
+        return {
+            clearBackBuffer,
+            clearDepth: depth && sharesDepthStencil,
+            clearStencil: stencil && sharesDepthStencil,
+        };
     }
 
     private _chainFramebufferBoundListener(
@@ -5696,8 +5746,22 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     private _issueSuspendedClearOnBind = (renderTarget: Nullable<RenderTargetWrapper>, layer: number, lodLevel: number): void => {
         for (let index = 0; index < this._suspendedDeferredClears.length; index++) {
             const record = this._suspendedDeferredClears[index];
-            if (!record.consumed && Scene._SameRenderTargetAttachment(renderTarget, record.target) && layer === record.layer && lodLevel === record.lodLevel) {
-                this._issueSuspendedDeferredClear(record);
+            if (record.consumed) {
+                continue;
+            }
+            const { clearBackBuffer, clearDepth, clearStencil } = Scene._MatchDeferredClearAttachments(
+                renderTarget,
+                layer,
+                lodLevel,
+                record.target,
+                record.layer,
+                record.lodLevel,
+                record.backBuffer,
+                record.depth,
+                record.stencil
+            );
+            if (clearBackBuffer || clearDepth || clearStencil) {
+                this._issueSuspendedDeferredClear(record, clearBackBuffer, clearDepth, clearStencil);
             }
         }
     };
@@ -5720,12 +5784,27 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             return;
         }
-        if (
-            this._clearDeferred &&
-            Scene._SameRenderTargetAttachment(renderTarget, this._deferredClearTarget) &&
-            layer === this._deferredClearLayer &&
-            lodLevel === this._deferredClearLodLevel
-        ) {
+        if (this._clearDeferred) {
+            const { clearBackBuffer, clearDepth, clearStencil } = Scene._MatchDeferredClearAttachments(
+                renderTarget,
+                layer,
+                lodLevel,
+                this._deferredClearTarget,
+                this._deferredClearLayer,
+                this._deferredClearLodLevel,
+                this._recordedClearBackBuffer,
+                this._recordedClearDepth,
+                this._recordedClearStencil
+            );
+            if (!clearBackBuffer && !clearDepth && !clearStencil) {
+                return;
+            }
+            const remainingBackBuffer = this._recordedClearBackBuffer && !clearBackBuffer;
+            const remainingDepth = this._recordedClearDepth && !clearDepth;
+            const remainingStencil = this._recordedClearStencil && !clearStencil;
+            this._recordedClearBackBuffer = clearBackBuffer;
+            this._recordedClearDepth = clearDepth;
+            this._recordedClearStencil = clearStencil;
             this._clearDeferred = false;
             const observable = this._onCameraClearInRenderTargetsObservable;
             const timed = observable.hasObservers();
@@ -5735,6 +5814,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             try {
                 this._issueRecordedCameraClear();
             } finally {
+                this._recordedClearBackBuffer = remainingBackBuffer;
+                this._recordedClearDepth = remainingDepth;
+                this._recordedClearStencil = remainingStencil;
+                this._clearDeferred = remainingBackBuffer || remainingDepth || remainingStencil;
                 if (timed) {
                     observable.notifyObservers(false);
                 }
@@ -5931,13 +6014,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this._suspendedDeferredClears.push(record);
         engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueSuspendedClearOnBind);
         try {
-            if (
-                (!bindFrameBuffer || this._useCurrentFrameBuffer) &&
-                Scene._SameRenderTargetAttachment(engine._currentRenderTarget, record.target) &&
-                engine._currentRenderTargetLayer === record.layer &&
-                engine._currentRenderTargetLodLevel === record.lodLevel
-            ) {
-                this._issueSuspendedDeferredClear(record);
+            if (!bindFrameBuffer || this._useCurrentFrameBuffer) {
+                this._issueSuspendedClearOnBind(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
             }
             this._renderForCamera(camera, rigParent, bindFrameBuffer);
         } finally {
@@ -6005,7 +6083,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // the render targets, or something may read it (see _cameraClearMayWait), or with snapshot rendering, which records the passes
         // as they are bound. It is then issued before the first hook that may draw into the target, each hook being checked right
         // before it runs (an earlier one may change whether it draws).
-        let clearPending = false;
         // Whether the camera's target must be bound again before the camera draws
         let needRebind = false;
         if ((!bindFrameBuffer || this._useCurrentFrameBuffer) && engine._onFramebufferBound) {
@@ -6053,17 +6130,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 camera.outputRenderTarget.skipInitialClear = skipInitialClear;
             }
             // nothing to issue later if nothing was to be cleared
-            clearPending = this._cameraClearRecorded;
-            this._clearDeferred = clearPending;
+            this._clearDeferred = this._cameraClearRecorded;
         }
 
         try {
             this.updateTransformMatrix();
 
             // A matrix observer may have changed what a before-camera observer does (dirtied a GUI texture, which then renders)
-            if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable)) {
+            if (this._clearDeferred && this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable)) {
                 needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
-                clearPending = false;
             }
 
             this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
@@ -6072,17 +6147,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._engine.currentRenderPassId = camera.outputRenderTarget?.renderPassId ?? camera.renderPassId ?? Constants.RENDERPASS_MAIN;
 
             if (
-                clearPending &&
+                this._clearDeferred &&
                 (this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
                     this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
                     this._particlesObserversMayDraw())
             ) {
                 needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
-                clearPending = false;
             }
 
             // Meshes
-            if (clearPending) {
+            if (this._clearDeferred) {
                 // A LOD level selection callback that runs has the target cleared first: see _clearCameraFrameBufferBeforeCallback
                 const pendingClearCamera = this._pendingClearCamera;
                 const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
@@ -6090,7 +6164,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 try {
                     this._evaluateActiveMeshes();
                     if (this._pendingClearCamera !== camera) {
-                        clearPending = false;
                         needRebind = this._pendingClearTargetsRendered;
                     }
                 } finally {
@@ -6110,9 +6183,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Render targets
-            if (clearPending && this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)) {
+            if (this._clearDeferred && this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable)) {
                 needRebind = this._clearPendingCameraFrameBuffer(camera, false, false);
-                clearPending = false;
             }
             this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
@@ -6149,11 +6221,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     for (let renderIndex = 0; renderIndex < this._renderTargets.length; renderIndex++) {
                         const renderTarget = this._renderTargets.data[renderIndex];
                         if (renderTarget._shouldRender()) {
-                            if (clearPending && this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
+                            if (this._clearDeferred && this._renderTargetMayDrawIntoCameraTarget(camera, renderTarget)) {
                                 // Clear the camera's target before the render target's observers run: they find bound what an earlier
                                 // render target left bound
                                 this._clearPendingCameraFrameBuffer(camera, needRebind, true);
-                                clearPending = false;
                             }
                             this._renderId++;
                             const hasSpecialRenderTargetCamera = renderTarget.activeCamera && renderTarget.activeCamera !== this.activeCamera;
@@ -6162,8 +6233,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                                 currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
                                 currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
                             }
-                            if (clearPending) {
-                                clearPending = this._renderRenderTargetBeforeCameraClear(renderTarget, <boolean>hasSpecialRenderTargetCamera);
+                            if (this._clearDeferred) {
+                                this._renderRenderTargetBeforeCameraClear(renderTarget, <boolean>hasSpecialRenderTargetCamera);
                             } else {
                                 renderTarget.render(<boolean>hasSpecialRenderTargetCamera, this.dumpNextRenderTargets);
                             }
@@ -6198,16 +6269,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     const pendingClearCamera = this._pendingClearCamera;
                     const pendingClearTargetsRendered = this._pendingClearTargetsRendered;
                     const onFramebufferBound = engine._onFramebufferBound;
-                    if (clearPending) {
+                    if (this._clearDeferred) {
                         engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
                     }
                     try {
                         for (const step of this._cameraDrawRenderTargetStage) {
-                            this._pendingClearCamera = clearPending ? camera : null;
+                            this._pendingClearCamera = this._clearDeferred ? camera : null;
                             this._pendingClearTargetsRendered = needRebind;
                             // effect layer call object renderer in this step so bounding box render list must be restored
                             needRebind = step.action(this.activeCamera) || needRebind;
-                            clearPending = clearPending && this._pendingClearCamera === camera && this._clearDeferred;
                         }
                     } finally {
                         this._pendingClearCamera = pendingClearCamera;
@@ -6225,7 +6295,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Restore framebuffer after rendering to targets
-            if (clearPending) {
+            if (this._clearDeferred) {
                 if (needRebind || this._mustBindCameraFrameBufferAgain(camera)) {
                     this._bindFrameBuffer(this._activeCamera, false);
                 }
@@ -6240,7 +6310,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             this._onRenderTargetsRenderedObservable.notifyObservers(this);
 
             // The target is bound: the recorded clear goes into it
-            if (clearPending) {
+            if (this._clearDeferred) {
                 this._clearDeferred = false;
                 this._issueRecordedCameraClear();
             }

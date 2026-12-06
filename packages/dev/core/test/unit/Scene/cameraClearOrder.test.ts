@@ -318,9 +318,11 @@ describe("Clear of a camera's target", () => {
         // A camera draw render-target step that binds layer 0 of the right-eye wrapper and reports it rendered no target
         // must still trigger a rebind of layer 1 before the deferred clear runs, so the clear never hits layer 0.
         it("rebinds layer 1 before clearing when a camera draw render-target step leaves layer 0 of the right eye bound and returns false", () => {
-            const rightCamera = scene.activeCamera!._rigCameras[1];
+            const rigParent = scene.activeCamera!;
+            const rightCamera = rigParent._rigCameras[1];
             const right = rightCamera.outputRenderTarget!;
-            // No camera render target runs, so needRebind stays false unless the subresource check catches the layer change
+            // Suppress both the rig parent's and the eye's targets so no RTT sets needRebind before the subresource check runs
+            rigParent.customRenderTargets = [];
             rightCamera.customRenderTargets = [];
             const Eye = () => `${Bound()} layer ${boundLayer}`;
             vi.mocked(engine.clear).mockImplementation(() => {
@@ -2133,6 +2135,114 @@ describe("Clear of a camera's target", () => {
                     .slice(2)
             ).toEqual(["render background for texture camera", "clear sibling", "paint into sibling layer 0", "draw texture camera into output"]);
             engine.endFrame();
+        });
+
+        // On WebGL, two framebuffers can share a color texture while owning separate generated depth renderbuffers
+        // (_depthStencilTexture === null and _generateDepthBuffer === true on both). Binding the sibling must only
+        // consume the shared color clear without clearing the sibling's depth or skipping the camera's own depth clear,
+        // whereas two wrappers sharing the same backend _depthStencilBuffer consume both color and depth.
+        it("keeps separate generated depth buffers independent when sibling wrappers share a color texture", () => {
+            const textureCamera = scene.activeCameras![1];
+            const sharedColorResource = { id: "webgl-shared-color" };
+            const outputWrapper = output.renderTarget!;
+            outputWrapper.texture!._hardwareTexture = { underlyingResource: sharedColorResource } as any;
+            outputWrapper._depthStencilTexture = null;
+            outputWrapper._generateDepthBuffer = true;
+            outputWrapper._generateStencilBuffer = false;
+            (outputWrapper as any)._depthStencilBuffer = { id: "depth-rb-output" };
+
+            const sibling = Name(new RenderTargetTexture("sibling", 32, scene), "sibling");
+            const siblingWrapper = sibling.renderTarget!;
+            siblingWrapper.texture!._hardwareTexture = { underlyingResource: sharedColorResource } as any;
+            siblingWrapper._depthStencilTexture = null;
+            siblingWrapper._generateDepthBuffer = true;
+            siblingWrapper._generateStencilBuffer = false;
+            (siblingWrapper as any)._depthStencilBuffer = { id: "depth-rb-sibling" };
+
+            vi.mocked(engine.clear).mockImplementation((_color, backBuffer, depth, stencil) => {
+                const name = Bound();
+                if (name === "output" || name === "sibling") {
+                    events.push(`clear ${name} (${backBuffer ? "C" : "-"}${depth ? "D" : "-"}${stencil ? "S" : "-"})`);
+                }
+            });
+
+            const obs = background.onBeforeRenderObservable.add(() => {
+                if (scene.activeCamera === textureCamera) {
+                    const passTarget = engine._currentRenderTarget!;
+                    (engine as AbstractEngine).bindFramebuffer(siblingWrapper, 0, undefined, undefined, undefined, 0, 0);
+                    events.push(`paint into ${Bound()}`);
+                    (engine as AbstractEngine).bindFramebuffer(passTarget, 0, undefined, undefined, undefined, 0, 0);
+                }
+            });
+            NotDrawing(obs);
+
+            // Distinct generated depth renderbuffers: sibling clears color only (preserving sibling depth),
+            // and the camera's own output later clears depth/stencil only (preserving sibling's color paint).
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (C--)", "paint into sibling", "clear output (-DS)", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // Unconfirmed generated depth buffers (no backend _depthStencilBuffer handle): also kept independent.
+            delete (outputWrapper as any)._depthStencilBuffer;
+            delete (siblingWrapper as any)._depthStencilBuffer;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (C--)", "paint into sibling", "clear output (-DS)", "draw texture camera into output"]);
+            engine.endFrame();
+
+            // Backend-confirmed shared depth renderbuffer (WebGL shareDepth): sibling consumes the full clear.
+            const sharedDepthRb = { id: "depth-rb-shared" };
+            (outputWrapper as any)._depthStencilBuffer = sharedDepthRb;
+            (siblingWrapper as any)._depthStencilBuffer = sharedDepthRb;
+            expect(
+                RenderFrame().filter(
+                    (event) => event.startsWith("clear output") || event.startsWith("clear sibling") || event.startsWith("paint") || event.includes("texture camera")
+                )
+            ).toEqual(["render background for texture camera", "clear sibling (CDS)", "paint into sibling", "draw texture camera into output"]);
+            engine.endFrame();
+        });
+
+        // When a gather-stage step renders a nested camera into the current framebuffer and no later render target or
+        // draw-render-target step runs, the outer clear consumed by the nested camera must not replay and erase it.
+        it("does not replay a deferred clear already consumed by a nested camera in the gather stage when no later targets or steps run", () => {
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [];
+            const innerCamera = new FreeCamera("gather inner camera", new Vector3(0, 0, -5), scene);
+            output.clearColor = new Color4(0.5, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                if (Bound() === "output") {
+                    events.push(`clear output with ${color?.r}`);
+                }
+            });
+            scene._gatherActiveCameraRenderTargetsStage.registerStep(0, scene as any, () => {
+                if (scene.activeCamera === textureCamera) {
+                    const prevAutoClear = scene.autoClear;
+                    scene.autoClear = false;
+                    try {
+                        // Reuse the currently bound camera output framebuffer (bindFrameBuffer = false)
+                        scene._renderForCamera(innerCamera, undefined, false);
+                    } finally {
+                        scene.autoClear = prevAutoClear;
+                        scene._activeCamera = textureCamera;
+                    }
+                }
+            });
+
+            expect(scene._cameraDrawRenderTargetStage.length).toBe(0);
+            for (let frame = 0; frame < 3; frame++) {
+                expect(RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"))).toEqual([
+                    "draw canvas camera into canvas",
+                    "clear output with 0.5",
+                    "draw gather inner camera into output",
+                    "draw texture camera into output",
+                ]);
+                engine.endFrame();
+            }
         });
 
         // A particle system's stop observers and animation end callback run in the evaluation of the active meshes, when the system
