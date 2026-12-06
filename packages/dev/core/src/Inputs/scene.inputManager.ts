@@ -126,18 +126,19 @@ export class InputManager {
     // and XR owner records are cached per owner object in a WeakMap to avoid per-frame allocations.
     private _simulatedHovers = new Map<number, { owner: Nullable<object>; session: Nullable<object> }>();
     private _hoverOwnerRecords = new WeakMap<object, { owner: Nullable<object>; session: Nullable<object> }>();
-    // Transient stack of in-flight _simulatePointerOut calls so a synchronous same-ID replacement move inside an
-    // OnPointerOutTrigger listener prevents retiring the newly established hover without leaving persistent entries.
+    // Reusable depth-indexed LIFO stack of in-flight _simulatePointerOut calls so a synchronous same-ID replacement move
+    // inside an OnPointerOutTrigger listener prevents retiring the newly established hover without per-event allocations.
     private _activePointerOuts: Array<{ pointerId: number; superseded: boolean }> = [];
-    // Active pointer-move routing stack used to defer hover ownership updates until pre-pointer acceptance or
-    // GUI / utility-layer routing (so a vetoed move never steals ownership, and an outer move superseded by a
-    // nested same-ID move cannot reclaim ownership when it unwinds).
+    private _activePointerOutDepth = 0;
+    // Reusable depth-indexed LIFO stack of in-flight pointer moves so hover ownership and delivery follow the same
+    // pre-pointer acceptance rule across nested same-ID moves without per-move allocations.
     private _activeMoves: Array<{
         pointerId: number;
         owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
         accepted: boolean;
         superseded: boolean;
     }> = [];
+    private _activeMoveDepth = 0;
     /**
      * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
      * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
@@ -453,15 +454,38 @@ export class InputManager {
     }
 
     private _markPointerOutSuperseded(pointerId: number): void {
-        for (let i = 0; i < this._activePointerOuts.length; i++) {
+        for (let i = 0; i < this._activePointerOutDepth; i++) {
             if (this._activePointerOuts[i].pointerId === pointerId) {
                 this._activePointerOuts[i].superseded = true;
             }
         }
     }
 
-    private _markActiveMovesSuperseded(pointerId: number): void {
-        for (let i = 0; i < this._activeMoves.length; i++) {
+    private _pushActiveMove(pointerId: number, owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>): number {
+        const depth = this._activeMoveDepth++;
+        let slot = this._activeMoves[depth];
+        if (!slot) {
+            slot = { pointerId, owner, accepted: false, superseded: false };
+            this._activeMoves[depth] = slot;
+        } else {
+            slot.pointerId = pointerId;
+            slot.owner = owner;
+            slot.accepted = false;
+            slot.superseded = false;
+        }
+        return depth;
+    }
+
+    private _popActiveMove(depth: number): void {
+        const slot = this._activeMoves[depth];
+        if (slot) {
+            slot.owner = null;
+        }
+        this._activeMoveDepth = depth;
+    }
+
+    private _markOuterActiveMovesSuperseded(pointerId: number, exclusiveEndDepth: number): void {
+        for (let i = 0; i < exclusiveEndDepth; i++) {
             if (this._activeMoves[i].pointerId === pointerId) {
                 this._activeMoves[i].superseded = true;
             }
@@ -479,19 +503,20 @@ export class InputManager {
 
     /**
      * Marks an in-flight pointer move as accepted by a pre-pointer hover consumer (such as a UtilityLayerRenderer or
-     * AdvancedDynamicTexture), updating simulated hover ownership unless a newer nested move on the same pointer id
-     * has already superseded the active move.
+     * AdvancedDynamicTexture), updating simulated hover ownership and superseding any outer in-flight move on the
+     * same pointer id unless a newer nested move has already superseded the active move.
      * @param pointerId the pointer whose move established or updated hover
      * @internal
      */
     public _claimSimulatedHover(pointerId: number): void {
-        for (let i = this._activeMoves.length - 1; i >= 0; i--) {
+        for (let i = this._activeMoveDepth - 1; i >= 0; i--) {
             const entry = this._activeMoves[i];
             if (entry.pointerId === pointerId) {
                 if (entry.superseded) {
                     return;
                 }
                 entry.accepted = true;
+                this._markOuterActiveMovesSuperseded(pointerId, i);
                 this._updateHoverOwnership(pointerId, entry.owner, true);
                 return;
             }
@@ -499,28 +524,31 @@ export class InputManager {
     }
 
     /**
-     * Runs `callback` while propagating a forwarded pointer-move context owned by `owner` in this scene's InputManager,
-     * returning true if a pre-pointer hover consumer claimed the move without being superseded by a nested same-ID move.
+     * Notifies this scene's `onPrePointerObservable` for a forwarded pointer move owned by `owner`, returning true
+     * if a pre-pointer hover consumer claimed the move without being superseded by an accepted nested same-ID move.
      * @param pointerId the pointer whose move is being forwarded
      * @param owner the forwarding UtilityLayerRenderer
-     * @param callback the utility-scene pre-pointer dispatch to run
+     * @param prePointerInfo the pre-pointer event to notify
      * @returns true if a pre-pointer consumer claimed hover for this move
      * @internal
      */
-    public _runWithForwardedMoveContext(pointerId: number, owner: object, callback: () => void): boolean {
-        this._markActiveMovesSuperseded(pointerId);
-        const record = this._getHoverOwnerRecord(owner, null);
-        const moveEntry = { pointerId, owner: record, accepted: false, superseded: false };
-        this._activeMoves.push(moveEntry);
-        try {
-            callback();
-        } finally {
-            const idx = this._activeMoves.lastIndexOf(moveEntry);
-            if (idx !== -1) {
-                this._activeMoves.splice(idx, 1);
-            }
+    public _notifyForwardedPrePointerMove(pointerId: number, owner: object, prePointerInfo: PointerInfoPre): boolean {
+        if (!this._scene.onPrePointerObservable.hasObservers()) {
+            return false;
         }
-        return moveEntry.accepted && !moveEntry.superseded;
+        const record = this._getHoverOwnerRecord(owner, null);
+        const moveDepth = this._pushActiveMove(pointerId, record);
+        let accepted: boolean;
+        let superseded: boolean;
+        try {
+            this._scene.onPrePointerObservable.notifyObservers(prePointerInfo);
+        } finally {
+            const slot = this._activeMoves[moveDepth];
+            accepted = slot.accepted;
+            superseded = slot.superseded;
+            this._popActiveMove(moveDepth);
+        }
+        return accepted && !superseded;
     }
 
     /**
@@ -584,24 +612,23 @@ export class InputManager {
         evt.inputIndex = PointerInput.Move;
 
         const moveOwner = this._getHoverOwnerRecord(owner, session);
-        this._markActiveMovesSuperseded(evt.pointerId);
-        const moveEntry = { pointerId: evt.pointerId, owner: moveOwner, accepted: false, superseded: false };
-        this._activeMoves.push(moveEntry);
+        const moveDepth = this._pushActiveMove(evt.pointerId, moveOwner);
         let skipped: boolean;
+        let wasSuperseded: boolean;
+        let wasAccepted: boolean;
         try {
             skipped = this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERMOVE);
         } finally {
-            const idx = this._activeMoves.lastIndexOf(moveEntry);
-            if (idx !== -1) {
-                this._activeMoves.splice(idx, 1);
-            }
+            const slot = this._activeMoves[moveDepth];
+            wasSuperseded = slot.superseded;
+            wasAccepted = slot.accepted;
+            this._popActiveMove(moveDepth);
         }
-        if (skipped) {
+        if (skipped || wasSuperseded) {
             return;
         }
-        if (!moveEntry.superseded) {
-            this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || moveEntry.accepted);
-        }
+        this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth);
+        this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || wasAccepted);
         this._processPointerMove(pickResult, evt);
     }
 
@@ -878,9 +905,17 @@ export class InputManager {
             }
         }
         this._simulatedHovers.delete(pointerId);
-        const outEntry = { pointerId, superseded: false };
-        this._activePointerOuts.push(outEntry);
+        const outDepth = this._activePointerOutDepth++;
+        let outEntry = this._activePointerOuts[outDepth];
+        if (!outEntry) {
+            outEntry = { pointerId, superseded: false };
+            this._activePointerOuts[outDepth] = outEntry;
+        } else {
+            outEntry.pointerId = pointerId;
+            outEntry.superseded = false;
+        }
         let failure: Nullable<{ error: unknown }> = null;
+        let wasSuperseded: boolean;
         try {
             const underPointerMesh = retireSceneMesh ? this._meshUnderPointerId[pointerId] : undefined;
             if (underPointerMesh) {
@@ -936,15 +971,13 @@ export class InputManager {
                 }
             }
         } finally {
-            const idx = this._activePointerOuts.lastIndexOf(outEntry);
-            if (idx !== -1) {
-                this._activePointerOuts.splice(idx, 1);
-            }
+            wasSuperseded = outEntry.superseded;
+            this._activePointerOutDepth = outDepth;
         }
         if (failure) {
             throw failure.error;
         }
-        return !outEntry.superseded;
+        return !wasSuperseded;
     }
 
     /**
@@ -1338,32 +1371,22 @@ export class InputManager {
             const moveType =
                 evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE;
             const domPointerId = (evt as IPointerEvent).pointerId;
-            let domMoveEntry: Nullable<{
-                pointerId: number;
-                owner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }>;
-                accepted: boolean;
-                superseded: boolean;
-            }> = null;
-            if (moveType === PointerEventTypes.POINTERMOVE) {
-                this._markActiveMovesSuperseded(domPointerId);
-                domMoveEntry = { pointerId: domPointerId, owner: null, accepted: false, superseded: false };
-                this._activeMoves.push(domMoveEntry);
-            }
+            const moveDepth = moveType === PointerEventTypes.POINTERMOVE ? this._pushActiveMove(domPointerId, null) : -1;
             let skipped: boolean;
+            let wasSuperseded = false;
             try {
                 skipped = this._checkPrePointerObservable(null, evt as IPointerEvent, moveType);
             } finally {
-                if (domMoveEntry) {
-                    const idx = this._activeMoves.lastIndexOf(domMoveEntry);
-                    if (idx !== -1) {
-                        this._activeMoves.splice(idx, 1);
-                    }
+                if (moveDepth !== -1) {
+                    wasSuperseded = this._activeMoves[moveDepth].superseded;
+                    this._popActiveMove(moveDepth);
                 }
             }
-            if (skipped) {
+            if (skipped || wasSuperseded) {
                 return;
             }
-            if (domMoveEntry && !domMoveEntry.superseded) {
+            if (moveDepth !== -1) {
+                this._markOuterActiveMovesSuperseded(domPointerId, moveDepth);
                 this._updateHoverOwnership(domPointerId, null, false);
             }
 

@@ -1360,6 +1360,94 @@ describe("GUI and a pointer up whose press was canceled", () => {
             adt.dispose();
             layer.dispose();
         });
+
+        it("retires GUI3D hover on pickless XR detach even when a public onPointerOutObservable listener re-enters onto an ordinary utility mesh", async () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
+
+            const buttonMesh = createBox("gui3dReentryBtn", utilityLayerScene);
+            buttonMesh.computeWorldMatrix(true);
+            const button = new MeshButton3D(buttonMesh, "reentryBtn");
+            manager.addControl(button);
+
+            // An ordinary utility-scene mesh with no GUI3D control attached
+            const plainUtilityMesh = createBox("plainUtilityMesh", utilityLayerScene);
+            plainUtilityMesh.position.x = 4;
+            plainUtilityMesh.computeWorldMatrix(true);
+
+            const heard: string[] = [];
+            button.onPointerEnterObservable.add(() => heard.push("enter"));
+            button.onPointerOutObservable.add(() => heard.push("out"));
+
+            const utilityMoves: unknown[] = [];
+            utilityLayerScene.onPointerObservable.add((pi) => {
+                if (pi.type === PointerEventTypes.POINTERMOVE) {
+                    utilityMoves.push(pi.pickInfo?.pickedMesh ?? null);
+                }
+            });
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("farGui3dReentryPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "far-gui3d-reentry-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["far-gui3d-reentry-input"].id;
+
+            // Hover the GUI3D button through a real tracked far-selection frame
+            frame();
+            expect(heard).toEqual(["enter"]);
+            expect((manager as any)._lastControlOver[pointerId]).toBe(button);
+
+            // Public utilityLayer.onPointerOutObservable listener moves the same pointer ID onto the ordinary utility mesh
+            const plainHitRay = new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnPlainRay = scene.pickWithRay(plainHitRay)!;
+            let publicOutCalled = false;
+            utilityLayer.onPointerOutObservable.add((id) => {
+                publicOutCalled = true;
+                scene.simulatePointerMove(mainMissOnPlainRay, { pointerId: id, pointerType: "mouse" });
+            });
+
+            // Detach XR controller: GUI3D hover must still retire even though the public out callback re-entered onto plainUtilityMesh
+            far.detach();
+            end();
+            expect(publicOutCalled).toBe(true);
+            expect(heard).toEqual(["enter", "out"]);
+            expect((manager as any)._lastControlOver[pointerId]).toBeUndefined();
+            expect(utilityMoves[utilityMoves.length - 1]).toBe(plainUtilityMesh);
+
+            far.dispose();
+            manager.dispose();
+        });
     });
 
     describe("a parsed virtual keyboard", () => {

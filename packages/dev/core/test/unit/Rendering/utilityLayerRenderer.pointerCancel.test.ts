@@ -2,7 +2,7 @@
  * @vitest-environment happy-dom
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActionManager } from "core/Actions/actionManager";
 import { ExecuteCodeAction } from "core/Actions/directActions";
 import { FreeCamera } from "core/Cameras/freeCamera";
@@ -606,4 +606,126 @@ describe("UtilityLayerRenderer and a canceled press", () => {
             layer.dispose();
         }
     );
+
+    it("keeps move delivery and hover ownership in sync across vetoed and accepted nested same-ID moves with XR detach", () => {
+        const meshA = createBox("nestedMeshA", scene);
+        const meshB = createBox("nestedMeshB", scene);
+        meshB.position.x = 4;
+        meshA.computeWorldMatrix(true);
+        meshB.computeWorldMatrix(true);
+
+        const events: string[] = [];
+        for (const [label, mesh] of [
+            ["A", meshA],
+            ["B", meshB],
+        ] as const) {
+            mesh.actionManager = new ActionManager(scene);
+            mesh.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => events.push(`over:${label}`)));
+            mesh.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => events.push(`out:${label}`)));
+        }
+
+        const pickA = scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        const pickB = scene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+        expect(pickA.pickedMesh).toBe(meshA);
+        expect(pickB.pickedMesh).toBe(meshB);
+
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+
+        // Case 1: a vetoed nested same-ID move picking B must NOT supersede the outer XR move picking A.
+        let nestedMode: "none" | "veto" | "accept" = "veto";
+        let inNested = false;
+        const reentryObserver = scene.onPrePointerObservable.add((preInfo) => {
+            if (preInfo.type !== PointerEventTypes.POINTERMOVE) {
+                return;
+            }
+            if (inNested) {
+                if (nestedMode === "veto") {
+                    preInfo.skipOnPointerObservable = true;
+                }
+                return;
+            }
+            if (nestedMode !== "none") {
+                inNested = true;
+                try {
+                    scene.simulatePointerMove(pickB, { pointerId: (preInfo.event as IPointerEvent).pointerId, pointerType: "mouse" });
+                } finally {
+                    inNested = false;
+                }
+            }
+        });
+
+        scene._inputManager._simulatePointerMove(pickA, { pointerId: 720, pointerType: "xr" }, xrOwner, xrSession);
+        expect((scene._inputManager as any)._meshUnderPointerId[720]).toBe(meshA);
+        expect(scene._inputManager._isHoverOwnedBy(720, xrOwner)).toBe(true);
+        expect(events).toEqual(["over:A"]);
+
+        // XR detach retires A because the vetoed nested move did not steal ownership.
+        scene._inputManager._simulatePointerOut(720, xrOwner);
+        expect((scene._inputManager as any)._meshUnderPointerId[720]).toBeUndefined();
+        expect(scene._inputManager._isHoverOwnedBy(720, xrOwner)).toBe(false);
+        expect(events).toEqual(["over:A", "out:A"]);
+
+        // Case 2: an accepted nested same-ID move picking B wins both ownership and delivery;
+        // the resumed outer XR move picking A must NOT overwrite B, and XR detach leaves B hovered.
+        events.length = 0;
+        nestedMode = "accept";
+        scene._inputManager._simulatePointerMove(pickA, { pointerId: 721, pointerType: "xr" }, xrOwner, xrSession);
+        expect((scene._inputManager as any)._meshUnderPointerId[721]).toBe(meshB);
+        expect(scene._inputManager._isHoverOwnedBy(721, xrOwner)).toBe(false);
+        expect(events).toEqual(["over:B"]);
+
+        scene._inputManager._simulatePointerOut(721, xrOwner);
+        expect((scene._inputManager as any)._meshUnderPointerId[721]).toBe(meshB);
+        expect(events).toEqual(["over:B"]);
+
+        scene.onPrePointerObservable.remove(reentryObserver);
+    });
+
+    it("reuses active-move slots in LIFO order and skips forwarded move context when utility scene has no pre-pointer listeners", () => {
+        const layer = createLayer("an overlay layer (the default)");
+        createBox("allocBox", scene);
+        const pick = scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+
+        const forwardSpy = vi.spyOn(layer.utilityLayerScene._inputManager, "_notifyForwardedPrePointerMove");
+        expect(layer.utilityLayerScene.onPrePointerObservable.hasObservers()).toBe(false);
+
+        scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        const firstSlot = (scene._inputManager as any)._activeMoves[0];
+        expect(firstSlot).toBeDefined();
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(1);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect(firstSlot.owner).toBeNull();
+
+        // Steady repeated moves reuse the exact same depth-0 slot without growing the array or calling forwarded context.
+        for (let i = 0; i < 5; i++) {
+            scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        }
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(1);
+        expect((scene._inputManager as any)._activeMoves[0]).toBe(firstSlot);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect(firstSlot.owner).toBeNull();
+        expect(forwardSpy).not.toHaveBeenCalled();
+
+        // Nested move allocates depth-1 once and pops in LIFO order back to depth 0.
+        let triggerNested = true;
+        const nestObs = scene.onPrePointerObservable.add((preInfo) => {
+            if (triggerNested && preInfo.type === PointerEventTypes.POINTERMOVE) {
+                triggerNested = false;
+                scene.simulatePointerMove(pick, { pointerId: 730, pointerType: "mouse" });
+            }
+        });
+        scene._inputManager._simulatePointerMove(pick, { pointerId: 730, pointerType: "xr" }, xrOwner, xrSession);
+        expect((scene._inputManager as any)._activeMoves).toHaveLength(2);
+        expect((scene._inputManager as any)._activeMoves[0]).toBe(firstSlot);
+        expect((scene._inputManager as any)._activeMoveDepth).toBe(0);
+        expect((scene._inputManager as any)._activeMoves[0].owner).toBeNull();
+        expect((scene._inputManager as any)._activeMoves[1].owner).toBeNull();
+
+        scene.onPrePointerObservable.remove(nestObs);
+        forwardSpy.mockRestore();
+        layer.dispose();
+    });
 });
