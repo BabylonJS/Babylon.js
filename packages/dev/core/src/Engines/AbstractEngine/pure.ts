@@ -14,3 +14,4 @@ export * from "./abstractEngine.views.pure";
 export * from "./abstractEngine.loadFile.pure";
 export * from "./abstractEngine.textureLoaders.pure";
 export * from "./abstractEngine.textureSelector.pure";
+export * from "./abstractEngine.lazyClear.pure";
