@@ -228,19 +228,7 @@ export class UtilityLayerRenderer implements IDisposable {
                 this.utilityLayerScene.pointerX = originalScene.pointerX;
                 this.utilityLayerScene.pointerY = originalScene.pointerY;
                 const pointerEvent = <IPointerEvent>prePointerInfo.event;
-                const handleSupersededMove = (): boolean => {
-                    const supersededStartGeneration = originalScene._inputManager._getSupersededActiveMoveStartGeneration(pointerEvent.pointerId);
-                    if (supersededStartGeneration === -1) {
-                        return false;
-                    }
-                    const hoverGeneration = this._forwardedHoverPointers.get(pointerEvent.pointerId);
-                    if (hoverGeneration !== undefined && hoverGeneration < supersededStartGeneration) {
-                        const notifyPublicOut = !this.onlyCheckPointerDownEvents && !this.utilityLayerScene.autoClearDepthAndStencil && !this.pickUtilitySceneFirst;
-                        this._retireForwardedHover(pointerEvent.pointerId, notifyPublicOut);
-                    }
-                    return true;
-                };
-                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE && handleSupersededMove()) {
+                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE && this._handleSupersededMove(pointerEvent.pointerId)) {
                     return;
                 }
                 if (originalScene.isPointerCaptured(pointerEvent.pointerId)) {
@@ -305,7 +293,7 @@ export class UtilityLayerRenderer implements IDisposable {
                         // Recheck outer-move supersession after utility-scene pre-pointer observers run: a lower
                         // overlay's pre-pointer listener can synchronously send a same-ID replacement move even after
                         // an upper overlay consumed this outer move, and resuming must not retire that new hover.
-                        if (handleSupersededMove()) {
+                        if (this._handleSupersededMove(pointerEvent.pointerId)) {
                             return;
                         }
                         if (claimedByUtilityPrePointer) {
@@ -667,6 +655,19 @@ export class UtilityLayerRenderer implements IDisposable {
                 UtilityLayerRenderer._DefaultKeepDepthUtilityLayer = null;
             }
         }
+    }
+
+    private _handleSupersededMove(pointerId: number): boolean {
+        const supersededStartGeneration = this.originalScene._inputManager._getSupersededActiveMoveStartGeneration(pointerId);
+        if (supersededStartGeneration === -1) {
+            return false;
+        }
+        const hoverGeneration = this._forwardedHoverPointers.get(pointerId);
+        if (hoverGeneration !== undefined && hoverGeneration < supersededStartGeneration) {
+            const notifyPublicOut = !this.onlyCheckPointerDownEvents && !this.utilityLayerScene.autoClearDepthAndStencil && !this.pickUtilitySceneFirst;
+            this._retireForwardedHover(pointerId, notifyPublicOut);
+        }
+        return true;
     }
 
     private _updateCamera() {

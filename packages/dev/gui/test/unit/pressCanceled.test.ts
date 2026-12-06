@@ -2025,6 +2025,91 @@ describe("GUI and a pointer up whose press was canceled", () => {
             spriteManager.dispose();
             manager.dispose();
         });
+
+        it("does not let a resumed XR move reclaim ownership when onMeshUnderPointerUpdatedObservable hands off the same pointer to another mesh", async () => {
+            const meshA = createBox("meshUpdatedHandoffA", scene);
+            meshA.computeWorldMatrix(true);
+            const heardA: string[] = [];
+            meshA.actionManager = new ActionManager(scene);
+            meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => heardA.push("over")));
+            meshA.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => heardA.push("out")));
+
+            const meshB = createBox("meshUpdatedHandoffB", scene);
+            meshB.position.x = 4;
+            meshB.computeWorldMatrix(true);
+            const heardB: string[] = [];
+            meshB.actionManager = new ActionManager(scene);
+            meshB.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => heardB.push("over")));
+            meshB.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => heardB.push("out")));
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("meshUpdatedHandoffPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "mesh-updated-handoff-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["mesh-updated-handoff-input"].id;
+
+            const pickB = scene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+            expect(pickB.pickedMesh).toBe(meshB);
+
+            let handedOff = false;
+            const updatedObs = scene.onMeshUnderPointerUpdatedObservable.add((info) => {
+                if (!handedOff && info.pointerId === pointerId && info.mesh === meshA) {
+                    handedOff = true;
+                    scene.simulatePointerMove(pickB, { pointerId, pointerType: "mouse" });
+                }
+            });
+
+            frame();
+            scene.onMeshUnderPointerUpdatedObservable.remove(updatedObs);
+
+            expect(handedOff).toBe(true);
+            expect(heardA).toEqual(["over", "out"]);
+            expect(heardB).toEqual(["over"]);
+            expect(scene.meshUnderPointer).toBe(meshB);
+            expect(scene._inputManager._hasHoverOwner(pointerId)).toBe(false);
+
+            // Detaching the XR pointer selection before session end must not clear the application-owned hover on B.
+            far.detach();
+            expect(heardA).toEqual(["over", "out"]);
+            expect(heardB).toEqual(["over"]);
+            expect(scene.meshUnderPointer).toBe(meshB);
+
+            end();
+            expect(heardB).toEqual(["over"]);
+            expect(scene.meshUnderPointer).toBe(meshB);
+
+            far.dispose();
+        });
     });
 
     describe("a parsed virtual keyboard", () => {
