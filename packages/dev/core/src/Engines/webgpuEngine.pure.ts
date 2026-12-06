@@ -888,6 +888,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     //------------------------------------------------------------------------------
     private _workingGlslangAndTintPromise: Nullable<Promise<void>> = null;
     private _initGeneration = 0;
+    private _publicInitWaiterGeneration = 0;
     private _contextLostRecovery: Nullable<{
         promise: Promise<void>;
         resolve: () => void;
@@ -912,16 +913,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         lost: boolean;
         lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
         notifyLost: () => void;
+        initGen: number;
     }> = null;
     private _pendingRecoveryAttempt: Nullable<{
         lost: boolean;
         lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>;
         notifyLost: () => void;
-    }> = null;
-    private _latestPublicInit: Nullable<{
-        promise: Promise<void>;
-        hasError: boolean;
-        error: unknown;
+        initGen: number;
     }> = null;
     private _lostDevices = new WeakSet<GPUDevice>();
 
@@ -1014,40 +1012,32 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             await this._initOnceAsync(glslangOptions, twgslOptions, recoveryAttempt, false);
             return;
         }
-        const startupPromise = this._initWithStartupRetryAsync(glslangOptions, twgslOptions);
-        const publicInit = {
-            promise: Promise.resolve(),
-            hasError: false,
-            error: undefined as unknown,
-        };
-        // Track the settled outcome on a chained promise so recovery awaiting a superseding public init
-        // resumes after the public init's own `await` continuation (and without creating unhandled rejections).
-        // eslint-disable-next-line github/no-then
-        publicInit.promise = startupPromise.then(
-            () => {},
-            (err) => {
-                publicInit.hasError = true;
-                publicInit.error = err;
+        const publicWaiterGen = ++this._publicInitWaiterGeneration;
+        // Serialize overlapping public initAsync() calls behind an active context-lost recovery so recovery
+        // remains the sole owner through full virtual initAsync() (including subclass post-super work),
+        // resource rebuild, and restoration notification before any subsequent public re-init runs.
+        while (this._contextLostRecovery) {
+            const activeRecovery = this._contextLostRecovery;
+            // eslint-disable-next-line no-await-in-loop, github/no-then
+            await activeRecovery.promise.catch(() => {});
+            if (this._isDisposed) {
+                return;
             }
-        );
-        this._latestPublicInit = publicInit;
-        try {
-            await startupPromise;
-        } finally {
-            if (this._latestPublicInit === publicInit && !this._contextLostRecovery) {
-                this._latestPublicInit = null;
+            if (this._publicInitWaiterGeneration !== publicWaiterGen) {
+                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
             }
         }
+        await this._initWithStartupRetryAsync(glslangOptions, twgslOptions, publicWaiterGen);
     }
 
-    private async _initWithStartupRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined): Promise<void> {
+    private async _initWithStartupRetryAsync(glslangOptions: GlslangOptions | undefined, twgslOptions: TwgslOptions | undefined, publicWaiterGen: number): Promise<void> {
         const maxAttempts = 5;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let notifyLost!: () => void;
             const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
                 notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
             });
-            const startupAttempt = { lost: false, lostPromise, notifyLost };
+            const startupAttempt = { lost: false, lostPromise, notifyLost, initGen: 0 };
             this._activeInitAttempts.add(startupAttempt);
 
             let lost = false;
@@ -1073,7 +1063,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             } finally {
                 this._activeInitAttempts.delete(startupAttempt);
             }
-            if (superseded) {
+            if (superseded || this._publicInitWaiterGeneration !== publicWaiterGen || (startupAttempt.initGen !== 0 && this._initGeneration !== startupAttempt.initGen)) {
                 throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
             }
             if (lost) {
@@ -1094,20 +1084,24 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const lostPromise = new Promise<typeof WebGPUEngine._RecoveryAttemptLost>((resolve) => {
                 notifyLost = () => resolve(WebGPUEngine._RecoveryAttemptLost);
             });
-            const recoveryAttempt = { lost: false, lostPromise, notifyLost };
+            const recoveryAttempt = { lost: false, lostPromise, notifyLost, initGen: 0 };
             this._recoveryAttempt = recoveryAttempt;
             this._pendingRecoveryAttempt = recoveryAttempt;
             this._activeInitAttempts.add(recoveryAttempt);
 
             try {
                 // Invoke virtual `this.initAsync(...)` so subclass overrides run on recovery, and await
-                // its completion without racing past post-super subclass work.
+                // its full completion (including post-super async setup) before rebuilding resources.
                 // eslint-disable-next-line no-await-in-loop
                 await this.initAsync(glslangOptions, twgslOptions);
                 if (this._isDisposed) {
                     return;
                 }
-                if (recoveryAttempt.lost || (this._device && this._lostDevices.has(this._device))) {
+                if (
+                    recoveryAttempt.lost ||
+                    (recoveryAttempt.initGen !== 0 && this._initGeneration !== recoveryAttempt.initGen) ||
+                    (this._device && this._lostDevices.has(this._device))
+                ) {
                     continue;
                 }
                 return;
@@ -1115,13 +1109,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 if (this._isDisposed) {
                     return;
                 }
-                if (err === WebGPUEngine._InitSuperseded) {
-                    // Fall through after finally to adopt the superseding public init.
-                } else if (err === WebGPUEngine._RecoveryAttemptLost || recoveryAttempt.lost) {
+                if (err === WebGPUEngine._RecoveryAttemptLost || err === WebGPUEngine._InitSuperseded || recoveryAttempt.lost) {
                     continue;
-                } else {
-                    throw err;
                 }
+                throw err;
             } finally {
                 this._activeInitAttempts.delete(recoveryAttempt);
                 if (this._pendingRecoveryAttempt === recoveryAttempt) {
@@ -1131,35 +1122,6 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                     this._recoveryAttempt = null;
                 }
             }
-            // An overlapping public `initAsync()` superseded recovery's own init attempt. Wait for the
-            // latest public init to finish so `_restoreEngineAfterContextLost` remains the single owner
-            // that rebuilds graphics resources and clears `_contextWasLost` on the winning device.
-            let publicInit = this._latestPublicInit;
-            if (!publicInit) {
-                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
-            }
-            while (publicInit) {
-                // eslint-disable-next-line no-await-in-loop
-                await publicInit.promise;
-                if (this._isDisposed) {
-                    return;
-                }
-                if (this._latestPublicInit && this._latestPublicInit !== publicInit) {
-                    publicInit = this._latestPublicInit;
-                    continue;
-                }
-                if (this._latestPublicInit === publicInit) {
-                    this._latestPublicInit = null;
-                }
-                if (publicInit.hasError) {
-                    throw publicInit.error;
-                }
-                if (!this._device || this._lostDevices.has(this._device)) {
-                    // The device installed by the public init was already lost; retry recovery.
-                    break;
-                }
-                return;
-            }
         }
         throw new Error("WebGPU device was lost repeatedly during initialization.");
     }
@@ -1167,18 +1129,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     private async _initOnceAsync(
         glslangOptions: GlslangOptions | undefined,
         twgslOptions: TwgslOptions | undefined,
-        attemptForThisInit: { lost: boolean; lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>; notifyLost: () => void },
+        attemptForThisInit: { lost: boolean; lostPromise: Promise<typeof WebGPUEngine._RecoveryAttemptLost>; notifyLost: () => void; initGen: number },
         isStartupRetry: boolean
     ): Promise<void> {
         (this.uniqueId as number) = WebGPUEngine._InstanceId++;
         this._glslangOptions = glslangOptions;
         this._twgslOptions = twgslOptions;
         const initGen = ++this._initGeneration;
-        // If a public init supersedes an in-flight recovery init attempt, wake recovery immediately so it
-        // hands device ownership to the public init instead of staying blocked on an abandoned probe/request.
-        if (this._recoveryAttempt && this._recoveryAttempt !== attemptForThisInit) {
-            this._recoveryAttempt.notifyLost();
-        }
+        attemptForThisInit.initGen = initGen;
         let inBaseInit = true;
         let acquiredDevice: Nullable<GPUDevice> = null;
         let isAcquiredDeviceLost = false;
@@ -6048,7 +6006,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
         this._recoveryAttempt = null;
         this._pendingRecoveryAttempt = null;
-        this._latestPublicInit = null;
+        this._publicInitWaiterGeneration++;
         this._settleContextLostRecovery?.(this._contextLostRecovery);
         this._clearQuad?.dispose();
         this._disposeWebGLUnpacker?.();

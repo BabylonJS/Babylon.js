@@ -1849,10 +1849,90 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(staleHoldBmp.close).toHaveBeenCalledTimes(1);
         holdEngine.dispose();
 
-        // 17. An overlapping public initAsync() during automatic recovery hands off to the winning device C while keeping
-        // `_restoreEngineAfterContextLost` as the single owner that rebuilds resources and clears `_contextWasLost`.
+        // 16b. If init #2 starts in the gap AFTER init #1's inner attempt rejects for device loss
+        // and BEFORE init #1's outer startup loop handles that rejection, init #1 must still reject
+        // as superseded without retrying and init #2 must complete without an extra device request.
+        let resolveGapALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveGapAProbe!: (bmp: ImageBitmap) => void;
+        const gapA = makeMockDevice(
+            "gapA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveGapALost = resolve;
+            }),
+            0
+        );
+        const gapB = makeMockDevice("gapB", new Promise(() => {}), 200);
+        let gapReqCount = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: gapA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => {
+                        gapReqCount++;
+                        if (gapReqCount === 1) {
+                            return gapA;
+                        }
+                        if (gapReqCount === 2) {
+                            return gapB;
+                        }
+                        return makeMockDevice(`unexpectedGap${gapReqCount}`, new Promise(() => {}), 200);
+                    }),
+                })),
+            },
+        });
+        const gapEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        stubEngineHooks(gapEngine);
+        let gapProbeCalls = 0;
+        vi.spyOn(gapEngine, "createImageBitmap").mockImplementation(() => {
+            gapProbeCalls++;
+            if (gapProbeCalls === 1) {
+                return new Promise<ImageBitmap>((resolve) => {
+                    resolveGapAProbe = resolve;
+                });
+            }
+            return Promise.resolve(createFakeBitmap(`gapProbe${gapProbeCalls}`));
+        });
+        let gapInit2: Promise<void> | undefined;
+        const origGapInitOnce = (gapEngine as any)._initOnceAsync.bind(gapEngine);
+        let hookedFirstGapOnce = false;
+        vi.spyOn(gapEngine as any, "_initOnceAsync").mockImplementation((...args: unknown[]) => {
+            const p = origGapInitOnce(...args) as Promise<void>;
+            if (!hookedFirstGapOnce) {
+                hookedFirstGapOnce = true;
+                return p.catch((err) => {
+                    // Start init #2 in the exact gap between inner loss rejection and outer retry handling.
+                    gapInit2 = gapEngine.initAsync();
+                    throw err;
+                });
+            }
+            return p;
+        });
+
+        const gapInit1 = gapEngine.initAsync();
+        await vi.waitFor(() => expect(gapProbeCalls).toBe(1));
+        resolveGapALost({ reason: "destroyed", message: "lost gapA before retry" } as GPUDeviceLostInfo);
+        await expect(gapInit1).rejects.toThrow("superseded");
+        expect(gapInit2).toBeDefined();
+        await gapInit2!;
+        expect((gapEngine as any)._device).toBe(gapB);
+        expect(gapReqCount).toBe(2);
+        const staleGapBmp = createFakeBitmap("staleGapA");
+        resolveGapAProbe(staleGapBmp);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(staleGapBmp.close).toHaveBeenCalledTimes(1);
+        gapEngine.dispose();
+
+        // 17. An overlapping public initAsync() during automatic recovery serializes behind recovery so
+        // `_restoreEngineAfterContextLost` awaits the full virtual `initAsync()` override (including a
+        // deferred post-super step), performs a single rebuild and restoration notification only after that
+        // post-super step completes, and then lets the serialized public initAsync() run cleanly onto C.
         let resolveOverlapALost!: (info: GPUDeviceLostInfo) => void;
         let resolveOverlapBProbe!: (bmp: ImageBitmap) => void;
+        let resolveOverlapBPostSuper!: () => void;
+        let resolveOverlapCPostSuper!: () => void;
         const overlapA = makeMockDevice(
             "overlapA",
             new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -1875,7 +1955,25 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 })),
             },
         });
-        const overlapEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        let postSuperCallCount = 0;
+        const postSuperStartedDevices: unknown[] = [];
+        class DeferredPostSuperWebGPUEngine extends WebGPUEngine {
+            public override async initAsync(glslangOptions?: any, twgslOptions?: any): Promise<void> {
+                await super.initAsync(glslangOptions, twgslOptions);
+                postSuperCallCount++;
+                postSuperStartedDevices.push((this as any)._device);
+                if (postSuperCallCount === 2) {
+                    await new Promise<void>((resolve) => {
+                        resolveOverlapBPostSuper = resolve;
+                    });
+                } else if (postSuperCallCount === 3) {
+                    await new Promise<void>((resolve) => {
+                        resolveOverlapCPostSuper = resolve;
+                    });
+                }
+            }
+        }
+        const overlapEngine = new DeferredPostSuperWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
         const overlapRebuildSpy = stubEngineHooks(overlapEngine);
         let overlapProbeCalls = 0;
         vi.spyOn(overlapEngine, "createImageBitmap").mockImplementation(() => {
@@ -1900,22 +1998,38 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         await vi.waitFor(() => expect(overlapProbeCalls).toBe(2));
         expect((overlapEngine as any)._contextWasLost).toBe(true);
 
-        // Start a public initAsync() while recovery is pending on B's probe: installs C and lets recovery finish the single rebuild.
-        await overlapEngine.initAsync();
-        await vi.waitFor(() => expect(overlapRestoredDevices).toEqual([overlapC]));
+        // Start an overlapping public initAsync() while recovery is pending on B's probe.
+        const overlappingPublicInit = overlapEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(overlapIdx).toBe(2);
+        expect(overlapRebuildSpy).toHaveBeenCalledTimes(0);
+        expect(overlapRestoredDevices).toEqual([]);
+
+        // Finish B's probe so recovery enters the subclass's deferred post-super step: still no rebuild or restore!
+        resolveOverlapBProbe(createFakeBitmap("overlapProbeB"));
+        await vi.waitFor(() => expect(postSuperCallCount).toBe(2));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(postSuperStartedDevices).toEqual([overlapA, overlapB]);
+        expect(overlapRebuildSpy).toHaveBeenCalledTimes(0);
+        expect(overlapRestoredDevices).toEqual([]);
+        expect((overlapEngine as any)._contextWasLost).toBe(true);
+        expect(overlapIdx).toBe(2);
+
+        // Complete B's post-super step: recovery rebuilds and notifies restoration once on B, then the serialized public init installs C.
+        resolveOverlapBPostSuper();
+        await vi.waitFor(() => expect(postSuperCallCount).toBe(3));
+        expect(overlapRestoredDevices).toEqual([overlapB]);
+        expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
         expect((overlapEngine as any)._device).toBe(overlapC);
         expect((overlapEngine as any)._contextWasLost).toBe(false);
         expect((overlapEngine as any)._contextLostRecovery).toBeNull();
-        expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
-        expect(overlapIdx).toBe(3);
 
-        // Settling B's abandoned probe late does not trigger another rebuild or restore.
-        const staleOverlapBmp = createFakeBitmap("staleOverlapB");
-        resolveOverlapBProbe(staleOverlapBmp);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(staleOverlapBmp.close).toHaveBeenCalledTimes(1);
+        resolveOverlapCPostSuper();
+        await overlappingPublicInit;
+        expect((overlapEngine as any)._device).toBe(overlapC);
         expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
-        expect(overlapRestoredDevices).toEqual([overlapC]);
+        expect(overlapRestoredDevices).toEqual([overlapB]);
+        expect(overlapIdx).toBe(3);
         overlapEngine.dispose();
 
         // 18. WebGPUClearQuad retires its Effect through full lifecycle across repeated recovery (with real `_rebuildEffects`),
