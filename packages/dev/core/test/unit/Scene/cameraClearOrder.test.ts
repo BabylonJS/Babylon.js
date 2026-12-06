@@ -2419,6 +2419,67 @@ describe("Clear of a camera's target", () => {
             }
         });
 
+        // When a gather-stage step renders two nested cameras on the same scene (the first consumes the outer clear, and the
+        // second renders into a different output target or leaves the same wrapper on a different LOD with no later RTTs),
+        // the outer invocation preserves its consumed flag and recorded subresource so the outer camera still clears once and
+        // draws into its own output subresource.
+        it("preserves the outer consumed-clear flag and recorded subresource across two nested camera renders in the gather stage", () => {
+            const textureCamera = scene.activeCameras![1];
+            textureCamera.customRenderTargets = [];
+            const firstNested = new FreeCamera("gather nested 1", new Vector3(0, 0, -5), scene);
+            const secondNested = new FreeCamera("gather nested 2", new Vector3(0, 0, -5), scene);
+            const secondTarget = Name(new RenderTargetTexture("secondNestedTarget", 32, scene), "secondNestedTarget");
+            secondNested.outputRenderTarget = secondTarget;
+            output.clearColor = new Color4(0.5, 0, 0, 1);
+            vi.mocked(engine.clear).mockImplementation((color) => {
+                if (Bound() === "output") {
+                    events.push(`clear output with ${color?.r}`);
+                }
+            });
+            const observedDrawLods: number[] = [];
+            scene.onBeforeDrawPhaseObservable.add(() => {
+                if (scene.activeCamera === textureCamera) {
+                    observedDrawLods.push(engine._currentRenderTargetLodLevel);
+                }
+            });
+            let changeLodAfterSecond = false;
+            scene._gatherActiveCameraRenderTargetsStage.registerStep(0, scene as any, () => {
+                if (scene.activeCamera === textureCamera) {
+                    const prevAutoClear = scene.autoClear;
+                    scene.autoClear = false;
+                    try {
+                        // First nested render reuses and consumes the outer camera's deferred clear
+                        scene._renderForCamera(firstNested, undefined, false);
+                        // Second nested render runs after _clearDeferred is already false and leaves secondTarget bound
+                        scene._renderForCamera(secondNested, undefined, true);
+                        if (changeLodAfterSecond) {
+                            (engine as AbstractEngine).bindFramebuffer(output.renderTarget!, 0, undefined, undefined, undefined, 1, 0);
+                        }
+                    } finally {
+                        scene.autoClear = prevAutoClear;
+                        scene._activeCamera = textureCamera;
+                    }
+                }
+            });
+
+            expect(scene._cameraDrawRenderTargetStage.length).toBe(0);
+            for (const changeLod of [false, true]) {
+                changeLodAfterSecond = changeLod;
+                observedDrawLods.length = 0;
+                const frameEvents = RenderFrame().filter((event) => event.startsWith("clear") || event.startsWith("draw"));
+                expect(frameEvents).toEqual([
+                    "draw canvas camera into canvas",
+                    "clear output with 0.5",
+                    "draw gather nested 1 into output",
+                    "draw gather nested 2 into secondNestedTarget",
+                    "draw texture camera into output",
+                ]);
+                expect(observedDrawLods).toEqual([0, 0]);
+                engine.endFrame();
+            }
+            secondTarget.dispose();
+        });
+
         // On the eager-clear path (no clear was deferred and no render target ran), a scratch target left bound by
         // onBeforeCameraRenderObservable stays bound into onAfterRenderTargetsRenderObservable so a second observer can restore it.
         it("preserves a scratch framebuffer bound in onBeforeCameraRenderObservable into onAfterRenderTargetsRenderObservable on the eager-clear path", () => {

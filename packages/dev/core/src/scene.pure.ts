@@ -6204,56 +6204,63 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // before it runs (an earlier one may change whether it draws).
         // Whether the camera's target must be bound again before the camera draws
         let needRebind = false;
+        const prevDeferredClearConsumed = this._deferredClearConsumed;
+        const prevDeferredClearTarget = this._deferredClearTarget;
+        const prevDeferredClearLayer = this._deferredClearLayer;
+        const prevDeferredClearLodLevel = this._deferredClearLodLevel;
         this._deferredClearConsumed = false;
-        if ((!bindFrameBuffer || this._useCurrentFrameBuffer) && engine._onFramebufferBound) {
-            engine._onFramebufferBound(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
-        }
-        if (!this.prePass && bindFrameBuffer) {
-            const deferClear = !(
-                engine.snapshotRendering ||
-                // no render target renders: deferring the clear cannot help
-                !this.renderTargetsEnabled ||
-                // the target bound by the caller would not be bound again after the render targets
-                this._useCurrentFrameBuffer ||
-                !this._cameraClearMayWait(camera) ||
-                this._transformObserversMayDrawIntoCameraTarget(camera) ||
-                this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable) ||
-                this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
-                this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
-                this._particlesObserversMayDraw() ||
-                this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable) ||
-                this._nodeObserversMayDraw()
-            );
-            let skipInitialClear = true;
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                skipInitialClear = camera.outputRenderTarget.skipInitialClear;
-                if (this.autoClear) {
-                    this._defaultFrameBufferCleared = false;
-                    camera.outputRenderTarget.skipInitialClear = false;
-                }
-            }
-            this._cameraClearRecorded = false;
-            this._recordingCameraClear = deferClear;
-            this._deferredClearTarget = null;
-            const onFramebufferBound = engine._onFramebufferBound;
-            if (deferClear) {
-                // records the target, layer and level the camera binds
-                engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
-            }
-            try {
-                this._bindFrameBuffer(this._activeCamera);
-            } finally {
-                this._recordingCameraClear = false;
-                engine._onFramebufferBound = onFramebufferBound;
-            }
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                camera.outputRenderTarget.skipInitialClear = skipInitialClear;
-            }
-            // nothing to issue later if nothing was to be cleared
-            this._clearDeferred = this._cameraClearRecorded;
-        }
-
+        this._deferredClearTarget = null;
+        this._deferredClearLayer = 0;
+        this._deferredClearLodLevel = 0;
         try {
+            if ((!bindFrameBuffer || this._useCurrentFrameBuffer) && engine._onFramebufferBound) {
+                engine._onFramebufferBound(engine._currentRenderTarget, engine._currentRenderTargetLayer, engine._currentRenderTargetLodLevel);
+            }
+            if (!this.prePass && bindFrameBuffer) {
+                const deferClear = !(
+                    engine.snapshotRendering ||
+                    // no render target renders: deferring the clear cannot help
+                    !this.renderTargetsEnabled ||
+                    // the target bound by the caller would not be bound again after the render targets
+                    this._useCurrentFrameBuffer ||
+                    !this._cameraClearMayWait(camera) ||
+                    this._transformObserversMayDrawIntoCameraTarget(camera) ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeCameraRenderObservable) ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeActiveMeshesEvaluationObservable) ||
+                    this._mayDrawIntoCameraTarget(this.onAfterActiveMeshesEvaluationObservable) ||
+                    this._particlesObserversMayDraw() ||
+                    this._mayDrawIntoCameraTarget(this.onBeforeRenderTargetsRenderObservable) ||
+                    this._nodeObserversMayDraw()
+                );
+                let skipInitialClear = true;
+                if (camera._renderingMultiview && camera.outputRenderTarget) {
+                    skipInitialClear = camera.outputRenderTarget.skipInitialClear;
+                    if (this.autoClear) {
+                        this._defaultFrameBufferCleared = false;
+                        camera.outputRenderTarget.skipInitialClear = false;
+                    }
+                }
+                this._cameraClearRecorded = false;
+                this._recordingCameraClear = deferClear;
+                this._deferredClearTarget = null;
+                const onFramebufferBound = engine._onFramebufferBound;
+                if (deferClear) {
+                    // records the target, layer and level the camera binds
+                    engine._onFramebufferBound = this._chainFramebufferBoundListener(onFramebufferBound, this._issueDeferredClearOnBind);
+                }
+                try {
+                    this._bindFrameBuffer(this._activeCamera);
+                } finally {
+                    this._recordingCameraClear = false;
+                    engine._onFramebufferBound = onFramebufferBound;
+                }
+                if (camera._renderingMultiview && camera.outputRenderTarget) {
+                    camera.outputRenderTarget.skipInitialClear = skipInitialClear;
+                }
+                // nothing to issue later if nothing was to be cleared
+                this._clearDeferred = this._cameraClearRecorded;
+            }
+
             this.updateTransformMatrix();
 
             // A matrix observer may have changed what a before-camera observer does (dirtied a GUI texture, which then renders)
@@ -6436,10 +6443,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._issueRecordedCameraClear();
             }
         } finally {
-            // Discard any unissued deferred clear if this camera invocation aborted before issuing it
+            // Discard any unissued deferred clear if this camera invocation aborted before issuing it,
+            // and restore any outer invocation's consumed-clear flag and recorded subresource across nested renders.
             this._clearDeferred = false;
-            this._deferredClearConsumed = false;
-            this._deferredClearTarget = null;
+            this._deferredClearConsumed = prevDeferredClearConsumed;
+            this._deferredClearTarget = prevDeferredClearTarget;
+            this._deferredClearLayer = prevDeferredClearLayer;
+            this._deferredClearLodLevel = prevDeferredClearLodLevel;
         }
 
         this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
