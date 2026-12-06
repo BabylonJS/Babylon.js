@@ -120,6 +120,8 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
     public readonly _onSessionCleanupObservable = new Observable<void>();
     // The pointer ids given to the controllers of the XR features (see _allocatePointerId)
     private static _NextPointerId = 200;
+    // Pointer ids used during the current XR session so hover owners can retire them when the session ends.
+    private readonly _sessionPointerIds = new Set<number>();
     // The frame observers of the runInXRFrame callbacks the current session queued (see runInXRFrame), in their places among
     // the other frame observers: the session's end removes those that have not run, so that none reaches a frame of a later
     // session. Weak: an observer that has run is removed from the frame observable, and from here with it.
@@ -516,6 +518,17 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
                 } catch (error) {
                     failure ||= { error };
                 }
+                if (this._sessionPointerIds.size > 0) {
+                    const sessionPointerIds = Array.from(this._sessionPointerIds);
+                    this._sessionPointerIds.clear();
+                    for (const pointerId of sessionPointerIds) {
+                        try {
+                            this.scene._inputManager._simulatePointerOut(pointerId);
+                        } catch (error) {
+                            failure ||= { error };
+                        }
+                    }
+                }
                 if (failure) {
                     throw failure.error;
                 }
@@ -842,7 +855,18 @@ export class WebXRSessionManager implements IDisposable, IWebXRRenderTargetTextu
      * @internal
      */
     public _allocatePointerId(): number {
-        return WebXRSessionManager._NextPointerId++;
+        const id = WebXRSessionManager._NextPointerId++;
+        this._sessionPointerIds.add(id);
+        return id;
+    }
+
+    /**
+     * Records a feature-allocated pointer id as belonging to the active XR session so its hover is retired when the session ends.
+     * @param pointerId the pointer id
+     * @internal
+     */
+    public _registerSessionPointerId(pointerId: number): void {
+        this._sessionPointerIds.add(pointerId);
     }
 
     /**

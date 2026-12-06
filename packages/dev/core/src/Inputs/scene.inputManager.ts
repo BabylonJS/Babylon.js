@@ -1,4 +1,4 @@
-import { type EventState, type Observable, type Observer } from "../Misc/observable";
+import { EventState, Observable, type Observer } from "../Misc/observable";
 import { PointerInfoPre, PointerInfo, PointerEventTypes } from "../Events/pointerEvents";
 import { type Nullable } from "../types";
 import { AbstractActionManager } from "../Actions/abstractActionManager";
@@ -121,6 +121,12 @@ export class InputManager {
     // it) until the simulated pointer up or cancel that ends it: its pointer type and its owner, the object that dispatched
     // it, if any (see _simulatePointerDown). The record's identity tells the press apart from a later press of the same pointer.
     private _simulatedPresses = new Map<number, { pointerType: string; owner: Nullable<object> }>();
+    /**
+     * Notified with a pointer id when a simulated pointer leaves whatever it hovers without moving onto anything (see
+     * _simulatePointerOut): every hover owner other than the scene (a utility layer, a GUI) forgets that pointer's hover.
+     * @internal
+     */
+    public readonly _onSimulatedPointerOutObservable = new Observable<number>();
     // The meshes the cancels being dispatched began on, outermost first, while their pre-pointer observers run: a mesh
     // removed from the scene meanwhile is dropped here as well (see _invalidateMesh), so its cancel does not notify it.
     private _cancelingPressedMeshes: Array<Nullable<AbstractMesh>> = [];
@@ -662,6 +668,50 @@ export class InputManager {
     }
 
     /**
+     * Ends a simulated pointer's hover everywhere, without a pick (Pointer Events: pointerout): the mesh it is over hears that
+     * it left (OnPointerOutTrigger), and so does every other hover owner (see _onSimulatedPointerOutObservable). Used when an
+     * input stops driving a pointer that hovers something, e.g. an XR controller that pulls away, detaches, or ends its session.
+     * Each owner is told even if an earlier one throws; the first error surfaces afterwards.
+     * @param pointerId the pointer
+     * @internal
+     */
+    public _simulatePointerOut(pointerId: number): void {
+        let failure: Nullable<{ error: unknown }> = null;
+        if (this._meshUnderPointerId[pointerId]) {
+            try {
+                this.setPointerOverMesh(null, pointerId);
+            } catch (error) {
+                failure = { error };
+            }
+        }
+        const observable = this._onSimulatedPointerOutObservable;
+        if (observable.hasObservers()) {
+            const state = new EventState(-1);
+            state.lastReturnValue = pointerId;
+            for (const observer of observable.observers.slice()) {
+                if (observer._willBeUnregistered) {
+                    continue;
+                }
+                if (observer.unregisterOnNextCall) {
+                    observable.remove(observer);
+                }
+                try {
+                    if (observer.scope) {
+                        state.lastReturnValue = observer.callback.apply(observer.scope, [pointerId, state]);
+                    } else {
+                        state.lastReturnValue = observer.callback(pointerId, state);
+                    }
+                } catch (error) {
+                    failure ||= { error };
+                }
+            }
+        }
+        if (failure) {
+            throw failure.error;
+        }
+    }
+
+    /**
      * Forgets what a pointer's simulated press began on.
      * @param pointerId the pointer
      */
@@ -679,6 +729,7 @@ export class InputManager {
         this._simulatedPressedMeshes.clear();
         this._simulatedPressedSpritePicks.clear();
         this._simulatedPresses.clear();
+        this._onSimulatedPointerOutObservable.clear();
     }
 
     /**

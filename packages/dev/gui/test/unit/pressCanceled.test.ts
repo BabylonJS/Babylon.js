@@ -484,6 +484,38 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(control.isActiveNearInteraction).toBe(false);
             manager.dispose();
         });
+
+        it("preserves the outer canceled no-toggle guard when a release observer triggers a nested click", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const control = new TouchButton3D("nestedToggleButton", createBox("nestedToggleBox", utilityLayerScene));
+            control.isToggleButton = true;
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+
+            let toggles = 0;
+            control.onToggleObservable.add(() => toggles++);
+
+            const xrPointer = { pointerId: 308, pointerType: "xr" };
+            const mousePointer = { pointerId: 1, pointerType: "mouse" };
+            const onControl = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+
+            // Press with XR pointer, then during its canceled release synchronously click with mouse
+            scene.simulatePointerMove(onControl, xrPointer);
+            scene.simulatePointerDown(onControl, xrPointer);
+            const nestedObserver = control.onPointerUpObservable.addOnce(() => {
+                scene.simulatePointerDown(onControl, mousePointer);
+                scene.simulatePointerUp(onControl, mousePointer);
+            });
+
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), xrPointer);
+            control.onPointerUpObservable.remove(nestedObserver);
+
+            // Only the nested mouse click toggles once; the outer canceled release must not also toggle
+            expect(toggles).toBe(1);
+            expect(control.isToggled).toBe(true);
+            manager.dispose();
+        });
     });
 
     describe("GUI3D hover", () => {
@@ -751,6 +783,198 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(manager._lastControlDown[xrPointer.pointerId]).toBeUndefined();
             expect((manager.utilityLayer as any)._overlayPresses.size).toBe(0);
             expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
+            manager.dispose();
+        });
+
+        it.each([
+            { name: "pulls away to a miss on the next near-interaction frame", removeController: false },
+            { name: "is removed while hovering", removeController: true },
+        ])("clears TouchButton3D near-contact state when a hover-only near pointer $name", async ({ removeController }) => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const collisionMesh = createBox("touchCollision", utilityLayerScene);
+            const control = new TouchButton3D("hoverOnlyTouch", collisionMesh);
+            control.collidableFrontDirection = new Vector3(0, 0, -1);
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            collisionMesh.computeWorldMatrix(true);
+            collisionMesh.isNearPickable = true;
+
+            const heard: string[] = [];
+            control.onPointerEnterObservable.add(() => heard.push("enter"));
+            control.onPointerOutObservable.add(() => heard.push("out"));
+            control.onPointerUpObservable.add(() => heard.push("up"));
+            control.onPointerClickObservable.add(() => heard.push("click"));
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("nearHoverPointer", scene);
+            controllerPointer.position.set(0, 0, -0.7);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            controllerPointer.computeWorldMatrix(true);
+            const input = {
+                uniqueId: "near-hover-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: {
+                    getComponent: () => null,
+                    getMainComponent: () => ({ changes: {}, onButtonStateChangedObservable: new Observable<any>() }),
+                },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const near = new WebXRNearInteraction(sessionManager, {
+                xrInput,
+                useUtilityLayer: true,
+                customUtilityLayerScene: utilityLayerScene,
+            });
+            near.attach();
+            const controllerData = (near as any)._controllers["near-hover-input"];
+            controllerData.touchCollisionMesh.isPickable = false;
+            controllerData.touchCollisionMesh.position.set(0, 0, -0.7);
+
+            // Frame 1: hover sphere hits the button in front (within hover radius, outside touch radius)
+            let hoverHits = true;
+            vi.spyOn(near as any, "_pickWithSphere").mockImplementation((_cd: any, radius: number, targetScene: Scene) => {
+                const pick = new PickingInfo();
+                // Only hit on the hover pass (larger radius) in the utility scene, never the touch pass
+                if (hoverHits && targetScene === utilityLayerScene && radius > 0.05) {
+                    pick.hit = true;
+                    pick.pickedMesh = collisionMesh;
+                    pick.pickedPoint = new Vector3(0, 0, -0.5);
+                    pick.originMesh = controllerData.touchCollisionMesh;
+                    pick.distance = 0.08;
+                }
+                return pick;
+            });
+
+            frame();
+            expect(control.isActiveNearInteraction).toBe(true);
+            expect(heard).toEqual(["enter"]);
+            expect(manager._lastControlOver[controllerData.id]).toBe(control);
+            expect(manager._lastControlOverGeneration[controllerData.id]).toBeDefined();
+
+            if (removeController) {
+                xrInput.onControllerRemovedObservable.notifyObservers(input);
+            } else {
+                hoverHits = false;
+                frame();
+            }
+
+            expect(control.isActiveNearInteraction).toBe(false);
+            expect(heard).toEqual(["enter", "out"]);
+            expect(manager._lastControlOver[controllerData.id]).toBeUndefined();
+            expect(manager._lastControlOverGeneration[controllerData.id]).toBeUndefined();
+
+            end();
+            near.dispose();
+            manager.dispose();
+        });
+
+        it("retires hover-only far XR controllers across session end and re-entry without accumulating generations while keeping the same-ID replacement guard", async () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const control = new MeshButton3D(createBox("sessionHoverButton", utilityLayerScene), "sessionHoverButton");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+
+            const heard: string[] = [];
+            control.onPointerEnterObservable.add(() => heard.push("enter"));
+            control.onPointerOutObservable.add(() => heard.push("out"));
+
+            const controllerPointer = new TransformNode("farHoverPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "far-hover-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+
+            const seenPointerIds = new Set<number>();
+            for (let sessionIndex = 0; sessionIndex < 3; sessionIndex++) {
+                const { end } = await startSession();
+                far.attach();
+                sessionManager.onXRSessionEnded.addOnce(() => far.detach());
+
+                const pointerId: number = (far as any)._controllers["far-hover-input"].id;
+                seenPointerIds.add(pointerId);
+
+                // Hover only: no trigger press
+                frame();
+                expect(manager._lastControlOver[pointerId]).toBe(control);
+                expect(manager._lastControlOverGeneration[pointerId]).toBeDefined();
+
+                // End XR session without pressing or moving off the control
+                end();
+                expect(manager._lastControlOver[pointerId]).toBeUndefined();
+                expect(manager._lastControlOverGeneration[pointerId]).toBeUndefined();
+                expect(Object.keys(manager._lastControlOver)).toHaveLength(0);
+                expect(Object.keys(manager._lastControlOverGeneration)).toHaveLength(0);
+            }
+
+            expect(seenPointerIds.size).toBe(3);
+            expect(heard).toEqual(["enter", "out", "enter", "out", "enter", "out"]);
+
+            // Same-ID replacement guard still protects a replacement hover started synchronously inside a mobile-XR pointer up
+            const previousIsMobile = scene.getEngine().hostInformation.isMobile;
+            scene.getEngine().hostInformation.isMobile = true;
+            try {
+                const sameIdPointer = { pointerId: 777, pointerType: "xr" };
+                const onControl = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                scene.simulatePointerMove(onControl, sameIdPointer);
+                scene.simulatePointerDown(onControl, sameIdPointer);
+                const replacementObserver = control.onPointerUpObservable.addOnce(() => {
+                    scene.simulatePointerMove(onControl, sameIdPointer);
+                });
+                scene.simulatePointerUp(onControl, sameIdPointer);
+                control.onPointerUpObservable.remove(replacementObserver);
+
+                expect(manager._lastControlOver[sameIdPointer.pointerId]).toBe(control);
+                expect(manager._lastControlOverGeneration[sameIdPointer.pointerId]).toBeDefined();
+            } finally {
+                scene.getEngine().hostInformation.isMobile = previousIsMobile;
+            }
+
+            far.dispose();
             manager.dispose();
         });
     });

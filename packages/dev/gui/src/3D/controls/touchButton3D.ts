@@ -251,11 +251,12 @@ export class TouchButton3D extends Button3D {
         if (this._nearPointerIds.delete(pointerId) && this._nearPointerIds.size === 0) {
             this._isNearPressed = false;
         }
+        const previousPointerUpToggles = this._pointerUpToggles;
         this._pointerUpToggles = notifyClick;
         try {
             super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);
         } finally {
-            this._pointerUpToggles = true;
+            this._pointerUpToggles = previousPointerUpToggles;
         }
     }
 

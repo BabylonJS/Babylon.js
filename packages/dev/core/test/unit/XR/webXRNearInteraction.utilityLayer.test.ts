@@ -1033,6 +1033,7 @@ describe("WebXRNearInteraction and the default utility layer", () => {
 
             const events: string[] = [];
             const grabFailure = new Error("grab down listener failed");
+            const cancelFailure = new Error("canceled up listener failed");
             let sawGrabDown = false;
             const downObserver = scene.onPointerObservable.add((pi) => {
                 if ((pi.event as IPointerEvent).pointerId !== pointerId) {
@@ -1047,10 +1048,12 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 }
                 if (pi.type === PointerEventTypes.POINTERUP) {
                     events.push((pi.event as IPointerEvent)._pressCanceled ? "up-canceled" : "up");
+                    throw cancelFailure;
                 }
             });
 
-            // Trigger squeeze while already touching the grabbable mesh
+            // Trigger squeeze while already touching the grabbable mesh: cancellation must still run, while the original
+            // grab-down error surfaces instead of being masked by the secondary canceled-up error.
             expect(() => {
                 frame.squeeze(true);
             }).toThrow(grabFailure);

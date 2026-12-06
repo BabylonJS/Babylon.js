@@ -203,6 +203,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             screenCoordinates?: { x: number; y: number };
             pointerDownTriggered?: boolean;
             finalPointerUpTriggered?: boolean;
+            hoverPointerActive?: boolean;
             // teardown support: set when the controller is detached, so a second detach does not tear it down again
             detached?: boolean;
             teardownObserver?: Nullable<Observer<Scene>>;
@@ -346,8 +347,16 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             return false;
         }
         const keys = Object.keys(this._controllers);
+        let failure: Nullable<{ error: unknown }> = null;
         for (const controllerId of keys) {
-            this._detachController(controllerId);
+            try {
+                this._detachController(controllerId);
+            } catch (error) {
+                failure ||= { error };
+            }
+        }
+        if (failure) {
+            throw failure.error;
         }
 
         return true;
@@ -699,6 +708,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                 timer = 0;
             }
 
+            controllerData.hoverPointerActive = true;
             this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
 
             oldPick = controllerData.pick;
@@ -738,6 +748,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
                     this._scene.simulatePointerUp(controllerData.pick, pointerEventInit);
                 }
             } else {
+                controllerData.hoverPointerActive = true;
                 this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
             }
         });
@@ -766,6 +777,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             (<StandardMaterial>controllerData.selectionMesh.material).disableLighting = this.disableSelectionMeshLighting;
 
             if (controllerData.pick) {
+                controllerData.hoverPointerActive = true;
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
                 this._scene.simulatePointerMove(controllerData.pick, pointerEventInit);
             }
@@ -899,6 +911,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             }
         }
 
+        let failure: Nullable<{ error: unknown }> = null;
         if (!controllerData.finalPointerUpTriggered && controllerData.pointerDownTriggered) {
             // Stay safe and fire a pointerup, in case it wasn't already triggered
             const pointerEventInit: PointerEventInit = {
@@ -907,9 +920,33 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             };
             this._xrSessionManager.runInXRFrame(() => {
                 this._augmentPointerInit(pointerEventInit, controllerData.id, controllerData.screenCoordinates);
-                this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
+                let frameFailure: Nullable<{ error: unknown }> = null;
+                try {
+                    this._scene.simulatePointerUp(controllerData.pick || new PickingInfo(), pointerEventInit);
+                } catch (error) {
+                    frameFailure = { error };
+                }
                 controllerData.finalPointerUpTriggered = true;
+                if (controllerData.hoverPointerActive) {
+                    controllerData.hoverPointerActive = false;
+                    try {
+                        this._scene._inputManager._simulatePointerOut(controllerData.id);
+                    } catch (error) {
+                        frameFailure ||= { error };
+                    }
+                }
+                if (frameFailure) {
+                    throw frameFailure.error;
+                }
             });
+        }
+        if (controllerData.hoverPointerActive && (!controllerData.pointerDownTriggered || controllerData.finalPointerUpTriggered)) {
+            controllerData.hoverPointerActive = false;
+            try {
+                this._scene._inputManager._simulatePointerOut(controllerData.id);
+            } catch (error) {
+                failure ||= { error };
+            }
         }
         if (this._xrSessionManager.inXRSession) {
             // During a session, dispose the meshes on the next frame rather than in the middle of this one.
@@ -920,6 +957,9 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
             // Once the session is over, no further frame is guaranteed: an application may stop its render loop on exit
             // while keeping the scene for the next session. Dispose now so the meshes and their materials are not held.
             this._disposeDetachedController(xrControllerUniqueId, controllerData);
+        }
+        if (failure) {
+            throw failure.error;
         }
     }
 
