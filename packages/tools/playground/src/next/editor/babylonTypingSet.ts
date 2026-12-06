@@ -61,21 +61,19 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
 }
 
 function NormalizeModuleSpecifier(specifier: string): string {
-    return specifier.replace(/\.js$/, "").replace(/\/index$/, "");
+    return specifier
+        .replace(/\.js$/, "")
+        .replace(/\/index$/, "")
+        .replace(/\.pure$/, "");
 }
 
 function GetModuleSpecifierVariants(specifier: string): readonly string[] {
     const normalized = NormalizeModuleSpecifier(specifier);
-    return [normalized, `${normalized}.js`, `${normalized}/index`, `${normalized}/index.js`];
+    return [normalized, `${normalized}.js`, `${normalized}/index`, `${normalized}/index.js`, `${normalized}.pure`, `${normalized}.pure.js`];
 }
 
-function IsKnownBabylonMapping(specifier: string, mapping: string, baseUrl: string): boolean {
-    const babylonPackage = BabylonPackages.find(([packageName]) => packageName === specifier);
-    if (!babylonPackage) {
-        return false;
-    }
+function IsKnownBabylonMapping(bundleName: string, mapping: string, baseUrl: string): boolean {
     const normalizedMapping = baseUrl.startsWith("//") ? mapping.replace(/^https?:/, "") : mapping;
-    const bundleName = babylonPackage[2];
     return normalizedMapping === `${baseUrl}/${bundleName}` || normalizedMapping === `${baseUrl}/esm/${bundleName}`;
 }
 
@@ -84,12 +82,19 @@ function GetExcludedModuleSpecifiers(runtime: RuntimeProfile, imports: Readonly<
         return [];
     }
     return Object.entries(imports)
-        .filter(
-            ([specifier, mapping]) =>
-                BabylonPackages.some(([packageName]) => specifier === packageName || specifier.startsWith(`${packageName}/`)) && !IsKnownBabylonMapping(specifier, mapping, baseUrl)
+        .filter(([specifier, mapping]) =>
+            BabylonPackages.some(
+                ([packageName, , bundleName]) =>
+                    (specifier === packageName || (specifier.startsWith(`${packageName}/`) && !specifier.endsWith("/") && !specifier.includes("*"))) &&
+                    !IsKnownBabylonMapping(bundleName, mapping, baseUrl)
+            )
         )
         .map(([specifier]) => specifier)
         .sort();
+}
+
+function CreateTypingKey(runtime: RuntimeProfile, baseUrl: string, excludedModuleSpecifiers: readonly string[]): string {
+    return JSON.stringify([runtime, baseUrl, excludedModuleSpecifiers]);
 }
 
 /**
@@ -112,7 +117,7 @@ export function GetBabylonTypingSetKey(
     if (runtime === "esm-module" || baseUrl === undefined) {
         return undefined;
     }
-    return `${runtime}:${baseUrl}:${GetExcludedModuleSpecifiers(runtime, imports, baseUrl).map(encodeURIComponent).join(",")}`;
+    return CreateTypingKey(runtime, baseUrl, GetExcludedModuleSpecifiers(runtime, imports, baseUrl));
 }
 
 function GetModuleNamespace(packageName: string, devPackageName: Parameters<typeof GetPackageNamespace>[0], specifier: string): string {
@@ -147,7 +152,7 @@ function CreateModuleDeclarations(excludedModuleSpecifiers: readonly string[]): 
     });
     for (const specifier of excluded) {
         if (BabylonPackages.some(([packageName]) => specifier.startsWith(`${packageName}/`))) {
-            declarations.push(`declare module "${specifier}" {}`);
+            declarations.push(`declare module ${JSON.stringify(specifier)} {}`);
         }
     }
     return declarations.join("\n");
@@ -177,7 +182,7 @@ export function GetBabylonTypingSet(
     const declarationUrls = DeclarationPaths.map((path) => `${baseUrl}/${path}`);
     declarationUrls.push("https://assets.babylonjs.com/generated/Assets.d.ts");
     return {
-        key: `${runtime}:${baseUrl}:${excludedModuleSpecifiers.map(encodeURIComponent).join(",")}`,
+        key: CreateTypingKey(runtime, baseUrl, excludedModuleSpecifiers),
         declarationUrls,
         runtimeDeclarations: `${runtime === "classic" ? `${ClassicGlobals}\n` : ""}${CreateModuleDeclarations(excludedModuleSpecifiers)}`,
         local: framework.channel === "local",

@@ -29,6 +29,7 @@ describe("GetBabylonTypingSet", () => {
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer.js" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/axesViewer/index.js" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/physicsViewer.pure" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/*" { export = BABYLON.Debug; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces" { export = BABYLON.GLTF2.Loader; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces.js" { export = BABYLON.GLTF2.Loader; }');
@@ -72,12 +73,17 @@ describe("GetBabylonTypingSet", () => {
         const typingSet = GetBabylonTypingSet(
             "classic",
             { channel: "stable", version: "9.1.2" },
-            { "@babylonjs/core/Meshes/meshBuilder": "https://example.com/mesh-builder-shim.js" }
+            {
+                "@babylonjs/core/Meshes/meshBuilder": "https://example.com/mesh-builder-shim.js",
+                "@babylonjs/core/Debug/physicsViewer.pure": "https://cdn.babylonjs.com/v9.1.2/esm/babylon.esm.js",
+            }
         )!;
 
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core" { export = BABYLON; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/*" { export = BABYLON; }');
         expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Meshes/meshBuilder" {}');
+        expect(typingSet.runtimeDeclarations).toContain('declare module "@babylonjs/core/Debug/physicsViewer.pure" { export = BABYLON.Debug; }');
+        expect(typingSet.runtimeDeclarations).not.toContain('declare module "@babylonjs/core/Debug/physicsViewer.pure" {}');
     });
 
     test("does not load Babylon declarations for generic ESM or an incomplete framework pin", () => {

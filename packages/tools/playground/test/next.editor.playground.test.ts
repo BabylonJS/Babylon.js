@@ -25,6 +25,7 @@ const BabylonDeclarations = `declare namespace BABYLON {
     class DirectionalLightFrustumViewer {}
     namespace Debug {
         class AxesViewer {}
+        class PhysicsViewer {}
     }
     namespace GLTF2 {
         interface IAccessor { type: string; }
@@ -42,19 +43,26 @@ const GuiDeclarations = `declare namespace BABYLON.GUI {
 test.describe("Playground next editor", () => {
     test.skip(!nextUrl, "Set PLAYGROUND_NEXT_URL or PLAYGROUND_BASE_URL to test the Playground preview.");
 
-    for (const [runtime, version] of [
-        ["classic", "9.38.0"],
-        ["babylon-esm", "9.38.1"],
+    for (const [runtime, version, rootShim] of [
+        ["classic", "9.38.0", false],
+        ["classic", "9.38.0", true],
+        ["babylon-esm", "9.38.1", false],
     ] as const) {
-        test(`type-checks the default ${runtime} document against its exact framework pin`, async ({ page }) => {
+        test(`type-checks the ${runtime} document against its exact framework pin${rootShim ? " with a root import override" : ""}`, async ({ page }) => {
             const defaultDocument = CreateDefaultDocument(runtime);
+            const deepImport = "@babylonjs/core/Meshes/meshBuilder";
             const document = {
                 ...defaultDocument,
                 framework: { channel: "stable" as const, version },
+                imports: rootShim
+                    ? { "@babylonjs/core": "https://example.com/classic-core.js", [deepImport]: `https://cdn.babylonjs.com/v${version}/esm/babylon.esm.js` }
+                    : defaultDocument.imports,
                 files:
                     runtime === "classic"
                         ? {
-                              [defaultDocument.entry]: `import { Vector3 as ImportedVector3 } from "@babylonjs/core";\n${defaultDocument.files[defaultDocument.entry]}\nconst importedVector = new ImportedVector3(0, 0, 0);`,
+                              [defaultDocument.entry]: rootShim
+                                  ? `import { Vector3 } from "@babylonjs/core";\nimport { MeshBuilder } from "${deepImport}";\n${defaultDocument.files[defaultDocument.entry]}\nMeshBuilder.CreateBox("box");`
+                                  : `import { Vector3 as ImportedVector3 } from "@babylonjs/core";\n${defaultDocument.files[defaultDocument.entry]}\nconst importedVector = new ImportedVector3(0, 0, 0);`,
                           }
                         : defaultDocument.files,
             };
@@ -81,13 +89,13 @@ test.describe("Playground next editor", () => {
             await expect.poll(() => declarationRequests).toContain(`https://cdn.babylonjs.com/v${version}/babylon.d.ts`);
             // Prove the worker has diagnosed this model before checking for zero errors.
             await input.press("Control+End");
-            await page.keyboard.insertText(`\n${runtime === "classic" ? "BABYLON." : ""}MeshBuilder.CreateSphere(123, {}, null);`);
-            await expect(errors).toHaveCount(1, { timeout: 15000 });
+            await page.keyboard.insertText(`\n${runtime === "classic" && !rootShim ? "BABYLON." : ""}MeshBuilder.CreateSphere(123, {}, null);`);
+            await expect(errors).toHaveCount(rootShim ? 2 : 1, { timeout: 15000 });
             await input.press("Control+End");
             await input.press("Shift+Home");
             await input.press("Backspace");
             await expect(editor.locator(".view-lines")).not.toContainText("CreateSphere(123");
-            await expect(errors).toHaveCount(0, { timeout: 15000 });
+            await expect(errors).toHaveCount(rootShim ? 1 : 0, { timeout: 15000 });
             expect(declarationRequests.filter((request) => request.startsWith("https://cdn.babylonjs.com/"))).toEqual([`https://cdn.babylonjs.com/v${version}/babylon.d.ts`]);
         });
     }
@@ -140,7 +148,8 @@ test.describe("Playground next editor", () => {
                 'import { DirectionalLightFrustumViewer } from "@babylonjs/core/Debug/directionalLightFrustumViewer";\n' +
                 'import { AxesViewer as AxesViewerJs } from "@babylonjs/core/Debug/axesViewer.js";\n' +
                 'import { AxesViewer as AxesViewerIndex } from "@babylonjs/core/Debug/axesViewer/index";\n' +
-                "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewerJs(); new AxesViewerIndex();\n" +
+                'import { PhysicsViewer } from "@babylonjs/core/Debug/physicsViewer.pure";\n' +
+                "new RayHelper(); new DebugLayer(); new DirectionalLightFrustumViewer(); new AxesViewerJs(); new AxesViewerIndex(); new PhysicsViewer();\n" +
                 '/** @type {import("@babylonjs/loaders/glTF/2.0/glTFLoaderInterfaces").IAccessor} */\n' +
                 "const loaderAccessor = { index: 0 };\n" +
                 "const loaderIndex = loaderAccessor.index;\n" +

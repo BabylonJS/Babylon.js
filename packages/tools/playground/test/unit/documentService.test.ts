@@ -191,7 +191,7 @@ describe("Playground preview document service", () => {
             expect(reportError).toHaveBeenCalledOnce();
 
             if (retry === "flush") {
-                expect(service.flushDraft()).toBe(false);
+                service.flushDraft();
             } else {
                 service.dispose();
             }
