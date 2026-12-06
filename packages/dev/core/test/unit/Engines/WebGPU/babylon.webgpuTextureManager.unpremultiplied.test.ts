@@ -2145,10 +2145,13 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
 
         // 17b. If a subclass defers BEFORE `super.initAsync()` on recovery while an independent public
         // `initAsync()` or a pre-loss retained method reference reaches `super.initAsync()` first,
-        // base device initialization coalesces without stealing the recovery attempt or deadlocking;
-        // both calls and recovery settle with one device, one rebuild, and one restoration notification.
+        // the public calls stay pending until full rebuild + restoration (and reject if restoration fails),
+        // while the recovery invocation's explicit identity lets it run base setup without deadlocking.
         let resolvePreSuperALost!: (info: GPUDeviceLostInfo) => void;
+        let resolvePreSuperBLost!: (info: GPUDeviceLostInfo) => void;
         let resolvePreSuperGate!: () => void;
+        let resolvePrePostSuperGate!: () => void;
+        let resolvePreFailGate!: () => void;
         const preA = makeMockDevice(
             "preA",
             new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -2156,7 +2159,13 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             }),
             200
         );
-        const preB = makeMockDevice("preB", new Promise(() => {}), 0);
+        const preB = makeMockDevice(
+            "preB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolvePreSuperBLost = resolve;
+            }),
+            0
+        );
         const preC = makeMockDevice("preC", new Promise(() => {}), 200);
         const preDevices = [preA, preB, preC];
         let preIdx = 0;
@@ -2181,14 +2190,23 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                     await new Promise<void>((resolve) => {
                         resolvePreSuperGate = resolve;
                     });
+                } else if (callNum === 5) {
+                    await new Promise<void>((resolve) => {
+                        resolvePreFailGate = resolve;
+                    });
                 }
                 superEntryOrder.push(callNum);
                 await super.initAsync(glslangOptions, twgslOptions);
                 superExitOrder.push(callNum);
+                if (callNum === 2) {
+                    await new Promise<void>((resolve) => {
+                        resolvePrePostSuperGate = resolve;
+                    });
+                }
             }
         }
         const preSuperEngine = new PreSuperDeferredWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-        // Retain a pre-loss method reference to verify bypassing any own-property lookup still cannot deadlock recovery.
+        // Retain a pre-loss method reference to verify bypassing any own-property lookup still cannot steal recovery or resolve early.
         const savedPreSuperInitAsync = preSuperEngine.initAsync;
         const preRebuildSpy = stubEngineHooks(preSuperEngine);
         const preRestoredDevices: unknown[] = [];
@@ -2207,31 +2225,67 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(superEntryOrder).toEqual([1]);
 
         // Invoke both a pre-loss retained method reference and a normal public initAsync() while recovery (call 2)
-        // is paused before super.initAsync(): both dispatch virtually through the subclass and coalesce base device init.
-        const savedPreSuperInit = savedPreSuperInitAsync.call(preSuperEngine);
-        const independentPreSuperInit = preSuperEngine.initAsync();
-        await vi.waitFor(() => {
-            expect(superEntryOrder).toEqual([1, 3, 4]);
-            expect(preIdx).toBe(2);
+        // is paused before super.initAsync(): both dispatch virtually through the subclass and MUST stay pending
+        // until full rebuild + restoration (never resolving early on a half-restored engine).
+        let savedSettled = false;
+        let independentSettled = false;
+        const savedPreSuperInit = savedPreSuperInitAsync.call(preSuperEngine).then(() => {
+            savedSettled = true;
         });
+        const independentPreSuperInit = preSuperEngine.initAsync().then(() => {
+            independentSettled = true;
+        });
+        await vi.waitFor(() => expect(superEntryOrder).toEqual([1, 3, 4]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(preIdx).toBe(1);
+        expect(savedSettled).toBe(false);
+        expect(independentSettled).toBe(false);
         expect(preRebuildSpy).toHaveBeenCalledTimes(0);
         expect(preRestoredDevices).toEqual([]);
 
-        // Release recovery's pre-super gate: recovery joins the already-coalesced base init (no extra device,
-        // no deadlock), finishes post-super, rebuilds once, and notifies restoration once on preB.
+        // Release recovery's pre-super gate so base setup finishes on preB while recovery holds before rebuild:
+        // public calls must STILL stay pending until rebuild + restoration complete.
         resolvePreSuperGate();
-        await Promise.all([savedPreSuperInit, independentPreSuperInit]);
-        await vi.waitFor(() => expect(preRestoredDevices).toEqual([preB]));
-        expect(superEntryOrder).toEqual([1, 3, 4, 2]);
-        expect(superExitOrder).toContain(2);
-        expect(superExitOrder).toContain(3);
-        expect(superExitOrder).toContain(4);
+        await vi.waitFor(() => expect(superExitOrder).toEqual([1, 2]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
         expect((preSuperEngine as any)._device).toBe(preB);
+        expect(preIdx).toBe(2);
+        expect(preRebuildSpy).toHaveBeenCalledTimes(0);
+        expect(preRestoredDevices).toEqual([]);
+        expect(savedSettled).toBe(false);
+        expect(independentSettled).toBe(false);
+
+        // Release post-super gate: recovery rebuilds once, notifies restoration once on preB, and ONLY THEN
+        // do both public calls resolve.
+        resolvePrePostSuperGate();
+        await Promise.all([savedPreSuperInit, independentPreSuperInit]);
+        expect(savedSettled).toBe(true);
+        expect(independentSettled).toBe(true);
+        expect(preRestoredDevices).toEqual([preB]);
         expect(preRebuildSpy).toHaveBeenCalledTimes(1);
         expect((preSuperEngine as any)._contextWasLost).toBe(false);
         expect((preSuperEngine as any)._contextLostRecovery).toBeNull();
         expect(Object.getOwnPropertyDescriptor(preSuperEngine, "initAsync")).toBeUndefined();
         expect(preIdx).toBe(2);
+
+        // Restoration failure case: if rebuild throws during recovery, an overlapping public call must stay
+        // pending until failure and then reject with the restoration error.
+        preRebuildSpy.mockImplementationOnce(() => {
+            throw new Error("rebuild boom");
+        });
+        resolvePreSuperBLost({ reason: "destroyed", message: "lost preB" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(preSuperCallCount).toBe(5));
+        let failCallSettled = false;
+        const failJoinPromise = preSuperEngine.initAsync().finally(() => {
+            failCallSettled = true;
+        });
+        // eslint-disable-next-line github/no-then
+        failJoinPromise.catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(failCallSettled).toBe(false);
+        resolvePreFailGate();
+        await expect(failJoinPromise).rejects.toThrow("rebuild boom");
+        expect(preIdx).toBe(3);
         preSuperEngine.dispose();
 
         // 17c. Recovery invokes a subclass method override with the real engine as `this` (no Proxy),
@@ -2467,14 +2521,17 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 optRestoredDevices.push((optEngine as any)._device);
             });
 
+            const fakeGlslangA = { compileGLSL: vi.fn(() => new Uint32Array([1])) };
+            const fakeGlslangB = { compileGLSL: vi.fn(() => new Uint32Array([2])) };
+            const fakeGlslangC = { compileGLSL: vi.fn(() => new Uint32Array([3])) };
             const fakeTintA = { convertSpirV2WGSL: vi.fn(() => "// wgsl from tint A") };
             const fakeTintB = { convertSpirV2WGSL: vi.fn(() => "// wgsl from tint B") };
             const fakeTintC = { convertSpirV2WGSL: vi.fn(() => "// wgsl from tint C") };
-            const initialGlslang: GlslangOptions = { glslang: Promise.resolve({ compileGLSL: vi.fn(() => new Uint32Array([1])) }) };
+            const initialGlslang: GlslangOptions = { glslang: Promise.resolve(fakeGlslangA) };
             const initialTwgsl: TwgslOptions = { twgsl: fakeTintA };
-            const updatedGlslang: GlslangOptions = { glslang: Promise.resolve({ compileGLSL: vi.fn(() => new Uint32Array([2])) }) };
+            const updatedGlslang: GlslangOptions = { glslang: Promise.resolve(fakeGlslangB) };
             const updatedTwgsl: TwgslOptions = { twgsl: fakeTintB };
-            const conflictingGlslang: GlslangOptions = { glslang: Promise.resolve({ compileGLSL: vi.fn(() => new Uint32Array([3])) }) };
+            const conflictingGlslang: GlslangOptions = { glslang: Promise.resolve(fakeGlslangC) };
             const conflictingTwgsl: TwgslOptions = { twgsl: fakeTintC };
 
             await optEngine.initAsync(initialGlslang, initialTwgsl);
@@ -2487,7 +2544,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             const optUpdatedJoin = optEngine.initAsync(updatedGlslang, updatedTwgsl);
             resolveOptBPreSuper();
             await optUpdatedJoin;
-            await vi.waitFor(() => expect(optRestoredDevices).toEqual([optB]));
+            expect(optRestoredDevices).toEqual([optB]);
             expect((optEngine as any)._device).toBe(optB);
             expect(optIdx).toBe(2);
 
@@ -2507,15 +2564,19 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             const optCompatibleJoin = optEngine.initAsync(updatedGlslang, { twgsl: fakeTintB });
             resolveOptCPreSuper();
             await optCompatibleJoin;
-            await vi.waitFor(() => expect(optRestoredDevices).toEqual([optB, optC]));
+            expect(optRestoredDevices).toEqual([optB, optC]);
             expect((optEngine as any)._device).toBe(optC);
             expect(optIdx).toBe(3);
 
-            // Cross-engine shared Tint: another engine (optEngine) has already installed fakeTintB in WebGPUTintWASM._Twgsl.
-            // A separate WGSL-only engine joining recovery with explicit fakeTintC must reject (cannot honor C while B is loaded),
-            // whereas joining with matching fakeTintB succeeds and its real GLSL conversion uses fakeTintB.
+            // Cross-engine shared Tint cases (using the real WebGPUTintWASM loader):
+            // 1. Atomic validation: a rejected join supplying BOTH a new GLSLang and an incompatible shared Tint
+            //    must reject WITHOUT mutating the engine's lazy GLSLang options (first GLSL compile still uses original).
+            // 2. Standalone subclass recovery with pre-super await configured with inherited Tint C while shared Tint B
+            //    is already loaded must NOT reject its own inherited options and must restore cleanly.
             let resolveSharedALost!: (info: GPUDeviceLostInfo) => void;
-            let resolveSharedBProbe!: (bmp: ImageBitmap) => void;
+            let resolveSharedBLost!: (info: GPUDeviceLostInfo) => void;
+            let resolveSharedBPreSuper!: () => void;
+            let resolveSharedCPreSuper!: () => void;
             const sharedA = makeMockDevice(
                 "sharedA",
                 new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -2523,8 +2584,15 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 }),
                 200
             );
-            const sharedB = makeMockDevice("sharedB", new Promise(() => {}), 200);
-            const sharedDevices = [sharedA, sharedB];
+            const sharedB = makeMockDevice(
+                "sharedB",
+                new Promise<GPUDeviceLostInfo>((resolve) => {
+                    resolveSharedBLost = resolve;
+                }),
+                200
+            );
+            const sharedC = makeMockDevice("sharedC", new Promise(() => {}), 200);
+            const sharedDevices = [sharedA, sharedB, sharedC];
             let sharedIdx = 0;
             vi.stubGlobal("navigator", {
                 gpu: {
@@ -2537,44 +2605,127 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                     })),
                 },
             });
-            const sharedEngine2 = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-            stubEngineHooks(sharedEngine2);
-            let sharedProbeCalls = 0;
-            vi.spyOn(sharedEngine2, "createImageBitmap").mockImplementation(async () => {
-                sharedProbeCalls++;
-                if (sharedProbeCalls === 2) {
-                    return await new Promise<ImageBitmap>((resolve) => {
-                        resolveSharedBProbe = resolve;
-                    });
+            let sharedInitCalls = 0;
+            class SharedTintDeferredSubclassEngine extends WebGPUEngine {
+                public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                    const call = ++sharedInitCalls;
+                    if (call === 2) {
+                        await new Promise<void>((resolve) => {
+                            resolveSharedBPreSuper = resolve;
+                        });
+                    } else if (call === 3) {
+                        await new Promise<void>((resolve) => {
+                            resolveSharedCPreSuper = resolve;
+                        });
+                    }
+                    await super.initAsync(glslangOptions, twgslOptions);
                 }
-                return createFakeBitmap("sharedProbeA");
-            });
+            }
+            const sharedEngine2 = new SharedTintDeferredSubclassEngine(makeCanvas(), { doNotHandleContextLost: false });
+            stubEngineHooks(sharedEngine2);
             const sharedRestored: unknown[] = [];
             sharedEngine2.onContextRestoredObservable.add(() => {
                 sharedRestored.push((sharedEngine2 as any)._device);
             });
 
-            await sharedEngine2.initAsync();
+            // Initialize WGSL-only sharedEngine2 with initialGlslang (fakeGlslangA) and conflictingTwgsl (fakeTintC)
+            // while optEngine already installed shared fakeTintB.
+            await sharedEngine2.initAsync(initialGlslang, conflictingTwgsl);
             expect((sharedEngine2 as any)._device).toBe(sharedA);
             expect((sharedEngine2 as any)._workingGlslangAndTintPromise).toBeNull();
 
+            // Standalone recovery (no public join) with pre-super await must NOT reject inherited fakeTintC.
             resolveSharedALost({ reason: "destroyed", message: "lost sharedA" } as GPUDeviceLostInfo);
-            await vi.waitFor(() => expect(sharedProbeCalls).toBe(2));
-
-            // WGSL-only sharedEngine2 joining with explicit fakeTintC must reject because shared Tint is already fakeTintB.
-            await expect(sharedEngine2.initAsync(undefined, { twgsl: fakeTintC })).rejects.toThrow("shader compiler options");
-            // Joining with matching fakeTintB succeeds and uses fakeTintB on first GLSL compiler load.
-            const sharedMatchingJoin = sharedEngine2.initAsync(updatedGlslang, { twgsl: fakeTintB });
-            resolveSharedBProbe(createFakeBitmap("sharedProbeB"));
-            await sharedMatchingJoin;
-            expect(sharedRestored).toEqual([sharedB]);
+            await vi.waitFor(() => expect(sharedInitCalls).toBe(2));
+            resolveSharedBPreSuper();
+            await vi.waitFor(() => expect(sharedRestored).toEqual([sharedB]));
             expect(sharedIdx).toBe(2);
 
+            // Second loss: a public join submitting BOTH a new GLSLang (fakeGlslangC) and incompatible Tint C must
+            // reject atomically without installing fakeGlslangC, so first GLSL compilation still uses original fakeGlslangA.
+            resolveSharedBLost({ reason: "destroyed", message: "lost sharedB" } as GPUDeviceLostInfo);
+            await vi.waitFor(() => expect(sharedInitCalls).toBe(3));
+            await expect(sharedEngine2.initAsync(conflictingGlslang, conflictingTwgsl)).rejects.toThrow("shader compiler options");
+            const sharedMatchingJoin = sharedEngine2.initAsync(undefined, { twgsl: fakeTintB });
+            resolveSharedCPreSuper();
+            await sharedMatchingJoin;
+            expect(sharedRestored).toEqual([sharedB, sharedC]);
+            expect(sharedIdx).toBe(3);
+
             await sharedEngine2.prepareGlslangAndTintAsync();
+            expect((sharedEngine2 as any)._glslang).toBe(fakeGlslangA);
             expect((sharedEngine2 as any)._tintWASM.convertSpirV2WGSL(new Uint32Array([2]))).toBe("// wgsl from tint B");
             expect(fakeTintB.convertSpirV2WGSL).toHaveBeenCalledTimes(2);
             expect(fakeTintC.convertSpirV2WGSL).not.toHaveBeenCalled();
 
+            // 3. Installation DURING the wait: reset shared Tint to null, have a WGSL-only subclass join recovery
+            //    requesting fakeTintC while recovery is paused before super, then have another engine install fakeTintA
+            //    through the real loader during that wait — the overlapping public call must reject instead of succeeding.
+            (WebGPUTintWASM as any)._Twgsl = null;
+            (WebGPUTintWASM as any)._LoadedTwgslOptions = undefined;
+            let resolveRaceALost!: (info: GPUDeviceLostInfo) => void;
+            let resolveRaceBPreSuper!: () => void;
+            const raceA = makeMockDevice(
+                "raceA",
+                new Promise<GPUDeviceLostInfo>((resolve) => {
+                    resolveRaceALost = resolve;
+                }),
+                200
+            );
+            const raceB = makeMockDevice("raceB", new Promise(() => {}), 200);
+            const installerDev = makeMockDevice("installerDev", new Promise(() => {}), 200);
+            const raceDevices = [raceA, installerDev, raceB];
+            let raceIdx = 0;
+            vi.stubGlobal("navigator", {
+                gpu: {
+                    getPreferredCanvasFormat: () => "bgra8unorm",
+                    requestAdapter: vi.fn(async () => ({
+                        features: new Set<string>(),
+                        limits: raceA.limits,
+                        info: {},
+                        requestDevice: vi.fn(async () => raceDevices[raceIdx++]),
+                    })),
+                },
+            });
+            let raceInitCalls = 0;
+            class RaceDeferredSubclassEngine extends WebGPUEngine {
+                public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                    const call = ++raceInitCalls;
+                    if (call === 2) {
+                        await new Promise<void>((resolve) => {
+                            resolveRaceBPreSuper = resolve;
+                        });
+                    }
+                    await super.initAsync(glslangOptions, twgslOptions);
+                }
+            }
+            const raceEngine = new RaceDeferredSubclassEngine(makeCanvas(), { doNotHandleContextLost: false });
+            stubEngineHooks(raceEngine);
+            const raceRestored: unknown[] = [];
+            raceEngine.onContextRestoredObservable.add(() => {
+                raceRestored.push((raceEngine as any)._device);
+            });
+            await raceEngine.initAsync();
+            const installerEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+            stubEngineHooks(installerEngine);
+            await installerEngine.initAsync(initialGlslang, initialTwgsl);
+
+            resolveRaceALost({ reason: "destroyed", message: "lost raceA" } as GPUDeviceLostInfo);
+            await vi.waitFor(() => expect(raceInitCalls).toBe(2));
+            // Join before shared Tint is installed, requesting fakeTintC.
+            const raceJoin = raceEngine.initAsync(undefined, conflictingTwgsl);
+            // eslint-disable-next-line github/no-then
+            raceJoin.catch(() => {});
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            // Another engine installs fakeTintA via the real Tint loader DURING the wait.
+            await installerEngine.prepareGlslangAndTintAsync();
+            // Release recovery: raceEngine restores onto raceB, but raceJoin MUST reject because shared Tint is now fakeTintA.
+            resolveRaceBPreSuper();
+            await expect(raceJoin).rejects.toThrow("shader compiler options");
+            expect(raceRestored).toEqual([raceB]);
+
+            installerEngine.dispose();
+            raceEngine.dispose();
             sharedEngine2.dispose();
             optEngine.dispose();
         } finally {
@@ -2635,11 +2786,38 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
         expect((cqLifeEngine as any)._uniformBuffers[0].getBuffer().underlyingResource.owner).toBe("cqLifeA");
 
-        // Recovery A -> B runs real `_rebuildGraphicsResources()` / `_rebuildEffects()` without double-rebuilding clearQuad.
+        // A distinct public cached effect created under the same shader name ("clearQuad") must remain separate
+        // from `_clearQuad._effect`, must not be evicted when `_clearQuad` is disposed on recovery, and must still
+        // be rebuilt onto the new device by `_rebuildEffects()`.
+        const publicClearEffect = cqLifeEngine.createEffect(
+            "clearQuad",
+            [],
+            ["color", "depthValue"],
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            ShaderLanguage.WGSL
+        );
+        expect(publicClearEffect).not.toBe((cqLifeEngine as any)._clearQuad._effect);
+        expect((cqLifeEngine as any)._compiledEffects[publicClearEffect.key]).toBe(publicClearEffect);
+        const publicClearCompileSpy = vi.spyOn(publicClearEffect, "_prepareEffect");
+
+        // Recovery A -> B runs real `_rebuildGraphicsResources()` / `_rebuildEffects()`:
+        // the distinct cached public effect is still in `_compiledEffects` and rebuilt onto cqLifeB,
+        // while `_clearQuad`'s private effect is recreated once without leaking observers or uniform buffers.
         resolveCqLifeALost({ reason: "destroyed", message: "lost cqLifeA" } as GPUDeviceLostInfo);
         await vi.waitFor(() => expect(cqLifeRestored).toEqual([cqLifeB]));
+        expect((cqLifeEngine as any)._compiledEffects[publicClearEffect.key]).toBe(publicClearEffect);
+        expect(publicClearEffect).not.toBe((cqLifeEngine as any)._clearQuad._effect);
+        expect(publicClearCompileSpy).toHaveBeenCalledTimes(1);
+        expect((cqLifeEngine as any)._uniformBuffers.every((ub: any) => ub.getBuffer().underlyingResource.owner === "cqLifeB")).toBe(true);
+        publicClearCompileSpy.mockRestore();
+        publicClearEffect.dispose(true);
         expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
-        expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
+        await vi.waitFor(() => expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1));
         expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
         expect((cqLifeEngine as any)._uniformBuffers[0].getBuffer().underlyingResource.owner).toBe("cqLifeB");
 

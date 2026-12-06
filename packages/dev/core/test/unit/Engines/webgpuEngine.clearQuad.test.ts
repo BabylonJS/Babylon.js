@@ -81,8 +81,8 @@ describe("WebGPUEngine clear quad initialization", () => {
         MockWebGPU();
         const engine = CreateEngineWithoutSwapChain();
         const becameReady = vi.fn();
-        vi.spyOn(engine, "createEffect").mockImplementation((...args) => {
-            const effect = WebGPUEngine.prototype.createEffect.call(engine, ...args);
+        vi.spyOn(engine, "_createUncachedEffect").mockImplementation((...args) => {
+            const effect = WebGPUEngine.prototype._createUncachedEffect.call(engine, ...args);
             // Report the synchronously compiled WGSL effect as pending until observer setup.
             const isReady = vi.spyOn(effect, "isReady").mockReturnValue(false);
             effect.onErrorObservable = new Observable<Effect>(() => {

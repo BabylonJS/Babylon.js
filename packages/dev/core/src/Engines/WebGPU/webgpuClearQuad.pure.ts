@@ -54,13 +54,20 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setDepthTestEnabled(false);
         this._cacheRenderPipeline.setStencilReadMask(0xff);
 
-        this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
-        // Remove from the engine's shared effect cache so this clear quad owns its Effect lifecycle exclusively
-        // (preventing `_rebuildEffects()` from double-rebuilding it after recovery creates a new clear quad).
-        const compiledEffects = (engine as unknown as { _compiledEffects?: { [key: string]: Effect } })._compiledEffects;
-        if (compiledEffects && compiledEffects[this._effect.key] === this._effect) {
-            delete compiledEffects[this._effect.key];
-        }
+        // Construct an uncached Effect owned solely by this clear quad without consulting or mutating
+        // `_compiledEffects`, so public effects with the same shader name stay isolated and `_rebuildEffects()`
+        // does not double-rebuild the clear quad during recovery.
+        this._effect = engine._createUncachedEffect("clearQuad", {
+            attributes: [],
+            uniformsNames: ["color", "depthValue"],
+            uniformBuffersNames: [],
+            samplers: [],
+            defines: "",
+            fallbacks: null,
+            onCompiled: null,
+            onError: null,
+            shaderLanguage: ShaderLanguage.WGSL,
+        });
     }
 
     public async whenReadyAsync(): Promise<void> {
