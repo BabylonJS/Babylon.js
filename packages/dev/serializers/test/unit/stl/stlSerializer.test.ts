@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NullEngine } from "core/Engines/nullEngine";
 import { VertexBuffer } from "core/Buffers/buffer";
+import { type AbstractMesh } from "core/Meshes/abstractMesh";
 import { Mesh } from "core/Meshes/mesh";
 import { Scene } from "core/scene";
+import { STLFileLoader } from "loaders/STL/stlFileLoader.pure";
 import { STLExport } from "serializers/stl/stlSerializer";
 
 function CreateTriangleMesh(name: string, scene: Scene): Mesh {
@@ -45,5 +47,35 @@ describe("STLExport", () => {
 
         expect(stl.startsWith("solid stlmesh\r\n")).toBe(true);
         expect(stl.endsWith("endsolid stlmesh")).toBe(true);
+    });
+
+    it.each(["Outer solid shell", " Outer"])("round trips %j followed by Inner through STLFileLoader", (firstName) => {
+        const first = CreateTriangleMesh(firstName, scene);
+        const second = CreateTriangleMesh("Inner", scene);
+
+        const stl = STLExport.CreateSTL([first, second], false, "out", false, false, true, false, true) as string;
+
+        const importScene = new Scene(engine);
+        try {
+            const loadedMeshes: AbstractMesh[] = [];
+            const ok = new STLFileLoader().importMesh("", importScene, stl, "", loadedMeshes);
+            expect(ok).toBe(true);
+            expect(loadedMeshes).toHaveLength(2);
+        } finally {
+            importScene.dispose();
+        }
+    });
+
+    it("keeps matching solid and endsolid labels when a world-matrix observer renames the mesh during transform baking", () => {
+        const mesh = CreateTriangleMesh("Before", scene);
+        mesh.onAfterWorldMatrixUpdateObservable.addOnce(() => {
+            mesh.name = "After";
+        });
+
+        const stl = STLExport.CreateSTL([mesh], false, "out", false, false, false, false, true) as string;
+
+        expect(stl).toContain("solid Before\r\n");
+        expect(stl).toContain("endsolid Before\r\n");
+        expect(stl).not.toContain("After");
     });
 });

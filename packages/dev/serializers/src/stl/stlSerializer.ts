@@ -108,8 +108,9 @@ export class STLExport {
 
         for (let i = 0; i < meshes.length; i++) {
             const mesh = meshes[i];
+            const solidName = (mesh.name || "").trim().replace(/\s+/g, "_") || "stlmesh";
             if (!binary && exportIndividualMeshes) {
-                data += "solid " + mesh.name + "\r\n";
+                data += "solid " + solidName + "\r\n";
             }
             if (!doNotBakeTransform && mesh instanceof Mesh) {
                 mesh.bakeCurrentTransformIntoVertices();
@@ -137,7 +138,7 @@ export class STLExport {
                 }
             }
             if (!binary && exportIndividualMeshes) {
-                data += "endsolid " + mesh.name + "\r\n";
+                data += "endsolid " + solidName + "\r\n";
             }
         }
 
