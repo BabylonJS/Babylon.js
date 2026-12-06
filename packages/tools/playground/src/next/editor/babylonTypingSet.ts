@@ -60,15 +60,6 @@ function GetFrameworkBaseUrl(framework: Readonly<IFrameworkPin>, localCdnPort: n
     }
 }
 
-function NormalizeModuleSpecifier(specifier: string): string {
-    return specifier.replace(/\.js$/, "").replace(/\.pure$/, "");
-}
-
-function GetModuleSpecifierVariants(specifier: string): readonly string[] {
-    const normalized = NormalizeModuleSpecifier(specifier);
-    return [normalized, `${normalized}.js`, `${normalized}.pure`, `${normalized}.pure.js`];
-}
-
 function IsKnownBabylonMapping(bundleName: string, mapping: string, baseUrl: string): boolean {
     const normalizedMapping = baseUrl.startsWith("//") ? mapping.replace(/^https?:/, "") : mapping;
     return normalizedMapping === `${baseUrl}/${bundleName}` || normalizedMapping === `${baseUrl}/esm/${bundleName}`;
@@ -117,16 +108,10 @@ export function GetBabylonTypingSetKey(
     return CreateTypingKey(runtime, baseUrl, GetExcludedModuleSpecifiers(runtime, imports, baseUrl));
 }
 
-function GetModuleNamespace(packageName: string, devPackageName: Parameters<typeof GetPackageNamespace>[0], specifier: string): string {
-    const normalizedSpecifier = NormalizeModuleSpecifier(specifier);
-    const packagePath = normalizedSpecifier === packageName ? undefined : normalizedSpecifier.slice(packageName.length + 1);
-    return GetPackageNamespace(devPackageName, packagePath);
-}
-
 function CreateModuleDeclarations(excludedModuleSpecifiers: readonly string[]): string {
     const excluded = new Set(excludedModuleSpecifiers);
     const declarations = BabylonPackages.flatMap(([packageName, devPackageName]) => {
-        const namespace = GetModuleNamespace(packageName, devPackageName, packageName);
+        const namespace = GetPackageNamespace(devPackageName);
         const packageDeclarations = [`declare module "${packageName}/*" { export = ${namespace}; }`];
         if (!excluded.has(packageName)) {
             packageDeclarations.unshift(`declare module "${packageName}" { export = ${namespace}; }`);
@@ -134,13 +119,15 @@ function CreateModuleDeclarations(excludedModuleSpecifiers: readonly string[]): 
         for (const override of GetPackageNamespaceOverrides(devPackageName)) {
             const specifier = `${packageName}/${override.path}`;
             if (override.prefix) {
-                packageDeclarations.push(
-                    `declare module "${specifier}${override.path.endsWith("/") ? "*" : "/*"}" { export = ${GetModuleNamespace(packageName, devPackageName, specifier)}; }`
-                );
+                packageDeclarations.push(`declare module "${specifier}${override.path.endsWith("/") ? "*" : "/*"}" { export = ${override.namespace}; }`);
             } else {
-                for (const variant of GetModuleSpecifierVariants(specifier)) {
+                const variants = [specifier, `${specifier}.js`];
+                if (devPackageName === "core" && override.path === "Debug/physicsViewer") {
+                    variants.push(`${specifier}.pure`, `${specifier}.pure.js`);
+                }
+                for (const variant of variants) {
                     if (!excluded.has(variant)) {
-                        packageDeclarations.push(`declare module "${variant}" { export = ${GetModuleNamespace(packageName, devPackageName, variant)}; }`);
+                        packageDeclarations.push(`declare module "${variant}" { export = ${override.namespace}; }`);
                     }
                 }
             }

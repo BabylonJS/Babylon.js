@@ -1,3 +1,4 @@
+import { toastTitleClassNames } from "@fluentui/react-components";
 import { test, expect } from "@playwright/test";
 import { getGlobalConfig } from "@tools/test-tools";
 
@@ -87,7 +88,7 @@ test("Preview opens classic snippet links, protects edits and copies the loaded 
     await expect(page).toHaveURL(url.href);
 
     await page.evaluate(() => (location.hash = "MISSING"));
-    await expect(page.getByText("Could not open the snippet", { exact: false })).toBeVisible();
+    await expect(page.locator(`.${toastTitleClassNames.root}`).filter({ hasText: /^Could not open the snippet:/ })).toBeVisible();
     await expect(page).toHaveURL(url.href);
     await expect(source).toContainText("bare-esm");
     expect(requests).toEqual(["GET /FIRST/0", "GET /SECOND/7", "GET /FIRST/0", "GET /MISSING/0"]);
