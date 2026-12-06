@@ -21,7 +21,15 @@ import { ShaderStore as EngineShaderStore } from "../Engines/shaderStore";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
-import { type IPipelineGenerationOptions, _ProcessShaderCode, getCachedPipeline, createAndPreparePipelineContext, resetCachedPipeline } from "./effect.functions";
+import {
+    type IPipelineGenerationOptions,
+    _ProcessShaderCode,
+    getCachedPipeline,
+    createAndPreparePipelineContext,
+    resetCachedPipeline,
+    _RetainSharedPipeline,
+    _ReleaseSharedPipeline,
+} from "./effect.functions";
 import { _RetryWithInterval } from "core/Misc/timingTools";
 
 /**
@@ -324,9 +332,8 @@ export class Effect implements IDisposable {
      * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
      * @internal
      */
-    public get _hasSources(): boolean {
-        // The vertex and fragment sources are always set together
-        return !!(this._vertexSourceCode || this._vertexSourceCodeOverride);
+    public get _hasUsableSources(): boolean {
+        return !!(this._vertexSourceCode && this._fragmentSourceCode) || !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
     }
 
     private static _BaseCache: { [key: number]: DataBuffer } = {};
@@ -380,9 +387,13 @@ export class Effect implements IDisposable {
     ) {
         this.name = baseName;
         this._key = key;
-        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps
-        const pipelineName = this._key.replace(/\r/g, "").split("\n").join("|");
+        // split and join make a flat string: a global replace makes a rope of pieces, which the pipeline context keeps.
+        // Carriage returns stay in the name: the WebGL2 pipeline cache must not give two effects with different keys the same
+        // program, as the first one released would delete the program the other one draws with.
+        const pipelineName = this._key.split("\n").join("|");
         let cachedPipeline: IPipelineContext | undefined = undefined;
+        let retainedSharedPipeline = false;
+        let sharedPipelineWasCounted = false;
 
         if ((<IEffectCreationOptions>attributesNamesOrOptions).attributes) {
             const options = <IEffectCreationOptions>attributesNamesOrOptions;
@@ -434,7 +445,14 @@ export class Effect implements IDisposable {
 
         // Use the cache if we can. For now, WebGL2 only.
         if (this._engine.shaderPlatformName === "WEBGL2") {
-            cachedPipeline = getCachedPipeline(pipelineName, (this._engine as any)._gl) ?? cachedPipeline;
+            const sharedPipeline = getCachedPipeline(pipelineName, (this._engine as any)._gl);
+            if (sharedPipeline) {
+                // Another effect can still use this pipeline context: it is deleted when the last of them releases it
+                sharedPipelineWasCounted = sharedPipeline._effectCount !== undefined;
+                _RetainSharedPipeline(sharedPipeline);
+                cachedPipeline = sharedPipeline;
+                retainedSharedPipeline = true;
+            }
         }
 
         this._attributeLocationByName = {};
@@ -453,9 +471,26 @@ export class Effect implements IDisposable {
                 this._processCompilationErrors(asyncError, null, false);
             });
         } else {
-            this._pipelineContext = cachedPipeline;
-            this._pipelineContext.setEngine(this._engine);
-            this._onRenderingStateCompiled(this._pipelineContext);
+            try {
+                this._pipelineContext = cachedPipeline;
+                this._pipelineContext.setEngine(this._engine);
+                // The retain stays during onCompiled, which can create and release effects with the same key
+                this._onRenderingStateCompiled(this._pipelineContext);
+            } catch (e) {
+                // The effect is not constructed and nothing will release it: give up its use of the shared pipeline context,
+                // unless onCompiled disposed the effect, which already gave it up
+                this._pipelineContext = null;
+                if (retainedSharedPipeline && !this._isDisposed && !_ReleaseSharedPipeline(cachedPipeline)) {
+                    if (sharedPipelineWasCounted) {
+                        // The effects that shared it were released during onCompiled: this was its last user
+                        this._engine._deletePipelineContext(cachedPipeline);
+                    } else {
+                        // A precompiled pipeline context: back to uncounted, as before this effect borrowed it
+                        cachedPipeline._effectCount = undefined;
+                    }
+                }
+                throw e;
+            }
             // rebuildRebind for spector
             if ((this._pipelineContext as any).program) {
                 (this._pipelineContext as any).program.__SPECTOR_rebuildProgram = this._rebuildProgram.bind(this);
@@ -488,9 +523,11 @@ export class Effect implements IDisposable {
             return;
         }
 
-        this._processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
+        // The processing fills the binding metadata (WebGPU) of this context: it replaces the effect's one only with the sources it was
+        // filled for, so that a reprocessing whose shader file fails to load leaves the effect with a matching pair to rebuild from
+        const processingContext = shaderProcessingContext || this._engine._getShaderProcessingContext(this._shaderLanguage, false);
         const defines = this.defines;
-        const integerVertexInputs = this._processingContext?.vertexBufferKindToNumberOfComponents;
+        const integerVertexInputs = processingContext?.vertexBufferKindToNumberOfComponents;
         // A copy, as the WebGPU shader processors clear them from the processing context.
         const prepared: _IPreparedSources = { defines, integerVertexInputs: integerVertexInputs && { ...integerVertexInputs } };
         // Only a define fallback prepares the sources again, so record what they used only while a fallback rank remains.
@@ -512,7 +549,7 @@ export class Effect implements IDisposable {
             indexParametersUsed: prepared.indexParameters,
             version: (this._engine.version * 100).toString(),
             platformName: this._engine.shaderPlatformName,
-            processingContext: this._processingContext,
+            processingContext,
             isNDCHalfZRange: this._engine.isNDCHalfZRange,
             useReverseDepthBuffer: this._useReverseDepthBuffer,
             processCodeAfterIncludes: this._processCodeAfterIncludes,
@@ -530,6 +567,7 @@ export class Effect implements IDisposable {
 
                 this._vertexSourceCode = migratedVertexCode;
                 this._fragmentSourceCode = migratedFragmentCode;
+                this._processingContext = processingContext;
                 // Only sources whose conditionals Babylon evaluated are prepared again for a define fallback.
                 this._preparedSources = processorOptions.conditionalsEvaluated ? prepared : undefined;
                 this._isShaderCodeProcessingPending = false;
@@ -955,12 +993,12 @@ export class Effect implements IDisposable {
                     ) => this._rebuildProgram(vertexSourceCode, fragmentSourceCode, onCompiled, onError),
                     defines,
                     transformFeedbackVaryings: this._transformFeedbackVaryings,
-                    name: this._key.replace(/\r/g, "").split("\n").join("|"),
+                    name: this._key.split("\n").join("|"),
                     createAsRaw: overrides,
                     disableParallelCompilation: this._disableParallelShaderCompilation,
                     shaderProcessingContext: this._processingContext,
                     onRenderingStateCompiled: (pipelineContext) => {
-                        if (previousPipelineContext && !keepExistingPipelineContext) {
+                        if (previousPipelineContext && !keepExistingPipelineContext && !_ReleaseSharedPipeline(previousPipelineContext)) {
                             this._engine._deletePipelineContext(previousPipelineContext);
                         }
                         if (pipelineContext) {
@@ -968,7 +1006,12 @@ export class Effect implements IDisposable {
                         }
                     },
                 },
-                this._engine.createPipelineContext.bind(this._engine),
+                (shaderProcessingContext) => {
+                    const pipelineContext = engine.createPipelineContext(shaderProcessingContext);
+                    // Counted before preparation: a same-key effect created while the program compiles can share it from the pipeline cache
+                    pipelineContext._effectCount = 1;
+                    return pipelineContext;
+                },
                 (pipelineContext, ...args) => {
                     // Some engines (WebGPU) prepare the pipeline context asynchronously: a rejection must be handled like a synchronous failure
                     const preparation: unknown = engine._preparePipelineContextAsync(pipelineContext, ...args);
@@ -1674,7 +1717,8 @@ export class Effect implements IDisposable {
             this._onReleaseEffectsObserver = null;
         }
 
-        if (this._pipelineContext) {
+        // A pipeline context shared through the WebGL2 pipeline cache is reset by the release of its last effect only
+        if (this._pipelineContext && (this._pipelineContext._effectCount ?? 0) <= 1) {
             resetCachedPipeline(this._pipelineContext);
         }
         this._engine._releaseEffect(this);

@@ -117,7 +117,7 @@ export class HtmlMeshRenderer {
     private _renderObserver: Observer<Scene> | null = null;
 
     /**
-     * Contruct an instance of HtmlMeshRenderer
+     * Construct an instance of HtmlMeshRenderer
      * @param scene
      * @param options object containing the following optional properties:
      * @returns
@@ -243,7 +243,7 @@ export class HtmlMeshRenderer {
 
         // We need to make sure that HtmlMeshes are rendered before all other meshes
         // so that they don't appear in front of meshes that are actually in front of them
-        // Updating the render order isn't ideal, but it is the only way to acheive this
+        // Updating the render order isn't ideal, but it is the only way to achieve this
         // The implication is that an app using the HtmlMeshRendered must set the scene render order
         // via the HtmlMeshRendered constructor
         const opaqueRenderOrder = RenderOrderFunc(defaultOpaqueRenderOrder);

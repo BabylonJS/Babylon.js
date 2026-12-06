@@ -102,6 +102,7 @@ import { type FrameGraphObjectRendererTask } from "./FrameGraph/Tasks/Rendering/
 import { type ObjectRenderer } from "./Rendering/objectRenderer";
 import { type BoundingBoxRenderer } from "./Rendering/boundingBoxRenderer.pure";
 import { type BoundingBox } from "./Culling/boundingBox";
+import { BoundingInfo } from "./Culling/boundingInfo";
 import { RegisterClass } from "./Misc/typeStore";
 
 /**
@@ -4639,8 +4640,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         return this._externalData.remove(key);
     }
 
-    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean): void {
-        if (forcePush || subMesh.isInFrustum(this._frustumPlanes)) {
+    private _evaluateSubMesh(subMesh: SubMesh, mesh: AbstractMesh, initialMesh: AbstractMesh, forcePush: boolean, frustumPlanes = this._frustumPlanes): void {
+        if (forcePush || subMesh.isInFrustum(frustumPlanes)) {
             for (const step of this._evaluateSubMeshStage) {
                 step.action(mesh, subMesh);
             }
@@ -4768,9 +4769,26 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
     /** @internal */
     public _activeMeshesFrozen = false;
+    /** @internal For each bit of rendering manager (RenderingManager._releaseBit), the count of the submeshes it dispatched that their mesh released since (see SubMesh.dispose) */
+    public _releasedSubMeshCounts: number[] = new Array<number>(31).fill(0);
+    /** @internal The bit of the next rendering manager: the bits are taken in turn, a bit shared by two managers only costs extra checks */
+    public _nextReleaseBit = 0;
+    /** @internal Set once two rendering managers can share a bit (see RenderingManager._claimQueues) */
+    public _releaseBitsShared = false;
+    // the count of the bit of the rendering manager of the scene when its queues were last filled or completed
+    private _evaluatedReleasedSubMeshCount = 0;
+    // frustum planes and mesh world matrices captured at the frozen evaluation so replacement submesh culling uses the frozen selection's coordinate space
+    private _frozenFrustumPlanes: Nullable<Plane[]> = null;
+    private _frozenMeshWorldMatrices: Nullable<WeakMap<AbstractMesh, Matrix>> = null;
+    private _frozenCullBoundingInfo: Nullable<BoundingInfo> = null;
+    // set when a frozen refresh changed the queues until the derived material/stage lists have been rebuilt
+    private _frozenDerivedStateDirty = false;
     /** @internal */
     public _activeMeshesFrozenButKeepClipping = false;
     private _skipEvaluateActiveMeshesCompletely = false;
+    /** @internal */
+    public _frameGraphFreezeRenderId = -1;
+
     private _freezeActiveMeshesCancel: Nullable<() => void> = null;
 
     /**
@@ -4793,6 +4811,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // Executes the frame graph once to be sure the culling tasks (if any) are executed and generate the right culled lists
             // (it's possible freezeActiveMeshes is called before the frame graph has been executed for the first time)
             this._renderWithFrameGraph(true, false, true);
+
+            // Share a single fresh freeze renderId across all object renderers in this freeze pass so mono-storage
+            // instanced meshes (WebGL2) keep instances from every camera's renderer without duplicating the prior frame.
+            this._frameGraphFreezeRenderId = -1;
 
             // Freeze all active meshes of all object renderers in the graph
             const objectRendererTasks = this.frameGraph.getTasksByClassName<FrameGraphObjectRendererTask>(["FrameGraphObjectRendererTask", "FrameGraphGeometryRendererTask"]);
@@ -4821,6 +4843,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 () => {
                     // All meshes of all object renderers could be frozen correctly
                     this._freezeActiveMeshesCancel = null;
+                    this._frameGraphFreezeRenderId = -1;
                     this._activeMeshesFrozen = true;
                     this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
                     this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -4831,6 +4854,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     // An error occurred => not all meshes could be frozen
                     // Unfreezes all meshes so that we remain in a valid state
                     this._freezeActiveMeshesCancel = null;
+                    this._frameGraphFreezeRenderId = -1;
                     this.unfreezeActiveMeshes();
                     if (!isTimeout) {
                         const errMsg = "Scene: An unexpected error occurred while trying to freeze active meshes.";
@@ -4874,7 +4898,25 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this.updateTransformMatrix();
             }
 
-            this._evaluateActiveMeshes();
+            // the evaluation records itself before its observers run (see RenderingManager._freezeQueues), or the queues are claimed as they are
+            const renderingManager = this._renderingManager;
+            if (!renderingManager._refreshesReleases) {
+                renderingManager._recordsEvaluation = true;
+            }
+            // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._preActivate)
+            this.incrementRenderId();
+            try {
+                this._evaluateActiveMeshes();
+            } catch (e) {
+                if (!this._activeMeshesFrozen) {
+                    renderingManager._unfreezeQueues();
+                }
+                throw e;
+            }
+            if (!renderingManager._refreshesReleases) {
+                renderingManager._freezeQueues(this._activeMeshes);
+                this._captureFrozenFrustum();
+            }
             this._activeMeshesFrozen = true;
             this._activeMeshesFrozenButKeepClipping = keepFrustumCulling;
             this._skipEvaluateActiveMeshesCompletely = skipEvaluateActiveMeshes;
@@ -4916,6 +4958,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 this._activeMeshes.data[index]._unFreeze();
             }
         }
+        this._renderingManager._unfreezeQueues();
+        this._frozenFrustumPlanes = null;
+        this._frozenMeshWorldMatrices = null;
+        this._frozenDerivedStateDirty = false;
 
         this._activeMeshesFrozen = false;
         return this;
@@ -4947,6 +4993,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         if (this._activeMeshesFrozen && this._activeMeshes.length) {
+            const released = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
+            if (this._evaluatedReleasedSubMeshCount !== released) {
+                // -1 while replacements wait for their mesh to be ready: the queues are refreshed again at the next evaluation
+                this._evaluatedReleasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
+            }
+            if (this._frozenDerivedStateDirty) {
+                this._rebuildFrozenDerivedLists();
+            }
+
             if (!this._skipEvaluateActiveMeshesCompletely) {
                 const len = this._activeMeshes.length;
                 for (let i = 0; i < len; i++) {
@@ -4973,6 +5028,8 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         this.onBeforeActiveMeshesEvaluationObservable.notifyObservers(this);
 
+        this._evaluatedReleasedSubMeshCount = this._releasedSubMeshCounts[this._renderingManager._releaseBit];
+        this._frozenDerivedStateDirty = false;
         this.activeCamera._activeMeshes.reset();
         this._activeMeshes.reset();
         this._renderingManager.reset();
@@ -4991,6 +5048,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Check each mesh
         const len = meshes.length;
+        const recordsEvaluation = this._renderingManager._recordsEvaluation;
         for (let i = 0; i < len; i++) {
             const mesh = meshes.data[i];
             let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
@@ -5040,6 +5098,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             ) {
                 this._activeMeshes.push(mesh);
                 this.activeCamera._activeMeshes.push(mesh);
+                if (recordsEvaluation) {
+                    this._renderingManager._recordRendered(meshToRender, this._activeMeshes.length - 1);
+                }
 
                 if (meshToRender !== mesh) {
                     meshToRender._activate(this._renderId, false);
@@ -5063,6 +5124,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 mesh._postActivate();
             }
+        }
+        if (this._renderingManager._recordsEvaluation && this._activeMeshes.length) {
+            // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
+            // evaluation on, as it dispatched, whatever its observers change after (the camera)
+            this._renderingManager._freezeQueues(this._activeMeshes);
+            this._captureFrozenFrustum();
         }
 
         this.onAfterActiveMeshesEvaluationObservable.notifyObservers(this);
@@ -5122,6 +5189,189 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
     }
 
+    // A submesh the frozen queues held was released by its mesh (SubMesh.dispose). Each mesh that lost entries is evaluated again as _activeMesh
+    // evaluates it (bounds, submesh candidates, frustum, render targets of materials), for each source of the frozen evaluation that drew it
+    // (RenderingManager._firstSourceOf) and that is ready; the manager puts what it dispatches at the place of its source in the queues. The
+    // other meshes are not evaluated again, and the list of active meshes stays as it was frozen. Returns true while replacements wait.
+    private _dispatchReplacementSubMeshes(): boolean {
+        const manager = this._renderingManager;
+        if (!manager._beginReplacement()) {
+            return false;
+        }
+        const meshes = manager._replacedMeshes;
+        let evalFailed = false;
+        let hasRebuildError = false;
+        let rebuildError: unknown;
+        try {
+            for (let index = 0; index < meshes.length; index++) {
+                const mesh = meshes[index];
+                const first = mesh.isDisposed() ? -1 : manager._firstSourceOf(mesh);
+                let drawn = false;
+                for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
+                    const sourceMesh = manager._sourceAt(source);
+                    drawn ||= !!sourceMesh;
+                    manager._setSourceReady(source, !!sourceMesh?.isReady());
+                }
+                if (manager._beginMeshReplacement(mesh)) {
+                    // The bounds of the submeshes are synchronized lazily, when those of the mesh are read (its frustum test): not for a frozen mesh.
+                    RenderingManager._SyncReplacementBounds(mesh);
+                    let drawsItself = false;
+                    for (let source = first; source !== -1; source = manager._nextSourceOf(source)) {
+                        const sourceMesh = manager._isSourceAccepted(source) ? manager._sourceAt(source) : null;
+                        if (!sourceMesh) {
+                            continue;
+                        }
+                        // the batch of the mesh draws the accepted sources only: the mesh itself, a level of detail for its master, the instances
+                        if (sourceMesh === mesh || !sourceMesh.isAnInstance) {
+                            drawsItself = true;
+                        } else {
+                            manager._addFrozenInstance(mesh, sourceMesh);
+                        }
+                        this._evaluateReplacementSubMeshes(sourceMesh, mesh, source);
+                    }
+                    manager._endMeshReplacement(mesh, drawsItself, false);
+                } else if (!drawn) {
+                    manager._replaceMesh(mesh);
+                }
+            }
+        } catch (error) {
+            evalFailed = true;
+            throw error;
+        } finally {
+            // also when the evaluation throws: publish completed queue changes and their derived lists together
+            if (manager._endReplacement()) {
+                this._frozenDerivedStateDirty = true;
+                try {
+                    this._rebuildFrozenDerivedLists();
+                } catch (error) {
+                    if (!evalFailed) {
+                        rebuildError = error;
+                        hasRebuildError = true;
+                    }
+                }
+            }
+        }
+        if (hasRebuildError) {
+            throw rebuildError;
+        }
+        return meshes.length !== 0;
+    }
+
+    private _captureFrozenFrustum(): void {
+        this._frozenFrustumPlanes = this._frustumPlanes ? this._frustumPlanes.map((plane) => plane.clone()) : null;
+        const frozenWorldMatrices = new WeakMap<AbstractMesh, Matrix>();
+        this._renderingManager._forEachFrozenRenderedMesh((mesh) => {
+            const transformMesh = mesh._masterMesh ?? mesh;
+            frozenWorldMatrices.set(mesh, transformMesh.worldMatrixFromCache.clone());
+        });
+        this._frozenMeshWorldMatrices = frozenWorldMatrices;
+    }
+
+    private _rebuildFrozenDerivedLists(): void {
+        const manager = this._renderingManager;
+        // The lists the evaluation derives from what it queues are built again from the queues, in the order of the evaluation.
+        const activeMeshes = this._activeMeshes;
+        for (const step of this._beforeEvaluateActiveMeshStage) {
+            step.action();
+        }
+        for (let i = 0; i < activeMeshes.length; i++) {
+            for (const step of this._preActiveMeshStage) {
+                step.action(activeMeshes.data[i]);
+            }
+        }
+        this._processedMaterials.reset();
+        this._materialsRenderTargets.reset();
+        const order = manager._dispatchOrder;
+        for (let i = 0; i < order.length; i++) {
+            const subMesh = order[i];
+            for (const step of this._evaluateSubMeshStage) {
+                step.action(subMesh.getMesh(), subMesh);
+            }
+            const material = subMesh.getMaterial();
+            if (material && material.hasRenderTargetTextures && material.getRenderTargetTextures != null && this._processedMaterials.indexOf(material) === -1) {
+                this._processedMaterials.push(material);
+                this._materialsRenderTargets.concatWithNoDuplicate(material.getRenderTargetTextures());
+            }
+        }
+        this._frozenDerivedStateDirty = false;
+    }
+
+    // _activeMesh for a mesh a frozen refresh evaluates again, for one of its sources: each submesh once per refresh (RenderingManager._claimReplacement).
+    // Culls replacement submeshes in the frozen selection's coordinate space (while keepFrustumCulling retains draw-time clipping).
+    private _evaluateReplacementSubMeshes(sourceMesh: AbstractMesh, mesh: AbstractMesh, source: number): void {
+        if (mesh.subMeshes && mesh.subMeshes.length > 0) {
+            const subMeshes = this.getActiveSubMeshCandidates(mesh);
+            const len = subMeshes.length;
+            const frustumPlanes = this._frozenFrustumPlanes;
+            const forcePush =
+                sourceMesh.hasInstances ||
+                sourceMesh.isAnInstance ||
+                this.dispatchAllSubMeshesOfActiveMeshes ||
+                this._skipFrustumClipping ||
+                this._activeMeshesFrozenButKeepClipping ||
+                mesh.alwaysSelectAsActiveMesh ||
+                !frustumPlanes ||
+                len === 1;
+            const transformMesh = mesh._masterMesh ?? mesh;
+            const currentWorldMatrix = transformMesh.worldMatrixFromCache;
+            const frozenWorldMatrix = !forcePush ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
+            const useFrozenWorldSpace = !!frozenWorldMatrix && !frozenWorldMatrix.equals(currentWorldMatrix);
+            for (let i = 0; i < len; i++) {
+                const subMesh = subMeshes.data[i];
+                if (this._renderingManager._claimReplacement(subMesh, source)) {
+                    // the claim decides: these queues do not hold it, even if another manager that keeps its queues set the flag first
+                    const wasDispatched = subMesh._wasDispatched;
+                    subMesh._wasDispatched = false;
+                    if (useFrozenWorldSpace && frustumPlanes) {
+                        const boundingInfo = subMesh.getBoundingInfo();
+                        let inFrozenFrustum: boolean;
+                        if (!boundingInfo) {
+                            // Preserve missing-bounds submeshes without constructing live bounds
+                            inFrozenFrustum = false;
+                        } else if (boundingInfo.isLocked) {
+                            inFrozenFrustum = subMesh.isInFrustum(frustumPlanes);
+                        } else {
+                            // Cull against engine-owned scratch bounds in frozen world space without mutating live submesh/mesh bounds
+                            let scratch = this._frozenCullBoundingInfo;
+                            if (!scratch) {
+                                scratch = new BoundingInfo(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+                                this._frozenCullBoundingInfo = scratch;
+                            } else {
+                                scratch.reConstruct(boundingInfo.minimum, boundingInfo.maximum, frozenWorldMatrix);
+                            }
+                            if (boundingInfo.constructor === BoundingInfo) {
+                                inFrozenFrustum = scratch.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+                            } else {
+                                // Custom BoundingInfo subclass: invoke its isInFrustum override against frozen-space scratch
+                                // box/sphere while keeping the installed live boundingBox and boundingSphere read-only.
+                                const mutableBounds = boundingInfo as unknown as {
+                                    boundingBox: BoundingInfo["boundingBox"];
+                                    boundingSphere: BoundingInfo["boundingSphere"];
+                                };
+                                const savedBox = mutableBounds.boundingBox;
+                                const savedSphere = mutableBounds.boundingSphere;
+                                mutableBounds.boundingBox = scratch.boundingBox;
+                                mutableBounds.boundingSphere = scratch.boundingSphere;
+                                try {
+                                    inFrozenFrustum = boundingInfo.isInFrustum(frustumPlanes, mesh.cullingStrategy);
+                                } finally {
+                                    mutableBounds.boundingBox = savedBox;
+                                    mutableBounds.boundingSphere = savedSphere;
+                                }
+                            }
+                        }
+                        if (inFrozenFrustum) {
+                            this._evaluateSubMesh(subMesh, mesh, sourceMesh, true, frustumPlanes);
+                        }
+                    } else {
+                        this._evaluateSubMesh(subMesh, mesh, sourceMesh, forcePush, frustumPlanes ?? this._frustumPlanes);
+                    }
+                    subMesh._wasDispatched ||= wasDispatched;
+                }
+            }
+        }
+    }
+
     /**
      * Update the transform matrix to update from the current active camera
      * @param force defines a boolean used to force the update even if cache is up to date
@@ -5158,7 +5408,24 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         }
         if (clear) {
+            this._clearFrameBufferLazily(camera);
+        }
+    }
+
+    /**
+     * Clears the target of a camera when the camera starts rendering into it. The engine may issue the clears later, right before
+     * the first operation that reads or writes the target (see AbstractEngine.lazyClear): the render targets the camera renders
+     * first do not split the rendering of its target in two then. _flushLazyClear issues the clears if nothing did.
+     * @param camera the camera
+     */
+    private _clearFrameBufferLazily(camera: Nullable<Camera>): void {
+        const engine = this._engine;
+        const deferClears = engine._deferClears;
+        engine._deferClears = true;
+        try {
             this._clearFrameBuffer(camera);
+        } finally {
+            engine._deferClears = deferClears;
         }
     }
 
@@ -5353,7 +5620,15 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (engine.snapshotRendering) {
             this.finalizeSceneUbo();
         }
+        if (this._activeMeshesFrozen) {
+            this._renderingManager._applyFrozenSharedEdges();
+        }
         this._renderingManager.render(null, null, true, !fastSnapshotMode);
+        // The camera has drawn: its target, if it is the bound one, is cleared, were nothing drawn into it (post-processes draw
+        // into it later)
+        if (engine._lazyClearArmed) {
+            engine._flushLazyClear();
+        }
         this.onAfterDrawPhaseObservable.notifyObservers(this);
 
         // After Camera Draw
@@ -5366,6 +5641,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             // if the camera has an output render target, render the post process to the render target
             const texture = camera.outputRenderTarget ? camera.outputRenderTarget.renderTarget! : undefined;
             this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass);
+        }
+
+        // The camera has rendered: its target is cleared, were nothing drawn into it by the post-processes either
+        if (engine._lazyClearPending) {
+            engine._flushLazyClear();
         }
 
         // After post process
@@ -5872,7 +6152,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             // Clear
             if (!this.prePass) {
-                this._clearFrameBuffer(this.activeCamera);
+                if ((this._activeCamera && this._activeCamera.cameraRigMode !== Constants.RIG_MODE_NONE) || !this._engine._canDeferFrameClear()) {
+                    // the cameras of a rig may render into other targets, and a WebGL canvas is cleared first (the browser clears
+                    // it otherwise)
+                    this._clearFrameBuffer(this.activeCamera);
+                } else {
+                    this._clearFrameBufferLazily(this.activeCamera);
+                }
             }
 
             // Collects render targets from external components.
@@ -5898,6 +6184,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 }
             } finally {
                 this._engine._drawsMayWait = drawsMayWait;
+                // The cameras have rendered: their target is cleared, were no camera rendered into it
+                if (this._engine._lazyClearPending) {
+                    this._engine._flushLazyClear();
+                }
             }
         }
 

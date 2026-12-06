@@ -116,6 +116,29 @@ export function resetCachedPipeline(pipeline: IPipelineContext): void {
     }
 }
 
+/**
+ * Records that one more effect uses a pipeline context it got from the WebGL2 pipeline cache
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export function _RetainSharedPipeline(pipeline: IPipelineContext): void {
+    pipeline._effectCount = (pipeline._effectCount ?? 0) + 1;
+}
+
+/**
+ * Called when an effect stops using a pipeline context
+ * @returns true if other effects still use it, in which case it must not be deleted
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export function _ReleaseSharedPipeline(pipeline: IPipelineContext): boolean {
+    if ((pipeline._effectCount ?? 0) > 1) {
+        pipeline._effectCount!--;
+        return true;
+    }
+    return false;
+}
+
 /** @internal */
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export function _ProcessShaderCode(

@@ -198,6 +198,15 @@ export interface WebGPUEngineOptions extends AbstractEngineOptions, GPURequestAd
     setMaximumLimits?: boolean;
 
     /**
+     * Size in bytes of the largest raw data texture upload (such as a level of a compressed mip chain) written with queue.writeTexture
+     * when its rows could also be copied from a staging buffer. Larger uploads with rows aligned to 256 bytes use a mapped staging buffer
+     * and a submission. Default: 65536, which suits browsers, where the main-thread cost of writeTexture grows with the size of the data.
+     * Native hosts whose writeTexture copies the data in-process can pass Infinity, which always uses writeTexture.
+     * 0 uses the staging buffer for every upload with aligned rows. Finite limits must be non-negative safe integers.
+     */
+    maxWriteTextureUploadSize?: number;
+
+    /**
      * Defines the requested Swap Chain Format.
      */
     swapChainFormat?: GPUTextureFormat;
@@ -531,6 +540,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     public override set snapshotRenderingMode(mode: number) {
+        if (this._lazyClearPending) {
+            this._flushLazyClear();
+        }
         this._snapshotRendering.mode = mode;
     }
 
@@ -604,6 +616,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     public override set snapshotRendering(activate) {
+        if (this._lazyClearPending) {
+            // snapshot rendering records the render passes as they are started
+            this._flushLazyClear();
+        }
         this._snapshotRendering.enabled = activate;
     }
 
@@ -1552,6 +1568,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /** @internal */
     public override _getCurrentRenderPass(): GPURenderPassEncoder {
+        if (this._lazyClearArmed) {
+            // the render pass of the bound target is needed: it starts with the recorded clear
+            this._flushLazyClear();
+        }
+
         let depthFunction: Nullable<number> | undefined;
 
         if (
@@ -1565,6 +1586,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             depthFunction = this._depthCullingState.depthFunc;
             this._snapshotRendering.handleRenderPassRestart();
             this._endCurrentRenderPass();
+        }
+
+        if (!this._currentRenderPass && this._lazyClearPending) {
+            // A render pass is about to start for the current render target, which may not be the bound one (the unbind callback
+            // of a render target runs with none): it starts with the clear recorded for it
+            this._flushLazyClearOfCurrentRenderTarget();
         }
 
         if (this._currentRenderTarget && !this._currentRenderPass) {
@@ -1959,6 +1986,13 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             // no pixel to clear: no render pass is started, and no clear is drawn (no pipeline draws one in an integer attachment)
             return;
         }
+        if (this._deferClears && this._deferClear(color, backBuffer, depth, stencil, stencilClearValue)) {
+            return;
+        }
+        if (this._lazyClearPending) {
+            // the clear below is of the current render target, whatever the render pass in progress
+            this._flushLazyClearOfCurrentRenderTarget();
+        }
 
         if (stencil) {
             this._clearStencilValue = stencilClearValue;
@@ -2001,6 +2035,246 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         }
     }
 
+    // The material context and the pipeline context of the last draw found not to sample the target of the recorded clear, and the
+    // update id of the material context then (see _getRenderPassForDraw)
+    private _lazyClearCheckedMaterialContext: Nullable<WebGPUMaterialContext> = null;
+    private _lazyClearCheckedPipelineContext: Nullable<WebGPUPipelineContext> = null;
+    private _lazyClearCheckedUpdateId = -1;
+
+    /**
+     * Gets the render pass a draw is encoded in. While a clear is recorded for another target than the bound one, the clear is issued
+     * first if the draw samples one of its attachments: a material context keeps its textures from one draw to the next, without
+     * the engine setting them again.
+     * @returns the render pass
+     */
+    private _getRenderPassForDraw(): GPURenderPassEncoder {
+        if (this._lazyClearTarget && !this._lazyClearArmed && this._currentEffect) {
+            const materialContext = this._currentMaterialContext;
+            const pipelineContext = this._currentEffect._pipelineContext as WebGPUPipelineContext;
+            if (
+                materialContext !== this._lazyClearCheckedMaterialContext ||
+                pipelineContext !== this._lazyClearCheckedPipelineContext ||
+                materialContext.updateId !== this._lazyClearCheckedUpdateId
+            ) {
+                const textureNames = pipelineContext.shaderProcessingContext.textureNames;
+                const textures = materialContext.textures;
+                for (let i = 0; i < textureNames.length && this._lazyClearPending; i++) {
+                    const texture = textures[textureNames[i]]?.texture;
+                    if (texture) {
+                        this._flushLazyClearOfTexture(texture as InternalTexture);
+                    }
+                }
+                this._lazyClearCheckedMaterialContext = materialContext;
+                this._lazyClearCheckedPipelineContext = pipelineContext;
+                this._lazyClearCheckedUpdateId = materialContext.updateId;
+            }
+        }
+        return this._getCurrentRenderPass();
+    }
+
+    // The views the target of the recorded clear (see lazyClear) is bound with
+    private _lazyClearColorViewDescriptor: Nullable<GPUTextureViewDescriptor> = null;
+    private _lazyClearDepthViewDescriptor: Nullable<GPUTextureViewDescriptor> = null;
+    private _lazyClearColorDepthSlice: number | undefined = undefined;
+    // The flags of the target of the recorded clear that its render pass is started with (its load and store operations, its resolve):
+    // a hook may change them before the clear is issued
+    private _lazyClearDepthReadOnly = false;
+    private _lazyClearStencilReadOnly = false;
+    private _lazyClearResolveMSAAColors = true;
+    private _lazyClearDisableAutomaticMSAAResolve = false;
+    // Whether the render pass a clear issued at once would have started has ended since the clear was recorded
+    private _lazyClearRenderPassEnded = false;
+
+    public override _canDeferClear(): boolean {
+        // A clear with a scissor is drawn in the render pass. Snapshot rendering records the render passes as they are started.
+        // A render pass with an open occlusion query cannot end, as issuing the clear for a draw that samples its target would do.
+        const snapshotRendering = this._snapshotRendering;
+        if (snapshotRendering.enabled || snapshotRendering.record || snapshotRendering.play || this._scissorEnabled || this._lazyClearQueryOpen) {
+            return false;
+        }
+        const renderTarget = this._currentRenderTarget;
+        if (!renderTarget) {
+            return true;
+        }
+        // What unbinding the target reads: its mipmaps are generated, its multisampled depth is resolved
+        return (
+            !renderTarget.isMulti && !renderTarget.texture?.generateMipMaps && !(renderTarget.samples > 1 && renderTarget.resolveMSAADepth && !!renderTarget._depthStencilTexture)
+        );
+    }
+
+    public override _lazyClearCaptureState(): void {
+        this._lazyClearCheckedMaterialContext = null;
+        const wrapper = this._rttRenderPassWrapper;
+        this._lazyClearColorViewDescriptor = wrapper.colorAttachmentViewDescriptor;
+        this._lazyClearDepthViewDescriptor = wrapper.depthAttachmentViewDescriptor;
+        this._lazyClearColorDepthSlice = wrapper.colorAttachmentDepthSlice;
+        const renderTarget = this._currentRenderTarget;
+        if (renderTarget) {
+            this._lazyClearDepthReadOnly = renderTarget.depthReadOnly;
+            this._lazyClearStencilReadOnly = renderTarget.stencilReadOnly;
+            this._lazyClearResolveMSAAColors = renderTarget.resolveMSAAColors;
+            this._lazyClearDisableAutomaticMSAAResolve = renderTarget.disableAutomaticMSAAResolve;
+        }
+    }
+
+    /**
+     * Starts the render pass of the target of the recorded clear with the clear, and with the flags the target had when the clear was
+     * recorded: the render pass of a clear issued at once was started with them (a render pass reads them when it starts)
+     * @param target the target of the recorded clear
+     * @param color the clear color (null: the color is not cleared)
+     * @param depth whether the depth is cleared
+     * @param stencil whether the stencil is cleared
+     */
+    private _startLazyClearRenderTargetRenderPass(target: RenderTargetWrapper, color: Nullable<IColor4Like>, depth: boolean, stencil: boolean): void {
+        const depthReadOnly = target.depthReadOnly;
+        const stencilReadOnly = target.stencilReadOnly;
+        const resolveMSAAColors = target.resolveMSAAColors;
+        const disableAutomaticMSAAResolve = target.disableAutomaticMSAAResolve;
+        target.depthReadOnly = this._lazyClearDepthReadOnly;
+        target.stencilReadOnly = this._lazyClearStencilReadOnly;
+        target.resolveMSAAColors = this._lazyClearResolveMSAAColors;
+        target.disableAutomaticMSAAResolve = this._lazyClearDisableAutomaticMSAAResolve;
+
+        this._startRenderTargetRenderPass(target, true, color, depth, stencil);
+
+        target.depthReadOnly = depthReadOnly;
+        target.stencilReadOnly = stencilReadOnly;
+        target.resolveMSAAColors = resolveMSAAColors;
+        target.disableAutomaticMSAAResolve = disableAutomaticMSAAResolve;
+    }
+
+    public override _canMergeLazyClear(): boolean {
+        // a clear issued at once starts a render pass with the flags of its target: two clears merged into one start one
+        return this._lazyClearFlagsUnchanged(this._currentRenderTarget);
+    }
+
+    /**
+     * Whether the flags a render pass of the target of the recorded clear is started with are the ones it had when the clear was recorded
+     * @param target the target of the recorded clear (null: the canvas, whose render pass has none)
+     * @returns true if they are
+     */
+    private _lazyClearFlagsUnchanged(target: Nullable<RenderTargetWrapper>): boolean {
+        return (
+            !target ||
+            (target.depthReadOnly === this._lazyClearDepthReadOnly &&
+                target.stencilReadOnly === this._lazyClearStencilReadOnly &&
+                target.resolveMSAAColors === this._lazyClearResolveMSAAColors &&
+                target.disableAutomaticMSAAResolve === this._lazyClearDisableAutomaticMSAAResolve)
+        );
+    }
+
+    public override _lazyClearRecorded(_depth: boolean, stencil: boolean): void {
+        // What starting the render pass of the clear does to the state of the engine
+        this._lazyClearRenderPassEnded = false;
+        if (stencil) {
+            this._clearStencilValue = this._lazyClearStencilValue;
+        }
+        if (this.useReverseDepthBuffer) {
+            this.setDepthFunctionToGreaterOrEqual();
+        }
+        const renderTarget = this._currentRenderTarget;
+        if (renderTarget) {
+            const gpuDepthStencilWrapper = renderTarget._depthStencilTexture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+            if (!gpuDepthStencilWrapper || !WebGPUTextureHelper.HasStencilAspect(gpuDepthStencilWrapper.format)) {
+                this._stencilStateComposer.enabled = false;
+            }
+        } else if (!this._isStencilEnable) {
+            this._stencilStateComposer.enabled = false;
+        }
+    }
+
+    /**
+     * Updates whether the target of the recorded clear is the current render target
+     */
+    private _updateLazyClearArmed(): void {
+        if (this._lazyClearPending) {
+            const target = this._lazyClearTarget;
+            this._lazyClearArmed = target === this._currentRenderTarget && (!target || this._lazyClearSubTarget === this._currentSubTarget);
+        }
+    }
+
+    /**
+     * Issues the recorded clear if its target is the current render target: for what clears, reads or starts a render pass for the
+     * current render target, which is not the bound one while the unbind callback of a render target runs (it runs with none)
+     */
+    private _flushLazyClearOfCurrentRenderTarget(): void {
+        this._updateLazyClearArmed();
+        if (this._lazyClearArmed) {
+            this._flushLazyClear();
+        }
+    }
+
+    public override _issueLazyClear(
+        target: Nullable<RenderTargetWrapper>,
+        bound: boolean,
+        color: Nullable<IColor4Like>,
+        depth: boolean,
+        stencil: boolean,
+        stencilClearValue: number
+    ): void {
+        // The render pass of the target starts with the clear, as it would have when the clear was recorded: the state that
+        // starting a render pass sets was set then, and is left as it is now
+        const depthFunc = this._depthCullingState.depthFunc;
+        const stencilEnabled = this._stencilStateComposer.enabled;
+        const clearStencilValue = this._clearStencilValue;
+        if (stencil) {
+            this._clearStencilValue = stencilClearValue;
+        }
+
+        // The render pass a clear issued at once starts is the one the draws that follow go into, until a render pass ends: they
+        // are drawn with the flags it started with. Once it would have ended, the draws go into a render pass started with the
+        // flags of now: if they changed since, the clear gets a render pass of its own, with the flags it was recorded with.
+        if (bound && (!this._lazyClearRenderPassEnded || this._lazyClearFlagsUnchanged(target))) {
+            if (target) {
+                this._startLazyClearRenderTargetRenderPass(target, color, depth, stencil);
+            } else {
+                this._startMainRenderPass(true, color, depth, stencil);
+            }
+        } else {
+            // Another target is the current one, or the flags of the target changed (see above). Its render pass, if any, ends here:
+            // the next draw into it starts a pass that loads what this one stored. The clear gets a render pass of its own, as it had
+            // before anything read or wrote its target.
+            this._endCurrentRenderPass();
+
+            const currentRenderTarget = this._currentRenderTarget;
+            const wrapper = this._rttRenderPassWrapper;
+            const renderPassDescriptor = wrapper.renderPassDescriptor;
+            this._currentRenderTarget = target;
+            if (target) {
+                const colorViewDescriptor = wrapper.colorAttachmentViewDescriptor;
+                const depthViewDescriptor = wrapper.depthAttachmentViewDescriptor;
+                const colorDepthSlice = wrapper.colorAttachmentDepthSlice;
+                wrapper.colorAttachmentViewDescriptor = this._lazyClearColorViewDescriptor;
+                wrapper.depthAttachmentViewDescriptor = this._lazyClearDepthViewDescriptor;
+                wrapper.colorAttachmentDepthSlice = this._lazyClearColorDepthSlice;
+
+                this._startLazyClearRenderTargetRenderPass(target, color, depth, stencil);
+                this._endCurrentRenderPass();
+
+                wrapper.colorAttachmentViewDescriptor = colorViewDescriptor;
+                wrapper.depthAttachmentViewDescriptor = depthViewDescriptor;
+                wrapper.colorAttachmentDepthSlice = colorDepthSlice;
+            } else {
+                this._startMainRenderPass(true, color, depth, stencil);
+                this._endCurrentRenderPass();
+
+                if (currentRenderTarget) {
+                    // the main render pass set its formats
+                    this._setDepthTextureFormat(wrapper);
+                    this._setColorFormat(wrapper);
+                }
+            }
+            wrapper.renderPassDescriptor = renderPassDescriptor;
+            this._currentRenderTarget = currentRenderTarget;
+        }
+
+        this._lazyClearColorViewDescriptor = null;
+        this._lazyClearDepthViewDescriptor = null;
+        this._depthCullingState.depthFunc = depthFunc;
+        this._stencilStateComposer.enabled = stencilEnabled;
+        this._clearStencilValue = clearStencilValue;
+    }
+
     // Draws a clear in the open render pass, in the rectangle of the scissor
     private _clearInScissor(clearColor: Nullable<IColor4Like>, clearDepth: boolean, clearStencil: boolean): void {
         if (this.compatibilityMode && (this._snapshotRendering.record || this._snapshotRendering.play)) {
@@ -2031,6 +2305,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     /** @internal */
     public override _endCurrentRenderPass(): number {
+        if (this._lazyClearPending) {
+            // the render pass a clear issued at once would have started ends here (see _issueLazyClear)
+            this._lazyClearRenderPassEnded = true;
+        }
         if (this._bundleListOnWholeAttachment && this._renderPassScissorClipped && this._currentRenderPass) {
             // the bundle list runs when the pass ends, and its first draws rely on the whole attachment the pass started on: draws
             // encoded in the pass since (a snapshot stopped being recorded, the compatibility mode changed) set a rectangle
@@ -2511,7 +2789,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             (<IEffectCreationOptions>attributesNamesOrOptions).shaderLanguage ?? shaderLanguage,
             (<IEffectCreationOptions>attributesNamesOrOptions).extraInitializationsAsync ?? extraInitializationsAsync
         );
-        this._compiledEffects[name] = effect;
+        // A shader processing hook can create an effect with the same key while this one is created: the effect it created was
+        // published first and stays the cached one, so that the next request for the key gets it
+        if (!this._compiledEffects[name]) {
+            this._compiledEffects[name] = effect;
+        }
 
         return effect;
     }
@@ -2793,7 +3075,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _releaseEffect(effect: Effect): void {
-        if (this._compiledEffects[effect._key]) {
+        // Another effect can be cached under the same key (see createEffect): only remove this one
+        if (this._compiledEffects[effect._key] === effect) {
             delete this._compiledEffects[effect._key];
         }
         if (this._releasingEffects) {
@@ -2860,6 +3143,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _releaseTexture(texture: InternalTexture): void {
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
         const index = this._internalTexturesCache.indexOf(texture);
         if (index !== -1) {
             this._internalTexturesCache.splice(index, 1);
@@ -3190,6 +3477,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         if (internalTexture.source !== InternalTextureSource.External) {
             throw new Error("updateWrappedWebGPUTexture: target InternalTexture was not produced by wrapWebGPUTexture.");
         }
+        if (this._lazyClearTarget) {
+            // the texture is about to be written, or to wrap an attachment of the target of the recorded clear
+            this._flushLazyClearOfTexture(internalTexture);
+            this._flushLazyClearOfResource(texture);
+        }
         if (texture.width !== internalTexture.baseWidth || texture.height !== internalTexture.baseHeight) {
             throw new Error(
                 `updateWrappedWebGPUTexture: new GPUTexture dimensions (${texture.width}x${texture.height}) must match the wrapped texture's dimensions (${internalTexture.baseWidth}x${internalTexture.baseHeight}).`
@@ -3298,6 +3590,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
 
+        if (this._lazyClearTarget) {
+            this._flushLazyClearOfTexture(texture);
+        }
+
         const previousHardwareTexture = texture._hardwareTexture as WebGPUHardwareTexture;
         const additionalUsages = previousHardwareTexture.textureAdditionalUsages;
         // Non-resource metadata that the replacement wrapper can't recompute from the internal texture (see createRawCubeTexture / updateRawCubeTexture)
@@ -3319,6 +3615,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal
      */
     public _setInternalTexture(name: string, texture: Nullable<InternalTexture | ExternalTexture>, baseName?: string): void {
+        if (this._lazyClearTarget) {
+            // the texture is about to be sampled
+            this._flushLazyClearOfTexture(texture as Nullable<InternalTexture>);
+        }
+
         baseName = baseName ?? name;
         if (this._currentEffect) {
             const webgpuPipelineContext = this._currentEffect._pipelineContext as WebGPUPipelineContext;
@@ -3659,6 +3960,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      */
     // eslint-disable-next-line @typescript-eslint/promise-function-async
     public readPixels(x: number, y: number, width: number, height: number, _hasAlpha = true, flushRenderer = true, data: Nullable<Uint8Array> = null): Promise<ArrayBufferView> {
+        if (this._lazyClearPending) {
+            // the current render target is read, whatever the render pass in progress
+            this._flushLazyClearOfCurrentRenderTarget();
+        }
+
         const renderPassWrapper = this._getCurrentRenderPassWrapper();
         const hardwareTexture = renderPassWrapper.colorAttachmentGPUTextures[0];
         if (!hardwareTexture) {
@@ -3736,6 +4042,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * End the current frame
      */
     public override endFrame() {
+        if (this._lazyClearPending) {
+            // the frame is presented with its target cleared
+            this._flushLazyClear();
+        }
+
         this._endCurrentRenderPass();
 
         if (this._snapshotHeldBack) {
@@ -3830,6 +4141,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
      * @internal @param _fromEndFrame defines whether the flush is triggered from endFrame or not (default: false)
      */
     public flushFramebuffer(_fromEndFrame = false): void {
+        if (this._lazyClearPending) {
+            // what is submitted holds the clears recorded until now (see lazyClear): a read submitted on its own comes after them
+            this._flushLazyClear();
+        }
+
         // we need to end the current render pass (main or rtt) if any as we are not allowed to submit the command buffers when being in a pass
         this._endCurrentRenderPass();
 
@@ -4130,13 +4446,21 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         layer = 0
     ): void {
         const hardwareTexture = texture.texture?._hardwareTexture as Nullable<WebGPUHardwareTexture>;
+        const subTarget = AbstractEngine._GetSubTarget(faceIndex, lodLevel, layer);
 
+        if (this._lazyClearPending) {
+            this._lazyClearBeforeBind(texture, subTarget);
+        }
         if (this._currentRenderTarget) {
             this.unBindFramebuffer(this._currentRenderTarget);
         } else {
             this._endCurrentRenderPass();
         }
         this._currentRenderTarget = texture;
+        this._currentSubTarget = subTarget;
+        if (this._lazyClearPending) {
+            this._updateLazyClearArmed();
+        }
 
         const depthStencilTexture = this._currentRenderTarget._depthStencilTexture;
 
@@ -4220,6 +4544,9 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         this._resolveAndGenerateMipMapsFramebuffer(texture, disableGenerateMipMaps);
 
         this._currentRenderTarget = null;
+        if (this._lazyClearPending) {
+            this._updateLazyClearArmed();
+        }
 
         this._mrtAttachments = [];
         this._cacheRenderPipeline.setMRT([]);
@@ -4264,7 +4591,31 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
 
-        if (texture.resolveMSAAColors && resolveColors) {
+        const resolvesColors = texture.resolveMSAAColors && resolveColors;
+        const resolvesDepth = texture.resolveMSAADepth && !!texture._depthStencilTexture;
+
+        const target = this._lazyClearTarget;
+        if (target && (resolvesColors || resolvesDepth)) {
+            // The recorded clear is issued first if it writes what the resolve reads or writes (the colors the render passes resolve
+            // themselves are resolved with the recorded clear, in the next render pass of the target). The colors are resolved by a
+            // render pass over every attachment of the render target, which loads and stores each; the depth by a render pass that
+            // samples the multisampled depth texture and writes its single-sampled resolve target, and nothing else. That target can
+            // be the color attachment of another render target: it is checked against the color of the clear, the source against its depth.
+            if (resolvesColors) {
+                this._flushLazyClearOfAttachments(texture);
+            } else {
+                const depthTexture = texture._depthStencilTexture!;
+                const resource = depthTexture._hardwareTexture?.underlyingResource;
+                if (
+                    (this._lazyClearDepth && (target._depthStencilTexture === depthTexture || (!!resource && resource === this._lazyClearDepthResource))) ||
+                    (this._lazyClearHasColor && (target.texture === depthTexture || (!!resource && resource === this._lazyClearColorResource)))
+                ) {
+                    this._flushLazyClear();
+                }
+            }
+        }
+
+        if (resolvesColors) {
             const disableAutomaticMSAAResolve = texture.disableAutomaticMSAAResolve;
 
             texture.disableAutomaticMSAAResolve = false;
@@ -4277,8 +4628,12 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             texture.disableAutomaticMSAAResolve = disableAutomaticMSAAResolve;
         }
 
-        if (texture.resolveMSAADepth && texture._depthStencilTexture) {
-            const gpuTextureWrapper = texture._depthStencilTexture._hardwareTexture as WebGPUHardwareTexture;
+        if (resolvesDepth) {
+            // the depth resolve begins a render pass of its own on the command encoder: the one in progress (the one the recorded
+            // clear started above, or the one of the bound target) ends first
+            this._endCurrentRenderPass();
+
+            const gpuTextureWrapper = texture._depthStencilTexture!._hardwareTexture as WebGPUHardwareTexture;
 
             this._textureHelper.resolveMSAADepthTexture(gpuTextureWrapper.getMSAATexture(texture.samples)!, gpuTextureWrapper.underlyingResource!, this._renderEncoder);
         }
@@ -4289,7 +4644,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             this.unBindFramebuffer(this._currentRenderTarget);
         } else {
             if (!this._currentRenderPass && !unbindOnly) {
-                this._startMainRenderPass(false);
+                // the main render pass starts, with the recorded clear if there is one
+                this._getCurrentRenderPass();
             } else {
                 this._endCurrentRenderPass();
             }
@@ -4531,7 +4887,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }
 
     private _draw(drawKind: WebGPURenderPassDrawKind, fillMode: number, start: number, count: number, instancesCount: number): void {
-        const renderPass = this._getCurrentRenderPass();
+        const renderPass = this._getRenderPassForDraw();
         const bundleList = this._bundleList;
 
         this.applyStates();

@@ -45,6 +45,7 @@
         "**/*debugging.js",
         "**/*decalMap.js",
         "**/*divideBlock.js",
+        "**/*lazyClear.js",
         "**/*loadingScreen.js",
         "**/*multiRender.js",
         "**/*pbrMaterial.js",
