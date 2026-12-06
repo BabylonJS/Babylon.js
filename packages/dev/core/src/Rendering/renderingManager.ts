@@ -129,8 +129,18 @@ export class RenderingManager {
 
         this._maintainStateBetweenFrames = value;
         if (!this._maintainStateBetweenFrames) {
+            this._dispatchedSprites.clear();
+            this._dispatchedParticles.clear();
             this.restoreDispachedFlags();
         } else {
+            this._dispatchedSprites.clear();
+            this._dispatchedParticles.clear();
+            for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+                const group = this._renderingGroups[index];
+                if (group) {
+                    group._collectDispatchedParticlesAndSprites(this._dispatchedParticles, this._dispatchedSprites);
+                }
+            }
             this._claimQueues();
         }
     }
@@ -161,6 +171,8 @@ export class RenderingManager {
     /** @internal The bit this manager sets in SubMesh._queuedMask, and the index of its count in Scene._releasedSubMeshCounts */
     public readonly _releaseBit: number;
     private readonly _releaseMask: number;
+    private _dispatchedSprites = new Set<ISpriteManager>();
+    private _dispatchedParticles = new Set<IParticleSystem>();
     private static _QueueStamp = 0;
     // The frozen evaluation (see _freezeQueues) and the state of a refresh. Created at the first freeze.
     private _frozen: Nullable<{
@@ -426,6 +438,8 @@ export class RenderingManager {
             return;
         }
 
+        this._dispatchedSprites.clear();
+        this._dispatchedParticles.clear();
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const renderingGroup = this._renderingGroups[index];
             if (renderingGroup) {
@@ -443,6 +457,7 @@ export class RenderingManager {
             return;
         }
 
+        this._dispatchedSprites.clear();
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const renderingGroup = this._renderingGroups[index];
             if (renderingGroup) {
@@ -456,6 +471,8 @@ export class RenderingManager {
      * @internal
      */
     public dispose(): void {
+        this._dispatchedSprites.clear();
+        this._dispatchedParticles.clear();
         this._releaseFrozenQueues();
         this.freeRenderingGroups();
         this._renderingGroups.length = 0;
@@ -466,6 +483,8 @@ export class RenderingManager {
      * Clear the info related to rendering groups preventing retention points during dispose.
      */
     public freeRenderingGroups(): void {
+        this._dispatchedSprites.clear();
+        this._dispatchedParticles.clear();
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const renderingGroup = this._renderingGroups[index];
             if (renderingGroup) {
@@ -493,12 +512,14 @@ export class RenderingManager {
      * @param spriteManager Define the sprite manager to render
      */
     public dispatchSprites(spriteManager: ISpriteManager) {
-        const group = this.getRenderingGroup(spriteManager.renderingGroupId);
-        if (this.maintainStateBetweenFrames && group._hasSpriteManager(spriteManager)) {
-            return;
+        if (this.maintainStateBetweenFrames) {
+            if (this._dispatchedSprites.has(spriteManager)) {
+                return;
+            }
+            this._dispatchedSprites.add(spriteManager);
         }
         spriteManager._wasDispatched = true;
-        group.dispatchSprites(spriteManager);
+        this.getRenderingGroup(spriteManager.renderingGroupId).dispatchSprites(spriteManager);
     }
 
     /**
@@ -506,12 +527,14 @@ export class RenderingManager {
      * @param particleSystem Define the particle system to render
      */
     public dispatchParticles(particleSystem: IParticleSystem) {
-        const group = this.getRenderingGroup(particleSystem.renderingGroupId);
-        if (this.maintainStateBetweenFrames && group._hasParticleSystem(particleSystem)) {
-            return;
+        if (this.maintainStateBetweenFrames) {
+            if (this._dispatchedParticles.has(particleSystem)) {
+                return;
+            }
+            this._dispatchedParticles.add(particleSystem);
         }
         particleSystem._wasDispatched = true;
-        group.dispatchParticles(particleSystem);
+        this.getRenderingGroup(particleSystem.renderingGroupId).dispatchParticles(particleSystem);
     }
 
     /**
@@ -585,6 +608,8 @@ export class RenderingManager {
         const clearDispatched = this._maintainStateBetweenFrames;
         const mask = this._releaseMask;
         const selection = this._frozen?.selection ?? null;
+        this._dispatchedSprites.clear();
+        this._dispatchedParticles.clear();
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const group = this._renderingGroups[index];
             if (!group) {

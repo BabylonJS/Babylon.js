@@ -2207,6 +2207,136 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("keeps one retained queue entry per sprite manager and particle system when renderingGroupId changes on the same Aggressive pass", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("groupChangeCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("groupChangeA", 64, scene);
+            const outputB = new RenderTargetTexture("groupChangeB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("groupChangeMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("groupChangeMat", scene);
+
+            const spriteManager = new SpriteManager("groupChangeSpriteMgr", "", 1, 16, scene);
+            new Sprite("groupChangeSprite", spriteManager);
+            spriteManager.renderingGroupId = 0;
+            let spriteDraws = 0;
+            vi.spyOn(spriteManager, "render").mockImplementation(() => {
+                spriteDraws++;
+            });
+
+            const particleSystem = new ParticleSystem("groupChangePS", 4, scene);
+            particleSystem.emitter = Vector3.Zero();
+            particleSystem.renderingGroupId = 0;
+            vi.spyOn(particleSystem, "isReady").mockReturnValue(true);
+            vi.spyOn(particleSystem, "animate").mockImplementation(() => {});
+            let particleDraws = 0;
+            vi.spyOn(particleSystem, "render").mockImplementation(() => {
+                particleDraws++;
+                return 0;
+            });
+            particleSystem.start();
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Frame 1 on pass A: both draw once in group 0.
+            spriteDraws = 0;
+            particleDraws = 0;
+            scene.render();
+            expect(spriteDraws).toBe(1);
+            expect(particleDraws).toBe(1);
+
+            // Change renderingGroupId from 0 to 1 on the same Aggressive pass: retained membership must prevent
+            // duplicating them into group 1 while group 0 still holds them (exactly 1 draw each).
+            spriteManager.renderingGroupId = 1;
+            particleSystem.renderingGroupId = 1;
+            spriteDraws = 0;
+            particleDraws = 0;
+            scene.render();
+            expect(spriteDraws).toBe(1);
+            expect(particleDraws).toBe(1);
+
+            particleSystem.dispose();
+            spriteManager.dispose();
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("always runs _endPassRebuild even if refreezing a mesh throws during a pass rebuild so subsequent Aggressive draws are not duplicated", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("refreezeThrowCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("refreezeThrowA", 64, scene);
+            const outputB = new RenderTargetTexture("refreezeThrowB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("refreezeThrowMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("refreezeThrowMat", scene);
+            mesh.createInstance("refreezeThrowInst");
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes(true);
+
+            // Frame 1 on pass A establishes frozen queues and frozen instance storage.
+            scene.render();
+            expect((mesh as unknown as { _instanceDataStorage: { isFrozen: boolean } })._instanceDataStorage.isFrozen).toBe(true);
+
+            // Force _freeze() to throw once (e.g. via an overridden isEnabled() called while preparing frozen batches).
+            let throwOnRefreeze = true;
+            const origFreeze = mesh._freeze;
+            vi.spyOn(mesh, "_freeze").mockImplementation(function (this: Mesh) {
+                if (throwOnRefreeze) {
+                    throwOnRefreeze = false;
+                    throw new Error("refreeze failure");
+                }
+                return origFreeze.call(this);
+            });
+
+            // Frame 2 switches to pass B and throws inside _freeze(); outer finally must still end pass rebuild.
+            camera.outputRenderTarget = outputB;
+            expect(() => scene.render()).toThrow("refreeze failure");
+            expect(throwOnRefreeze).toBe(false);
+
+            // Unfreeze active meshes while staying in Aggressive mode: subsequent frames must draw once, not duplicate.
+            scene.unfreezeActiveMeshes();
+            let drawCount = 0;
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawCount++;
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            drawCount = 0;
+            scene.render();
+            expect(drawCount).toBe(1);
+
+            drawCount = 0;
+            scene.render();
+            expect(drawCount).toBe(1);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

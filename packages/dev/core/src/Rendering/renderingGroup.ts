@@ -546,34 +546,19 @@ export class RenderingGroup {
 
     /**
      * @internal
-     * Reports whether `spriteManager` is already queued in this rendering group.
-     * @param spriteManager the sprite manager to check
-     * @returns true if already queued in this group
+     * Collects particle systems and sprite managers currently held by this group into manager-local membership sets.
+     * @param particles target set for currently queued particle systems
+     * @param sprites target set for currently queued sprite managers
      */
-    public _hasSpriteManager(spriteManager: ISpriteManager): boolean {
-        const data = this._spriteManagers.data;
-        for (let i = 0; i < this._spriteManagers.length; i++) {
-            if (data[i] === spriteManager) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * @internal
-     * Reports whether `particleSystem` is already queued in this rendering group.
-     * @param particleSystem the particle system to check
-     * @returns true if already queued in this group
-     */
-    public _hasParticleSystem(particleSystem: IParticleSystem): boolean {
-        const data = this._particleSystems.data;
+    public _collectDispatchedParticlesAndSprites(particles: Set<IParticleSystem>, sprites: Set<ISpriteManager>): void {
+        const particleData = this._particleSystems.data;
         for (let i = 0; i < this._particleSystems.length; i++) {
-            if (data[i] === particleSystem) {
-                return true;
-            }
+            particles.add(particleData[i]);
         }
-        return false;
+        const spriteData = this._spriteManagers.data;
+        for (let i = 0; i < this._spriteManagers.length; i++) {
+            sprites.add(spriteData[i]);
+        }
     }
 
     /**
