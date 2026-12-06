@@ -1,6 +1,6 @@
 /** This file must only contain pure code and pure imports */
 
-import { type Effect } from "../../Materials/effect.pure";
+import { Effect } from "../../Materials/effect.pure";
 import { type InternalTexture } from "../../Materials/Textures/internalTexture";
 import { type IColor4Like } from "../../Maths/math.like";
 import { type VertexBuffer } from "../../Buffers/buffer.pure";
@@ -54,7 +54,23 @@ export class WebGPUClearQuad {
         this._cacheRenderPipeline.setDepthTestEnabled(false);
         this._cacheRenderPipeline.setStencilReadMask(0xff);
 
-        this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
+        // Construct an engine-uncached Effect owned solely by this clear quad so `_rebuildEffects()`
+        // does not double-rebuild it after recovery creates a new clear quad and `dispose()` can retire it cleanly.
+        this._effect = new Effect(
+            "clearQuad",
+            {
+                attributes: [],
+                uniformsNames: ["color", "depthValue"],
+                uniformBuffersNames: [],
+                samplers: [],
+                defines: "",
+                fallbacks: null,
+                onCompiled: null,
+                onError: null,
+                shaderLanguage: ShaderLanguage.WGSL,
+            },
+            engine
+        );
     }
 
     public async whenReadyAsync(): Promise<void> {
@@ -215,7 +231,14 @@ export class WebGPUClearQuad {
      */
     public dispose(): void {
         if (this._effect) {
-            this._engine._releaseEffect(this._effect);
+            if (this._effect.isDisposed) {
+                // `releaseEffects()` marks effects disposed while keeping pipeline resources alive during cache flush;
+                // release the pipeline context now that this clear quad is actually being torn down.
+                this._engine._releaseEffect(this._effect);
+            } else {
+                this._effect.dispose(true);
+            }
+            this._effect = null as any;
         }
         this._bindGroups = {};
         this._bundleCache = {};

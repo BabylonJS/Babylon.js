@@ -773,11 +773,20 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(clearPipelineContext.stages.fragmentStage.module.owner).toBe("dev2");
         expect(clearPipelineContext.uniformBuffer.getBuffer().underlyingResource.owner).toBe("dev2");
         clearQuad.setColorFormat("bgra8unorm");
+        const setPipelineSpy = vi.fn();
+        device2.createRenderBundleEncoder.mockReturnValueOnce({
+            owner: "dev2",
+            setPipeline: setPipelineSpy,
+            setBindGroup: vi.fn(),
+            draw: vi.fn(),
+            finish: vi.fn(() => ({ owner: "dev2" })),
+        });
         clearQuad.clear(null, { r: 0, g: 0, b: 0, a: 1 }, false, false, 1);
-        expect(device2.createRenderPipeline).toHaveBeenCalled();
-        const clearPipelineDesc = device2.createRenderPipeline.mock.calls[0][0];
-        expect(clearPipelineDesc.vertex.module.owner).toBe("dev2");
-        expect(clearPipelineDesc.fragment.module.owner).toBe("dev2");
+        expect(setPipelineSpy).toHaveBeenCalledTimes(1);
+        const clearPipeline = setPipelineSpy.mock.calls[0][0];
+        expect(clearPipeline.owner).toBe("dev2");
+        expect(clearPipeline.desc.vertex.module.owner).toBe("dev2");
+        expect(clearPipeline.desc.fragment.module.owner).toBe("dev2");
         expect(device2.createBindGroup).toHaveBeenCalled();
         const uboBindGroupCall = device2.createBindGroup.mock.calls.find((call: any[]) => call[0].entries?.length === 2);
         expect(uboBindGroupCall).toBeDefined();
@@ -1763,5 +1772,226 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(supIdx).toBe(3);
         expect((supEngine as any)._device).toBe(supC);
         supEngine.dispose();
+
+        // 16. A superseded init #1 whose device A is lost while init #2 is still waiting in requestDevice() for B
+        // rejects as superseded without retrying or requesting a third device, and init #2 completes cleanly on B.
+        let resolveHoldALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveHoldAProbe!: (bmp: ImageBitmap) => void;
+        let resolveHoldBDevice!: (dev: any) => void;
+        const holdA = makeMockDevice(
+            "holdA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveHoldALost = resolve;
+            }),
+            0
+        );
+        const holdB = makeMockDevice("holdB", new Promise(() => {}), 200);
+        let holdReqCount = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: holdA.limits,
+                    info: {},
+                    requestDevice: vi.fn(() => {
+                        holdReqCount++;
+                        if (holdReqCount === 1) {
+                            return Promise.resolve(holdA);
+                        }
+                        if (holdReqCount === 2) {
+                            return new Promise((resolve) => {
+                                resolveHoldBDevice = resolve;
+                            });
+                        }
+                        return Promise.resolve(makeMockDevice(`unexpectedHold${holdReqCount}`, new Promise(() => {}), 200));
+                    }),
+                })),
+            },
+        });
+        const holdEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        stubEngineHooks(holdEngine);
+        let holdProbeCalls = 0;
+        vi.spyOn(holdEngine, "createImageBitmap").mockImplementation(() => {
+            holdProbeCalls++;
+            if (holdProbeCalls === 1) {
+                return new Promise<ImageBitmap>((resolve) => {
+                    resolveHoldAProbe = resolve;
+                });
+            }
+            return Promise.resolve(createFakeBitmap(`holdProbe${holdProbeCalls}`));
+        });
+
+        const holdInit1 = holdEngine.initAsync();
+        await vi.waitFor(() => expect(holdProbeCalls).toBe(1));
+
+        // Start init #2 and pause it in requestDevice() so `_device` is still holdA while `_initGeneration` has moved on.
+        const holdInit2 = holdEngine.initAsync();
+        await vi.waitFor(() => expect(holdReqCount).toBe(2));
+        expect((holdEngine as any)._device).toBe(holdA);
+
+        // Lose holdA while init #2 is still awaiting requestDevice(): init #1 must reject as superseded without retrying.
+        resolveHoldALost({ reason: "destroyed", message: "lost superseded holdA" } as GPUDeviceLostInfo);
+        await expect(holdInit1).rejects.toThrow("superseded");
+        expect(holdReqCount).toBe(2);
+        expect((holdEngine as any)._contextWasLost).toBe(false);
+        expect((holdEngine as any)._contextLostRecovery).toBeNull();
+
+        // Now complete init #2 on holdB.
+        resolveHoldBDevice(holdB);
+        await holdInit2;
+        expect((holdEngine as any)._device).toBe(holdB);
+        expect(holdReqCount).toBe(2);
+
+        const staleHoldBmp = createFakeBitmap("staleHoldA");
+        resolveHoldAProbe(staleHoldBmp);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(staleHoldBmp.close).toHaveBeenCalledTimes(1);
+        holdEngine.dispose();
+
+        // 17. An overlapping public initAsync() during automatic recovery hands off to the winning device C while keeping
+        // `_restoreEngineAfterContextLost` as the single owner that rebuilds resources and clears `_contextWasLost`.
+        let resolveOverlapALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveOverlapBProbe!: (bmp: ImageBitmap) => void;
+        const overlapA = makeMockDevice(
+            "overlapA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveOverlapALost = resolve;
+            }),
+            200
+        );
+        const overlapB = makeMockDevice("overlapB", new Promise(() => {}), 0);
+        const overlapC = makeMockDevice("overlapC", new Promise(() => {}), 200);
+        const overlapDevices = [overlapA, overlapB, overlapC];
+        let overlapIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: overlapA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => overlapDevices[overlapIdx++]),
+                })),
+            },
+        });
+        const overlapEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const overlapRebuildSpy = stubEngineHooks(overlapEngine);
+        let overlapProbeCalls = 0;
+        vi.spyOn(overlapEngine, "createImageBitmap").mockImplementation(() => {
+            overlapProbeCalls++;
+            if (overlapProbeCalls === 2) {
+                return new Promise<ImageBitmap>((resolve) => {
+                    resolveOverlapBProbe = resolve;
+                });
+            }
+            return Promise.resolve(createFakeBitmap(`overlapProbe${overlapProbeCalls}`));
+        });
+        const overlapRestoredDevices: unknown[] = [];
+        overlapEngine.onContextRestoredObservable.add(() => {
+            overlapRestoredDevices.push((overlapEngine as any)._device);
+        });
+
+        await overlapEngine.initAsync();
+        expect((overlapEngine as any)._device).toBe(overlapA);
+
+        // Trigger automatic recovery onto B, pausing in B's probe.
+        resolveOverlapALost({ reason: "destroyed", message: "lost overlapA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(overlapProbeCalls).toBe(2));
+        expect((overlapEngine as any)._contextWasLost).toBe(true);
+
+        // Start a public initAsync() while recovery is pending on B's probe: installs C and lets recovery finish the single rebuild.
+        await overlapEngine.initAsync();
+        await vi.waitFor(() => expect(overlapRestoredDevices).toEqual([overlapC]));
+        expect((overlapEngine as any)._device).toBe(overlapC);
+        expect((overlapEngine as any)._contextWasLost).toBe(false);
+        expect((overlapEngine as any)._contextLostRecovery).toBeNull();
+        expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
+        expect(overlapIdx).toBe(3);
+
+        // Settling B's abandoned probe late does not trigger another rebuild or restore.
+        const staleOverlapBmp = createFakeBitmap("staleOverlapB");
+        resolveOverlapBProbe(staleOverlapBmp);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(staleOverlapBmp.close).toHaveBeenCalledTimes(1);
+        expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
+        expect(overlapRestoredDevices).toEqual([overlapC]);
+        overlapEngine.dispose();
+
+        // 18. WebGPUClearQuad retires its Effect through full lifecycle across repeated recovery (with real `_rebuildEffects`),
+        // `releaseEffects()`, and `engine.dispose()` without leaking observers, `_compiledEffects` entries, or uniform buffers.
+        cqSpy.mockRestore();
+        let resolveCqLifeALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveCqLifeBLost!: (info: GPUDeviceLostInfo) => void;
+        const cqLifeA = makeMockDevice(
+            "cqLifeA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveCqLifeALost = resolve;
+            }),
+            200
+        );
+        const cqLifeB = makeMockDevice(
+            "cqLifeB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveCqLifeBLost = resolve;
+            }),
+            200
+        );
+        const cqLifeC = makeMockDevice("cqLifeC", new Promise(() => {}), 200);
+        const cqLifeDevices = [cqLifeA, cqLifeB, cqLifeC];
+        let cqLifeIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: cqLifeA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => cqLifeDevices[cqLifeIdx++]),
+                })),
+            },
+        });
+        // Restore LoadShadersAsync so real clearQuad WGSL shaders compile into real UniformBuffers.
+        vi.mocked(WebGPUClearQuad.LoadShadersAsync).mockRestore();
+        const cqLifeEngine = new WebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        vi.spyOn(cqLifeEngine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+        vi.spyOn(cqLifeEngine as any, "_initializeMainAttachments").mockImplementation(() => {});
+        vi.spyOn(cqLifeEngine, "resize").mockImplementation(() => {});
+        vi.spyOn(cqLifeEngine, "createDrawContext").mockReturnValue({} as any);
+        vi.spyOn(cqLifeEngine, "createMaterialContext").mockReturnValue({} as any);
+        vi.spyOn(cqLifeEngine, "createImageBitmap").mockResolvedValue(createFakeBitmap("cqLifeProbe"));
+        const cqLifeRestored: unknown[] = [];
+        cqLifeEngine.onContextRestoredObservable.add(() => {
+            cqLifeRestored.push((cqLifeEngine as any)._device);
+        });
+
+        await cqLifeEngine.initAsync();
+        expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
+        expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers[0].getBuffer().underlyingResource.owner).toBe("cqLifeA");
+
+        // Recovery A -> B runs real `_rebuildGraphicsResources()` / `_rebuildEffects()` without double-rebuilding clearQuad.
+        resolveCqLifeALost({ reason: "destroyed", message: "lost cqLifeA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(cqLifeRestored).toEqual([cqLifeB]));
+        expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
+        expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers[0].getBuffer().underlyingResource.owner).toBe("cqLifeB");
+
+        // Calling `releaseEffects()` followed by recovery B -> C still releases B's uniform buffer cleanly.
+        cqLifeEngine.releaseEffects();
+        expect(cqLifeEngine.onReleaseEffectsObservable.hasObservers()).toBe(false);
+        resolveCqLifeBLost({ reason: "destroyed", message: "lost cqLifeB" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(cqLifeRestored).toEqual([cqLifeB, cqLifeC]));
+        expect(Object.keys((cqLifeEngine as any)._compiledEffects)).toEqual([]);
+        expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(1);
+        expect((cqLifeEngine as any)._uniformBuffers[0].getBuffer().underlyingResource.owner).toBe("cqLifeC");
+
+        cqLifeEngine.dispose();
+        expect(cqLifeEngine.onReleaseEffectsObservable.hasObservers()).toBe(false);
+        await vi.waitFor(() => expect(cqLifeEngine.onReleaseEffectsObservable.observers).toHaveLength(0));
+        expect((cqLifeEngine as any)._uniformBuffers).toHaveLength(0);
     });
 });
