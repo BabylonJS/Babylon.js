@@ -175,9 +175,9 @@ export class RenderingManager {
         evaluated: Set<AbstractMesh>;
         // the count of the bit of the manager when the queues were last searched for released entries
         searched: number;
-        // stamps of a refresh (SubMesh._queueStamp): the submeshes of the meshes evaluated again, and those evaluated for a source
-        removed: number;
-        claimed: number;
+        // submeshes claimed by this manager's refresh in progress and their source index (kept per manager so overlapping
+        // refreshes from two frozen managers cannot clobber each other's shared SubMesh._queueStamp/_queueOrder)
+        claimedSubMeshes: Map<SubMesh, number>;
         // set when entries left the queues or meshes are evaluated again: the queues are put in order at _endReplacement
         changed: boolean;
         // set when maintainStateBetweenFrames claimed the queues while a refresh merged into them: they are claimed once it ends
@@ -202,7 +202,7 @@ export class RenderingManager {
         batchStorages: Array<ReturnType<Mesh["_getInstanceDataStorage"]>>;
         batchInstances: InstancedMesh[][];
         batchSelf: boolean[];
-        batchCaches: _InstancesBatch[];
+        batchCaches: Array<Nullable<_InstancesBatch>>;
         batchIndex: Map<AbstractMesh, number>;
         // per-pass shared-edge sources (edgesShareWithInstances = true) collected during refresh so each consuming pass populates its
         // own customInstances at draw time without clobbering sibling passes or reading notifying world matrices during queue publication
@@ -210,6 +210,7 @@ export class RenderingManager {
         sharedEdgeRenderers: IEdgesRenderer[];
         sharedEdgeSources: AbstractMesh[][];
         sharedEdgeIndex: Map<Mesh, number>;
+        stagedEdgeMatrices: Matrix[];
         // monotonic generation incremented on _clearFrozenState so an active shared-edge pass stops writing if unfrozen mid-read
         drawStateGeneration: number;
         clearSavedOnUnwind: boolean;
@@ -593,8 +594,7 @@ export class RenderingManager {
             replaced: new Set(),
             evaluated: new Set(),
             searched: 0,
-            removed: 0,
-            claimed: 0,
+            claimedSubMeshes: new Map(),
             changed: false,
             claimDeferred: false,
             lengths: [],
@@ -616,6 +616,7 @@ export class RenderingManager {
             sharedEdgeRenderers: [],
             sharedEdgeSources: [],
             sharedEdgeIndex: new Map(),
+            stagedEdgeMatrices: [],
             drawStateGeneration: 0,
             clearSavedOnUnwind: false,
             savedTokenDepth: 0,
@@ -711,8 +712,10 @@ export class RenderingManager {
             frozen.first.clear();
             frozen.replaced.clear();
             frozen.evaluated.clear();
+            frozen.claimedSubMeshes.clear();
             frozen.edgeGroups.clear();
             frozen.partial.clear();
+            frozen.stagedEdgeMatrices.length = 0;
             frozen.incomplete = null;
             this._releaseFrozenBatches();
             this._releaseFrozenSharedEdges();
@@ -811,8 +814,7 @@ export class RenderingManager {
         }
         this._refreshing = true;
         frozen.incomplete = null;
-        frozen.removed = ++RenderingManager._QueueStamp;
-        frozen.claimed = ++RenderingManager._QueueStamp;
+        frozen.claimedSubMeshes.clear();
         frozen.evaluated.clear();
         const lengths = frozen.lengths;
         let length = 0;
@@ -873,10 +875,6 @@ export class RenderingManager {
         const frozen = this._frozen!;
         frozen.evaluated.add(mesh);
         frozen.changed = true;
-        const subMeshes = mesh.subMeshes;
-        for (let index = 0; subMeshes && index < subMeshes.length; index++) {
-            subMeshes[index]._queueStamp = frozen.removed;
-        }
     }
 
     /**
@@ -1022,7 +1020,13 @@ export class RenderingManager {
             frozen.savedBatchHadVisible[slot] = !!visible;
             frozen.savedBatchCaches[slot] = storage.batchCache;
             frozen.savedBatchPrevious[slot] = storage.previousBatch;
-            storage.batchCache = frozen.batchCaches[batch];
+            let batchCache = frozen.batchCaches[batch];
+            if (!batchCache) {
+                const batchCacheCtor = storage.batchCache.constructor as new (parent: typeof storage) => _InstancesBatch;
+                batchCache = new batchCacheCtor(storage);
+                frozen.batchCaches[batch] = batchCache;
+            }
+            storage.batchCache = batchCache;
             storage.previousBatch = null;
             this._applyFrozenBatch(batch, true);
         }
@@ -1124,28 +1128,38 @@ export class RenderingManager {
             return;
         }
         const generation = expectedGeneration ?? frozen.drawStateGeneration;
-        for (let slot = 0; slot < frozen.sharedEdgeRenderers.length; slot++) {
-            if (frozen.drawStateGeneration !== generation) {
-                return;
-            }
-            const owner = frozen.sharedEdgeOwners[slot];
-            const edgesRenderer = frozen.sharedEdgeRenderers[slot];
-            if (owner.isDisposed() || !owner.edgesShareWithInstances || !edgesRenderer.isEnabled) {
-                continue;
-            }
-            const customInstances = edgesRenderer.customInstances;
-            customInstances.reset();
-            const sources = frozen.sharedEdgeSources[slot];
-            for (let i = 0; i < sources.length; i++) {
-                const source = sources[i];
-                if (!source.isDisposed()) {
-                    const worldMatrix = source.getWorldMatrix();
-                    if (frozen.drawStateGeneration !== generation) {
-                        return;
+        const staged = frozen.stagedEdgeMatrices;
+        staged.length = 0;
+        try {
+            for (let slot = 0; slot < frozen.sharedEdgeRenderers.length; slot++) {
+                if (frozen.drawStateGeneration !== generation) {
+                    return;
+                }
+                const owner = frozen.sharedEdgeOwners[slot];
+                const edgesRenderer = frozen.sharedEdgeRenderers[slot];
+                if (owner.isDisposed() || !owner.edgesShareWithInstances || !edgesRenderer.isEnabled) {
+                    continue;
+                }
+                staged.length = 0;
+                const sources = frozen.sharedEdgeSources[slot];
+                for (let i = 0; i < sources.length; i++) {
+                    const source = sources[i];
+                    if (!source.isDisposed()) {
+                        const worldMatrix = source.getWorldMatrix();
+                        if (frozen.drawStateGeneration !== generation) {
+                            return;
+                        }
+                        staged.push(worldMatrix);
                     }
-                    customInstances.push(worldMatrix);
+                }
+                const customInstances = edgesRenderer.customInstances;
+                customInstances.reset();
+                for (let i = 0; i < staged.length; i++) {
+                    customInstances.push(staged[i]);
                 }
             }
+        } finally {
+            staged.length = 0;
         }
     }
 
@@ -1204,14 +1218,13 @@ export class RenderingManager {
         let batch = frozen.batchIndex.get(mesh);
         if (batch === undefined) {
             const storage = (mesh as Mesh)._getInstanceDataStorage();
-            const batchCacheCtor = storage.batchCache.constructor as new (parent: typeof storage) => _InstancesBatch;
             batch = frozen.batchMeshes.length;
             frozen.batchIndex.set(mesh, batch);
             frozen.batchMeshes.push(mesh as Mesh);
             frozen.batchStorages.push(storage);
             frozen.batchInstances.push([]);
             frozen.batchSelf.push(true);
-            frozen.batchCaches.push(new batchCacheCtor(storage));
+            frozen.batchCaches.push(null);
         }
         return batch;
     }
@@ -1289,11 +1302,10 @@ export class RenderingManager {
      */
     public _claimReplacement(subMesh: SubMesh, source: number): boolean {
         const frozen = this._frozen!;
-        if (!this._refreshing || subMesh._queueStamp === frozen.claimed) {
+        if (!this._refreshing || frozen.claimedSubMeshes.has(subMesh)) {
             return false;
         }
-        subMesh._queueStamp = frozen.claimed;
-        subMesh._queueOrder = source;
+        frozen.claimedSubMeshes.set(subMesh, source);
         return true;
     }
 
@@ -1369,7 +1381,7 @@ export class RenderingManager {
         }
         frozen.changed = false;
 
-        const { lengths, added, first, removed, claimed } = frozen;
+        const { lengths, added, first, claimedSubMeshes } = frozen;
         const ranks = this._dispatchRanks;
         const compareEvaluationOrder = (a: SubMesh, b: SubMesh) => a._queueOrder - b._queueOrder || (ranks?.get(a) ?? 0) - (ranks?.get(b) ?? 0);
         let queueIndex = 0;
@@ -1390,6 +1402,7 @@ export class RenderingManager {
                     if (subMesh._isDisposed && subMesh._isRetired()) {
                         this._recordReleased(subMesh);
                     } else {
+                        subMesh._queueOrder = claimedSubMeshes.get(subMesh) ?? 0;
                         added[addedCount++] = subMesh;
                     }
                 }
@@ -1404,7 +1417,7 @@ export class RenderingManager {
                         }
                         continue;
                     }
-                    if (subMesh._queueStamp === removed || subMesh._queueStamp === claimed) {
+                    if (evaluated.has(subMesh.getMesh()) || claimedSubMeshes.has(subMesh)) {
                         continue;
                     }
                     place = first.get(subMesh.getMesh()) ?? place;
@@ -1445,6 +1458,7 @@ export class RenderingManager {
             group._releasedEntriesRemoved();
         }
         added.length = 0;
+        claimedSubMeshes.clear();
         this._orderEntries();
         return true;
     }

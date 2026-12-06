@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { BoundingInfo } from "core/Culling/boundingInfo";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
@@ -10,7 +11,7 @@ import { MultiMaterial } from "core/Materials/multiMaterial";
 import { StandardMaterial } from "core/Materials/standardMaterial";
 import { InternalTexture, InternalTextureSource } from "core/Materials/Textures/internalTexture";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
-import { Vector3 } from "core/Maths/math.vector";
+import { type Matrix, Vector3 } from "core/Maths/math.vector";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import { AbstractMesh } from "core/Meshes/abstractMesh";
 import { Mesh } from "core/Meshes/mesh";
@@ -1838,9 +1839,133 @@ it("preserves missing submesh bounds and doNotSyncBoundingInfo during frozen-spa
         expect((sub0 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
         expect((sub1 as unknown as { _boundingInfo: unknown })._boundingInfo).toBeFalsy();
         expect(draws.filter((draw) => draw.startsWith("boundsLess "))).toHaveLength(0);
-        // Opted-out mesh keeps its live bounds untouched
+        // Opted-out mesh's subdivided replacements still draw via frozen-space scratch culling while keeping live bounds untouched
+        expect(draws.filter((draw) => draw.startsWith("optOut "))).toHaveLength(2);
         expect(optOutMesh.getBoundingInfo().boundingBox.centerWorld.equals(optOutCenterBefore)).toBe(true);
         expect(optOutMesh.subMeshes[0].getBoundingInfo().boundingBox.centerWorld.equals(optOutSub0CenterBefore)).toBe(true);
+    } finally {
+        dispose();
+    }
+});
+
+// A custom BoundingInfo subclass requiring extra constructor arguments and overriding isInFrustum must stay scoped
+// to its own replacement submesh without throwing or leaking onto the scene-wide scratch BoundingInfo.
+it("keeps custom BoundingInfo subclass culling scoped to its own replacement without leaking onto ordinary replacements", async () => {
+    class CustomTagBoundingInfo extends BoundingInfo {
+        public calls = 0;
+
+        constructor(
+            min: Vector3,
+            max: Vector3,
+            world: Matrix,
+            private readonly _allow: boolean
+        ) {
+            if (arguments.length < 4) {
+                throw new Error("CustomTagBoundingInfo requires explicit allow flag");
+            }
+            super(min, max, world);
+        }
+
+        public override isInFrustum(): boolean {
+            this.calls++;
+            return this._allow;
+        }
+    }
+
+    const { world, frame, dispose, draws } = CreateWorld("the scene");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const customMesh = world.box("custom", 0, 0, 0, material);
+        const ordinaryMesh = world.box("ordinary", 0, 0, 0, material);
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, false));
+
+        // Move both meshes and camera outside freeze-time frustum
+        customMesh.position.set(100, 0, 0);
+        customMesh.computeWorldMatrix(true);
+        ordinaryMesh.position.set(100, 0, 0);
+        ordinaryMesh.computeWorldMatrix(true);
+        world.camera.position.set(100, 0, -10);
+        world.camera.setTarget(new Vector3(100, 0, 0));
+        world.scene.updateTransformMatrix(true);
+
+        // Replace customMesh with 2 submeshes using CustomTagBoundingInfo (sub0 rejected, sub1 allowed)
+        customMesh.subdivide(2);
+        const origSub0Bounds = customMesh.subMeshes[0].getBoundingInfo();
+        const origSub1Bounds = customMesh.subMeshes[1].getBoundingInfo();
+        const customSub0Bounds = new CustomTagBoundingInfo(origSub0Bounds.minimum.clone(), origSub0Bounds.maximum.clone(), customMesh.getWorldMatrix().clone(), false);
+        const customSub1Bounds = new CustomTagBoundingInfo(origSub1Bounds.minimum.clone(), origSub1Bounds.maximum.clone(), customMesh.getWorldMatrix().clone(), true);
+        customMesh.subMeshes[0].setBoundingInfo(customSub0Bounds);
+        customMesh.subMeshes[1].setBoundingInfo(customSub1Bounds);
+        const sub0LiveCenterBefore = customSub0Bounds.boundingBox.centerWorld.clone();
+
+        // Also subdivide ordinaryMesh after customMesh
+        ordinaryMesh.subdivide(2);
+
+        frame();
+
+        expect(customSub0Bounds.calls).toBe(1);
+        expect(customSub1Bounds.calls).toBe(1);
+        expect(customSub0Bounds.boundingBox.centerWorld.equals(sub0LiveCenterBefore)).toBe(true);
+        expect(draws.filter((draw) => draw.startsWith("custom "))).toHaveLength(1);
+        expect(draws.filter((draw) => draw.startsWith("ordinary "))).toHaveLength(2);
+    } finally {
+        dispose();
+    }
+});
+
+// Classic scene draws have no _popFrozenDrawState restore scope: if a world-matrix observer unfreezes during
+// _applyFrozenSharedEdges, staging matrices before resetting customInstances keeps the prior edge list intact.
+it("keeps prior shared-edge customInstances intact on a classic scene draw when unfreeze happens during a matrix read", async () => {
+    const { world, frame, dispose } = CreateWorld("the scene");
+    try {
+        const material = world.material("opaque", Material.MATERIAL_OPAQUE);
+        const source = world.box("source", 0, 0, 0, material);
+        source.enableEdgesRendering();
+        source.edgesShareWithInstances = true;
+        const instance = source.createInstance("instance");
+        instance.position.set(1, 0, 0);
+        world.meshes.push(instance);
+
+        frame();
+        await world.scene.whenReadyAsync();
+        await new Promise<void>((resolve, reject) => world.scene.freezeActiveMeshes(false, resolve, (msg) => reject(new Error(msg)), false, false));
+
+        // Trigger a frozen refresh so shared-edge sources are recorded on the scene's RenderingManager
+        Reverse(source);
+        frame();
+
+        const sharedEdges = source._edgesRenderer!;
+        const priorCount = sharedEdges.customInstances.length;
+        expect(priorCount).toBe(2);
+
+        // On classic scene refreshes, lazy batchCaches stay null until _pushFrozenDrawState is called
+        const frozenState = (world.scene as unknown as { _renderingManager: { _frozen: { batchCaches: unknown[] } } })._renderingManager._frozen;
+        expect(frozenState.batchCaches.length).toBeGreaterThan(0);
+        expect(frozenState.batchCaches.every((c) => c === null)).toBe(true);
+
+        // Dirty the instance in onBeforeDrawPhaseObservable and unfreeze inside its world-matrix observer
+        let unfrozeDuringEdgeRead = false;
+        let observedEdgeCountAtRender = -1;
+        const origEdgeRender = sharedEdges.render.bind(sharedEdges);
+        vi.spyOn(sharedEdges, "render").mockImplementation(() => {
+            observedEdgeCountAtRender = sharedEdges.customInstances.length;
+            origEdgeRender();
+        });
+        world.scene.onBeforeDrawPhaseObservable.addOnce(() => {
+            instance.position.set(2, 0, 0);
+            world.scene.incrementRenderId();
+            instance.onAfterWorldMatrixUpdateObservable.addOnce(() => {
+                unfrozeDuringEdgeRead = true;
+                world.scene.unfreezeActiveMeshes();
+            });
+        });
+
+        frame();
+
+        expect(unfrozeDuringEdgeRead).toBe(true);
+        expect(observedEdgeCountAtRender).toBe(priorCount);
     } finally {
         dispose();
     }
