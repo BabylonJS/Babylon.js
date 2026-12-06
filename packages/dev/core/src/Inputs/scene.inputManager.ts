@@ -711,19 +711,20 @@ export class InputManager {
             wasAccepted = slot.accepted;
             this._popActiveMove(moveDepth);
         }
-        if (skipped) {
-            return;
-        }
         if (wasSuperseded) {
             // If a nested same-ID move was claimed only by a pre-pointer consumer (e.g. a utility layer overlay)
             // without updating this scene's hovered mesh, retire the stale main-scene hover without touching the
-            // replacement consumer's hover or ownership.
+            // replacement consumer's hover or ownership — even when the listener also set skipOnPointerObservable
+            // on this outer event to suppress duplicate delivery.
             if (!wasSupersededBySceneMesh && (!pickResult?.hit || ownedBeforePrePointer) && this._meshUnderPointerId[evt.pointerId]) {
                 const failure = this._retireSceneMeshHover(evt.pointerId, evt);
                 if (failure) {
                     throw failure.error;
                 }
             }
+            return;
+        }
+        if (skipped) {
             return;
         }
         this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth, true);

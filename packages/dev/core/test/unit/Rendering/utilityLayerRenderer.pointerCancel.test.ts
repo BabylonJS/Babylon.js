@@ -720,11 +720,14 @@ describe("UtilityLayerRenderer and a canceled press", () => {
             expect(scene._inputManager._isHoverOwnedBy(pointerId, controller)).toBe(mode === "veto");
             expect(events).toEqual([mode === "veto" ? "over:A" : "over:B"]);
 
-            // far.detach() must retire A after a vetoed nested move and leave B alone after an accepted nested move.
+            // far.detach() itself must retire A after a vetoed nested move and leave B alone after an accepted nested move
+            // (assert before session shutdown so session end cannot mask a missing detach exit).
             far.detach();
-            endListener?.();
             expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(expectedAfterDetachMesh);
             expect(scene._inputManager._isHoverOwnedBy(pointerId, controller)).toBe(false);
+            expect(events).toEqual(mode === "veto" ? ["over:A", "out:A"] : ["over:B"]);
+            endListener?.();
+            expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBe(expectedAfterDetachMesh);
             expect(events).toEqual(mode === "veto" ? ["over:A", "out:A"] : ["over:B"]);
             if (mode === "accept") {
                 scene._inputManager._simulatePointerOut(pointerId);
@@ -740,9 +743,10 @@ describe("UtilityLayerRenderer and a canceled press", () => {
     });
 
     it.each([
-        { label: "listener registered after overlay", insertFirst: false },
-        { label: "listener registered before overlay", insertFirst: true },
-    ])("retires old main-scene XR hover on hit -> reentrant miss consumed by overlay -> detach ($label)", async ({ insertFirst }) => {
+        { label: "listener registered after overlay", insertFirst: false, skipOuter: false },
+        { label: "listener registered before overlay", insertFirst: true, skipOuter: false },
+        { label: "listener dispatches accepted overlay move and skips outer event", insertFirst: true, skipOuter: true },
+    ])("retires old main-scene XR hover on hit -> reentrant miss consumed by overlay -> detach ($label)", async ({ insertFirst, skipOuter }) => {
         const meshA = createBox("reentrantMissMainA", scene);
         meshA.computeWorldMatrix(true);
         const mainEvents: string[] = [];
@@ -845,6 +849,9 @@ describe("UtilityLayerRenderer and a canceled press", () => {
                         pointerId: (preInfo.event as IPointerEvent).pointerId,
                         pointerType: "mouse",
                     });
+                    if (skipOuter) {
+                        preInfo.skipOnPointerObservable = true;
+                    }
                 }
             },
             undefined,
@@ -862,11 +869,15 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
         expect(overlayOuts).toBe(0);
 
-        // Detach must not emit a duplicate out for A or disturb the replacement overlay hover on B.
+        // Detach must not emit a duplicate out for A or disturb the replacement overlay hover on B
+        // (assert immediately after far.detach(), before session shutdown).
         far.detach();
-        endListener?.();
         expect(mainEvents).toEqual(["over:A", "out:A"]);
         expect((scene._inputManager as any)._meshUnderPointerId[pointerId]).toBeUndefined();
+        expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+        expect(overlayOuts).toBe(0);
+        endListener?.();
+        expect(mainEvents).toEqual(["over:A", "out:A"]);
         expect((overlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
         expect(overlayOuts).toBe(0);
 

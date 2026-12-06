@@ -1540,15 +1540,22 @@ describe("GUI and a pointer up whose press was canceled", () => {
                 scene.simulatePointerMove(new PickingInfo(), { pointerId, pointerType: "mouse", clientX: 64, clientY: 64 });
             });
 
-            // Detach XR controller: old mesh-bound 2D control gets exactly one out, replacement fullscreen control gets no out.
+            // Detach XR controller: assert immediately after far.detach() (before end() can run the session sweep)
+            // that the old mesh-bound 2D control received one out and the replacement fullscreen control received none.
             far.detach();
-            end();
             expect(heard3d).toEqual(["enter", "out"]);
             expect(heardMesh2d).toEqual(["enter", "out"]);
             expect(heardFs2d).toEqual(["enter"]);
             expect((manager as any)._lastControlOver[pointerId]).toBeUndefined();
             expect((meshAdt as any)._lastControlOver[pointerId]).toBeUndefined();
             expect((meshAdt as any)._lastControlOverGeneration[pointerId]).toBeUndefined();
+            expect((fsAdt as any)._lastControlOver[pointerId]).toBe(fsBtn);
+            expect(publicLayerOuts).toBe(0);
+
+            end();
+            expect(heard3d).toEqual(["enter", "out"]);
+            expect(heardMesh2d).toEqual(["enter", "out"]);
+            expect(heardFs2d).toEqual(["enter"]);
             expect((fsAdt as any)._lastControlOver[pointerId]).toBe(fsBtn);
             expect(publicLayerOuts).toBe(0);
 
