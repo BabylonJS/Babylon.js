@@ -493,11 +493,12 @@ export class RenderingManager {
      * @param spriteManager Define the sprite manager to render
      */
     public dispatchSprites(spriteManager: ISpriteManager) {
-        if (this.maintainStateBetweenFrames && !this._rebuildingPass && spriteManager._wasDispatched) {
+        const group = this.getRenderingGroup(spriteManager.renderingGroupId);
+        if (this.maintainStateBetweenFrames && group._hasSpriteManager(spriteManager)) {
             return;
         }
         spriteManager._wasDispatched = true;
-        this.getRenderingGroup(spriteManager.renderingGroupId).dispatchSprites(spriteManager);
+        group.dispatchSprites(spriteManager);
     }
 
     /**
@@ -505,11 +506,12 @@ export class RenderingManager {
      * @param particleSystem Define the particle system to render
      */
     public dispatchParticles(particleSystem: IParticleSystem) {
-        if (this.maintainStateBetweenFrames && !this._rebuildingPass && particleSystem._wasDispatched) {
+        const group = this.getRenderingGroup(particleSystem.renderingGroupId);
+        if (this.maintainStateBetweenFrames && group._hasParticleSystem(particleSystem)) {
             return;
         }
         particleSystem._wasDispatched = true;
-        this.getRenderingGroup(particleSystem.renderingGroupId).dispatchParticles(particleSystem);
+        group.dispatchParticles(particleSystem);
     }
 
     /**
@@ -529,9 +531,9 @@ export class RenderingManager {
         if (this.maintainStateBetweenFrames && !this._rebuildingPass && subMesh._wasDispatched) {
             return;
         }
-        subMesh._wasDispatched = true;
         subMesh._queuedMask |= this._releaseMask;
         this.getRenderingGroup(mesh.renderingGroupId).dispatch(subMesh, mesh, material);
+        subMesh._wasDispatched = true;
     }
 
     /**

@@ -5035,6 +5035,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // e.g. from a null MultiMaterial override).
         const frozenSubMeshes = this._activeMeshesFrozen ? this._frozenSubMeshes : null;
 
+        const frozenMeshes: AbstractMesh[] = [];
         this._renderingManager._beginPassRebuild();
         try {
             this._processedMaterials.reset();
@@ -5048,7 +5049,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             const activeCamera = this.activeCamera;
             const len = this._activeMeshes.length;
-            const frozenMeshes: AbstractMesh[] = [];
 
             // Reset per-pass active/instance flags and clear stale per-pass frozen batches before re-registering instances.
             for (let i = 0; i < len; i++) {
@@ -5101,11 +5101,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
                 mesh._postActivate();
             }
-
+        } finally {
             for (let i = 0; i < frozenMeshes.length; i++) {
                 (frozenMeshes[i] as Mesh)._freeze();
             }
-        } finally {
             this._renderingManager._endPassRebuild((this._activeMeshesFrozen && this._renderingManager._refreshesReleases) || this._renderingManager.maintainStateBetweenFrames);
         }
 

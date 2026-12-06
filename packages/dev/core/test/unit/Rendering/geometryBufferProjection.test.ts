@@ -35,6 +35,9 @@ import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
 import { Scene, ScenePerformancePriority } from "core/scene";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
+import "core/Sprites/spriteSceneComponent";
 
 // Side-effect imports register the vertex shaders and their includes into ShaderStore.
 import "core/Shaders/background.vertex";
@@ -2060,6 +2063,145 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             outputB.dispose();
         } finally {
             scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("draws a newly added sprite manager in the camera pass on an Aggressive pass switch even after a sprite-enabled RTT renders it first", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("spriteAggressiveCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("spriteAggressiveA", 64, scene);
+            const outputB = new RenderTargetTexture("spriteAggressiveB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("spriteAggressiveMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("spriteAggressiveMat", scene);
+
+            const spriteRtt = new RenderTargetTexture("spriteEnabledRtt", 64, scene);
+            spriteRtt.renderSprites = true;
+            spriteRtt.renderList = [mesh];
+            camera.customRenderTargets.push(spriteRtt);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            // Frame 1 on pass A before the sprite manager exists so it is absent from scene._renderingManager's old queues.
+            scene.render();
+
+            // Add a new sprite manager after Frame 1, then switch to pass B in Aggressive mode.
+            const spriteManager = new SpriteManager("lateSpriteMgr", "", 1, 16, scene);
+            new Sprite("lateSprite", spriteManager);
+            const spriteRenderPassIds: number[] = [];
+            vi.spyOn(spriteManager, "render").mockImplementation(() => {
+                spriteRenderPassIds.push(engine.currentRenderPassId);
+            });
+            const beginRebuildSpy = vi.spyOn((scene as unknown as { _renderingManager: { _beginPassRebuild: () => void } })._renderingManager, "_beginPassRebuild");
+
+            // Frame 2 on pass B: _rebuildActiveMeshesForRenderPass runs first, then camera.customRenderTargets renders
+            // spriteRtt first (setting the sprite manager's shared _wasDispatched flag), and the camera pass on outputB
+            // must still dispatch and draw it in scene._renderingManager's own queue.
+            camera.outputRenderTarget = outputB;
+            spriteRenderPassIds.length = 0;
+            scene.render();
+            expect(beginRebuildSpy).toHaveBeenCalledTimes(1);
+            expect(spriteRenderPassIds).toEqual([spriteRtt.renderPassId, outputB.renderPassId]);
+
+            // Frame 3 (steady Aggressive state on outputB): must still draw once in spriteRtt and once in outputB (no duplicates).
+            spriteRenderPassIds.length = 0;
+            scene.render();
+            expect(spriteRenderPassIds).toEqual([spriteRtt.renderPassId, outputB.renderPassId]);
+
+            spriteManager.dispose();
+            spriteRtt.dispose();
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("does not leave a submesh marked dispatched when an Aggressive pass rebuild throws during queue insertion", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+            const camera = new FreeCamera("throwRebuildCam", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("throwRebuildA", 64, scene);
+            const outputB = new RenderTargetTexture("throwRebuildB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("throwRebuildMesh", { size: 1 }, scene);
+            const matA = new StandardMaterial("throwRebuildMatA", scene);
+            const matB = new StandardMaterial("throwRebuildMatB", scene);
+            mesh.material = matA;
+            mesh.setMaterialForRenderPass(outputA.renderPassId, matA);
+            mesh.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            // Frame 1 on pass A: submesh is queued and drawn.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // Frame 2: swap to outputB inside _renderForCamera's onBeforeRenderTargetsRenderObservable so
+            // _rebuildActiveMeshesForRenderPass runs in Aggressive mode while matB.needAlphaBlendingForMesh throws once.
+            const beginRebuildSpy = vi.spyOn((scene as unknown as { _renderingManager: { _beginPassRebuild: () => void } })._renderingManager, "_beginPassRebuild");
+            let throwOnce = true;
+            const origNeedAlpha = matB.needAlphaBlendingForMesh;
+            vi.spyOn(matB, "needAlphaBlendingForMesh").mockImplementation((m) => {
+                if (throwOnce) {
+                    throwOnce = false;
+                    throw new Error("one-shot pass material failure");
+                }
+                return origNeedAlpha.call(matB, m);
+            });
+            let inCameraRender = false;
+            const beforeCamObs = scene.onBeforeCameraRenderObservable.add(() => {
+                inCameraRender = true;
+            });
+            let switchToB = true;
+            const switchObs = scene.onBeforeRenderTargetsRenderObservable.add(() => {
+                if (inCameraRender && switchToB) {
+                    switchToB = false;
+                    camera.outputRenderTarget = outputB;
+                }
+            });
+
+            drawnSubMeshes.length = 0;
+            expect(() => scene.render()).toThrow("one-shot pass material failure");
+            scene.onBeforeCameraRenderObservable.remove(beforeCamObs);
+            scene.onBeforeRenderTargetsRenderObservable.remove(switchObs);
+            expect(beginRebuildSpy).toHaveBeenCalledTimes(1);
+            expect(throwOnce).toBe(false);
+            expect(mesh.subMeshes[0]._wasDispatched).toBe(false);
+
+            // Frame 3 on the same pass B (with Aggressive queue retention still enabled): submesh must dispatch and draw.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+            expect(mesh.subMeshes[0]._wasDispatched).toBe(true);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
             vi.restoreAllMocks();
             scene.dispose();
             engine.dispose();
