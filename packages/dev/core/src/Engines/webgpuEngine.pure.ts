@@ -904,6 +904,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
     }> = null;
 
     private static readonly _RecoveryAttemptLost = /*#__PURE__*/ Symbol("WebGPURecoveryAttemptLost");
+    private static readonly _InitSuperseded = /*#__PURE__*/ Symbol("WebGPUInitSuperseded");
 
     private _activeInitAttempts = new Set<{ lost: boolean; notifyLost: () => void }>();
 
@@ -1013,7 +1014,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             const startupAttempt = { lost: false, lostPromise, notifyLost };
             this._activeInitAttempts.add(startupAttempt);
 
-            let lost: boolean;
+            let lost = false;
+            let superseded = false;
             try {
                 // eslint-disable-next-line no-await-in-loop
                 await this._initOnceAsync(glslangOptions, twgslOptions, startupAttempt, true);
@@ -1025,13 +1027,18 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 if (this._isDisposed) {
                     return;
                 }
-                if (err === WebGPUEngine._RecoveryAttemptLost || startupAttempt.lost) {
+                if (err === WebGPUEngine._InitSuperseded) {
+                    superseded = true;
+                } else if (err === WebGPUEngine._RecoveryAttemptLost || startupAttempt.lost) {
                     lost = true;
                 } else {
                     throw err;
                 }
             } finally {
                 this._activeInitAttempts.delete(startupAttempt);
+            }
+            if (superseded) {
+                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
             }
             if (lost) {
                 if (this._doNotHandleContextLost) {
@@ -1071,16 +1078,20 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 if (this._isDisposed) {
                     return;
                 }
-                if (err === WebGPUEngine._RecoveryAttemptLost || recoveryAttempt.lost) {
+                if (err === WebGPUEngine._InitSuperseded) {
+                    // Fall through after finally to reject as superseded without retrying.
+                } else if (err === WebGPUEngine._RecoveryAttemptLost || recoveryAttempt.lost) {
                     continue;
+                } else {
+                    throw err;
                 }
-                throw err;
             } finally {
                 this._activeInitAttempts.delete(recoveryAttempt);
                 if (this._recoveryAttempt === recoveryAttempt) {
                     this._recoveryAttempt = null;
                 }
             }
+            throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
         }
         throw new Error("WebGPU device was lost repeatedly during initialization.");
     }
@@ -1114,6 +1125,10 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (this._isDisposed) {
                 return;
             }
+            if (this._initGeneration !== initGen) {
+                // Superseded by a newer initAsync(): settle the obsolete call without retrying or running subclass post-super work.
+                throw WebGPUEngine._InitSuperseded;
+            }
             if (isAcquiredDeviceLost || attemptForThisInit.lost) {
                 // Reject with the internal sentinel so subclass `initAsync` overrides do not run
                 // device-bound post-init logic on a lost device and the owning retry loop retries.
@@ -1127,10 +1142,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 return;
             }
             if (this._initGeneration !== initGen) {
-                if (attemptForThisInit.lost) {
-                    throw WebGPUEngine._RecoveryAttemptLost;
-                }
-                return;
+                throw WebGPUEngine._InitSuperseded;
             }
             if (!adapter) {
                 // eslint-disable-next-line no-throw-literal
@@ -1197,10 +1209,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
             if (this._initGeneration !== initGen) {
                 device.destroy?.();
-                if (attemptForThisInit.lost) {
-                    throw WebGPUEngine._RecoveryAttemptLost;
-                }
-                return;
+                throw WebGPUEngine._InitSuperseded;
             }
 
             acquiredDevice = device;
@@ -1372,6 +1381,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
             this._textureHelper.setCommandEncoder(this._uploadEncoder);
 
+            // Invalidate any clear-quad effect cached for an abandoned/previous device so the replacement device compiles its own.
+            this._clearQuad?.dispose();
             this._clearQuad = new WebGPUClearQuad(acquiredDevice, this, this._emptyVertexBuffer);
             await awaitCancellableAsync(this._clearQuad.whenReadyAsync());
             if (!isCurrentInitActive()) {
@@ -1394,8 +1405,14 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             }
             this._hasUnpremultipliedImageBitmapBug = hasUnpremultipliedBug;
         } catch (e: any) {
-            if (e === WebGPUEngine._RecoveryAttemptLost) {
+            if (e === WebGPUEngine._RecoveryAttemptLost || e === WebGPUEngine._InitSuperseded) {
                 throw e;
+            }
+            if (this._isDisposed) {
+                return;
+            }
+            if (this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
             }
             // Yield one microtask when a device was already acquired so an already-resolved `device.lost`
             // handler can run before deciding whether the rejection was caused by device loss vs a genuine error.
@@ -1405,11 +1422,11 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             if (this._isDisposed) {
                 return;
             }
+            if (this._initGeneration !== initGen) {
+                throw WebGPUEngine._InitSuperseded;
+            }
             if (isAcquiredDeviceLost || attemptForThisInit.lost) {
                 await finishInactiveAsync();
-                return;
-            }
-            if (this._initGeneration !== initGen) {
                 return;
             }
             Logger.Error("A fatal error occurred during WebGPU creation/initialization.");

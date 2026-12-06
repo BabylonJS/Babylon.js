@@ -659,25 +659,37 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 addEventListener: vi.fn(),
                 destroy: vi.fn(),
                 createBuffer: vi.fn(() => ({
+                    owner: label,
                     getMappedRange: () => mappedBuf.buffer,
                     mapAsync: vi.fn(async () => {}),
                     unmap: vi.fn(),
                     destroy: vi.fn(),
                 })),
                 createTexture: vi.fn(() => ({
-                    createView: vi.fn(() => ({})),
+                    owner: label,
+                    createView: vi.fn(() => ({ owner: label })),
                     destroy: vi.fn(),
                 })),
                 createCommandEncoder: vi.fn(() => ({
                     copyTextureToBuffer: vi.fn(),
                     finish: vi.fn(() => ({})),
                 })),
-                createBindGroupLayout: vi.fn(() => ({})),
-                createPipelineLayout: vi.fn(() => ({})),
-                createSampler: vi.fn(() => ({})),
-                createShaderModule: vi.fn(() => ({})),
-                createRenderPipeline: vi.fn(() => ({
-                    getBindGroupLayout: vi.fn(() => ({})),
+                createBindGroupLayout: vi.fn(() => ({ owner: label })),
+                createBindGroup: vi.fn((desc: any) => ({ owner: label, desc })),
+                createPipelineLayout: vi.fn(() => ({ owner: label })),
+                createSampler: vi.fn(() => ({ owner: label })),
+                createShaderModule: vi.fn(() => ({ owner: label })),
+                createRenderPipeline: vi.fn((desc: any) => ({
+                    owner: label,
+                    desc,
+                    getBindGroupLayout: vi.fn(() => ({ owner: label })),
+                })),
+                createRenderBundleEncoder: vi.fn(() => ({
+                    owner: label,
+                    setPipeline: vi.fn(),
+                    setBindGroup: vi.fn(),
+                    draw: vi.fn(),
+                    finish: vi.fn(() => ({ owner: label })),
                 })),
                 queue: {
                     writeBuffer: vi.fn(),
@@ -705,7 +717,6 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 })),
             },
         });
-        vi.spyOn(WebGPUClearQuad, "LoadShadersAsync").mockResolvedValue(undefined);
 
         const canvas = {
             width: 300,
@@ -725,7 +736,6 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         vi.spyOn(engine, "createDrawContext").mockReturnValue({} as any);
         vi.spyOn(engine, "createMaterialContext").mockReturnValue({} as any);
         vi.spyOn(engine as any, "_rebuildGraphicsResources").mockImplementation(() => {});
-        vi.spyOn(WebGPUClearQuad.prototype, "whenReadyAsync").mockResolvedValue(undefined);
 
         let restoredCount = 0;
         engine.onContextRestoredObservable.add(() => {
@@ -754,6 +764,25 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(restoredCount).toBe(0);
         expect((engine as any)._device).toBe(device2);
         expect((engine as any)._hasUnpremultipliedImageBitmapBug).toBe(false);
+
+        // Verify the replacement clear quad was recreated on device2 with device2-owned shader modules and buffers (none from device1).
+        const clearQuad = (engine as any)._clearQuad;
+        const clearEffect = clearQuad._effect;
+        const clearPipelineContext = clearEffect._pipelineContext;
+        expect(clearPipelineContext.stages.vertexStage.module.owner).toBe("dev2");
+        expect(clearPipelineContext.stages.fragmentStage.module.owner).toBe("dev2");
+        expect(clearPipelineContext.uniformBuffer.getBuffer().underlyingResource.owner).toBe("dev2");
+        clearQuad.setColorFormat("bgra8unorm");
+        clearQuad.clear(null, { r: 0, g: 0, b: 0, a: 1 }, false, false, 1);
+        expect(device2.createRenderPipeline).toHaveBeenCalled();
+        const clearPipelineDesc = device2.createRenderPipeline.mock.calls[0][0];
+        expect(clearPipelineDesc.vertex.module.owner).toBe("dev2");
+        expect(clearPipelineDesc.fragment.module.owner).toBe("dev2");
+        expect(device2.createBindGroup).toHaveBeenCalled();
+        const uboBindGroupCall = device2.createBindGroup.mock.calls.find((call: any[]) => call[0].entries?.length === 2);
+        expect(uboBindGroupCall).toBeDefined();
+        expect(uboBindGroupCall![0].entries[0].resource.buffer.owner).toBe("dev2");
+        expect(uboBindGroupCall![0].entries[1].resource.buffer.owner).toBe("dev2");
 
         // Now resolve the stale first probe (which would have returned true for dev1): it must be discarded.
         const staleBmp = createFakeBitmap("probe1");
@@ -903,25 +932,37 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 addEventListener: vi.fn(),
                 destroy: vi.fn(),
                 createBuffer: vi.fn(() => ({
+                    owner: label,
                     getMappedRange: () => mappedBuf.buffer,
                     mapAsync: vi.fn(async () => {}),
                     unmap: vi.fn(),
                     destroy: vi.fn(),
                 })),
                 createTexture: vi.fn(() => ({
-                    createView: vi.fn(() => ({})),
+                    owner: label,
+                    createView: vi.fn(() => ({ owner: label })),
                     destroy: vi.fn(),
                 })),
                 createCommandEncoder: vi.fn(() => ({
                     copyTextureToBuffer: vi.fn(),
                     finish: vi.fn(() => ({})),
                 })),
-                createBindGroupLayout: vi.fn(() => ({})),
-                createPipelineLayout: vi.fn(() => ({})),
-                createSampler: vi.fn(() => ({})),
-                createShaderModule: vi.fn(() => ({})),
-                createRenderPipeline: vi.fn(() => ({
-                    getBindGroupLayout: vi.fn(() => ({})),
+                createBindGroupLayout: vi.fn(() => ({ owner: label })),
+                createBindGroup: vi.fn((desc: any) => ({ owner: label, desc })),
+                createPipelineLayout: vi.fn(() => ({ owner: label })),
+                createSampler: vi.fn(() => ({ owner: label })),
+                createShaderModule: vi.fn(() => ({ owner: label })),
+                createRenderPipeline: vi.fn((desc: any) => ({
+                    owner: label,
+                    desc,
+                    getBindGroupLayout: vi.fn(() => ({ owner: label })),
+                })),
+                createRenderBundleEncoder: vi.fn(() => ({
+                    owner: label,
+                    setPipeline: vi.fn(),
+                    setBindGroup: vi.fn(),
+                    draw: vi.fn(),
+                    finish: vi.fn(() => ({ owner: label })),
                 })),
                 queue: {
                     writeBuffer: vi.fn(),
@@ -1638,13 +1679,21 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(lateDispRebuildSpy).not.toHaveBeenCalled();
         expect(lateDispRestoredCount).toBe(0);
 
-        // 15. A superseded earlier startup initAsync() still blocked in A's probe does not cause B's later loss to skip subclass init on C.
+        // 15. A superseded earlier startup initAsync() still blocked in A's probe does not cause B's later loss to skip subclass init on C,
+        // and when A's probe (and even A's late loss) settles, the superseded call settles without running its post-super continuation or retrying.
         let resolveSupProbeA!: (bmp: ImageBitmap) => void;
         const supProbeAPromise = new Promise<ImageBitmap>((resolve) => {
             resolveSupProbeA = resolve;
         });
+        let resolveSupALost!: (info: GPUDeviceLostInfo) => void;
         let resolveSupBLost!: (info: GPUDeviceLostInfo) => void;
-        const supA = makeMockDevice("supA", new Promise(() => {}), 0);
+        const supA = makeMockDevice(
+            "supA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveSupALost = resolve;
+            }),
+            0
+        );
         const supB = makeMockDevice(
             "supB",
             new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -1700,12 +1749,18 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(supRestoredState).toEqual([{ device: supC, subclassInitialized: true }]);
         expect(supEngine.initializedDevices).toEqual([supB, supC]);
         expect(supRebuildSpy).toHaveBeenCalledTimes(1);
+        expect(supIdx).toBe(3);
 
-        // Settle the superseded probe #1 late: closes its stale bitmap cleanly without mutating C.
+        // Even if abandoned device A also reports loss before its probe settles, settling A's probe must neither
+        // run #1's post-super subclass continuation nor retry/request a fourth device.
+        resolveSupALost({ reason: "destroyed", message: "late loss on superseded supA" } as GPUDeviceLostInfo);
         const staleSupBmp = createFakeBitmap("staleSupProbeA");
         resolveSupProbeA(staleSupBmp);
-        await firstSupInit;
+        await expect(firstSupInit).rejects.toThrow("superseded");
+        await new Promise((resolve) => setTimeout(resolve, 20));
         expect(staleSupBmp.close).toHaveBeenCalledTimes(1);
+        expect(supEngine.initializedDevices).toEqual([supB, supC]);
+        expect(supIdx).toBe(3);
         expect((supEngine as any)._device).toBe(supC);
         supEngine.dispose();
     });

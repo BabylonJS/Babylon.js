@@ -209,4 +209,15 @@ export class WebGPUClearQuad {
 
         return bundle;
     }
+
+    /**
+     * Releases the clear quad's compiled effect and caches so a new device does not reuse resources owned by an abandoned device.
+     */
+    public dispose(): void {
+        if (this._effect) {
+            this._engine._releaseEffect(this._effect);
+        }
+        this._bindGroups = {};
+        this._bundleCache = {};
+    }
 }
