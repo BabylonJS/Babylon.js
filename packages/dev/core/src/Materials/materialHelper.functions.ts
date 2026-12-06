@@ -495,17 +495,25 @@ export function BindBonesParameters(mesh?: AbstractMesh, effect?: Effect, prePas
                     prePassRenderer &&
                     prePassRenderer.enabled &&
                     (!currentPrePassRT || currentPrePassRT.enabled) &&
-                    (!prePassRenderer.excludedSkinnedMesh || prePassRenderer.excludedSkinnedMesh.indexOf(mesh) === -1) &&
                     effectWritesSkinnedVelocity &&
                     (prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_TEXTURE_TYPE) !== -1 || prePassRenderer.getIndex(Constants.PREPASS_VELOCITY_LINEAR_TEXTURE_TYPE) !== -1)
                 ) {
-                    // the bones of the view being rendered (each eye of a rig has its own)
-                    const history = prePassConfiguration._getEyeConfiguration(scene);
-                    if (!history.previousBones[mesh.uniqueId]) {
-                        history.previousBones[mesh.uniqueId] = matrices.slice();
+                    const isExcluded = !!prePassRenderer.excludedSkinnedMesh && prePassRenderer.excludedSkinnedMesh.indexOf(mesh) !== -1;
+                    if (isExcluded) {
+                        // When a mesh is excluded after a velocity-writing shader is already compiled and still bound,
+                        // bind the current pose as mPreviousBones so bone velocity is zero without advancing or allocating history.
+                        if (typeof effect.defines === "string") {
+                            effect.setMatrices("mPreviousBones", matrices);
+                        }
+                    } else {
+                        // the bones of the prepass target and view being rendered (each target and rig eye has its own)
+                        const history = prePassConfiguration._getEyeConfiguration(scene, currentPrePassRT);
+                        if (!history.previousBones[mesh.uniqueId]) {
+                            history.previousBones[mesh.uniqueId] = matrices.slice();
+                        }
+                        effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
+                        CopyBonesTransformationMatrices(matrices, history.previousBones[mesh.uniqueId]);
                     }
-                    effect.setMatrices("mPreviousBones", history.previousBones[mesh.uniqueId]);
-                    CopyBonesTransformationMatrices(matrices, history.previousBones[mesh.uniqueId]);
                 }
             }
         }

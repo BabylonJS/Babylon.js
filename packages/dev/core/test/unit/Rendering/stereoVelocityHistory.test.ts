@@ -16,6 +16,7 @@ import { FrameGraphGeometryRendererTask } from "core/FrameGraph/Tasks/Rendering/
 import { Effect } from "core/Materials/effect";
 import { MaterialHelperGeometryRendering } from "core/Materials/materialHelper.geometryrendering";
 import { BindBonesParameters } from "core/Materials/materialHelper.functions";
+import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
 import { PrePassConfiguration } from "core/Materials/prePassConfiguration";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { StandardMaterial } from "core/Materials/standardMaterial";
@@ -40,6 +41,8 @@ import "core/Shaders/default.fragment";
 import "core/Shaders/default.vertex";
 import "core/Shaders/geometry.fragment";
 import "core/Shaders/geometry.vertex";
+import "core/Shaders/pbr.fragment";
+import "core/Shaders/pbr.vertex";
 import { CreateOffAxisStereoCamera } from "../PostProcesses/helpers/stereoCameras";
 
 // The velocity of a fragment is the difference of its position in the current frame (the current world matrix and view-projection) and in
@@ -1220,16 +1223,145 @@ describe("Velocity history of the eyes of a stereo or XR camera", () => {
             BindBonesParameters(mesh, velocityEffect, config);
             expect(bound.previousBones![12]).toBe(3);
 
-            // Excluded skinned mesh must skip upload even on active velocity pass
+            // Excluded skinned mesh while the velocity-writing effect is still bound must bind the current pose
+            // as mPreviousBones (zero bone velocity) without advancing stored bone history
+            Matrix.Translation(7, 0, 0).copyToArray(bones);
             prePassRenderer.excludedSkinnedMesh.push(mesh);
             bound = {};
             BindBonesParameters(mesh, velocityEffect, config);
-            expect(bound.previousBones).toBeUndefined();
+            expect(bound.previousBones![12]).toBe(7);
+            const rttHistory = config._getEyeConfiguration(scene, velocityRtt._prePassRenderTarget);
+            expect(rttHistory.previousBones[mesh.uniqueId][12]).toBe(5);
 
             motionBlur.dispose();
             velocityRtt.dispose();
             plainRtt.dispose();
             camera.dispose();
+        });
+
+        // End-to-end PBRMaterial regression: renders a uniform-skinned mesh into both a custom velocity RTT and the
+        // main scene prepass across frames, asserting both receive the prior pose as mPreviousBones, and verifies
+        // excluding the mesh after the velocity effect is compiled binds the current pose without advancing history.
+        it("binds prior bone pose in real PBR draws across both custom velocity RTT and scene prepass, and stays in sync on post-compile exclusion", async () => {
+            vi.spyOn(engine, "clearAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "bindAttachments").mockImplementation(() => {});
+            vi.spyOn(engine, "unBindMultiColorAttachmentFramebuffer").mockImplementation(() => {});
+            const camera = new FreeCamera("pbrVelCam", new Vector3(0, 0, -5), scene);
+            camera.setTarget(Vector3.Zero());
+            scene.activeCamera = camera;
+            mesh.setEnabled(false);
+
+            const skinnedMesh = CreateBox("uniformSkinnedPbr", { size: 1 }, scene);
+            const vertCount = skinnedMesh.getTotalVertices();
+            const indices = new Float32Array(vertCount * 4);
+            const weights = new Float32Array(vertCount * 4);
+            for (let v = 0; v < vertCount; v++) {
+                indices[v * 4] = 0;
+                weights[v * 4] = 1;
+            }
+            skinnedMesh.setVerticesData(VertexBuffer.MatricesIndicesKind, indices);
+            skinnedMesh.setVerticesData(VertexBuffer.MatricesWeightsKind, weights);
+            const realSkeleton = new Skeleton("pbrSkel", "pbrSkel", scene);
+            realSkeleton.useTextureToStoreBoneMatrices = false;
+            const bone0 = new Bone("bone0", realSkeleton, null, Matrix.Identity());
+            skinnedMesh.skeleton = realSkeleton;
+
+            const pbr = new PBRMaterial("pbrVelMat", scene);
+            pbr.unlit = true;
+            skinnedMesh.material = pbr;
+
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            const sceneMotionBlur = new MotionBlurPostProcess("sceneMB", scene, 1, camera, undefined, engine, undefined, undefined, undefined, false);
+            sceneMotionBlur.isObjectBased = true;
+
+            const velocityRtt = new RenderTargetTexture("customVelRtt", 128, scene);
+            velocityRtt.renderList = [skinnedMesh];
+            velocityRtt.activeCamera = camera;
+            const rttMotionBlur = new MotionBlurPostProcess("rttMB", scene, 1, camera, undefined, engine, undefined, undefined, undefined, false);
+            camera.detachPostProcess(rttMotionBlur);
+            rttMotionBlur.isObjectBased = true;
+            velocityRtt.addPostProcess(rttMotionBlur);
+            scene.customRenderTargets.push(velocityRtt);
+
+            const recorded: Array<{ target: unknown; name: string; tx: number }> = [];
+            const setMatricesSpy = vi.spyOn(Effect.prototype, "setMatrices").mockImplementation(function (this: Effect, uniformName: string, matrices: Float32Array) {
+                if (uniformName === "mBones" || uniformName === "mPreviousBones") {
+                    recorded.push({
+                        target: prePassRenderer.getRenderTarget(),
+                        name: uniformName,
+                        tx: matrices[12],
+                    });
+                }
+                return this;
+            });
+
+            const setBoneTx = (tx: number) => {
+                bone0.setPosition(new Vector3(tx, 0, 0));
+                realSkeleton.prepare(true);
+            };
+
+            try {
+                // Frame 0 (pose x=1): wait for async shader compilation of both velocity RTT and scene PBR effects
+                setBoneTx(1);
+                await vi.waitFor(() => {
+                    recorded.length = 0;
+                    scene.render();
+                    const rttPrePassRT = velocityRtt._prePassRenderTarget;
+                    expect(rttPrePassRT?.enabled).toBe(true);
+                    expect(prePassRenderer.defaultRT.enabled).toBe(true);
+                    expect(recorded.filter((r) => r.target === rttPrePassRT && r.name === "mPreviousBones").map((r) => r.tx)).toEqual([1]);
+                    expect(recorded.filter((r) => r.target === prePassRenderer.defaultRT && r.name === "mPreviousBones").map((r) => r.tx)).toEqual([1]);
+                });
+                const rttPrePassRT = velocityRtt._prePassRenderTarget!;
+
+                // Frame 1 (pose x=4): custom velocity RTT renders BEFORE the main scene; BOTH must receive Frame 0's pose (x=1)
+                recorded.length = 0;
+                setBoneTx(4);
+                scene.render();
+                const rttBones1 = recorded.filter((r) => r.target === rttPrePassRT && r.name === "mBones").map((r) => r.tx);
+                const rttPrev1 = recorded.filter((r) => r.target === rttPrePassRT && r.name === "mPreviousBones").map((r) => r.tx);
+                const sceneBones1 = recorded.filter((r) => r.target === prePassRenderer.defaultRT && r.name === "mBones").map((r) => r.tx);
+                const scenePrev1 = recorded.filter((r) => r.target === prePassRenderer.defaultRT && r.name === "mPreviousBones").map((r) => r.tx);
+                expect(rttBones1).toEqual([4]);
+                expect(rttPrev1).toEqual([1]);
+                expect(sceneBones1).toEqual([4]);
+                expect(scenePrev1).toEqual([1]);
+
+                // Exclude skinnedMesh AFTER the velocity effect is already compiled (frozen material keeps old BONES_VELOCITY_ENABLED variant):
+                // both targets must bind the current pose (x=9) as mPreviousBones (zero bone velocity) without advancing stored history (still 4)
+                pbr.freeze();
+                prePassRenderer.excludedSkinnedMesh.push(skinnedMesh);
+                recorded.length = 0;
+                setBoneTx(9);
+                scene.render();
+                const rttPrevExcluded = recorded.filter((r) => r.target === rttPrePassRT && r.name === "mPreviousBones").map((r) => r.tx);
+                const scenePrevExcluded = recorded.filter((r) => r.target === prePassRenderer.defaultRT && r.name === "mPreviousBones").map((r) => r.tx);
+                expect(rttPrevExcluded).toEqual([9]);
+                expect(scenePrevExcluded).toEqual([9]);
+                expect(pbr.prePassConfiguration._getEyeConfiguration(scene, rttPrePassRT).previousBones[skinnedMesh.uniqueId][12]).toBe(4);
+                expect(pbr.prePassConfiguration._getEyeConfiguration(scene, prePassRenderer.defaultRT).previousBones[skinnedMesh.uniqueId][12]).toBe(4);
+
+                // Unfreezing recompiles without BONES_VELOCITY_ENABLED and stops uploading mPreviousBones
+                pbr.unfreeze();
+                pbr.markDirty(true);
+                setBoneTx(12);
+                await vi.waitFor(() => {
+                    recorded.length = 0;
+                    scene.render();
+                    expect(recorded.filter((r) => r.target === rttPrePassRT && r.name === "mBones").map((r) => r.tx)).toEqual([12]);
+                    expect(recorded.filter((r) => r.target === prePassRenderer.defaultRT && r.name === "mBones").map((r) => r.tx)).toEqual([12]);
+                });
+                expect(recorded.filter((r) => r.name === "mPreviousBones")).toEqual([]);
+            } finally {
+                setMatricesSpy.mockRestore();
+                rttMotionBlur.dispose();
+                sceneMotionBlur.dispose();
+                velocityRtt.dispose();
+                pbr.dispose();
+                realSkeleton.dispose();
+                skinnedMesh.dispose();
+                camera.dispose();
+            }
         });
     });
 

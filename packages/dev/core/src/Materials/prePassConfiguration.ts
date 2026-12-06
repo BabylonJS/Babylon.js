@@ -6,6 +6,7 @@ import { Constants } from "../Engines/constants";
 import { ShaderLanguage } from "./shaderLanguage";
 import { type Nullable } from "../types";
 import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
+import { type PrePassRenderTarget } from "./Textures/prePassRenderTarget";
 
 /**
  * Configuration needed for prepass-capable materials
@@ -37,15 +38,29 @@ export class PrePassConfiguration {
     // The velocity histories of the eyes of a rig after the first (the first eye's, and a single view's, is this configuration), created the
     // first time an eye renders: each eye reads and writes its own previous matrices (see GetEyeIndex)
     private _eyeConfigurations: Nullable<PrePassConfiguration[]> = null;
+    // Per-target velocity histories for custom offscreen PrePassRenderTargets so an offscreen velocity pass never overwrites the scene's
+    // previous pose before the main camera draws on the same frame.
+    private _targetConfigurations: Nullable<WeakMap<PrePassRenderTarget, PrePassConfiguration>> = null;
 
     /**
      * @internal
-     * Gets the configuration holding the velocity history of the view being rendered: this configuration for a single view and for the first
-     * eye of a rig, a configuration of its own for each other eye, so that no eye reads the matrices of another eye as its previous ones
+     * Gets the configuration holding the velocity history of the prepass target and view being rendered: this configuration for the scene's
+     * default target (eye 0), a per-eye configuration for rig eyes after the first, and a WeakMap-isolated configuration per custom offscreen
+     * PrePassRenderTarget so custom velocity passes do not overwrite the scene's previous pose on the same frame.
      * @param scene defines the scene being rendered
-     * @returns the configuration holding the history of the view
+     * @param prePassRenderTarget optional active prepass render target
+     * @returns the configuration holding the history of the target and view
      */
-    public _getEyeConfiguration(scene: Scene): PrePassConfiguration {
+    public _getEyeConfiguration(scene: Scene, prePassRenderTarget?: Nullable<PrePassRenderTarget>): PrePassConfiguration {
+        if (prePassRenderTarget && scene.prePassRenderer && prePassRenderTarget !== scene.prePassRenderer.defaultRT) {
+            const targets = (this._targetConfigurations ??= new WeakMap());
+            let targetConfig = targets.get(prePassRenderTarget);
+            if (!targetConfig) {
+                targetConfig = new PrePassConfiguration();
+                targets.set(prePassRenderTarget, targetConfig);
+            }
+            return targetConfig._getEyeConfiguration(scene);
+        }
         const eye = GetEyeIndex(scene.activeCamera);
         if (eye === 0) {
             return this;
