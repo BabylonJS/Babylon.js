@@ -2,13 +2,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import "core/Misc/fileTools";
 import { FileToolsOptions } from "core/Misc/fileTools.pure";
 import { FilesInputStore } from "core/Misc/filesInputStore";
+import "core/Buffers/buffer.align";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
+import { ShaderStore } from "core/Engines/shaderStore";
 import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import * as WebGPUConstants from "core/Engines/WebGPU/webgpuConstants";
 import { type IDecodedPixels } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUClearQuad } from "core/Engines/WebGPU/webgpuClearQuad.pure";
+import { DrawWrapper } from "core/Materials/drawWrapper";
+import { ShaderLanguage } from "core/Materials/shaderLanguage";
+import { Mesh } from "core/Meshes/mesh";
+import { VertexData } from "core/Meshes/mesh.vertexData";
+import { Scene } from "core/scene";
 
 // 1x1 RGBA PNG (colorType = 6) with pixel [200, 100, 50, 0]
 const RgbaPngBytes = new Uint8Array([
@@ -672,10 +679,39 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 })),
                 createCommandEncoder: vi.fn(() => ({
                     copyTextureToBuffer: vi.fn(),
-                    finish: vi.fn(() => ({})),
+                    beginRenderPass: vi.fn(() => {
+                        const assertOwner = (resource: any, kind: string) => {
+                            if (!resource || resource.owner !== label) {
+                                throw new Error(`WebGPU device mismatch on ${label}: ${kind} belongs to ${resource?.owner ?? "unknown"}`);
+                            }
+                        };
+                        return {
+                            owner: label,
+                            setPipeline: vi.fn((pipeline: any) => assertOwner(pipeline, "pipeline")),
+                            setVertexBuffer: vi.fn((_slot: number, buffer: any) => assertOwner(buffer, "vertexBuffer")),
+                            setIndexBuffer: vi.fn((buffer: any) => assertOwner(buffer, "indexBuffer")),
+                            setBindGroup: vi.fn((_slot: number, bindGroup: any) => assertOwner(bindGroup, "bindGroup")),
+                            setViewport: vi.fn(),
+                            setScissorRect: vi.fn(),
+                            setStencilReference: vi.fn(),
+                            setBlendConstant: vi.fn(),
+                            draw: vi.fn(),
+                            drawIndexed: vi.fn(),
+                            end: vi.fn(),
+                        };
+                    }),
+                    finish: vi.fn(() => ({ owner: label })),
                 })),
                 createBindGroupLayout: vi.fn(() => ({ owner: label })),
-                createBindGroup: vi.fn((desc: any) => ({ owner: label, desc })),
+                createBindGroup: vi.fn((desc: any) => {
+                    for (const entry of desc?.entries ?? []) {
+                        const buf = entry?.resource?.buffer;
+                        if (buf && buf.owner !== label) {
+                            throw new Error(`WebGPU device mismatch on ${label}: bindGroup buffer belongs to ${buf.owner ?? "unknown"}`);
+                        }
+                    }
+                    return { owner: label, desc };
+                }),
                 createPipelineLayout: vi.fn(() => ({ owner: label })),
                 createSampler: vi.fn(() => ({ owner: label })),
                 createShaderModule: vi.fn(() => ({ owner: label })),
@@ -954,10 +990,39 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                 })),
                 createCommandEncoder: vi.fn(() => ({
                     copyTextureToBuffer: vi.fn(),
-                    finish: vi.fn(() => ({})),
+                    beginRenderPass: vi.fn(() => {
+                        const assertOwner = (resource: any, kind: string) => {
+                            if (!resource || resource.owner !== label) {
+                                throw new Error(`WebGPU device mismatch on ${label}: ${kind} belongs to ${resource?.owner ?? "unknown"}`);
+                            }
+                        };
+                        return {
+                            owner: label,
+                            setPipeline: vi.fn((pipeline: any) => assertOwner(pipeline, "pipeline")),
+                            setVertexBuffer: vi.fn((_slot: number, buffer: any) => assertOwner(buffer, "vertexBuffer")),
+                            setIndexBuffer: vi.fn((buffer: any) => assertOwner(buffer, "indexBuffer")),
+                            setBindGroup: vi.fn((_slot: number, bindGroup: any) => assertOwner(bindGroup, "bindGroup")),
+                            setViewport: vi.fn(),
+                            setScissorRect: vi.fn(),
+                            setStencilReference: vi.fn(),
+                            setBlendConstant: vi.fn(),
+                            draw: vi.fn(),
+                            drawIndexed: vi.fn(),
+                            end: vi.fn(),
+                        };
+                    }),
+                    finish: vi.fn(() => ({ owner: label })),
                 })),
                 createBindGroupLayout: vi.fn(() => ({ owner: label })),
-                createBindGroup: vi.fn((desc: any) => ({ owner: label, desc })),
+                createBindGroup: vi.fn((desc: any) => {
+                    for (const entry of desc?.entries ?? []) {
+                        const buf = entry?.resource?.buffer;
+                        if (buf && buf.owner !== label) {
+                            throw new Error(`WebGPU device mismatch on ${label}: bindGroup buffer belongs to ${buf.owner ?? "unknown"}`);
+                        }
+                    }
+                    return { owner: label, desc };
+                }),
                 createPipelineLayout: vi.fn(() => ({ owner: label })),
                 createSampler: vi.fn(() => ({ owner: label })),
                 createShaderModule: vi.fn(() => ({ owner: label })),
@@ -1925,14 +1990,14 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect(staleGapBmp.close).toHaveBeenCalledTimes(1);
         gapEngine.dispose();
 
-        // 17. An overlapping public initAsync() during automatic recovery serializes behind recovery so
-        // `_restoreEngineAfterContextLost` awaits the full virtual `initAsync()` override (including a
-        // deferred post-super step), performs a single rebuild and restoration notification only after that
-        // post-super step completes, and then lets the serialized public initAsync() run cleanly onto C.
+        // 17. An overlapping public initAsync() during automatic recovery joins the active recovery instead of
+        // replacing the recovered device: `_restoreEngineAfterContextLost` awaits the full virtual `initAsync()`
+        // override (including a deferred post-super step), runs real `_rebuildGraphicsResources()` once onto B,
+        // notifies restoration on B, and keeps B installed when the overlapping public initAsync() settles so
+        // pre-existing scene resources can actually be drawn on the final device without device mismatch.
         let resolveOverlapALost!: (info: GPUDeviceLostInfo) => void;
         let resolveOverlapBProbe!: (bmp: ImageBitmap) => void;
         let resolveOverlapBPostSuper!: () => void;
-        let resolveOverlapCPostSuper!: () => void;
         const overlapA = makeMockDevice(
             "overlapA",
             new Promise<GPUDeviceLostInfo>((resolve) => {
@@ -1966,15 +2031,14 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
                     await new Promise<void>((resolve) => {
                         resolveOverlapBPostSuper = resolve;
                     });
-                } else if (postSuperCallCount === 3) {
-                    await new Promise<void>((resolve) => {
-                        resolveOverlapCPostSuper = resolve;
-                    });
                 }
             }
         }
         const overlapEngine = new DeferredPostSuperWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
-        const overlapRebuildSpy = stubEngineHooks(overlapEngine);
+        vi.spyOn(overlapEngine as any, "_initializeContextAndSwapChain").mockImplementation(() => {});
+        vi.spyOn(overlapEngine as any, "_initializeMainAttachments").mockImplementation(() => {});
+        vi.spyOn(overlapEngine, "resize").mockImplementation(() => {});
+        const overlapRebuildSpy = vi.spyOn(overlapEngine as any, "_rebuildGraphicsResources");
         let overlapProbeCalls = 0;
         vi.spyOn(overlapEngine, "createImageBitmap").mockImplementation(() => {
             overlapProbeCalls++;
@@ -1992,6 +2056,32 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
 
         await overlapEngine.initAsync();
         expect((overlapEngine as any)._device).toBe(overlapA);
+
+        // Create a pre-existing scene mesh (vertex + index buffers) and compiled WGSL effect on device A before context loss.
+        ShaderStore.ShadersStoreWGSL["overlapDrawTestVertexShader"] = [
+            "// Attributes",
+            "attribute position: vec3f;",
+            "@vertex",
+            "fn main(input : VertexInputs) -> FragmentInputs {",
+            "    vertexOutputs.position = vec4f(vertexInputs.position, 1.0);",
+            "}",
+        ].join("\n");
+        ShaderStore.ShadersStoreWGSL["overlapDrawTestFragmentShader"] = [
+            "@fragment",
+            "fn main(input : FragmentInputs) -> FragmentOutputs {",
+            "    fragmentOutputs.color = vec4f(1.0, 0.0, 0.0, 1.0);",
+            "}",
+        ].join("\n");
+        const overlapScene = new Scene(overlapEngine);
+        const overlapMesh = new Mesh("overlapTri", overlapScene);
+        const overlapVData = new VertexData();
+        overlapVData.positions = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+        overlapVData.indices = [0, 1, 2];
+        overlapVData.applyToMesh(overlapMesh);
+        const overlapEffect = overlapEngine.createEffect("overlapDrawTest", ["position"], [], [], "", undefined, undefined, undefined, undefined, ShaderLanguage.WGSL);
+        await vi.waitFor(() => expect(overlapEffect.isReady()).toBe(true));
+        expect((overlapMesh.getVertexBuffer("position")!.getBuffer()!.underlyingResource as any).owner).toBe("overlapA");
+        expect((overlapMesh.geometry!.getIndexBuffer()!.underlyingResource as any).owner).toBe("overlapA");
 
         // Trigger automatic recovery onto B, pausing in B's probe.
         resolveOverlapALost({ reason: "destroyed", message: "lost overlapA" } as GPUDeviceLostInfo);
@@ -2015,21 +2105,38 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect((overlapEngine as any)._contextWasLost).toBe(true);
         expect(overlapIdx).toBe(2);
 
-        // Complete B's post-super step: recovery rebuilds and notifies restoration once on B, then the serialized public init installs C.
+        // Complete B's post-super step: recovery rebuilds the pre-existing scene resources onto B, notifies
+        // restoration once on B, and the overlapping public initAsync() resolves keeping B installed.
         resolveOverlapBPostSuper();
-        await vi.waitFor(() => expect(postSuperCallCount).toBe(3));
+        await overlappingPublicInit;
+        expect((overlapEngine as any)._device).toBe(overlapB);
+        expect(postSuperStartedDevices).toEqual([overlapA, overlapB, overlapB]);
         expect(overlapRestoredDevices).toEqual([overlapB]);
         expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
-        expect((overlapEngine as any)._device).toBe(overlapC);
         expect((overlapEngine as any)._contextWasLost).toBe(false);
         expect((overlapEngine as any)._contextLostRecovery).toBeNull();
+        expect(overlapIdx).toBe(2);
 
-        resolveOverlapCPostSuper();
-        await overlappingPublicInit;
-        expect((overlapEngine as any)._device).toBe(overlapC);
-        expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
-        expect(overlapRestoredDevices).toEqual([overlapB]);
-        expect(overlapIdx).toBe(3);
+        // Verify the pre-existing mesh buffers and effect were rebuilt onto the final installed device and can execute a real draw on it.
+        await vi.waitFor(() => expect(overlapEffect.isReady()).toBe(true));
+        const finalDevice = (overlapEngine as any)._device;
+        expect((overlapMesh.getVertexBuffer("position")!.getBuffer()!.underlyingResource as any).owner).toBe(finalDevice.label);
+        expect((overlapMesh.geometry!.getIndexBuffer()!.underlyingResource as any).owner).toBe(finalDevice.label);
+        const finalPass = finalDevice.createCommandEncoder().beginRenderPass();
+        (overlapEngine as any)._currentRenderPass = finalPass;
+        const overlapDrawWrapper = new DrawWrapper(overlapEngine);
+        overlapDrawWrapper.effect = overlapEffect;
+        overlapEngine.enableEffect(overlapDrawWrapper);
+        overlapEngine.bindBuffers(overlapMesh.geometry!.getVertexBuffers()!, overlapMesh.geometry!.getIndexBuffer(), overlapEffect);
+        overlapEngine.drawElementsType(Constants.MATERIAL_TriangleFillMode, 0, 3);
+        expect(finalPass.setPipeline).toHaveBeenCalledTimes(1);
+        expect(finalPass.setVertexBuffer).toHaveBeenCalledWith(0, overlapMesh.getVertexBuffer("position")!.getBuffer()!.underlyingResource, 0);
+        expect(finalPass.setIndexBuffer).toHaveBeenCalledWith(overlapMesh.geometry!.getIndexBuffer()!.underlyingResource, WebGPUConstants.IndexFormat.Uint16, 0);
+        expect(finalPass.drawIndexed).toHaveBeenCalledWith(3, 1, 0, 0, 0);
+        (overlapEngine as any)._currentRenderPass = null;
+        delete ShaderStore.ShadersStoreWGSL["overlapDrawTestVertexShader"];
+        delete ShaderStore.ShadersStoreWGSL["overlapDrawTestFragmentShader"];
+        overlapScene.dispose();
         overlapEngine.dispose();
 
         // 18. WebGPUClearQuad retires its Effect through full lifecycle across repeated recovery (with real `_rebuildEffects`),

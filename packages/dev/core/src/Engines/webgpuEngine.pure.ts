@@ -964,10 +964,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
 
     protected override _flagContextRestored(): void {
         const recovery = this._contextLostRecovery;
+        let restoreError: unknown;
+        let failed = false;
         try {
             super._flagContextRestored();
+        } catch (err) {
+            restoreError = err;
+            failed = true;
+            throw err;
         } finally {
-            this._settleContextLostRecovery(recovery);
+            this._settleContextLostRecovery(recovery, failed ? restoreError : undefined);
         }
     }
 
@@ -1013,19 +1019,38 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             return;
         }
         const publicWaiterGen = ++this._publicInitWaiterGeneration;
-        // Serialize overlapping public initAsync() calls behind an active context-lost recovery so recovery
-        // remains the sole owner through full virtual initAsync() (including subclass post-super work),
-        // resource rebuild, and restoration notification before any subsequent public re-init runs.
-        while (this._contextLostRecovery) {
-            const activeRecovery = this._contextLostRecovery;
-            // eslint-disable-next-line no-await-in-loop, github/no-then
-            await activeRecovery.promise.catch(() => {});
-            if (this._isDisposed) {
+        // Join an active context-lost recovery instead of superseding or replacing the recovered device:
+        // recovery runs full virtual initAsync() (including subclass post-super work), rebuilds all scene
+        // resources onto that device, and notifies restoration. Replacing that device afterward via the
+        // startup path would leave rebuilt scene resources bound to the discarded device.
+        if (this._contextLostRecovery) {
+            let recoveryError: unknown;
+            let recoverySucceeded = false;
+            while (this._contextLostRecovery) {
+                const activeRecovery = this._contextLostRecovery;
+                recoveryError = undefined;
+                recoverySucceeded = false;
+                try {
+                    // eslint-disable-next-line no-await-in-loop
+                    await activeRecovery.promise;
+                    recoverySucceeded = true;
+                } catch (err) {
+                    recoveryError = err;
+                }
+                if (this._isDisposed) {
+                    return;
+                }
+                if (this._publicInitWaiterGeneration !== publicWaiterGen) {
+                    throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
+                }
+            }
+            if (recoverySucceeded && !this._contextWasLost && this._device && !this._lostDevices.has(this._device)) {
                 return;
             }
-            if (this._publicInitWaiterGeneration !== publicWaiterGen) {
-                throw new Error("WebGPU initialization was superseded by a newer initAsync() call.");
+            if (recoveryError !== undefined) {
+                throw recoveryError;
             }
+            throw new Error("WebGPU device was lost during initialization.");
         }
         await this._initWithStartupRetryAsync(glslangOptions, twgslOptions, publicWaiterGen);
     }
