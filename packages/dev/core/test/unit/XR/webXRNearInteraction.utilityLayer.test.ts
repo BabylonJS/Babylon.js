@@ -401,8 +401,11 @@ describe("WebXRNearInteraction and the default utility layer", () => {
                 return scene;
             };
             vi.spyOn(scene, "simulatePointerMove").mockImplementation(record("move"));
-            vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation((pick: any) => {
+            vi.spyOn(scene._inputManager, "_simulatePointerDown").mockImplementation((pick: any, _init, _owner, onPressCreated) => {
+                const press = {};
+                onPressCreated?.(press);
                 record("down")(pick);
+                return press;
             });
             vi.spyOn(scene, "simulatePointerUp").mockImplementation(record("up"));
             // A release that ends a press without completing it: no picking, no click
@@ -1014,6 +1017,48 @@ describe("WebXRNearInteraction and the default utility layer", () => {
             expect(frame.scenes).toEqual([scene, scene]);
             expect(controllerData.pick.pickedMesh === hovered).toBe(true);
             expect(controllerData.nearInteraction).toBe(false);
+        });
+
+        it("cancels the new grab press when a throwing grab-down listener detaches the feature while a touch is already held", () => {
+            const target = touching("grabbable", scene);
+            target.isNearGrabbable = true;
+            const frame = prepareAttachedFeature(false);
+            // Frame 1: touch starts and holds an active touch press token on controllerData
+            expect(frame()).toEqual(["move grabbable", "down grabbable"]);
+            const controllers = (frame.feature as any)._controllers;
+            const controllerData = controllers[Object.keys(controllers)[0]];
+            const pointerId: number = controllerData.id;
+            const touchPress = controllerData.activePress;
+            expect(touchPress).toBeTruthy();
+
+            const events: string[] = [];
+            const grabFailure = new Error("grab down listener failed");
+            let sawGrabDown = false;
+            const downObserver = scene.onPointerObservable.add((pi) => {
+                if ((pi.event as IPointerEvent).pointerId !== pointerId) {
+                    return;
+                }
+                if (pi.type === PointerEventTypes.POINTERDOWN && !sawGrabDown) {
+                    sawGrabDown = true;
+                    events.push("grab-down");
+                    // Detach the feature while inside the grab-down dispatch, then throw before _simulatePointerDown returns
+                    frame.feature.detach();
+                    throw grabFailure;
+                }
+                if (pi.type === PointerEventTypes.POINTERUP) {
+                    events.push((pi.event as IPointerEvent)._pressCanceled ? "up-canceled" : "up");
+                }
+            });
+
+            // Trigger squeeze while already touching the grabbable mesh
+            expect(() => {
+                frame.squeeze(true);
+            }).toThrow(grabFailure);
+
+            scene.onPointerObservable.remove(downObserver);
+            // Deferred detach must cancel the newly installed grab press (not skip cancellation due to stale touch token)
+            expect(events).toEqual(["grab-down", "up-canceled"]);
+            expect((scene._inputManager as any)._simulatedPresses.has(pointerId)).toBe(false);
         });
     });
 });

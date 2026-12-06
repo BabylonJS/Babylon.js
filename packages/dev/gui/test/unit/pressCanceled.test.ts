@@ -451,6 +451,39 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(control.isActiveNearInteraction).toBe(false);
             manager.dispose();
         });
+
+        it("TouchButton3D keeps isActiveNearInteraction active when an unrelated ordinary pointer releases", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const box = createBox("touchButtonUnrelated", utilityLayerScene);
+            const control = new TouchButton3D("touchButtonUnrelated", box);
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const finger = createBox("fingerUnrelated", utilityLayerScene);
+            finger.position.set(0, 0, 1);
+            finger.computeWorldMatrix(true);
+            const farPick = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            const nearPick = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            nearPick.originMesh = finger;
+
+            const mousePointer = { pointerId: 1, pointerType: "mouse" };
+            const nearPointer = { pointerId: 307, pointerType: "xr-near" };
+
+            // Ordinary mouse presses the button while a near pointer moves into front contact
+            scene.simulatePointerMove(farPick, mousePointer);
+            scene.simulatePointerDown(farPick, mousePointer);
+            scene.simulatePointerMove(nearPick, nearPointer);
+            expect(control.isActiveNearInteraction).toBe(true);
+
+            // Releasing the unrelated mouse pointer drops _downCount to 0 but must not clear the live near pointer's state
+            scene.simulatePointerUp(farPick, mousePointer);
+            expect(control.isActiveNearInteraction).toBe(true);
+
+            // When the near pointer leaves the control, near-contact state clears
+            scene.simulatePointerMove(new PickingInfo(), nearPointer);
+            expect(control.isActiveNearInteraction).toBe(false);
+            manager.dispose();
+        });
     });
 
     describe("GUI3D hover", () => {
@@ -478,7 +511,31 @@ describe("GUI and a pointer up whose press was canceled", () => {
 
             expect(heard).toEqual(["enter", "out"]);
             expect(manager._lastControlOver[xrPointer.pointerId]).toBeUndefined();
+            expect(manager._lastControlOverGeneration[xrPointer.pointerId]).toBeUndefined();
             expect(manager._lastControlDown[xrPointer.pointerId]).toBeUndefined();
+            manager.dispose();
+        });
+
+        it("does not retain hover-generation entries after repeated fresh pointer IDs leave the GUI3D layer", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const control = new MeshButton3D(createBox("boundedButton", utilityLayerScene), "boundedButton");
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const onControl = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+
+            for (let id = 400; id < 420; id++) {
+                const xrPointer = { pointerId: id, pointerType: "xr" };
+                scene.simulatePointerMove(onControl, xrPointer);
+                expect(manager._lastControlOver[id]).toBe(control);
+                expect(manager._lastControlOverGeneration[id]).toBeDefined();
+                scene.simulatePointerMove(new PickingInfo(), xrPointer);
+                expect(manager._lastControlOver[id]).toBeUndefined();
+                expect(manager._lastControlOverGeneration[id]).toBeUndefined();
+            }
+
+            expect(Object.keys(manager._lastControlOver)).toHaveLength(0);
+            expect(Object.keys(manager._lastControlOverGeneration)).toHaveLength(0);
             manager.dispose();
         });
     });

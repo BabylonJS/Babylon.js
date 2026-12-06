@@ -871,8 +871,16 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 this._scene.simulatePointerMove(pick, pointerEventInit);
             } else if (type === PointerEventTypes.POINTERDOWN) {
                 // The press belongs to the session: if it ends while the press is held, its cleanup cancels the press, even
-                // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down.
-                controllerData.activePress = this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager);
+                // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down. Record the press token before
+                // down callbacks run so a throwing/detaching listener still cancels the new press rather than a prior one.
+                let pressRecorded = false;
+                const press = this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager, (createdPress) => {
+                    controllerData.activePress = createdPress;
+                    pressRecorded = true;
+                });
+                if (!pressRecorded) {
+                    controllerData.activePress = press;
+                }
             } else {
                 controllerData.activePress = null;
                 this._scene.simulatePointerUp(pick, pointerEventInit);

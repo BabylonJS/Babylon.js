@@ -554,4 +554,75 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect(heldPointers()).toEqual([]);
         near.dispose();
     });
+
+    it("detaches features and disposes XR input sources even when a first-inserted public onXRSessionEnded observer sets skipNextObservers", async () => {
+        const featuresManager = new WebXRFeaturesManager(sessionManager);
+        const xrInput = new WebXRInput(sessionManager, scene.activeCamera as any, { disableOnlineControllerRepository: true, doNotLoadControllerMeshes: true });
+        const feature = new WebXRNearInteraction(sessionManager, { xrInput, useUtilityLayer: false });
+        (featuresManager as any)._features["near-test"] = { featureImplementation: feature, enabled: true, version: 1 };
+
+        const { end } = await startSession();
+        const session = sessionManager.session;
+        feature.attach();
+        expect(feature.attached).toBe(true);
+
+        const source = {
+            handedness: "right",
+            targetRayMode: "tracked-pointer",
+            targetRaySpace: {},
+            gripSpace: {},
+            profiles: [],
+        } as unknown as XRInputSource;
+        const inputSourcesChangeListeners: Array<(evt: any) => void> = [];
+        const origAdd = session.addEventListener;
+        const removedListeners: Array<(evt: any) => void> = [];
+        session.addEventListener = ((type: string, listener: any, opts?: any) => {
+            if (type === "inputsourceschange") {
+                inputSourcesChangeListeners.push(listener);
+            }
+            return origAdd.call(session, type, listener, opts);
+        }) as any;
+        const origRemove = session.removeEventListener;
+        session.removeEventListener = ((type: string, listener: any, opts?: any) => {
+            if (type === "inputsourceschange") {
+                removedListeners.push(listener);
+            }
+            return origRemove.call(session, type, listener, opts);
+        }) as any;
+        // Re-emit session init to hook WebXRInput's inputsourceschange listener on this session
+        sessionManager.onXRSessionInit.notifyObservers(session);
+        inputSourcesChangeListeners.forEach((fn) => fn({ added: [source], removed: [] }));
+        expect(xrInput.controllers.length).toBe(1);
+        const controller = xrInput.controllers[0];
+        const disposeSpy = vi.spyOn(controller, "dispose");
+
+        const publicEvents: string[] = [];
+        // Public observer inserted FIRST short-circuits public observers
+        sessionManager.onXRSessionEnded.add(
+            (_, eventState) => {
+                publicEvents.push("first-public");
+                eventState.skipNextObservers = true;
+            },
+            undefined,
+            true
+        );
+        sessionManager.onXRSessionEnded.add(() => {
+            publicEvents.push("second-public");
+        });
+
+        end();
+
+        // Public short-circuiting still skips subsequent public observers
+        expect(publicEvents).toEqual(["first-public"]);
+        // Mandatory XR teardown still detaches features and disposes input sources
+        expect(feature.attached).toBe(false);
+        expect(xrInput.controllers.length).toBe(0);
+        expect(disposeSpy).toHaveBeenCalledTimes(1);
+        expect(removedListeners.length).toBeGreaterThanOrEqual(1);
+        expect(scene.cameraToUseForPointers).toBeNull();
+
+        feature.dispose();
+        xrInput.dispose();
+        featuresManager.dispose();
+    });
 });

@@ -432,10 +432,16 @@ export class InputManager {
      * @param pickResult the pick of the pointer down
      * @param pointerEventInit pointer event state to be used when simulating the pointer event (eg. pointer id for multitouch)
      * @param owner the owner of the press, or null for none
+     * @param onPressCreated optional callback invoked with the recorded press token before down observers run
      * @returns the press token recorded for this simulated down
      * @internal
      */
-    public _simulatePointerDown(pickResult: PickingInfo, pointerEventInit: PointerEventInit | undefined, owner: Nullable<object>): object {
+    public _simulatePointerDown(
+        pickResult: PickingInfo,
+        pointerEventInit: PointerEventInit | undefined,
+        owner: Nullable<object>,
+        onPressCreated?: (press: object) => void
+    ): object {
         const evt = new PointerEvent("pointerdown", pointerEventInit);
         evt.inputIndex = evt.button + 2;
 
@@ -443,6 +449,7 @@ export class InputManager {
         this._endSimulatedPress(evt.pointerId);
         const press = { pointerType: evt.pointerType, owner };
         this._simulatedPresses.set(evt.pointerId, press);
+        onPressCreated?.(press);
 
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
             return press;
