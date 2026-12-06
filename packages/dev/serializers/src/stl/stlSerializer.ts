@@ -110,7 +110,8 @@ export class STLExport {
             const mesh = meshes[i];
             let solidName = "";
             if (!binary && exportIndividualMeshes) {
-                solidName = (mesh.name || "").match(/^\S*/)?.[0] ?? "";
+                const rawName = mesh.name || "";
+                solidName = /[\r\n]|^\s|solid\s|\s.*endsolid/.test(rawName) ? (rawName.match(/^\S*/)?.[0] ?? "") : rawName;
                 data += "solid " + solidName + "\r\n";
             }
             if (!doNotBakeTransform && mesh instanceof Mesh) {

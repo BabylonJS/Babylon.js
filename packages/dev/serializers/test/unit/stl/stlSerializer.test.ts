@@ -66,6 +66,18 @@ describe("STLExport", () => {
         }
     });
 
+    it("preserves distinct full single-line labels in the exported STL text", () => {
+        const left = CreateTriangleMesh("Panel Left", scene);
+        const right = CreateTriangleMesh("Panel Right", scene);
+
+        const stl = STLExport.CreateSTL([left, right], false, "out", false, false, true, false, true) as string;
+
+        expect(stl).toContain("solid Panel Left\r\n");
+        expect(stl).toContain("endsolid Panel Left\r\n");
+        expect(stl).toContain("solid Panel Right\r\n");
+        expect(stl).toContain("endsolid Panel Right\r\n");
+    });
+
     it("preserves distinct opening tokens for selective STL import", () => {
         const first = CreateTriangleMesh("Left Wing", scene);
         const second = CreateTriangleMesh("Left_Wing", scene);
