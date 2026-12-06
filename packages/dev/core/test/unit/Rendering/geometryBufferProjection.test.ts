@@ -17,6 +17,8 @@ import { FreeCamera } from "core/Cameras/freeCamera";
 import { Vector3 } from "core/Maths/math.vector";
 import { CreatePlane } from "core/Meshes/Builders/planeBuilder";
 import "core/Meshes/instancedMesh";
+import { ParticleSystem } from "core/Particles/particleSystem";
+import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { GeometryBufferRenderer } from "core/Rendering/geometryBufferRenderer";
 import "core/Rendering/geometryBufferRendererSceneComponent";
 import "core/Rendering/prePassRendererSceneComponent";
@@ -28,7 +30,9 @@ import "core/Shaders/default.vertex";
 import "core/Shaders/depth.vertex";
 import "core/Shaders/geometry.vertex";
 import "core/Shaders/openpbr.vertex";
+import "core/Shaders/pass.fragment";
 import "core/Shaders/pbr.vertex";
+import "core/Shaders/postprocess.vertex";
 import "core/ShadersWGSL/background.vertex";
 import "core/ShadersWGSL/default.vertex";
 import "core/ShadersWGSL/depth.vertex";
@@ -352,6 +356,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                 let drawnPassId: number | undefined;
                 let drawnMaterial: unknown;
                 let drawnInstances: unknown[] | undefined;
+                let evalBeforeCount = 0;
+                const particles = new ParticleSystem("transitionParticles", 8, scene);
+                particles.emitter = mesh;
+                vi.spyOn(particles, "isReady").mockReturnValue(true);
+                particles.start();
+                const animateSpy = vi.spyOn(particles, "animate").mockImplementation(() => {});
+                const evalCountObserver = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
+                    evalBeforeCount++;
+                });
                 const drawObserver = mesh.onBeforeRenderObservable.add(() => {
                     if (gbrEngine.currentRenderPassId !== gbrPassId) {
                         drawnPassId = gbrEngine.currentRenderPassId;
@@ -372,17 +385,45 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                     expect(drawnPassId).toBe(outputTarget.renderPassId);
                     expect(drawnMaterial).toBe(bgBase);
                     expect(drawnInstances).toEqual([instance]);
+                    // Rebuilding for the new pass must not replay full active-mesh evaluation or advance particles twice.
+                    expect(evalBeforeCount).toBe(1);
+                    expect(animateSpy).toHaveBeenCalledTimes(1);
+                    expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                    // Same PrePass detach transition with freezeActiveMeshes() enabled must still populate WebGPU
+                    // per-pass instanced meshes on the new pass instead of dropping them.
+                    scene.enablePrePassRenderer();
+                    scene.render();
+                    scene.freezeActiveMeshes();
+                    await vi.waitFor(() => expect((scene as unknown as { _activeMeshesFrozen: boolean })._activeMeshesFrozen).toBe(true));
+                    drawnPassId = undefined;
+                    drawnMaterial = undefined;
+                    drawnInstances = undefined;
+                    animateSpy.mockClear();
+                    scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                            scene.disablePrePassRenderer();
+                        });
+                    });
+                    scene.render();
+                    expect(drawnPassId).toBe(outputTarget.renderPassId);
+                    expect(drawnMaterial).toBe(bgBase);
+                    expect(drawnInstances).toEqual([instance]);
+                    expect(animateSpy).toHaveBeenCalledTimes(1);
                     expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
                 } finally {
+                    scene.unfreezeActiveMeshes();
                     mesh.onBeforeRenderObservable.remove(drawObserver);
                     scene.onBeforeCameraRenderObservable.remove(armDetachObserver);
+                    scene.onBeforeActiveMeshesEvaluationObservable.remove(evalCountObserver);
+                    animateSpy.mockRestore();
+                    particles.dispose();
                     instance.dispose();
                     (mesh as unknown as { _instanceDataStorage: { useMonoDataStorageRenderPass: boolean } })._instanceDataStorage.useMonoDataStorageRenderPass = true;
                 }
 
-                // Swapping camera.outputRenderTarget from A to B inside the per-camera onAfterRenderTargetsRenderObservable
-                // (after the G-buffer has rendered and A's framebuffer is bound) must keep the current color draw on A's pass
-                // and material, and apply B on the next camera render.
+                // Swapping camera.outputRenderTarget from A to B inside onBeforeRenderTargetsRenderObservable must
+                // bind AND clear the newly selected target B before drawing to it.
                 const outputTargetB = new RenderTargetTexture("cameraOutputB", 64, scene);
                 try {
                     camera.outputRenderTarget = outputTarget;
@@ -398,10 +439,100 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                     } finally {
                         gbrEngine.currentRenderPassId = prevPassSwap;
                     }
+
+                    const clearedTargets: unknown[] = [];
+                    const origClear = gbrEngine.clear.bind(gbrEngine);
+                    const clearSpy = vi.spyOn(gbrEngine, "clear").mockImplementation((...args) => {
+                        clearedTargets.push(gbrEngine._currentRenderTarget);
+                        return origClear(...args);
+                    });
+                    let beforeSwapDrawnTarget: unknown;
+                    let beforeSwapDrawnPass: number | undefined;
+                    let beforeSwapDrawnMaterial: unknown;
+                    const beforeSwapDrawObs = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            beforeSwapDrawnTarget = gbrEngine._currentRenderTarget;
+                            beforeSwapDrawnPass = gbrEngine.currentRenderPassId;
+                            beforeSwapDrawnMaterial = subMesh.getMaterial();
+                        }
+                    });
+                    scene.onBeforeCameraRenderObservable.addOnce(() => {
+                        scene.onBeforeRenderTargetsRenderObservable.addOnce(() => {
+                            camera.outputRenderTarget = outputTargetB;
+                        });
+                    });
+                    try {
+                        scene.render();
+                        expect(clearedTargets).toContain(outputTargetB.renderTarget);
+                        expect(beforeSwapDrawnTarget).toBe(outputTargetB.renderTarget);
+                        expect(beforeSwapDrawnPass).toBe(outputTargetB.renderPassId);
+                        expect(beforeSwapDrawnMaterial).toBe(bgBase);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        mesh.onBeforeRenderObservable.remove(beforeSwapDrawObs);
+                        clearSpy.mockRestore();
+                    }
+
+                    // Swapping camera.outputRenderTarget from A to B inside a custom RTT's onAfterRenderObservable
+                    // (after pass ID is settled, before framebuffer rebind) must keep BOTH the bound framebuffer and
+                    // material/pass/G-buffer on A for this frame, and apply B on the next frame.
+                    const customRtt = new RenderTargetTexture("customSwapRtt", 32, scene);
+                    customRtt.renderList = [];
+                    camera.outputRenderTarget = outputTarget;
+                    camera.customRenderTargets.push(customRtt);
+                    let rttSwapFrame1Target: unknown;
+                    let rttSwapFrame1Pass: number | undefined;
+                    let rttSwapFrame1Material: unknown;
+                    let rttSwapFrame2Target: unknown;
+                    let rttSwapFrame2Pass: number | undefined;
+                    let rttSwapFrame2Material: unknown;
+                    let rttSwapIsFrame2 = false;
+                    const rttSwapDrawObserver = mesh.onBeforeRenderObservable.add(() => {
+                        if (gbrEngine.currentRenderPassId !== gbrPassId) {
+                            if (!rttSwapIsFrame2) {
+                                rttSwapFrame1Target = gbrEngine._currentRenderTarget;
+                                rttSwapFrame1Pass = gbrEngine.currentRenderPassId;
+                                rttSwapFrame1Material = subMesh.getMaterial();
+                            } else {
+                                rttSwapFrame2Target = gbrEngine._currentRenderTarget;
+                                rttSwapFrame2Pass = gbrEngine.currentRenderPassId;
+                                rttSwapFrame2Material = subMesh.getMaterial();
+                            }
+                        }
+                    });
+                    customRtt.onAfterRenderObservable.addOnce(() => {
+                        camera.outputRenderTarget = outputTargetB;
+                    });
+                    try {
+                        scene.render();
+                        expect(rttSwapFrame1Target).toBe(outputTarget.renderTarget);
+                        expect(rttSwapFrame1Pass).toBe(outputTarget.renderPassId);
+                        expect(rttSwapFrame1Material).toBe(stdOutputOverride);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+
+                        rttSwapIsFrame2 = true;
+                        scene.render();
+                        expect(rttSwapFrame2Target).toBe(outputTargetB.renderTarget);
+                        expect(rttSwapFrame2Pass).toBe(outputTargetB.renderPassId);
+                        expect(rttSwapFrame2Material).toBe(bgBase);
+                        expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
+                    } finally {
+                        mesh.onBeforeRenderObservable.remove(rttSwapDrawObserver);
+                        camera.customRenderTargets = camera.customRenderTargets.filter((rt) => rt !== customRtt);
+                        customRtt.dispose();
+                    }
+
+                    // Swapping camera.outputRenderTarget from A to B inside onAfterRenderTargetsRenderObservable
+                    // (including with a camera PassPostProcess) must keep color draw AND post-process presentation on A
+                    // for the swap frame, and present to B on the next frame.
+                    camera.outputRenderTarget = outputTarget;
+                    const passPostProcess = new PassPostProcess("cameraPassPP", 1, camera);
+                    await vi.waitFor(() => expect(passPostProcess.isReady()).toBe(true));
                     let frame1Pass: number | undefined;
                     let frame1Material: unknown;
                     let frame2Pass: number | undefined;
                     let frame2Material: unknown;
+                    const presentedTargets: unknown[] = [];
                     let isFrame2 = false;
                     const swapDrawObserver = mesh.onBeforeRenderObservable.add(() => {
                         if (gbrEngine.currentRenderPassId !== gbrPassId) {
@@ -414,6 +545,9 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                             }
                         }
                     });
+                    const ppPresentObserver = passPostProcess.onBeforeRenderObservable.add(() => {
+                        presentedTargets.push(gbrEngine._currentRenderTarget);
+                    });
                     const armSwapObserver = scene.onBeforeCameraRenderObservable.addOnce(() => {
                         scene.onAfterRenderTargetsRenderObservable.addOnce(() => {
                             camera.outputRenderTarget = outputTargetB;
@@ -423,14 +557,18 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
                         scene.render();
                         expect(frame1Pass).toBe(outputTarget.renderPassId);
                         expect(frame1Material).toBe(stdOutputOverride);
+                        expect(presentedTargets).toEqual([outputTarget.renderTarget]);
                         expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").not.toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
 
                         isFrame2 = true;
                         scene.render();
                         expect(frame2Pass).toBe(outputTargetB.renderPassId);
                         expect(frame2Material).toBe(bgBase);
+                        expect(presentedTargets).toEqual([outputTarget.renderTarget, outputTargetB.renderTarget]);
                         expect(subMesh._getDrawWrapper(gbrPassId)?.defines ?? "").toContain("#define PROJECT_WORLD_VIEW_PROJECTION");
                     } finally {
+                        passPostProcess.onBeforeRenderObservable.remove(ppPresentObserver);
+                        passPostProcess.dispose(camera);
                         mesh.onBeforeRenderObservable.remove(swapDrawObserver);
                         scene.onBeforeCameraRenderObservable.remove(armSwapObserver);
                         mesh.setMaterialForRenderPass(outputTargetB.renderPassId, undefined);

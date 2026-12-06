@@ -200,6 +200,7 @@ export class PostProcessManager {
      * @param forceFullscreenViewport force gl.viewport to be full screen eg. 0,0,textureWidth,textureHeight (default: false)
      * @param layer Explicit output slice when rendering an array or volume texture.
      * @param presentToCamera Use the scene's camera bind-and-clear when pre-pass deferred it to presentation.
+     * @param outputRenderTarget Optional settled camera output render target to present to (defaults to camera.outputRenderTarget).
      * @internal
      */
     public _finalizeFrame(
@@ -209,7 +210,8 @@ export class PostProcessManager {
         postProcesses?: Array<PostProcess>,
         forceFullscreenViewport = false,
         layer?: number,
-        presentToCamera = false
+        presentToCamera = false,
+        outputRenderTarget?: Nullable<RenderTargetTexture>
     ): void {
         const camera = this._scene.activeCamera;
 
@@ -232,11 +234,11 @@ export class PostProcessManager {
                 pp._outputTexture = postProcesses[index + 1].activate(camera, targetTexture?.texture);
             } else {
                 if (targetTexture) {
-                    const output = camera.outputRenderTarget;
+                    const output = outputRenderTarget !== undefined ? outputRenderTarget : camera.outputRenderTarget;
                     if (output?.renderTarget === targetTexture && faceIndex === undefined && layer === undefined) {
                         // The camera target owns the layer selection (e.g. one eye of a projection layer).
                         if (presentToCamera && !doNotPresent && output.getViewCount() === 1) {
-                            this._scene._bindFrameBuffer(camera, pp.isReady());
+                            this._scene._bindFrameBuffer(camera, pp.isReady(), output);
                         } else {
                             output._bindFrameBuffer(undefined, undefined, forceFullscreenViewport);
                         }

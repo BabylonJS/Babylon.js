@@ -4932,6 +4932,86 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         this.onBeforeRenderObservable.addOnce(() => container.dispose());
     }
 
+    private _evaluatedColorRenderPassId = -1;
+    private _settledColorRenderPassId: Nullable<number> = null;
+
+    private _rebuildActiveMeshesForRenderPass(): void {
+        if (!this.activeCamera || this._activeMeshes.length === 0) {
+            this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
+            return;
+        }
+
+        const wasMaintainingState = this._renderingManager.maintainStateBetweenFrames;
+        if (wasMaintainingState) {
+            this._renderingManager.maintainStateBetweenFrames = false;
+        }
+        this._renderingManager.reset();
+        if (wasMaintainingState) {
+            this._renderingManager.maintainStateBetweenFrames = true;
+        }
+        this._processedMaterials.reset();
+        this._materialsRenderTargets.reset();
+
+        // Re-dispatch already-animated active particle systems into the reset rendering groups
+        // without calling animate() a second time or re-firing evaluation/particle observables.
+        for (let particleIndex = 0; particleIndex < this._activeParticleSystems.length; particleIndex++) {
+            this._renderingManager.dispatchParticles(this._activeParticleSystems.data[particleIndex]);
+        }
+
+        const activeCamera = this.activeCamera;
+        const len = this._activeMeshes.length;
+        const frozenMeshes: AbstractMesh[] = [];
+
+        // Reset per-pass active/instance flags and clear stale per-pass frozen batches before re-registering instances.
+        for (let i = 0; i < len; i++) {
+            const mesh = this._activeMeshes.data[i];
+            const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+            const meshToRender = lodEntry?.[0] ?? mesh;
+            mesh._internalAbstractMeshDataInfo._isActive = false;
+            meshToRender._internalAbstractMeshDataInfo._isActive = false;
+            meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+            if (this._activeMeshesFrozen && (meshToRender as Mesh)._instanceDataStorage?.isFrozen) {
+                meshToRender._unFreeze();
+                frozenMeshes.push(meshToRender);
+            }
+            const asMesh = mesh as Mesh;
+            if (asMesh.edgesShareWithInstances && asMesh.edgesRenderer) {
+                asMesh.edgesRenderer.customInstances.reset();
+            }
+        }
+
+        // Re-register instances and re-dispatch active submeshes under the new currentRenderPassId.
+        for (let i = 0; i < len; i++) {
+            const mesh = this._activeMeshes.data[i];
+            const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+            let meshToRender = lodEntry?.[0] ?? mesh;
+
+            mesh._preActivate();
+            if (meshToRender !== mesh) {
+                meshToRender._preActivate();
+                meshToRender._activate(this._renderId, false);
+            }
+
+            if (mesh._activate(this._renderId, false)) {
+                if (!mesh.isAnInstance) {
+                    meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                } else if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                    meshToRender = mesh;
+                }
+                meshToRender._internalAbstractMeshDataInfo._isActive = true;
+                this._activeMesh(mesh, meshToRender);
+            }
+
+            mesh._postActivate();
+        }
+
+        for (let i = 0; i < frozenMeshes.length; i++) {
+            frozenMeshes[i]._freeze();
+        }
+
+        this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
+    }
+
     private _evaluateActiveMeshes(): void {
         if (this._engine.snapshotRendering && this._engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST) {
             if (this._activeMeshes.length > 0) {
@@ -5066,6 +5146,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         this.onAfterActiveMeshesEvaluationObservable.notifyObservers(this);
+        this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
 
         // Particle systems
         if (this.particlesEnabled) {
@@ -5145,12 +5226,13 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
     public _useCurrentFrameBuffer = false;
 
     /** @internal */
-    public _bindFrameBuffer(camera: Nullable<Camera>, clear = true) {
+    public _bindFrameBuffer(camera: Nullable<Camera>, clear = true, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined) {
+        const effectiveOutput = outputRenderTarget !== undefined ? outputRenderTarget : (camera?.outputRenderTarget ?? null);
         if (!this._useCurrentFrameBuffer) {
             if (camera && camera._multiviewTexture) {
                 camera._multiviewTexture._bindFrameBuffer();
-            } else if (camera && camera.outputRenderTarget) {
-                camera.outputRenderTarget._bindFrameBuffer();
+            } else if (camera && effectiveOutput) {
+                effectiveOutput._bindFrameBuffer();
             } else {
                 if (!this._engine._currentFrameBufferIsDefaultFrameBuffer()) {
                     this._engine.restoreDefaultFramebuffer();
@@ -5158,16 +5240,32 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
         }
         if (clear) {
-            this._clearFrameBuffer(camera);
+            this._clearFrameBuffer(camera, effectiveOutput);
         }
     }
 
-    private _clearFrameBuffer(camera: Nullable<Camera>) {
+    private _bindCameraOutputFrameBufferWithClearPolicy(camera: Camera, outputRenderTarget: Nullable<RenderTargetTexture>): void {
+        let skipInitialClear = true;
+        if (camera._renderingMultiview && outputRenderTarget) {
+            skipInitialClear = outputRenderTarget.skipInitialClear;
+            if (this.autoClear) {
+                this._defaultFrameBufferCleared = false;
+                outputRenderTarget.skipInitialClear = false;
+            }
+        }
+        this._bindFrameBuffer(camera, true, outputRenderTarget);
+        if (camera._renderingMultiview && outputRenderTarget) {
+            outputRenderTarget.skipInitialClear = skipInitialClear;
+        }
+    }
+
+    private _clearFrameBuffer(camera: Nullable<Camera>, outputRenderTarget: Nullable<RenderTargetTexture> | undefined = undefined) {
+        const effectiveOutput = outputRenderTarget !== undefined ? outputRenderTarget : (camera?.outputRenderTarget ?? null);
         // we assume the framebuffer currently bound is the right one
         if (camera && camera._multiviewTexture) {
             // no clearing
-        } else if (camera && camera.outputRenderTarget && !camera._renderingMultiview) {
-            const rtt = camera.outputRenderTarget;
+        } else if (camera && effectiveOutput && !camera._renderingMultiview) {
+            const rtt = effectiveOutput;
             if (rtt.onClearObservable.hasObservers()) {
                 rtt.onClearObservable.notifyObservers(this._engine, -1, this);
             } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
@@ -5193,6 +5291,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
      * @internal
      */
     public _getColorRenderPassId(camera: Nullable<Camera> = this.activeCamera): number {
+        if (this._settledColorRenderPassId !== null && camera === this._activeCamera) {
+            return this._settledColorRenderPassId;
+        }
         if (this.prePassRenderer) {
             return camera?.renderPassId ?? this.prePassRenderer.defaultRT?.renderPassId ?? Constants.RENDERPASS_MAIN;
         }
@@ -5210,208 +5311,213 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         }
 
         const engine = this._engine;
+        const prevSettledColorRenderPassId = this._settledColorRenderPassId;
+        this._settledColorRenderPassId = null;
 
-        // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
-        this._activeCamera = camera;
+        try {
+            // Use _activeCamera instead of activeCamera to avoid onActiveCameraChanged
+            this._activeCamera = camera;
 
-        if (!this.activeCamera) {
-            throw new Error("Active camera not set");
-        }
-
-        // Viewport
-        engine.setViewport(this.activeCamera.viewport);
-
-        // Camera
-        this.resetCachedMaterial();
-        this._renderId++;
-
-        const boundOutputRenderTarget = camera.outputRenderTarget;
-        if (!this.prePass && bindFrameBuffer) {
-            let skipInitialClear = true;
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                skipInitialClear = camera.outputRenderTarget.skipInitialClear;
-                if (this.autoClear) {
-                    this._defaultFrameBufferCleared = false;
-                    camera.outputRenderTarget.skipInitialClear = false;
-                }
+            if (!this.activeCamera) {
+                throw new Error("Active camera not set");
             }
-            this._bindFrameBuffer(this._activeCamera);
-            if (camera._renderingMultiview && camera.outputRenderTarget) {
-                camera.outputRenderTarget.skipInitialClear = skipInitialClear;
-            }
-        }
 
-        this.updateTransformMatrix();
+            // Viewport
+            engine.setViewport(this.activeCamera.viewport);
 
-        this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
-
-        // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
-        let colorRenderPassId = this._getColorRenderPassId(camera);
-        this._engine.currentRenderPassId = colorRenderPassId;
-
-        // Meshes
-        this._evaluateActiveMeshes();
-
-        // Software skinning
-        for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
-            const mesh = this._softwareSkinnedMeshes.data[softwareSkinnedMeshIndex];
-
-            mesh.applySkeleton(<Skeleton>mesh.skeleton);
-        }
-
-        // Render targets
-        this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
-
-        // Settle the color pass ID before render targets (such as the G-buffer) run: if a callback attached or detached
-        // PrePassRenderer (or changed outputRenderTarget), rebuild pass-dependent instance batches and render queues now so
-        // preparation, G-buffer projection, and color draw stay on the same pass.
-        let needRebind = camera.outputRenderTarget !== boundOutputRenderTarget;
-        const updatedColorRenderPassId = this._getColorRenderPassId(camera);
-        if (updatedColorRenderPassId !== colorRenderPassId) {
-            colorRenderPassId = updatedColorRenderPassId;
-            this._engine.currentRenderPassId = colorRenderPassId;
+            // Camera
+            this.resetCachedMaterial();
             this._renderId++;
+
+            const initialOutputRenderTarget = camera.outputRenderTarget;
+            if (!this.prePass && bindFrameBuffer) {
+                this._bindCameraOutputFrameBufferWithClearPolicy(this._activeCamera, initialOutputRenderTarget);
+            }
+
+            this.updateTransformMatrix();
+
+            this.onBeforeCameraRenderObservable.notifyObservers(this.activeCamera);
+
+            // Set the render pass id before evaluating active meshes so that instance registration in WebGPU (which is per render pass id) uses the correct pass id
+            let colorRenderPassId = this._getColorRenderPassId(camera);
+            this._engine.currentRenderPassId = colorRenderPassId;
+
+            // Meshes
             this._evaluateActiveMeshes();
+            if (this._activeMeshesFrozen && this._activeMeshes.length > 0 && this._evaluatedColorRenderPassId !== colorRenderPassId) {
+                this._renderId++;
+                this._rebuildActiveMeshesForRenderPass();
+            }
+
+            // Software skinning
             for (let softwareSkinnedMeshIndex = 0; softwareSkinnedMeshIndex < this._softwareSkinnedMeshes.length; softwareSkinnedMeshIndex++) {
                 const mesh = this._softwareSkinnedMeshes.data[softwareSkinnedMeshIndex];
 
                 mesh.applySkeleton(<Skeleton>mesh.skeleton);
             }
-        }
 
-        this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
+            // Render targets
+            this.onBeforeRenderTargetsRenderObservable.notifyObservers(this);
 
-        if (camera.customRenderTargets && camera.customRenderTargets.length > 0) {
-            this._renderTargets.concatWithNoDuplicate(camera.customRenderTargets);
-        }
+            // Settle the output render target and color pass ID before render targets (such as the G-buffer) run:
+            // if a callback attached or detached PrePassRenderer (or changed outputRenderTarget), rebuild only
+            // pass-dependent instance batches and render queues now (without re-running particle animation or
+            // evaluation observers) so preparation, G-buffer projection, framebuffer binding, color draw, and
+            // post-process finalization all stay on the same pass and target.
+            const settledOutputRenderTarget = camera.outputRenderTarget;
+            const outputTargetSwappedBeforeRenderTargets = settledOutputRenderTarget !== initialOutputRenderTarget;
+            let needRebind = outputTargetSwappedBeforeRenderTargets;
+            const needClearOnRebind = outputTargetSwappedBeforeRenderTargets;
+            const updatedColorRenderPassId = this._getColorRenderPassId(camera);
+            if (updatedColorRenderPassId !== colorRenderPassId) {
+                colorRenderPassId = updatedColorRenderPassId;
+                this._engine.currentRenderPassId = colorRenderPassId;
+                this._renderId++;
+                this._rebuildActiveMeshesForRenderPass();
+            }
+            this._settledColorRenderPassId = colorRenderPassId;
 
-        if (rigParent && rigParent.customRenderTargets && rigParent.customRenderTargets.length > 0) {
-            this._renderTargets.concatWithNoDuplicate(rigParent.customRenderTargets);
-        }
+            this._renderTargets.concatWithNoDuplicate(this._materialsRenderTargets);
 
-        if (this.environmentTexture && this.environmentTexture.isRenderTarget) {
-            this._renderTargets.pushNoDuplicate(this.environmentTexture as RenderTargetTexture);
-        }
+            if (camera.customRenderTargets && camera.customRenderTargets.length > 0) {
+                this._renderTargets.concatWithNoDuplicate(camera.customRenderTargets);
+            }
 
-        // Collects render targets from external components.
-        for (const step of this._gatherActiveCameraRenderTargetsStage) {
-            step.action(this._renderTargets);
-        }
+            if (rigParent && rigParent.customRenderTargets && rigParent.customRenderTargets.length > 0) {
+                this._renderTargets.concatWithNoDuplicate(rigParent.customRenderTargets);
+            }
 
-        if (this.renderTargetsEnabled) {
-            this._intermediateRendering = true;
+            if (this.environmentTexture && this.environmentTexture.isRenderTarget) {
+                this._renderTargets.pushNoDuplicate(this.environmentTexture as RenderTargetTexture);
+            }
 
-            let currentBoundingBoxMeshList: Array<BoundingBox> | undefined;
+            // Collects render targets from external components.
+            for (const step of this._gatherActiveCameraRenderTargetsStage) {
+                step.action(this._renderTargets);
+            }
 
-            if (this._renderTargets.length > 0) {
-                Tools.StartPerformanceCounter("Render targets", this._renderTargets.length > 0);
+            if (this.renderTargetsEnabled) {
+                this._intermediateRendering = true;
 
-                // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
-                const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+                let currentBoundingBoxMeshList: Array<BoundingBox> | undefined;
 
-                for (let renderIndex = 0; renderIndex < this._renderTargets.length; renderIndex++) {
-                    const renderTarget = this._renderTargets.data[renderIndex];
-                    if (renderTarget._shouldRender()) {
-                        this._renderId++;
-                        const hasSpecialRenderTargetCamera = renderTarget.activeCamera && renderTarget.activeCamera !== this.activeCamera;
-                        if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
-                            // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which will be reset/updated when processing this target
-                            currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
-                            currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+                if (this._renderTargets.length > 0) {
+                    Tools.StartPerformanceCounter("Render targets", this._renderTargets.length > 0);
+
+                    // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+                    const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+
+                    for (let renderIndex = 0; renderIndex < this._renderTargets.length; renderIndex++) {
+                        const renderTarget = this._renderTargets.data[renderIndex];
+                        if (renderTarget._shouldRender()) {
+                            this._renderId++;
+                            const hasSpecialRenderTargetCamera = renderTarget.activeCamera && renderTarget.activeCamera !== this.activeCamera;
+                            if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
+                                // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which will be reset/updated when processing this target
+                                currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
+                                currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+                            }
+                            renderTarget.render(<boolean>hasSpecialRenderTargetCamera, this.dumpNextRenderTargets);
+                            needRebind = true;
                         }
-                        renderTarget.render(<boolean>hasSpecialRenderTargetCamera, this.dumpNextRenderTargets);
-                        needRebind = true;
+                    }
+
+                    if (boundingBoxRenderer && currentBoundingBoxMeshList) {
+                        boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
+                        boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
+                    }
+
+                    Tools.EndPerformanceCounter("Render targets", this._renderTargets.length > 0);
+
+                    this._renderId++;
+                }
+
+                if (this._cameraDrawRenderTargetStage.length > 0) {
+                    // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
+                    const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
+
+                    if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
+                        // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which can be reset/updated during the loop below
+                        currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
+                        currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+                    }
+
+                    for (const step of this._cameraDrawRenderTargetStage) {
+                        // effect layer call object renderer in this step so bounding box render list must be restored
+                        needRebind = step.action(this.activeCamera) || needRebind;
+                    }
+
+                    if (boundingBoxRenderer && currentBoundingBoxMeshList) {
+                        boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
+                        boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
                     }
                 }
 
-                if (boundingBoxRenderer && currentBoundingBoxMeshList) {
-                    boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
-                    boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
-                }
-
-                Tools.EndPerformanceCounter("Render targets", this._renderTargets.length > 0);
-
-                this._renderId++;
+                this._intermediateRendering = false;
             }
 
-            if (this._cameraDrawRenderTargetStage.length > 0) {
-                // The cast to "any" is to avoid an error in ES6 in case you don't import boundingBoxRenderer
-                const boundingBoxRenderer = (this as any).getBoundingBoxRenderer?.() as Nullable<BoundingBoxRenderer>;
-
-                if (boundingBoxRenderer && !currentBoundingBoxMeshList) {
-                    // Saves the current bounding box mesh list (potentially built by the call to _evaluateActiveMeshes above), which can be reset/updated during the loop below
-                    currentBoundingBoxMeshList = boundingBoxRenderer.renderList.length > 0 ? boundingBoxRenderer.renderList.data.slice() : [];
-                    currentBoundingBoxMeshList.length = boundingBoxRenderer.renderList.length;
+            // Restore framebuffer after rendering to targets using the settled output target; clear it if it was
+            // newly selected before render targets and therefore skipped the initial clear.
+            if (needRebind && !this.prePass) {
+                if (needClearOnRebind) {
+                    this._bindCameraOutputFrameBufferWithClearPolicy(this._activeCamera, settledOutputRenderTarget);
+                } else {
+                    this._bindFrameBuffer(this._activeCamera, false, settledOutputRenderTarget);
                 }
-
-                for (const step of this._cameraDrawRenderTargetStage) {
-                    // effect layer call object renderer in this step so bounding box render list must be restored
-                    needRebind = step.action(this.activeCamera) || needRebind;
-                }
-
-                if (boundingBoxRenderer && currentBoundingBoxMeshList) {
-                    boundingBoxRenderer.renderList.data = currentBoundingBoxMeshList;
-                    boundingBoxRenderer.renderList.length = currentBoundingBoxMeshList.length;
-                }
+                this.updateTransformMatrix();
             }
 
-            this._intermediateRendering = false;
+            this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
+
+            // Prepare Frame
+            if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
+                this.postProcessManager._prepareFrame();
+            }
+
+            // Restore the settled color pass ID for this draw without adopting any post-settle outputRenderTarget swap
+            // made in a render-target hook or onAfterRenderTargetsRenderObservable (which applies on the next camera render).
+            this._engine.currentRenderPassId = colorRenderPassId;
+
+            // Before Camera Draw
+            for (const step of this._beforeCameraDrawStage) {
+                step.action(this.activeCamera);
+            }
+
+            // Render
+            this.onBeforeDrawPhaseObservable.notifyObservers(this);
+
+            const fastSnapshotMode = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
+            // also while a snapshot records: draws encoded again from their recorded commands do not bind the materials that finalize it
+            if (engine.snapshotRendering) {
+                this.finalizeSceneUbo();
+            }
+            this._renderingManager.render(null, null, true, !fastSnapshotMode);
+            this.onAfterDrawPhaseObservable.notifyObservers(this);
+
+            // After Camera Draw
+            for (const step of this._afterCameraDrawStage) {
+                step.action(this.activeCamera);
+            }
+
+            // Finalize frame
+            if (this.postProcessManager && !camera._multiviewTexture) {
+                // if the camera has a settled output render target, render the post process to that render target
+                const texture = settledOutputRenderTarget ? settledOutputRenderTarget.renderTarget! : undefined;
+                this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass, settledOutputRenderTarget);
+            }
+
+            // After post process
+            for (const step of this._afterCameraPostProcessStage) {
+                step.action(this.activeCamera);
+            }
+
+            // Reset some special arrays
+            this._renderTargets.reset();
+
+            this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
+        } finally {
+            this._settledColorRenderPassId = prevSettledColorRenderPassId;
         }
-
-        // Restore framebuffer after rendering to targets
-        if (needRebind && !this.prePass) {
-            this._bindFrameBuffer(this._activeCamera, false);
-            this.updateTransformMatrix();
-        }
-
-        this.onAfterRenderTargetsRenderObservable.notifyObservers(this);
-
-        // Prepare Frame
-        if (this.postProcessManager && !camera._multiviewTexture && !this.prePass) {
-            this.postProcessManager._prepareFrame();
-        }
-
-        // Restore the settled color pass ID for this draw without adopting any post-bind outputRenderTarget swap made in
-        // onAfterRenderTargetsRenderObservable (which applies on the next camera render).
-        this._engine.currentRenderPassId = colorRenderPassId;
-
-        // Before Camera Draw
-        for (const step of this._beforeCameraDrawStage) {
-            step.action(this.activeCamera);
-        }
-
-        // Render
-        this.onBeforeDrawPhaseObservable.notifyObservers(this);
-
-        const fastSnapshotMode = engine.snapshotRendering && engine.snapshotRenderingMode === Constants.SNAPSHOTRENDERING_FAST;
-        // also while a snapshot records: draws encoded again from their recorded commands do not bind the materials that finalize it
-        if (engine.snapshotRendering) {
-            this.finalizeSceneUbo();
-        }
-        this._renderingManager.render(null, null, true, !fastSnapshotMode);
-        this.onAfterDrawPhaseObservable.notifyObservers(this);
-
-        // After Camera Draw
-        for (const step of this._afterCameraDrawStage) {
-            step.action(this.activeCamera);
-        }
-
-        // Finalize frame
-        if (this.postProcessManager && !camera._multiviewTexture) {
-            // if the camera has an output render target, render the post process to the render target
-            const texture = camera.outputRenderTarget ? camera.outputRenderTarget.renderTarget! : undefined;
-            this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass);
-        }
-
-        // After post process
-        for (const step of this._afterCameraPostProcessStage) {
-            step.action(this.activeCamera);
-        }
-
-        // Reset some special arrays
-        this._renderTargets.reset();
-
-        this.onAfterCameraRenderObservable.notifyObservers(this.activeCamera);
     }
 
     private _processSubCameras(camera: Camera, bindFrameBuffer = true): void {
