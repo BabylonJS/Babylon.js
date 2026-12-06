@@ -122,14 +122,18 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
     };
 
     const currentDraftKey = () => GetDraftKey(origin);
-    const removeKnownDraft = (key: string, value: string | undefined) => {
-        if (value !== undefined) {
+    const removeKnownDraft = (key: string, value: string | undefined): boolean => {
+        if (value === undefined) {
+            return true;
+        }
+        return (
             withStorage((storage) => {
                 if (storage.getItem(key) === value) {
                     storage.removeItem(key);
                 }
-            });
-        }
+                return true;
+            }) === true
+        );
     };
     const sameMetadata = (left: IDocumentMetadata, right: IDocumentMetadata) => left.name === right.name && left.description === right.description && left.tags === right.tags;
     const isDirty = () => !baselineFiles || changedFiles.size !== 0 || !sameMetadata(metadata, baselineMetadata);
@@ -162,9 +166,10 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
         cancelDraftWrite();
         const key = currentDraftKey();
         if (!isDirty()) {
-            removeKnownDraft(key, knownDraftValue);
-            knownDraftValue = undefined;
-            persistedEditVersion = editVersion;
+            if (removeKnownDraft(key, knownDraftValue)) {
+                knownDraftValue = undefined;
+                persistedEditVersion = editVersion;
+            }
             return false;
         }
         if (persistedEditVersion === editVersion) {
@@ -187,11 +192,13 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             ({ document, metadata } = draft);
             origin = { kind: "local", draftKey: key };
             setBaseline(CreateDefaultDocument(document.runtime).files, NewMetadata());
-            if (!isDirty()) {
-                flushDraft();
-            }
         }
-        persistedEditVersion = editVersion;
+        if (draft && !isDirty()) {
+            persistedEditVersion = undefined;
+            flushDraft();
+        } else {
+            persistedEditVersion = editVersion;
+        }
     };
     restoreNewDraft();
     ownerWindow?.addEventListener("pagehide", flushDraft);
@@ -327,9 +334,11 @@ export function CreateDocumentService(options: IDocumentServiceOptions = {}): ID
             origin = { kind: "snippet", id, revision, legacyFormat: snippet?.legacyFormat ?? loaded.legacyFormat };
             setBaseline(snippet?.document.files, snippet?.metadata ?? NewMetadata());
             knownDraftValue = draft?.value;
-            persistedEditVersion = editVersion;
             if (draft && !isDirty()) {
+                persistedEditVersion = undefined;
                 flushDraft();
+            } else {
+                persistedEditVersion = editVersion;
             }
             onChanged.notifyObservers();
             if (!snippet) {

@@ -167,6 +167,44 @@ describe("Playground preview document service", () => {
         }
     });
 
+    it.each([
+        ["getItem", "flush"],
+        ["removeItem", "dispose"],
+    ] as const)("retries clean-draft cleanup when %s fails before %s", async (method, retry) => {
+        vi.useFakeTimers();
+        try {
+            const storage = CreateStorage();
+            const reportError = vi.fn();
+            const options = { getStorage: () => storage, fetchSnippet: async () => Snippet("original"), reportError };
+            const service = CreateDocumentService(options);
+            await service.loadSnippetAsync("ABC123");
+            service.setFileContent("index.js", "edit");
+            expect(service.flushDraft()).toBe(true);
+
+            vi.spyOn(storage, method).mockImplementationOnce(() => {
+                throw new Error("storage unavailable");
+            });
+            service.setFileContent("index.js", "original");
+            await vi.runOnlyPendingTimersAsync();
+            expect(service.isDirty).toBe(false);
+            expect(storage.items.size).toBe(2);
+            expect(reportError).toHaveBeenCalledOnce();
+
+            if (retry === "flush") {
+                expect(service.flushDraft()).toBe(false);
+            } else {
+                service.dispose();
+            }
+            const reopened = CreateDocumentService(options);
+            await reopened.loadSnippetAsync("ABC123");
+            expect(reopened.document.files["index.js"]).toBe("original");
+            expect(reopened.isDirty).toBe(false);
+            expect(storage.items.size).toBe(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("round-trips legacy file spellings and recovers only the requested revision when offline", async () => {
         const storage = CreateStorage();
         const entry = "./index.js";
