@@ -25,7 +25,6 @@ export class GUI3DManager implements IDisposable {
     private _rootContainer: Container3D;
     private _pointerObserver: Nullable<Observer<PointerInfo>>;
     private _pointerOutObserver: Nullable<Observer<number>>;
-    private _simulatedPointerOutObserver: Nullable<Observer<number>> = null;
     private _customControlScaling = 1.0;
     /** @internal */
     public _lastPickedControl: Control3D;
@@ -129,10 +128,9 @@ export class GUI3DManager implements IDisposable {
 
         // Events
         this._pointerOutObserver = this._utilityLayer.onPointerOutObservable.add((pointerId, eventState) => {
-            // A pickless hover-only exit (from InputManager._simulatePointerOut via UtilityLayerRenderer) retires hover
-            // without releasing any held press.
-            const userInfo = eventState.userInfo as Nullable<PointerInfoBase | { _hoverOnly?: boolean }>;
-            if (userInfo && "_hoverOnly" in userInfo && userInfo._hoverOnly) {
+            const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
+            if (!pointerInfo) {
+                // A pickless simulated pointer-out (no pointer event) retires hover without releasing any held press.
                 if (this._lastControlOver[pointerId]) {
                     this._handlePointerOut(pointerId, false);
                 } else {
@@ -142,20 +140,11 @@ export class GUI3DManager implements IDisposable {
             }
             // The layer notifies this before it forwards the pointer event that moved the pointer out. If that event is the
             // pointer up of a canceled press, the control the pointer holds is released here: without a click or a toggle.
-            const pointerInfo = userInfo as Nullable<PointerInfoBase>;
-            this._handlePointerOut(pointerId, true, !pointerInfo || !(pointerInfo.event as IPointerEvent)._pressCanceled);
+            this._handlePointerOut(pointerId, true, !(pointerInfo.event as IPointerEvent)._pressCanceled);
         });
 
         this._pointerObserver = utilityLayerScene.onPointerObservable.add((pi) => {
             this._doPicking(pi);
-        });
-        // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
-        this._simulatedPointerOutObserver = this._scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
-            if (this._lastControlOver[pointerId]) {
-                this._handlePointerOut(pointerId, false);
-            } else {
-                delete this._lastControlOverGeneration[pointerId];
-            }
         });
 
         // Scene
@@ -340,10 +329,6 @@ export class GUI3DManager implements IDisposable {
         if (this._pointerOutObserver && this._utilityLayer) {
             this._utilityLayer.onPointerOutObservable.remove(this._pointerOutObserver);
             this._pointerOutObserver = null;
-        }
-        if (this._simulatedPointerOutObserver) {
-            this._scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
-            this._simulatedPointerOutObserver = null;
         }
 
         this.onPickedPointChangedObservable.clear();

@@ -818,5 +818,62 @@ describe("InputManager simulated presses", () => {
             scene._inputManager._simulatePointerOut(404, session);
             expect((scene._inputManager as any)._meshUnderPointerId[404]).toBe(meshes.B);
         });
+
+        it("does not let a vetoed pre-pointer move steal XR hover ownership, while an accepted move does", () => {
+            const session = { kind: "xr-session" };
+            const xrOwner = { kind: "xr-controller" };
+
+            scene._inputManager._simulatePointerMove(picks.A, { pointerId: 405, pointerType: "xr" }, xrOwner, session);
+            expect((scene._inputManager as any)._meshUnderPointerId[405]).toBe(meshes.A);
+
+            // A pre-pointer observer vetoes the same-ID app move without claiming hover
+            const vetoObserver = scene.onPrePointerObservable.add((preInfo) => {
+                if (preInfo.type === PointerEventTypes.POINTERMOVE) {
+                    preInfo.skipOnPointerObservable = true;
+                }
+            });
+            scene.simulatePointerMove(picks.B, { pointerId: 405, pointerType: "mouse" });
+            scene.onPrePointerObservable.remove(vetoObserver);
+
+            // XR still owns hover, so XR retirement still clears meshes.A
+            expect((scene._inputManager as any)._meshUnderPointerId[405]).toBe(meshes.A);
+            expect(scene._inputManager._isHoverOwnedBy(405, xrOwner)).toBe(true);
+            scene._inputManager._simulatePointerOut(405, xrOwner);
+            expect((scene._inputManager as any)._meshUnderPointerId[405]).toBeUndefined();
+
+            // Once an unowned move is accepted (not vetoed), XR retirement no longer clears the app's hover
+            scene._inputManager._simulatePointerMove(picks.A, { pointerId: 406, pointerType: "xr" }, xrOwner, session);
+            scene.simulatePointerMove(picks.B, { pointerId: 406, pointerType: "mouse" });
+            expect(scene._inputManager._isHoverOwnedBy(406, xrOwner)).toBe(false);
+            scene._inputManager._simulatePointerOut(406, xrOwner);
+            expect((scene._inputManager as any)._meshUnderPointerId[406]).toBe(meshes.B);
+        });
+
+        it("keeps _simulatedHovers bounded across synthetic touch ids and reuses XR owner records without per-frame allocations", () => {
+            const simulatedHovers: Map<number, unknown> = (scene._inputManager as any)._simulatedHovers;
+            simulatedHovers.clear();
+
+            // Unowned synthetic touch ids (hit, miss, press, release) must never accumulate entries in _simulatedHovers
+            for (let id = 1000; id < 1100; id++) {
+                scene.simulatePointerMove(picks.A, { pointerId: id, pointerType: "touch" });
+                scene.simulatePointerDown(picks.A, { pointerId: id, pointerType: "touch" });
+                scene.simulatePointerUp(picks.A, { pointerId: id, pointerType: "touch" });
+                scene.simulatePointerMove(picks.none, { pointerId: id, pointerType: "touch" });
+            }
+            expect(simulatedHovers.size).toBe(0);
+
+            // Owned XR moves reuse the same owner record across frames and drop the map entry on miss
+            const session = { kind: "xr-session" };
+            const xrOwner = { kind: "xr-controller" };
+            scene._inputManager._simulatePointerMove(picks.A, { pointerId: 1200, pointerType: "xr" }, xrOwner, session);
+            const firstRecord = simulatedHovers.get(1200);
+            expect(firstRecord).toBeDefined();
+
+            scene._inputManager._simulatePointerMove(picks.B, { pointerId: 1200, pointerType: "xr" }, xrOwner, session);
+            expect(simulatedHovers.get(1200)).toBe(firstRecord);
+
+            scene._inputManager._simulatePointerMove(picks.none, { pointerId: 1200, pointerType: "xr" }, xrOwner, session);
+            expect(simulatedHovers.size).toBe(0);
+        });
     });
 });

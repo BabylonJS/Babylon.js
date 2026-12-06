@@ -1019,6 +1019,92 @@ describe("GUI and a pointer up whose press was canceled", () => {
             adt.dispose();
             manager.dispose();
         });
+
+        it("delivers pickless GUI3D pointer-out once so a synchronous replacement move and press onto another control stays intact", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const meshA = createBox("gui3dA", utilityLayerScene);
+            const meshB = createBox("gui3dB", utilityLayerScene);
+            meshB.position.x = 4;
+            meshA.computeWorldMatrix(true);
+            meshB.computeWorldMatrix(true);
+
+            const buttonA = new MeshButton3D(meshA, "buttonA");
+            const buttonB = new MeshButton3D(meshB, "buttonB");
+            manager.addControl(buttonA);
+            manager.addControl(buttonB);
+
+            const onA = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            const onB = utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+            expect(onA.pickedMesh).toBe(meshA);
+            expect(onB.pickedMesh).toBe(meshB);
+
+            const ptr = { pointerId: 315, pointerType: "xr" };
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+
+            let aOutCount = 0;
+            let bOutCount = 0;
+            let bClickCount = 0;
+            buttonA.onPointerOutObservable.add(() => {
+                aOutCount++;
+                // Synchronously re-enter and press buttonB with the same pointerId during buttonA's pointer-out
+                scene.simulatePointerMove(onB, ptr);
+                scene.simulatePointerDown(onB, ptr);
+            });
+            buttonB.onPointerOutObservable.add(() => bOutCount++);
+            buttonB.onPointerClickObservable.add(() => bClickCount++);
+
+            scene._inputManager._simulatePointerMove(onA, ptr, xrOwner, xrSession);
+            expect((manager as any)._lastControlOver[ptr.pointerId]).toBe(buttonA);
+
+            // Pickless exit must retire buttonA once via UtilityLayerRenderer.onPointerOutObservable and leave buttonB hovered+pressed
+            scene._inputManager._simulatePointerOut(ptr.pointerId, xrOwner);
+            expect(aOutCount).toBe(1);
+            expect(bOutCount).toBe(0);
+            expect((manager as any)._lastControlOver[ptr.pointerId]).toBe(buttonB);
+
+            // Completing the click on buttonB succeeds because no duplicate simulated pointer-out tore down its press/hover
+            scene.simulatePointerUp(onB, ptr);
+            expect(bClickCount).toBe(1);
+
+            manager.dispose();
+        });
+
+        it("tracks hover ownership for fullscreen 2D ADT moves that block main-scene pointer observables", () => {
+            const adt = AdvancedDynamicTexture.CreateFullscreenUI("fullscreenAdt", true, scene);
+            const size = adt.getSize();
+            adt.rootContainer._currentMeasure.copyFromFloats(0, 0, size.width, size.height);
+            const button = Button.CreateSimpleButton("fsBtn", "FS");
+            button.isPointerBlocker = true;
+            adt.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, size.width, size.height);
+
+            const events: string[] = [];
+            button.onPointerEnterObservable.add(() => events.push("enter"));
+            button.onPointerOutObservable.add(() => events.push("out"));
+
+            const xrOwner = { kind: "xr-controller" };
+            const xrSession = { kind: "xr-session" };
+            const emptyPick = new PickingInfo();
+
+            // 1. XR hovers a pointer-blocking 2D fullscreen button (skipOnPointerObservable = true): XR retirement still clears hover
+            scene._inputManager._simulatePointerMove(emptyPick, { pointerId: 320, pointerType: "xr", clientX: 10, clientY: 10 }, xrOwner, xrSession);
+            expect(events).toEqual(["enter"]);
+            expect(scene._inputManager._isHoverOwnedBy(320, xrOwner)).toBe(true);
+
+            scene._inputManager._simulatePointerOut(320, xrOwner);
+            expect(events).toEqual(["enter", "out"]);
+
+            // 2. App takes over the same pointer id on the pointer-blocking 2D button: XR retirement must not clear app's hover
+            scene._inputManager._simulatePointerMove(emptyPick, { pointerId: 321, pointerType: "xr", clientX: 10, clientY: 10 }, xrOwner, xrSession);
+            scene.simulatePointerMove(emptyPick, { pointerId: 321, pointerType: "mouse", clientX: 10, clientY: 10 });
+            expect(scene._inputManager._isHoverOwnedBy(321, xrOwner)).toBe(false);
+            scene._inputManager._simulatePointerOut(321, xrOwner);
+            expect((adt as any)._lastControlOver[321]).toBe(button);
+
+            adt.dispose();
+        });
     });
 
     describe("a parsed virtual keyboard", () => {

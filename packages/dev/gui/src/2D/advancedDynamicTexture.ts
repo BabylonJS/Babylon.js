@@ -959,12 +959,19 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             if (this._capturingControl[pointerId].isPointerBlocker) {
                 this._shouldBlockPointer = true;
             }
+            if (type === PointerEventTypes.POINTERMOVE) {
+                scene._inputManager?._claimSimulatedHover?.(pointerId);
+            }
             this._capturingControl[pointerId]._processObservables(type, x, y, pi, pointerId, buttonIndex);
             return;
         }
 
         this._cursorChanged = false;
-        if (!this._rootContainer._processPicking(x, y, pi, type, pointerId, buttonIndex, deltaX, deltaY)) {
+        if (this._rootContainer._processPicking(x, y, pi, type, pointerId, buttonIndex, deltaX, deltaY)) {
+            if (type === PointerEventTypes.POINTERMOVE) {
+                scene._inputManager?._claimSimulatedHover?.(pointerId);
+            }
+        } else {
             if (!scene.doNotHandleCursors) {
                 this._changeCursor("");
             }

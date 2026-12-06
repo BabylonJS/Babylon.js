@@ -3,6 +3,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ActionManager } from "core/Actions/actionManager";
+import { ExecuteCodeAction } from "core/Actions/directActions";
 import { FreeCamera } from "core/Cameras/freeCamera";
 import { PickingInfo } from "core/Collisions/pickingInfo";
 import { Ray } from "core/Culling/ray";
@@ -447,6 +449,114 @@ describe("UtilityLayerRenderer and a canceled press", () => {
         expect([...(layer as any)._overlayPresses]).toEqual([]);
         // A pointer whose press completed still hovers; one whose press was canceled went away with it.
         expect(Object.keys((layer as any)._lastPointerEvents).filter((id) => canceledIds.includes(id))).toEqual([]);
+        layer.dispose();
+    });
+
+    it("notifies onPointerOutObservable with undefined userInfo on pickless simulated pointer-out (never a non-PointerInfoPre object)", () => {
+        const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+
+        const rayOnLayer = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+        const rayOnMain = new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100);
+        const onLayer = layer.utilityLayerScene.pickWithRay(rayOnLayer)!;
+        const onMain = scene.pickWithRay(rayOnMain)!;
+        expect(onLayer.pickedMesh).toBe(layerMesh);
+        expect(onMain.pickedMesh).toBe(mainMesh);
+
+        const observedUserInfos: unknown[] = [];
+        const observedPressCanceled: boolean[] = [];
+        layer.onPointerOutObservable.add((_pointerId, eventState) => {
+            observedUserInfos.push(eventState.userInfo);
+            // Subscribers that guard `if (eventState.userInfo)` and read `.event` must never throw on pickless exit
+            if (eventState.userInfo) {
+                observedPressCanceled.push(Boolean(((eventState.userInfo as PointerInfoBase).event as IPointerEvent)._pressCanceled));
+            }
+        });
+
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+        const xrInit = { pointerId: 510, pointerType: "xr" };
+
+        // 1. Pickless simulated pointer-out -> userInfo is undefined
+        scene._inputManager._simulatePointerMove(onLayer, xrInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(xrInit.pointerId, xrOwner);
+        expect(observedUserInfos).toEqual([undefined]);
+        expect(observedPressCanceled).toEqual([]);
+
+        // 2. Normal move off layer onto main scene -> userInfo is PointerInfoPre with .event
+        scene._inputManager._simulatePointerMove(onLayer, xrInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerMove(onMain, xrInit, xrOwner, xrSession);
+        expect(observedUserInfos.length).toBe(2);
+        expect((observedUserInfos[1] as PointerInfoBase).event).toBeDefined();
+        expect(observedPressCanceled).toEqual([false]);
+
+        layer.dispose();
+    });
+
+    it("only retires utility-scene hover established via forwarding, leaving independently driven utility-scene hovers intact", () => {
+        const layer = createLayer("a depth-tested layer (as GUI3D sets it up)");
+        const layerMesh = createBox("layerMesh", layer.utilityLayerScene);
+        layerMesh.actionManager = new ActionManager(layer.utilityLayerScene);
+        let layerMeshOutCount = 0;
+        layerMesh.actionManager.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                layerMeshOutCount++;
+            })
+        );
+        const mainMesh = createBox("mainMesh", scene);
+        mainMesh.position.y = 5;
+        mainMesh.computeWorldMatrix(true);
+
+        const rayOnLayer = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+        const onLayer = layer.utilityLayerScene.pickWithRay(rayOnLayer)!;
+        const mainMissOnLayerRay = scene.pickWithRay(rayOnLayer)!;
+        const onMain = scene.pickWithRay(new Ray(new Vector3(0, 5, -5), new Vector3(0, 0, 1), 100))!;
+        const layerOuts: number[] = [];
+        layer.onPointerOutObservable.add((id) => layerOuts.push(id));
+
+        const xrOwner = { kind: "xr-controller" };
+        const xrSession = { kind: "xr-session" };
+
+        // Case 1: direct utility-scene hover while originalScene's XR pointer only hovers mainMesh (wasOverUtilityLayer === false)
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 601, pointerType: "mouse" });
+        scene._inputManager._simulatePointerMove(onMain, { pointerId: 601, pointerType: "xr" }, xrOwner, xrSession);
+        scene._inputManager._simulatePointerOut(601, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[601]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+        expect(layerOuts).toEqual([]);
+
+        // Case 2: forwarded XR hover later taken over by a direct utilityLayerScene.simulatePointerMove with the same pointer id
+        scene._inputManager._simulatePointerMove(mainMissOnLayerRay, { pointerId: 602, pointerType: "xr" }, xrOwner, xrSession);
+        expect(layer.utilityLayerScene._inputManager._isHoverOwnedBy(602, layer)).toBe(true);
+        layer.utilityLayerScene.simulatePointerMove(onLayer, { pointerId: 602, pointerType: "mouse" });
+        expect(layer.utilityLayerScene._inputManager._isHoverOwnedBy(602, layer)).toBe(false);
+        scene._inputManager._simulatePointerOut(602, xrOwner);
+        expect((layer.utilityLayerScene._inputManager as any)._meshUnderPointerId[602]).toBe(layerMesh);
+        expect(layerMeshOutCount).toBe(0);
+        expect(layerOuts).toEqual([]);
+
+        // Case 3: forwarded overlay hover survives a normal click (down+up still on layer) and retires on XR pointer-out without leaking
+        const overlayLayer = createLayer("an overlay layer (the default)");
+        const overlayMesh = createBox("overlayMesh", overlayLayer.utilityLayerScene);
+        const onOverlay = overlayLayer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+        expect(onOverlay.pickedMesh).toBe(overlayMesh);
+        const overlayOuts: Array<{ id: number; userInfo: unknown }> = [];
+        overlayLayer.onPointerOutObservable.add((id, state) => overlayOuts.push({ id, userInfo: state.userInfo }));
+
+        const overlayInit = { pointerId: 603, pointerType: "xr" };
+        scene._inputManager._simulatePointerMove(onOverlay, overlayInit, xrOwner, xrSession);
+        scene._inputManager._simulatePointerDown(onOverlay, overlayInit, xrSession);
+        scene.simulatePointerUp(onOverlay, overlayInit);
+        scene._inputManager._simulatePointerOut(603, xrOwner);
+
+        expect(overlayOuts).toEqual([{ id: 603, userInfo: undefined }]);
+        expect((overlayLayer as any)._forwardedHoverPointers.size).toBe(0);
+        expect((overlayLayer.utilityLayerScene._inputManager as any)._simulatedHovers.size).toBe(0);
+
+        overlayLayer.dispose();
         layer.dispose();
     });
 });
