@@ -73,38 +73,66 @@ describe("Lazy clear of a bare ThinEngine", () => {
         gl.createTexture = () => ({});
         gl.createFramebuffer = () => ({});
         gl.createRenderbuffer = () => ({});
+        let activeUnit = 0;
+        const unitBindings = new Map<number, unknown>();
+        const origActiveTexture = gl.activeTexture;
+        gl.activeTexture = vi.fn((unit: number) => {
+            activeUnit = unit - (gl.TEXTURE0 as number);
+            return origActiveTexture?.(unit);
+        });
+        const origBindTexture = gl.bindTexture;
+        const bindTextureSpy = vi.fn((targetEnum: number, tex: unknown) => {
+            unitBindings.set(activeUnit, tex);
+            return origBindTexture?.(targetEnum, tex);
+        });
+        gl.bindTexture = bindTextureSpy;
 
         // Bind a render-target texture on the existing engine before importing the extension so the binding is retained
         const target = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
         const aux = existing.engine.createRenderTargetTexture(16, { generateMipMaps: false }) as WebGLRenderTargetWrapper;
         expect(target._framebuffer).not.toBe(aux._framebuffer);
         existing.engine._bindTexture(0, target.texture);
+        const targetTexHandle = target.texture!._hardwareTexture!.underlyingResource;
+        expect(unitBindings.get(0)).toBe(targetTexHandle);
+        bindTextureSpy.mockClear();
 
         await import("core/Engines/thinEngine.lazyClear");
         const { engine, clear } = createEngine();
 
         // Clear target on the existing engine, then draw into an auxiliary target that samples the retained unit-0 binding without rebinding it
         const events: string[] = [];
+        const clearedTextures = new Set<unknown>();
         const labelFb = () => (existing.engine._currentFramebuffer === target._framebuffer ? "target" : existing.engine._currentFramebuffer === aux._framebuffer ? "aux" : "other");
         const origClear = gl.clear;
         gl.clear = vi.fn((...args: unknown[]) => {
             events.push(`clear:${labelFb()}`);
+            if (existing.engine._currentFramebuffer === target._framebuffer) {
+                clearedTextures.add(targetTexHandle);
+            }
             return origClear(...args);
-        });
-        gl.drawElements = vi.fn(() => {
-            events.push(`draw:${labelFb()}`);
         });
         const pipelineContext = new WebGLPipelineContext(existing.engine);
         pipelineContext._samplerTargets = [0];
         pipelineContext._samplerUnits = [0];
-        (existing.engine as any)._currentEffect = { _pipelineContext: pipelineContext };
+        let sampledTextureAtDraw: unknown = null;
+        let sampledTextureWasCleared = false;
+        gl.drawElements = vi.fn(() => {
+            events.push(`draw:${labelFb()}`);
+            const unit = ((existing.engine as any)._currentEffect?._pipelineContext as WebGLPipelineContext | undefined)?._samplerUnits?.[0];
+            sampledTextureAtDraw = unit !== undefined ? unitBindings.get(unit) : null;
+            sampledTextureWasCleared = clearedTextures.has(sampledTextureAtDraw);
+        });
 
         existing.engine.bindFramebuffer(target);
         clearAsScene(existing.engine);
         expect(existing.engine._lazyClearPending).toBe(false);
         existing.engine.bindFramebuffer(aux);
+        (existing.engine as any)._currentEffect = { _pipelineContext: pipelineContext };
         existing.engine.drawElementsType(0, 0, 3);
         expect(events).toEqual(["clear:target", "draw:aux"]);
+        expect(bindTextureSpy).not.toHaveBeenCalled();
+        expect(sampledTextureAtDraw).toBe(targetTexHandle);
+        expect(sampledTextureWasCleared).toBe(true);
 
         clearAsScene(engine);
 
