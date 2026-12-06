@@ -66,7 +66,7 @@ describe("classic Playground snapshot", () => {
     });
 
     it("keeps Cannon available for serialized physics loaded through SceneLoader", () => {
-        const snapshot = CreateClassicSnapshot(Document(), 'BABYLON.SceneLoader.Append("", "physics.babylon", scene);');
+        const snapshot = CreateClassicSnapshot(Document(), 'const filename = "physics.babylon";\nBABYLON.SceneLoader.Append("", filename, scene);');
 
         expect(snapshot.modules["index.js"]).toContain("cannon.js");
     });

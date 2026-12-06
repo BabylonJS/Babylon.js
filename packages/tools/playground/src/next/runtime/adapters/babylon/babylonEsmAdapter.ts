@@ -132,8 +132,18 @@ async function CreateEngineAsync(
             const isSupportedAsync = (webGpuEngineConstructor as unknown as Record<string, Promise<boolean>>)["IsSupportedAsync"];
             if (await WaitForAbortableAsync(isSupportedAsync, signal)) {
                 signal.throwIfAborted();
-                engine = new webGpuEngineConstructor(canvas, { antialias: true });
-                await WaitForAbortableAsync(engine.initAsync(), signal);
+                const webGpuEngine = new webGpuEngineConstructor(canvas, { antialias: true });
+                engine = webGpuEngine;
+                const initialization = (async () => {
+                    await webGpuEngine.initAsync();
+                    return webGpuEngine;
+                })();
+                void DisposeLateResultAsync(
+                    initialization,
+                    () => signal.aborted,
+                    (lateEngine) => lateEngine.dispose()
+                );
+                await WaitForAbortableAsync(initialization, signal);
                 signal.throwIfAborted();
                 return { engine, backend: "webgpu" };
             }

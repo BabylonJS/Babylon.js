@@ -202,7 +202,15 @@ describe("Babylon.js ESM runtime adapter", () => {
     it("interrupts pending WebGPU initialization when aborted", async () => {
         const setup = Setup({ webgpuSupported: true });
         const initialization = Deferred<void>();
-        setup.webgpuEngine.initAsync.mockImplementation(() => initialization.promise);
+        let deviceInstalled = false;
+        setup.webgpuEngine.initAsync.mockImplementation(async () => {
+            await initialization.promise;
+            deviceInstalled = true;
+        });
+        setup.webgpuEngine.dispose.mockImplementation(() => {
+            deviceInstalled = false;
+            setup.events.push("webgpu.dispose");
+        });
         const abort = new AbortController();
         const running = setup.adapter.runAsync({
             canvas: document.createElement("canvas"),
@@ -217,6 +225,10 @@ describe("Babylon.js ESM runtime adapter", () => {
         await expect(running).rejects.toMatchObject({ name: "AbortError" });
         expect(setup.webgpuEngine.dispose).toHaveBeenCalledOnce();
         expect(setup.Engine).not.toHaveBeenCalled();
+
+        initialization.resolve();
+        await vi.waitFor(() => expect(setup.webgpuEngine.dispose).toHaveBeenCalledTimes(2));
+        expect(deviceInstalled).toBe(false);
     });
 
     it("cleans up when aborted while Inspector loading succeeds or fails", async () => {
