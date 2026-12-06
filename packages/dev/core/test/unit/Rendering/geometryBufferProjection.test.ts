@@ -1482,13 +1482,15 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             meshB.position.x = 1.5;
             const matB = new StandardMaterial("matB", scene);
             meshB.material = matB;
-            // Skip meshB only on pass A via a null material override; pass B restores matB.
-            meshB.setMaterialForRenderPass(outputA.renderPassId, null as any);
+            // Skip meshB only on pass A via a MultiMaterial override with a null submaterial; pass B restores matB.
+            const skipMultiMat = new MultiMaterial("skipPassAMulti", scene);
+            skipMultiMat.subMaterials = [null];
+            meshB.setMaterialForRenderPass(outputA.renderPassId, skipMultiMat);
             meshB.setMaterialForRenderPass(outputB.renderPassId, matB);
 
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
 
-            // Freeze on pass A (meshB is skipped by pass A's null override, yet remains in _frozenSubMeshes).
+            // Freeze on pass A (meshB is skipped by pass A's null MultiMaterial submaterial, yet remains in _frozenSubMeshes).
             scene.freezeActiveMeshes();
 
             const drawnSubMeshes: SubMesh[] = [];
@@ -1513,6 +1515,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             scene.render();
             expect(drawnSubMeshes).toContain(replacementSubMesh);
             expect(drawnSubMeshes).not.toContain(oldSubMesh);
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
 
             // Switch to pass B: both the replacement submesh on meshA and the previously pass-A-skipped meshB must draw.
             camera.outputRenderTarget = outputB;
@@ -1531,13 +1534,18 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             for (const sub of subdividedSubMeshes) {
                 expect(drawnSubMeshes).toContain(sub);
             }
+            expect(drawnSubMeshes).not.toContain(meshB.subMeshes[0]);
 
-            // Replace pass-A-skipped meshB while on pass A (where meshB is not queued) and switch back to pass B:
-            // meshB's replacement submesh must still draw on pass B.
+            // Replace pass-A-skipped meshB while on pass A (where meshB is not queued): it still skips pass A,
+            // and its replacement submesh must draw after switching back to pass B.
             const oldSubMeshB = meshB.subMeshes[0];
             meshB.setIndices([0, 1, 2, 0, 2, 3]);
             const replacementSubMeshB = meshB.subMeshes[0];
             expect(replacementSubMeshB).not.toBe(oldSubMeshB);
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(replacementSubMeshB);
+
             camera.outputRenderTarget = outputB;
             drawnSubMeshes.length = 0;
             scene.render();
