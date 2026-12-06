@@ -189,6 +189,7 @@ export class UtilityLayerRenderer implements IDisposable {
             // layer; its consumer (e.g. GUI3DManager) retires the hover it tracks itself.
             this._simulatedPointerOutObserver = originalScene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
                 delete this._lastPointerEvents[pointerId];
+                this.utilityLayerScene._inputManager._simulatePointerOut(pointerId);
             });
             this._originalPointerObserver = originalScene.onPrePointerObservable.add((prePointerInfo) => {
                 if (!this.utilityLayerScene.activeCamera) {

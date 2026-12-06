@@ -26,7 +26,9 @@ import { type Control } from "gui/2D/controls/control";
 import { Slider } from "gui/2D/controls/sliders/slider";
 import { StackPanel } from "gui/2D/controls/stackPanel";
 import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
+import { Button3D } from "gui/3D/controls/button3D";
 import { MeshButton3D } from "gui/3D/controls/meshButton3D";
+import { TouchButton3D } from "gui/3D/controls/touchButton3D";
 import { GUI3DManager } from "gui/3D/gui3DManager";
 
 // Polyfill PointerEvent for the simulated pointer events where the environment lacks it
@@ -618,6 +620,139 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
             expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBeNull();
             texture.dispose();
+        });
+
+        it("keeps a 2D control hovered when only one of two hovering pointers leaves via _simulatePointerOut, so the other still clicks", () => {
+            const texture = AdvancedDynamicTexture.CreateFullscreenUI("uiTwoPtrs", true, scene);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const button = Button.CreateSimpleButton("twoPtrBtn", "twoPtrBtn");
+            texture.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const heard = observe2D(button);
+
+            const pick = new PickingInfo();
+            scene.pointerX = 128;
+            scene.pointerY = 128;
+            // Pointer A (pointer) and Pointer B (otherPointer) both hover the button
+            scene.simulatePointerMove(pick, pointer);
+            scene.simulatePointerMove(pick, otherPointer);
+            expect(texture._lastControlOver[pointer.pointerId]).toBe(button);
+            expect(texture._lastControlOver[otherPointer.pointerId]).toBe(button);
+
+            // Pointer B presses, then pointer A leaves via _simulatePointerOut: button must stay hovered for B
+            scene.simulatePointerDown(pick, otherPointer);
+            scene._inputManager._simulatePointerOut(pointer.pointerId);
+            expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
+            expect(texture._lastControlOver[otherPointer.pointerId]).toBe(button);
+            expect(heard).not.toContain("out");
+
+            // Pointer B releases normally and clicks
+            scene.simulatePointerUp(pick, otherPointer);
+            expect(heard).toContain("click");
+
+            // When the last pointer (B) leaves, pointer-out fires once
+            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
+            expect(heard.filter((e) => e === "out")).toHaveLength(1);
+            texture.dispose();
+        });
+
+        it("removes the previous simulated pointer-out observer when attachToMesh is called twice so dispose leaks no listeners", () => {
+            const plane1 = MeshBuilder.CreatePlane("plane1", { size: 2 }, scene);
+            const plane2 = MeshBuilder.CreatePlane("plane2", { size: 2 }, scene);
+            const beforeSimOut = scene._inputManager._onSimulatedPointerOutObservable.observers.length;
+            const beforeCanvasOut = engine.onCanvasPointerOutObservable.observers.length;
+
+            const texture = AdvancedDynamicTexture.CreateForMesh(plane1, 512, 512);
+            texture.attachToMesh(plane2);
+
+            expect(scene._inputManager._onSimulatedPointerOutObservable.observers.length).toBe(beforeSimOut + 1);
+            expect(engine.onCanvasPointerOutObservable.observers.length).toBe(beforeCanvasOut + 1);
+
+            texture.dispose();
+            expect(scene._inputManager._onSimulatedPointerOutObservable.observers.length).toBe(beforeSimOut);
+            expect(engine.onCanvasPointerOutObservable.observers.length).toBe(beforeCanvasOut);
+        });
+    });
+
+    describe("TouchButton3D near-cancel and mobile xr replacement click", () => {
+        it("clears TouchButton3D.isActiveNearInteraction when a near press is canceled with no pick", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const touchButton = new TouchButton3D("touchBtn");
+            manager.addControl(touchButton);
+            const mesh = MeshBuilder.CreateBox("touchMesh", { size: 1 }, utilityLayerScene);
+            mesh.computeWorldMatrix(true);
+            touchButton.collisionMesh = mesh;
+            touchButton.collidableFrontDirection = new Vector3(0, 0, -1);
+
+            const origin = MeshBuilder.CreateSphere("finger", { diameter: 0.1 }, utilityLayerScene);
+            origin.position.set(0, 0, -0.5);
+            origin.computeWorldMatrix(true);
+
+            // Near press down on the front of the button sets isActiveNearInteraction = true
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = mesh;
+            pick.pickedPoint = Vector3.Zero();
+            pick.originMesh = origin;
+            scene.simulatePointerMove(pick, pointer);
+            scene.simulatePointerDown(pick, pointer);
+            expect(touchButton.isActiveNearInteraction).toBe(true);
+
+            // Cancel with no pick (controller removal / session end) must clear isActiveNearInteraction
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer);
+            expect(touchButton.isActiveNearInteraction).toBe(false);
+            manager.dispose();
+        });
+
+        it("lets a replacement press started during a mobile xr canceled pointer-up click on its own up without an extra move", () => {
+            const origIsMobile = engine.hostInformation.isMobile;
+            engine.hostInformation.isMobile = true;
+            const manager = new GUI3DManager(scene);
+            try {
+                const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+                const control = new Button3D("mobileXrBtn");
+                manager.addControl(control);
+                control.mesh!.computeWorldMatrix(true);
+                const pickOnControl = () => {
+                    const pick = new PickingInfo();
+                    pick.hit = true;
+                    pick.pickedMesh = control.mesh!;
+                    pick.pickedPoint = Vector3.Zero();
+                    return pick;
+                };
+                vi.spyOn(utilityLayerScene, "pick").mockImplementation(() => pickOnControl());
+                const xrPointer: PointerEventInit = { pointerId: 301, pointerType: "xr" };
+
+                const clicks: number[] = [];
+                control.onPointerClickObservable.add(() => clicks.push(1));
+                let replaced = false;
+                control.onPointerUpObservable.add(() => {
+                    if (!replaced) {
+                        replaced = true;
+                        scene.simulatePointerMove(pickOnControl(), xrPointer);
+                        scene.simulatePointerDown(pickOnControl(), xrPointer);
+                    }
+                });
+
+                scene.simulatePointerMove(pickOnControl(), xrPointer);
+                scene.simulatePointerDown(pickOnControl(), xrPointer);
+                // Canceled up hits the control; its listener moves back onto the control and starts a replacement press
+                scene._inputManager._simulatePointerCancel(pickOnControl(), xrPointer);
+                expect(replaced).toBe(true);
+                expect(clicks).toEqual([]);
+                expect(manager._lastControlDown[xrPointer.pointerId!]).toBe(control);
+                expect(manager._lastControlOver[xrPointer.pointerId!]).toBe(control);
+
+                // Replacement press completes with a click on its own up without needing another move
+                scene.simulatePointerUp(pickOnControl(), xrPointer);
+                expect(clicks).toEqual([1]);
+                expect(manager._lastControlDown[xrPointer.pointerId!]).toBeUndefined();
+                expect(manager._lastControlOver[xrPointer.pointerId!]).toBeUndefined();
+            } finally {
+                manager.dispose();
+                engine.hostInformation.isMobile = origIsMobile;
+            }
         });
     });
 

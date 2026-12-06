@@ -479,4 +479,145 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         expect(heldPointers()).toEqual([]);
         near.dispose();
     });
+
+    it("preserves public onXRSessionEnded scope, mask, and skipNextObservers while keeping internal teardown exception-safe", async () => {
+        const { end } = await startSession();
+        const owner = { label: "scoped-owner", seenThis: null as unknown };
+        function scopedEndHandler(this: typeof owner) {
+            owner.seenThis = this;
+        }
+        const maskZeroCalled = vi.fn();
+        const throwingPublicError = new Error("public session-end failure");
+
+        const scopedObs = sessionManager.onXRSessionEnded.add(scopedEndHandler, undefined, false, owner);
+        const maskZeroObs = sessionManager.onXRSessionEnded.add(maskZeroCalled, 0);
+        const throwingObs = sessionManager.onXRSessionEnded.add(() => {
+            throw throwingPublicError;
+        });
+
+        const featuresManager = new WebXRFeaturesManager(sessionManager);
+        const { input, trigger } = createInput("input-scoped");
+        const far = featuresManager.enableFeature(WebXRControllerPointerSelection.Name, "latest", {
+            xrInput: createXRInput(input),
+            disablePointerUpOnTouchOut: false,
+            forceGazeMode: false,
+            disableScenePointerVectorUpdate: true,
+        }) as WebXRControllerPointerSelection;
+        const xrInput = new WebXRInput(sessionManager, {} as any, { disableOnlineControllerRepository: true });
+        const source = { uniqueId: "source-scoped", inputSource: {}, updateFromXRFrame: () => {}, dispose: vi.fn() } as any;
+        xrInput.controllers.push(source);
+
+        frame();
+        trigger(true);
+        const farId: number = (far as any)._controllers["input-scoped"].id;
+
+        expect(() => end()).toThrow(throwingPublicError);
+        expect(owner.seenThis).toBe(owner);
+        expect(maskZeroCalled).not.toHaveBeenCalled();
+        expect(far.attached).toBe(false);
+        expect(xrInput.controllers).toEqual([]);
+        expect(source.dispose).toHaveBeenCalledTimes(1);
+        expect(log).toContain(`xr ${farId} up canceled`);
+        expect(heldPointers()).toEqual([]);
+
+        sessionManager.onXRSessionEnded.remove(scopedObs);
+        sessionManager.onXRSessionEnded.remove(maskZeroObs);
+        sessionManager.onXRSessionEnded.remove(throwingObs);
+
+        // Verify skipNextObservers stops later public onXRSessionEnded observers while internal cleanup still runs
+        const secondSession = await startSession();
+        const afterSkip = vi.fn();
+        const cleanupRan = vi.fn();
+        sessionManager.onXRSessionEnded.add((_data, state) => {
+            state.skipNextObservers = true;
+        });
+        sessionManager.onXRSessionEnded.add(afterSkip);
+        sessionManager._onSessionCleanupObservable.addOnce(cleanupRan);
+        secondSession.end();
+        expect(afterSkip).not.toHaveBeenCalled();
+        expect(cleanupRan).toHaveBeenCalledTimes(1);
+
+        xrInput.dispose();
+        featuresManager.dispose();
+    });
+
+    it("keeps a retiring near controller discoverable via getXRControllerByPointerId during its in-frame terminal cancel and removes it afterward", async () => {
+        await startSession();
+        const { input } = createInput("near-retiring");
+        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
+        near.attach();
+        const nearId: number = (near as any)._controllers["near-retiring"].id;
+        (near as any)._controllers["near-retiring"].touchCollisionMesh.isPickable = false;
+        const nearTarget = MeshBuilder.CreateBox("nearTargetRetire", { size: 1 }, scene);
+        nearTarget.position.x = 3;
+        nearTarget.computeWorldMatrix(true);
+        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = nearTarget;
+            pick.pickedPoint = new Vector3(2.5, 0, 0);
+            pick.distance = 0.01;
+            return pick;
+        });
+        frame();
+        expect(near.getXRControllerByPointerId(nearId)).toBe(input);
+
+        let controllerSeenDuringCancel: unknown = "not-called";
+        scene.onPointerObservable.add((pointerInfo) => {
+            const event = pointerInfo.event as IPointerEvent;
+            if (event.pointerId === nearId && event._pressCanceled) {
+                controllerSeenDuringCancel = near.getXRControllerByPointerId(event.pointerId);
+            }
+        }, PointerEventTypes.POINTERUP);
+
+        sessionManager.inXRFrameLoop = true;
+        try {
+            near.detach();
+        } finally {
+            sessionManager.inXRFrameLoop = false;
+        }
+
+        expect(controllerSeenDuringCancel).toBe(input);
+        expect(near.getXRControllerByPointerId(nearId)).toBeNull();
+        near.dispose();
+    });
+
+    it("does not cancel an application replacement press that reuses a detached near pointer ID before the next frame or session end", async () => {
+        const { end } = await startSession();
+        const { input } = createInput("near-reuse");
+        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
+        near.attach();
+        const nearId: number = (near as any)._controllers["near-reuse"].id;
+        (near as any)._controllers["near-reuse"].touchCollisionMesh.isPickable = false;
+        const nearTarget = MeshBuilder.CreateBox("nearTargetReuse", { size: 1 }, scene);
+        nearTarget.position.x = 3;
+        nearTarget.computeWorldMatrix(true);
+        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = nearTarget;
+            pick.pickedPoint = new Vector3(2.5, 0, 0);
+            pick.distance = 0.01;
+            return pick;
+        });
+        frame();
+        expect(log).toEqual([`xr-near ${nearId} down`]);
+
+        // Detach near between frames, then app immediately reuses the same pointerId for its own simulated press
+        near.detach();
+        const appPick = new PickingInfo();
+        appPick.hit = true;
+        appPick.pickedMesh = nearTarget;
+        scene.simulatePointerDown(appPick, { pointerId: nearId, pointerType: "mouse" });
+
+        // Neither the next XR frame nor ending the session may cancel the app's replacement press
+        frame();
+        end();
+        expect(log).toEqual([`xr-near ${nearId} down`, `mouse ${nearId} down`]);
+        expect(heldPointers()).toEqual([nearId]);
+
+        scene.simulatePointerUp(appPick, { pointerId: nearId, pointerType: "mouse" });
+        expect(heldPointers()).toEqual([]);
+        near.dispose();
+    });
 });

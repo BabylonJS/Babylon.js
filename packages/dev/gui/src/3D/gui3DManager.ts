@@ -32,6 +32,8 @@ export class GUI3DManager implements IDisposable {
     /** @internal */
     public _lastControlOver: { [pointerId: number]: Control3D } = {};
     /** @internal */
+    public _lastControlOverGeneration: { [pointerId: number]: number } = {};
+    /** @internal */
     public _lastControlDown: { [pointerId: number]: Control3D } = {};
     /**
      * Set by a control that takes the pointer's press for the pointer up being picked (see Control3D._processObservables).
@@ -207,6 +209,7 @@ export class GUI3DManager implements IDisposable {
         }
 
         const control = <Control3D>pickingInfo.pickedMesh!.reservedDataStore?.GUI3D?.control;
+        const hoverGenerationBeforeUp = this._lastControlOverGeneration[pointerId];
         // Whether the control took the pointer's press for this pointer up, before its observers ran (see
         // Control3D._processObservables): a press they start for this pointer is a new one, which stays down.
         const outerPointerUpTookPress = this._pointerUpTookPress;
@@ -232,7 +235,11 @@ export class GUI3DManager implements IDisposable {
                 this._releaseLastControlDown(pointerEvent.pointerId, notifyClick);
             }
 
-            if (pointerEvent.pointerType === "touch" || (pointerEvent.pointerType === "xr" && this._scene.getEngine().hostInformation.isMobile)) {
+            if (
+                (pointerEvent.pointerType === "touch" || (pointerEvent.pointerType === "xr" && this._scene.getEngine().hostInformation.isMobile)) &&
+                this._lastControlOverGeneration[pointerId] === hoverGenerationBeforeUp &&
+                !this._lastControlDown[pointerId]
+            ) {
                 this._handlePointerOut(pointerId, false);
             }
         }

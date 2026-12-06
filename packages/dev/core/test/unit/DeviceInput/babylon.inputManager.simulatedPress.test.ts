@@ -712,4 +712,76 @@ describe("InputManager simulated presses", () => {
             expect(pressedSpritePicks().size).toBe(0);
         });
     });
+
+    it("retires per-pointer mesh hover during _simulatePointerOut even when OnPointerOutTrigger throws, while preserving any reentrant replacement", () => {
+        const failure = new Error("pointer-out action failed");
+        meshes.A.actionManager!.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                throw failure;
+            })
+        );
+        const simulatedOutObserver = vi.fn();
+        scene._inputManager._onSimulatedPointerOutObservable.add(simulatedOutObserver);
+
+        scene.simulatePointerMove(picks.A, { pointerId: 7, pointerType: "xr" });
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(7)).toBe(meshes.A);
+
+        expect(() => scene._inputManager._simulatePointerOut(7)).toThrow(failure);
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(7)).toBeNull();
+        expect(simulatedOutObserver).toHaveBeenCalledWith(7, expect.anything());
+
+        // If the out action installs a replacement mesh before throwing, that replacement is preserved
+        const replacementError = new Error("out failed after replacement");
+        meshes.B.actionManager!.registerAction(
+            new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => {
+                scene.setPointerOverMesh(meshes.A, 8);
+                throw replacementError;
+            })
+        );
+        scene.simulatePointerMove(picks.B, { pointerId: 8, pointerType: "xr" });
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(8)).toBe(meshes.B);
+
+        expect(() => scene._inputManager._simulatePointerOut(8)).toThrow(replacementError);
+        expect(scene._inputManager.getMeshUnderPointerByPointerId(8)).toBe(meshes.A);
+    });
+
+    it("does not deliver a superseded simulated down when a pre-pointer observer replaces or ends the press without skipping", () => {
+        // Case 1: pre-pointer observer starts a same-ID down on B without setting skipOnPointerObservable
+        let replaced = false;
+        const replaceObs = scene.onPrePointerObservable.add((pi) => {
+            if (!replaced && (pi.event as IPointerEvent).pointerId === 9) {
+                replaced = true;
+                scene.simulatePointerDown(picks.B, { pointerId: 9, pointerType: "xr" });
+            }
+        }, PointerEventTypes.POINTERDOWN);
+
+        scene.simulatePointerDown(picks.A, { pointerId: 9, pointerType: "xr" });
+        scene.onPrePointerObservable.remove(replaceObs);
+
+        expect(log).toEqual(["B:down"]);
+        expect(pressedMeshes().get(9)).toBe(meshes.B);
+
+        // Canceling releases B cleanly and never sees A
+        log.length = 0;
+        scene._inputManager._simulatePointerCancel(picks.none, { pointerId: 9, pointerType: "xr" });
+        expect(log).toEqual(["B:out", "up#9"]);
+        expect(pressedMeshes().size).toBe(0);
+
+        // Case 2: pre-pointer observer sends a same-ID up without skipping
+        log.length = 0;
+        let ended = false;
+        const endObs = scene.onPrePointerObservable.add((pi) => {
+            if (!ended && (pi.event as IPointerEvent).pointerId === 10) {
+                ended = true;
+                scene.simulatePointerUp(picks.none, { pointerId: 10, pointerType: "xr" });
+            }
+        }, PointerEventTypes.POINTERDOWN);
+
+        scene.simulatePointerDown(picks.A, { pointerId: 10, pointerType: "xr" });
+        scene.onPrePointerObservable.remove(endObs);
+
+        expect(log).not.toContain("A:down");
+        expect(log).toContain("up#10");
+        expect(pressedMeshes().size).toBe(0);
+    });
 });

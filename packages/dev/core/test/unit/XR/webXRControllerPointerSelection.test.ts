@@ -2833,6 +2833,157 @@ describe("WebXRControllerPointerSelection", () => {
                 }
             });
 
+            it("retires utility-layer hover on near takeover even when the far ray missed, and re-enables far selection if pointer-out detaches near", async () => {
+                await startSession();
+                const { feature, xrInput } = createAttachedFeature({
+                    enablePointerSelectionOnAllControllers: true,
+                    disableScenePointerVectorUpdate: true,
+                });
+                const controller = createInputSource("handoff-0", "right");
+                controller.getWorldPointerRayToRef = (ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                };
+                controller.pointer.rotationQuaternion = Quaternion.Identity();
+                (controller.inputSource as any).gamepad = {};
+                const triggerComponent = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+                controller.motionController = { getComponent: () => null, getMainComponent: () => triggerComponent } as any;
+                const unrelated = createInputSource("handoff-1", "left");
+                // Leave unrelated without a gamepad so near interaction does not own its inhibition state
+                (unrelated.inputSource as any).gamepad = null;
+                unrelated.getWorldPointerRayToRef = (ray) => {
+                    ray.origin.set(10, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                };
+                unrelated.pointer.rotationQuaternion = Quaternion.Identity();
+                xrInput.controllers.push(controller, unrelated);
+                xrInput.onControllerAddedObservable.notifyObservers(controller);
+                xrInput.onControllerAddedObservable.notifyObservers(unrelated);
+
+                const near = new WebXRNearInteraction(sessionManager, {
+                    xrInput,
+                    farInteractionFeature: feature,
+                    enableNearInteractionOnAllControllers: true,
+                    useUtilityLayer: false,
+                });
+                near.attach();
+                const farId: number = (feature as any)._controllers["handoff-0"].id;
+                const unrelatedNearId: number = (near as any)._controllers["handoff-1"].id;
+                (near as any)._controllers["handoff-0"].touchCollisionMesh.isPickable = false;
+                (near as any)._controllers["handoff-1"].touchCollisionMesh.isPickable = false;
+
+                const utilityLayer = new UtilityLayerRenderer(scene, true);
+                const utilityCamera = new FreeCamera("utilCam", new Vector3(0, 0, -5), utilityLayer.utilityLayerScene);
+                utilityLayer.setRenderCamera(utilityCamera);
+                utilityLayer.onlyCheckPointerDownEvents = false;
+                utilityLayer.utilityLayerScene.autoClearDepthAndStencil = false;
+                utilityLayer.pickUtilitySceneFirst = false;
+                const utilMesh = MeshBuilder.CreateBox("utilHoverBox", { size: 2 }, utilityLayer.utilityLayerScene);
+                utilMesh.computeWorldMatrix(true);
+                const utilOuts: number[] = [];
+                let detachNearOnOut = false;
+                utilMesh.actionManager = new ActionManager(utilityLayer.utilityLayerScene);
+                utilMesh.actionManager.registerAction(
+                    new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, (evt) => {
+                        const pointerId = (evt.additionalData as { pointerId?: number } | undefined)?.pointerId ?? farId;
+                        utilOuts.push(pointerId);
+                        if (detachNearOnOut && pointerId === farId) {
+                            near.detach();
+                        }
+                    })
+                );
+                const utilPick = new PickingInfo();
+                utilPick.hit = true;
+                utilPick.pickedMesh = utilMesh;
+                utilPick.pickedPoint = Vector3.Zero();
+                vi.spyOn(utilityLayer.utilityLayerScene, "pick").mockReturnValue(utilPick);
+
+                const missPick = new PickingInfo();
+                missPick.hit = false;
+                const farTarget = MeshBuilder.CreateBox("farTargetAfterDetach", { size: 2 }, scene);
+                farTarget.position.set(0, 0, 0);
+                farTarget.computeWorldMatrix(true);
+                const hitPick = new PickingInfo();
+                hitPick.hit = true;
+                hitPick.pickedMesh = farTarget;
+                hitPick.pickedPoint = Vector3.Zero();
+
+                let mainPick: PickingInfo = missPick;
+                vi.spyOn(scene, "pickWithRay").mockImplementation(() => mainPick);
+
+                // Inhibit unrelated controller independently of handoff-0's near record
+                feature._setPointerSelectionDisabledByPointerId(unrelatedNearId, true, unrelated);
+
+                let nearHits = false;
+                vi.spyOn(near as any, "_pickWithSphere").mockImplementation((controllerData: any) => {
+                    const pick = new PickingInfo();
+                    if (nearHits && controllerData?.xrController?.uniqueId !== "handoff-1") {
+                        pick.hit = true;
+                        pick.pickedMesh = farTarget;
+                        pick.pickedPoint = new Vector3(1, 0, 0);
+                        pick.distance = 0.05;
+                    }
+                    return pick;
+                });
+
+                const runFrame = () => {
+                    sessionManager.inXRFrameLoop = true;
+                    try {
+                        sessionManager.onXRFrameObservable.notifyObservers({} as XRFrame);
+                    } finally {
+                        sessionManager.inXRFrameLoop = false;
+                    }
+                };
+
+                // Frame 1: near misses, far dispatches move with pick.hit === false, utility layer hovers utilMesh
+                runFrame();
+                utilityLayer.utilityLayerScene.setPointerOverMesh(utilMesh, farId);
+                expect((utilityLayer as any)._lastPointerEvents[farId]).toBe(true);
+                expect(utilityLayer.utilityLayerScene._inputManager.getMeshUnderPointerByPointerId(farId)).toBe(utilMesh);
+                expect(utilOuts).toEqual([]);
+
+                // Frame 2: near takes over handoff-0 -> utility layer receives pointer-out even though far pick missed,
+                // and detaching near from pointer-out re-enables far selection for handoff-0 while keeping unrelated disabled
+                nearHits = true;
+                detachNearOnOut = true;
+                runFrame();
+
+                expect(utilOuts).toEqual([farId]);
+                expect((utilityLayer as any)._lastPointerEvents[farId]).toBeUndefined();
+                expect(utilityLayer.utilityLayerScene._inputManager.getMeshUnderPointerByPointerId(farId)).toBeNull();
+                expect(near.attached).toBe(false);
+                expect((feature as any)._controllers["handoff-0"].disabledByNearInteraction).toBe(false);
+                expect((feature as any)._controllers["handoff-1"].disabledByNearInteraction).toBe(true);
+
+                // Frame 3: far selection moves and selects again on handoff-0
+                mainPick = hitPick;
+                const farEvents: number[] = [];
+                scene.onPointerObservable.add((pi) => {
+                    if ((pi.event as IPointerEvent).pointerId === farId) {
+                        farEvents.push(pi.type);
+                    }
+                });
+                runFrame();
+                sessionManager.inXRFrameLoop = true;
+                try {
+                    triggerComponent.changes = { pressed: { current: true, previous: false } };
+                    triggerComponent.onButtonStateChangedObservable.notifyObservers(triggerComponent);
+                    triggerComponent.changes = { pressed: { current: false, previous: true } };
+                    triggerComponent.onButtonStateChangedObservable.notifyObservers(triggerComponent);
+                } finally {
+                    sessionManager.inXRFrameLoop = false;
+                }
+                expect(farEvents).toContain(PointerEventTypes.POINTERMOVE);
+                expect(farEvents).toContain(PointerEventTypes.POINTERDOWN);
+                expect(farEvents).toContain(PointerEventTypes.POINTERUP);
+
+                utilityLayer.dispose();
+                near.dispose();
+                feature.dispose();
+            });
+
             it("select events: after a reported selectend completed the press on a switch away and back, the next press of the same trigger is an ordinary one", async () => {
                 const { hit, setup } = await holdGamepadWithSecondPad("select events");
                 setup.select("selectend");

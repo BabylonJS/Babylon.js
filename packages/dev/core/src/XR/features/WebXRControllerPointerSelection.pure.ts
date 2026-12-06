@@ -1374,6 +1374,7 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param pointerEventInit the event's init
      */
     private _pointerDown(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
+        controllerData.hovering = true;
         controllerData.pointerDownTriggered = true;
         controllerData.finalPointerUpTriggered = false;
         controllerData.pressEndedBySwitch = false;
@@ -1387,7 +1388,8 @@ export class WebXRControllerPointerSelection extends WebXRAbstractFeature {
      * @param pointerEventInit the event's init
      */
     private _pointerMove(controllerData: (typeof this._controllers)[string], pick: PickingInfo, pointerEventInit: PointerEventInit): void {
-        controllerData.hovering = pick.hit;
+        // Do not gate on pick.hit: utility layers (with their own camera) and fullscreen 2D GUI can hover even when the far ray missed.
+        controllerData.hovering = true;
         this._dispatchPointerEvent(PointerEventTypes.POINTERMOVE, pick, pointerEventInit);
     }
 

@@ -440,7 +440,7 @@ export class InputManager {
      * @param owner the owner of the press, or null for none
      * @internal
      */
-    public _simulatePointerDown(pickResult: PickingInfo, pointerEventInit: PointerEventInit | undefined, owner: Nullable<object>): void {
+    public _simulatePointerDown(pickResult: PickingInfo, pointerEventInit: PointerEventInit | undefined, owner: Nullable<object>): object {
         const evt = new PointerEvent("pointerdown", pointerEventInit);
         evt.inputIndex = evt.button + 2;
 
@@ -450,10 +450,27 @@ export class InputManager {
         this._simulatedPresses.set(evt.pointerId, press);
 
         if (this._checkPrePointerObservable(pickResult, evt, PointerEventTypes.POINTERDOWN)) {
-            return;
+            return press;
+        }
+
+        // If a pre-pointer observer ended or replaced this press for the same pointer id, do not deliver the superseded down.
+        if (this._simulatedPresses.get(evt.pointerId) !== press) {
+            return press;
         }
 
         this._processPointerDown(pickResult, evt, press);
+        return press;
+    }
+
+    /**
+     * Reports whether a press token returned by {@link _simulatePointerDown} is still the active simulated press for its pointer.
+     * @param pointerId the pointer id
+     * @param press the press token returned by {@link _simulatePointerDown}
+     * @returns true if this exact press is still active
+     * @internal
+     */
+    public _isSimulatedPressCurrent(pointerId: number, press: object): boolean {
+        return this._simulatedPresses.get(pointerId) === press;
     }
 
     private _processPointerDown(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, simulatedPress?: object): void {
@@ -1420,9 +1437,23 @@ export class InputManager {
 
         let actionManager: Nullable<AbstractActionManager>;
         if (underPointerMesh) {
+            delete this._meshUnderPointerId[pointerId];
+            if (this._pointerOverMesh === underPointerMesh) {
+                this._pointerOverMesh = null;
+            }
             actionManager = underPointerMesh._getActionManagerForTrigger(Constants.ACTION_OnPointerOutTrigger);
             if (actionManager) {
-                actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, mesh, evt, { pointerId }));
+                try {
+                    actionManager.processTrigger(Constants.ACTION_OnPointerOutTrigger, new ActionEvent(underPointerMesh, this._pointerX, this._pointerY, mesh, evt, { pointerId }));
+                } catch (error) {
+                    if (this._meshUnderPointerId[pointerId] === undefined && this._scene.onMeshUnderPointerUpdatedObservable.hasObservers()) {
+                        this._scene.onMeshUnderPointerUpdatedObservable.notifyObservers({
+                            mesh: null,
+                            pointerId,
+                        });
+                    }
+                    throw error;
+                }
             }
         }
 
@@ -1434,8 +1465,10 @@ export class InputManager {
             if (actionManager) {
                 actionManager.processTrigger(Constants.ACTION_OnPointerOverTrigger, new ActionEvent(mesh, this._pointerX, this._pointerY, mesh, evt, { pointerId, pickResult }));
             }
+        } else if (this._meshUnderPointerId[pointerId] !== undefined) {
+            // A reentrant pointer-out action installed a replacement hovered mesh for this pointer; preserve it.
+            return;
         } else {
-            delete this._meshUnderPointerId[pointerId];
             this._pointerOverMesh = null;
         }
         // if we reached this point, meshUnderPointerId has been updated. We need to notify observers that are registered.

@@ -689,10 +689,13 @@ export class AdvancedDynamicTexture extends DynamicTexture {
             scene.onPreKeyboardObservable.remove(this._preKeyboardObserver);
         }
         if (this._canvasPointerOutObserver) {
-            scene.getEngine().onCanvasPointerOutObservable.remove(this._canvasPointerOutObserver);
+            this._canvasPointerOutObserver.remove();
+            this._canvasPointerOutObserver = null;
         }
-        scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
-        this._simulatedPointerOutObserver = null;
+        if (this._simulatedPointerOutObserver) {
+            this._simulatedPointerOutObserver.remove();
+            this._simulatedPointerOutObserver = null;
+        }
         if (this._canvasBlurObserver) {
             scene.getEngine().onCanvasBlurObservable.remove(this._canvasBlurObserver);
         }
@@ -1448,8 +1451,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
         }
-        // Unless an observer of the release moved the pointer onto that control again: that hover is a new one, and stays.
-        if (controlOver && this._lastControlOver[pointerId] !== controlOver) {
+        // Unless an observer of the release moved the pointer onto that control again or another pointer still hovers it.
+        if (controlOver && this._lastControlOver[pointerId] !== controlOver && !this._hasOtherPointerOverControl(controlOver)) {
             try {
                 controlOver._onPointerOut(controlOver, pi);
             } catch (error) {
@@ -1464,25 +1467,42 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         }
     }
 
+    private _hasOtherPointerOverControl(control: Control): boolean {
+        for (const key in this._lastControlOver) {
+            const other = this._lastControlOver[key];
+            if (other === control || other.isAscendant(control)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private _attachToOnPointerOut(scene: Scene): void {
-        // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
-        this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
-            const controlOver = this._lastControlOver[pointerId];
-            if (controlOver) {
-                delete this._lastControlOver[pointerId];
-                controlOver._onPointerOut(controlOver, null);
-            }
-        });
-        this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
-            if (this._lastControlOver[pointerEvent.pointerId]) {
-                this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);
-            }
-            delete this._lastControlOver[pointerEvent.pointerId];
-            if (this._lastControlDown[pointerEvent.pointerId] && this._lastControlDown[pointerEvent.pointerId] !== this._capturingControl[pointerEvent.pointerId]) {
-                this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(pointerEvent.pointerId);
-                delete this._lastControlDown[pointerEvent.pointerId];
-            }
-        });
+        // Reuse existing listeners when attachToMesh is called again so dispose() never leaks an overwritten handle.
+        if (!this._simulatedPointerOutObserver) {
+            // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
+            this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
+                const controlOver = this._lastControlOver[pointerId];
+                if (controlOver) {
+                    delete this._lastControlOver[pointerId];
+                    if (!this._hasOtherPointerOverControl(controlOver)) {
+                        controlOver._onPointerOut(controlOver, null);
+                    }
+                }
+            });
+        }
+        if (!this._canvasPointerOutObserver) {
+            this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
+                if (this._lastControlOver[pointerEvent.pointerId]) {
+                    this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);
+                }
+                delete this._lastControlOver[pointerEvent.pointerId];
+                if (this._lastControlDown[pointerEvent.pointerId] && this._lastControlDown[pointerEvent.pointerId] !== this._capturingControl[pointerEvent.pointerId]) {
+                    this._lastControlDown[pointerEvent.pointerId]._forcePointerUp(pointerEvent.pointerId);
+                    delete this._lastControlDown[pointerEvent.pointerId];
+                }
+            });
+        }
     }
     private _attachToOnBlur(scene: Scene): void {
         this._canvasBlurObserver = scene.getEngine().onCanvasBlurObservable.add(() => {
