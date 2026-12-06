@@ -346,6 +346,12 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             xrInput: createXRInput(nearInput.input),
             useUtilityLayer: false,
         }) as WebXRNearInteraction;
+        const nearId: number = (near as any)._controllers["near-input"].id;
+        // Advance the session manager's pointer id allocator past nearId so both features always use distinct ids, even in isolation
+        let allocated = sessionManager._allocatePointerId();
+        while (allocated < nearId) {
+            allocated = sessionManager._allocatePointerId();
+        }
         const far = featuresManager.enableFeature(WebXRControllerPointerSelection.Name, "latest", {
             xrInput: createXRInput(farInput.input),
             disablePointerUpOnTouchOut: false,
@@ -368,8 +374,8 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
         xrInput.controllers.push(source);
         frame();
         farInput.trigger(true);
-        const nearId: number = (near as any)._controllers["near-input"].id;
         const farId: number = (far as any)._controllers["far-input"].id;
+        expect(farId).not.toBe(nearId);
         expect(log).toEqual([`xr-near ${nearId} down`, `xr ${farId} down`]);
         const failure = new Error("pointer up observer");
         let thrown = false;
@@ -476,6 +482,75 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
 
         expect(near.attached).toBe(true);
         expect(log).toEqual([`xr-near ${nearId} down`, `xr-near ${nearId} up canceled`]);
+        expect(heldPointers()).toEqual([]);
+        near.dispose();
+    });
+
+    it("preserves onXRSessionEnded scope, mask, unregisterOnNextCall, and skipNextObservers while still completing teardown after a throwing listener", async () => {
+        const { end } = await startSession();
+        const events: string[] = [];
+        const scope = {
+            tag: "scoped-handler",
+            onEnd() {
+                events.push(this.tag);
+            },
+        };
+        const failure = new Error("end observer failure");
+        sessionManager.onXRSessionEnded.add(scope.onEnd, -1, false, scope);
+        sessionManager.onXRSessionEnded.add(() => events.push("mask-zero"), 0);
+        sessionManager.onXRSessionEnded.addOnce(() => events.push("once"));
+        sessionManager.onXRSessionEnded.add(() => {
+            events.push("throws");
+            throw failure;
+        });
+        sessionManager.onXRSessionEnded.add((_, eventState) => {
+            events.push("skips");
+            eventState.skipNextObservers = true;
+        });
+        sessionManager.onXRSessionEnded.add(() => events.push("after-skip"));
+
+        expect(() => end()).toThrow(failure);
+        expect(events).toEqual(["scoped-handler", "once", "throws", "skips"]);
+
+        // unregisterOnNextCall observer was removed and does not fire on a second session end
+        events.length = 0;
+        const second = await startSession();
+        expect(() => second.end()).toThrow(failure);
+        expect(events).toEqual(["scoped-handler", "throws", "skips"]);
+    });
+
+    it("does not cancel an application press that reuses a detached near controller's pointer id before the session ends", async () => {
+        const nearTarget = MeshBuilder.CreateBox("nearTarget", { size: 1 }, scene);
+        nearTarget.position.x = 3;
+        nearTarget.computeWorldMatrix(true);
+        const { end } = await startSession();
+        const { input } = createInput("input-0");
+        const near = new WebXRNearInteraction(sessionManager, { xrInput: createXRInput(input), useUtilityLayer: false });
+        near.attach();
+        const nearId: number = (near as any)._controllers["input-0"].id;
+        (near as any)._controllers["input-0"].touchCollisionMesh.isPickable = false;
+        vi.spyOn(near as any, "_pickWithSphere").mockImplementation(() => {
+            const pick = new PickingInfo();
+            pick.hit = true;
+            pick.pickedMesh = nearTarget;
+            pick.pickedPoint = new Vector3(2.5, 0, 0);
+            pick.distance = 0.01;
+            return pick;
+        });
+        frame();
+        expect(log).toEqual([`xr-near ${nearId} down`]);
+
+        // Detach near between frames, then the application reuses nearId before session end
+        near.detach();
+        scene.simulatePointerDown(mousePick(), { pointerId: nearId, pointerType: "mouse" });
+        log.length = 0;
+
+        end();
+
+        expect(log).toEqual([]);
+        expect(heldPointers()).toEqual([nearId]);
+        scene.simulatePointerUp(mousePick(), { pointerId: nearId, pointerType: "mouse" });
+        expect(log).toEqual([`mouse ${nearId} up`, `mouse ${nearId} tap`]);
         expect(heldPointers()).toEqual([]);
         near.dispose();
     });

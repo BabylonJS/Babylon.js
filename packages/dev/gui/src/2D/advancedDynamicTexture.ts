@@ -69,7 +69,6 @@ export class AdvancedDynamicTexture extends DynamicTexture {
     private _sceneRenderObserver: Nullable<Observer<Scene>>;
     private _pointerObserver: Nullable<Observer<PointerInfo>>;
     private _canvasPointerOutObserver: Nullable<Observer<PointerEvent>>;
-    private _simulatedPointerOutObserver: Nullable<Observer<number>>;
     private _canvasBlurObserver: Nullable<Observer<AbstractEngine>>;
     private _controlAddedObserver: Nullable<Observer<Nullable<Control>>>;
     private _controlRemovedObserver: Nullable<Observer<Nullable<Control>>>;
@@ -691,8 +690,6 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         if (this._canvasPointerOutObserver) {
             scene.getEngine().onCanvasPointerOutObservable.remove(this._canvasPointerOutObserver);
         }
-        scene._inputManager._onSimulatedPointerOutObservable.remove(this._simulatedPointerOutObserver);
-        this._simulatedPointerOutObserver = null;
         if (this._canvasBlurObserver) {
             scene.getEngine().onCanvasBlurObservable.remove(this._canvasBlurObserver);
         }
@@ -1448,8 +1445,8 @@ export class AdvancedDynamicTexture extends DynamicTexture {
                 }
             }
         }
-        // Unless an observer of the release moved the pointer onto that control again: that hover is a new one, and stays.
-        if (controlOver && this._lastControlOver[pointerId] !== controlOver) {
+        // Unless an observer of the release moved the pointer onto that control again or another pointer still hovers it.
+        if (controlOver && this._lastControlOver[pointerId] !== controlOver && !this._hasOtherPointerOverControl(controlOver, pointerId)) {
             try {
                 controlOver._onPointerOut(controlOver, pi);
             } catch (error) {
@@ -1464,15 +1461,16 @@ export class AdvancedDynamicTexture extends DynamicTexture {
         }
     }
 
-    private _attachToOnPointerOut(scene: Scene): void {
-        // A pointer that leaves everything without a pick (see InputManager._simulatePointerOut) leaves the control it hovers
-        this._simulatedPointerOutObserver = scene._inputManager._onSimulatedPointerOutObservable.add((pointerId) => {
-            const controlOver = this._lastControlOver[pointerId];
-            if (controlOver) {
-                delete this._lastControlOver[pointerId];
-                controlOver._onPointerOut(controlOver, null);
+    private _hasOtherPointerOverControl(control: Control, excludedPointerId: number): boolean {
+        for (const id in this._lastControlOver) {
+            if (Number(id) !== excludedPointerId && this._lastControlOver[id] === control) {
+                return true;
             }
-        });
+        }
+        return false;
+    }
+
+    private _attachToOnPointerOut(scene: Scene): void {
         this._canvasPointerOutObserver = scene.getEngine().onCanvasPointerOutObservable.add((pointerEvent) => {
             if (this._lastControlOver[pointerEvent.pointerId]) {
                 this._lastControlOver[pointerEvent.pointerId]._onPointerOut(this._lastControlOver[pointerEvent.pointerId], null);

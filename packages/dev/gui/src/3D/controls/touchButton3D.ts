@@ -228,6 +228,9 @@ export class TouchButton3D extends Button3D {
      * @internal
      */
     public override _onPointerUp(target: Control3D, coordinates: Vector3, pointerId: number, buttonIndex: number, notifyClick: boolean): void {
+        if (this._downCount <= 1) {
+            this._isNearPressed = false;
+        }
         this._pointerUpToggles = notifyClick;
         try {
             super._onPointerUp(target, coordinates, pointerId, buttonIndex, notifyClick);

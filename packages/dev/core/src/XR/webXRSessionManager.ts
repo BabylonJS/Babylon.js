@@ -1,5 +1,5 @@
 import { Logger } from "../Misc/logger";
-import { type Observer, Observable } from "../Misc/observable";
+import { EventState, type Observer, Observable } from "../Misc/observable";
 import { type Nullable } from "../types";
 import { type IDisposable, type Scene } from "../scene";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
@@ -22,16 +22,35 @@ import {
 } from "./webXRGraphicsBinding";
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
-// Notifies every observer of an observable, in order, even if an earlier one throws; returns the first error thrown, if any
-function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T): Nullable<{ error: unknown }> {
+// Notifies every observer of an observable in order while preserving Observable.notifyObservers dispatch semantics
+// (scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer; returns the first error thrown, if any.
+function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mask: number = -1): Nullable<{ error: unknown }> {
     let failure: Nullable<{ error: unknown }> = null;
-    if (observable.hasObservers()) {
-        for (const observer of observable.observers.slice()) {
+    if (!observable.hasObservers()) {
+        return null;
+    }
+    const state = new EventState(mask);
+    state.lastReturnValue = eventData;
+    for (const observer of observable.observers.slice()) {
+        if (observer._willBeUnregistered) {
+            continue;
+        }
+        if (observer.mask & mask) {
+            if (observer.unregisterOnNextCall) {
+                observable.remove(observer);
+            }
             try {
-                observable.notifyObserver(observer, eventData);
+                if (observer.scope) {
+                    state.lastReturnValue = observer.callback.apply(observer.scope, [eventData, state]);
+                } else {
+                    state.lastReturnValue = observer.callback(eventData, state);
+                }
             } catch (error) {
                 failure ||= { error };
             }
+        }
+        if (state.skipNextObservers) {
+            break;
         }
     }
     return failure;

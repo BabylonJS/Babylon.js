@@ -51,6 +51,8 @@ type ControllerData = {
     hoverInteraction: boolean;
     grabInteraction: boolean;
     downTriggered: boolean;
+    // The press token recorded by InputManager when this controller started its current press
+    activePress: Nullable<object>;
     // Set when the controller is detached: code run by a pointer event it sends can detach it
     detached: boolean;
     // The number of pointer events of the controller being sent: a detach meanwhile sends its release once they return
@@ -185,6 +187,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
             nearInteraction: false,
             grabInteraction: false,
             downTriggered: false,
+            activePress: null,
             id: WebXRNearInteraction._IdCounter++,
             pickedPointVisualCue: selectionMesh,
         };
@@ -230,6 +233,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
     private _controllers: {
         [controllerUniqueId: string]: ControllerData;
     } = {};
+    private _retiringControllersByPointerId = new Map<number, WebXRInputSource>();
     private _scene: Scene;
 
     private _attachedController: string;
@@ -349,7 +353,7 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
                 return this._controllers[keys[i]].xrController || null;
             }
         }
-        return null;
+        return this._retiringControllersByPointerId.get(id) || null;
     }
 
     /**
@@ -861,14 +865,16 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         controllerData.dispatching++;
         try {
             if (!pick) {
+                controllerData.activePress = null;
                 this._scene._inputManager._simulatePointerCancel(new PickingInfo(), pointerEventInit);
             } else if (type === PointerEventTypes.POINTERMOVE) {
                 this._scene.simulatePointerMove(pick, pointerEventInit);
             } else if (type === PointerEventTypes.POINTERDOWN) {
                 // The press belongs to the session: if it ends while the press is held, its cleanup cancels the press, even
                 // if a pre-pointer observer (e.g. a GUI control) consumed this pointer down.
-                this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager);
+                controllerData.activePress = this._scene._inputManager._simulatePointerDown(pick, pointerEventInit, this._xrSessionManager);
             } else {
+                controllerData.activePress = null;
                 this._scene.simulatePointerUp(pick, pointerEventInit);
             }
         } finally {
@@ -888,14 +894,26 @@ export class WebXRNearInteraction extends WebXRAbstractFeature {
         if (!controllerData.downTriggered) {
             return;
         }
+        const press = controllerData.activePress;
         controllerData.downTriggered = false;
+        controllerData.activePress = null;
         controllerData.nearInteractionTargetMesh = null;
         controllerData.grabInteraction = false;
-        // Fire a pointerup in case controller was detached before a pointerup event was fired
-        this._scene._inputManager._simulatePointerCancel(new PickingInfo(), {
-            pointerId: controllerData.id,
-            pointerType: "xr-near",
-        });
+        if (press && !this._scene._inputManager._isSimulatedPressCurrent(controllerData.id, press)) {
+            return;
+        }
+        if (controllerData.xrController) {
+            this._retiringControllersByPointerId.set(controllerData.id, controllerData.xrController);
+        }
+        try {
+            // Fire a pointerup in case controller was detached before a pointerup event was fired
+            this._scene._inputManager._simulatePointerCancel(new PickingInfo(), {
+                pointerId: controllerData.id,
+                pointerType: "xr-near",
+            });
+        } finally {
+            this._retiringControllersByPointerId.delete(controllerData.id);
+        }
     }
 
     /**

@@ -712,4 +712,51 @@ describe("InputManager simulated presses", () => {
             expect(pressedSpritePicks().size).toBe(0);
         });
     });
+
+    describe("reentrant pre-pointer observers during simulated pointer down", () => {
+        it("drops a superseded down when a pre-pointer observer starts a replacement press of the same pointer", () => {
+            const downEvents: string[] = [];
+            scene.onPointerObservable.add((pointerInfo) => {
+                downEvents.push(pointerInfo.pickInfo?.pickedMesh?.name ?? "none");
+            }, PointerEventTypes.POINTERDOWN);
+            let replaced = false;
+            scene.onPrePointerObservable.add(() => {
+                if (!replaced) {
+                    replaced = true;
+                    scene.simulatePointerDown(picks.B, { pointerId: 1, pointerType: "xr" });
+                }
+            }, PointerEventTypes.POINTERDOWN);
+
+            runAll([["down", 1, "A"]]);
+
+            expect(downEvents).toEqual(["B"]);
+            expect(log).toEqual(["B:down"]);
+            expect(pressedMeshes().get(1)).toBe(meshes.B);
+
+            runAll([["cancel", 1, "B", ["B:out", "up#1"]]]);
+            expect(pressedMeshes().size).toBe(0);
+            expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
+        });
+
+        it("drops a superseded down when a pre-pointer observer ends the press with a pointer up", () => {
+            const downEvents: string[] = [];
+            scene.onPointerObservable.add((pointerInfo) => {
+                downEvents.push(pointerInfo.pickInfo?.pickedMesh?.name ?? "none");
+            }, PointerEventTypes.POINTERDOWN);
+            let ended = false;
+            scene.onPrePointerObservable.add(() => {
+                if (!ended) {
+                    ended = true;
+                    scene.simulatePointerUp(picks.A, { pointerId: 1, pointerType: "xr" });
+                }
+            }, PointerEventTypes.POINTERDOWN);
+
+            runAll([["down", 1, "A"]]);
+
+            expect(downEvents).toEqual([]);
+            expect(log).not.toContain("A:down");
+            expect(pressedMeshes().size).toBe(0);
+            expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
+        });
+    });
 });

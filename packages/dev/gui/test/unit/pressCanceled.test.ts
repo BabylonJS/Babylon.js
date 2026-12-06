@@ -15,9 +15,8 @@ import { type Mesh } from "core/Meshes/mesh";
 import { MeshBuilder } from "core/Meshes/meshBuilder";
 import { Observable } from "core/Misc/observable";
 import { TransformNode } from "core/Meshes/transformNode";
-import { ActionManager } from "core/Actions/actionManager";
-import { ExecuteCodeAction } from "core/Actions/directActions";
 import { Scene } from "core/scene";
+import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
 import { AdvancedDynamicTexture } from "gui/2D/advancedDynamicTexture";
@@ -27,6 +26,7 @@ import { Slider } from "gui/2D/controls/sliders/slider";
 import { StackPanel } from "gui/2D/controls/stackPanel";
 import { VirtualKeyboard } from "gui/2D/controls/virtualKeyboard";
 import { MeshButton3D } from "gui/3D/controls/meshButton3D";
+import { TouchButton3D } from "gui/3D/controls/touchButton3D";
 import { GUI3DManager } from "gui/3D/gui3DManager";
 
 // Polyfill PointerEvent for the simulated pointer events where the environment lacks it
@@ -382,6 +382,75 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(manager._lastControlDown[pointer.pointerId]).toBeUndefined();
             manager.dispose();
         });
+
+        it("on mobile, a canceled far XR press whose pointer up observer moves back onto the control and starts a replacement press clicks on its own pointer up without an extra move", () => {
+            const hostInfo = engine.hostInformation;
+            const prevMobile = hostInfo.isMobile;
+            hostInfo.isMobile = true;
+            const manager = new GUI3DManager(scene);
+            try {
+                const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+                const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
+                manager.addControl(control);
+                control.node!.computeWorldMatrix(true);
+                const xrPointer = { pointerId: 305, pointerType: "xr" };
+                const counts = { down: 0, up: 0, click: 0, out: 0 };
+                control.onPointerDownObservable.add(() => counts.down++);
+                control.onPointerClickObservable.add(() => counts.click++);
+                control.onPointerOutObservable.add(() => counts.out++);
+                const pick = () => utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                control.onPointerUpObservable.addOnce(() => {
+                    counts.up++;
+                    scene.simulatePointerMove(pick(), xrPointer);
+                    scene.simulatePointerDown(pick(), xrPointer);
+                });
+                scene.simulatePointerMove(pick(), xrPointer);
+                scene.simulatePointerDown(pick(), xrPointer);
+
+                scene._inputManager._simulatePointerCancel(pick(), xrPointer);
+
+                expect(counts).toEqual({ down: 2, up: 1, click: 0, out: 0 });
+                expect(manager._lastControlOver[xrPointer.pointerId]).toBe(control);
+                expect(manager._lastControlDown[xrPointer.pointerId]).toBe(control);
+                control.onPointerUpObservable.add(() => counts.up++);
+                scene.simulatePointerUp(pick(), xrPointer);
+                expect(counts).toEqual({ down: 2, up: 2, click: 1, out: 1 });
+                expect(manager._lastControlDown[xrPointer.pointerId]).toBeUndefined();
+                expect(manager._lastControlOver[xrPointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+                hostInfo.isMobile = prevMobile;
+            }
+        });
+
+        it("TouchButton3D clears isActiveNearInteraction when a near press is canceled with no pick", () => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
+            const box = createBox("touchButton", utilityLayerScene);
+            const control = new TouchButton3D("touchButton", box);
+            manager.addControl(control);
+            control.node!.computeWorldMatrix(true);
+            const finger = createBox("finger", utilityLayerScene);
+            finger.position.set(0, 0, 1);
+            finger.computeWorldMatrix(true);
+            const nearPick = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            nearPick.originMesh = finger;
+
+            scene.simulatePointerMove(nearPick, pointer);
+            scene.simulatePointerDown(nearPick, pointer);
+            expect(control.isActiveNearInteraction).toBe(true);
+
+            scene._inputManager._simulatePointerCancel(new PickingInfo(), pointer);
+
+            expect(control.isActiveNearInteraction).toBe(false);
+            expect(manager._lastControlDown[pointer.pointerId]).toBeUndefined();
+            // A subsequent far interaction does not see stale near-contact state
+            const farPick = utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+            scene.simulatePointerMove(farPick, { pointerId: 306, pointerType: "xr" });
+            scene.simulatePointerDown(farPick, { pointerId: 306, pointerType: "xr" });
+            expect(control.isActiveNearInteraction).toBe(false);
+            manager.dispose();
+        });
     });
 
     describe("GUI3D hover", () => {
@@ -530,6 +599,77 @@ describe("GUI and a pointer up whose press was canceled", () => {
             texture.dispose();
         });
 
+        it("a fullscreen blocking button pressed by a far trigger when the session ends without another frame: one canceled pointer up, no click, and nothing after re-entry", async () => {
+            const texture = AdvancedDynamicTexture.CreateFullscreenUI("ui", true, scene);
+            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const button = Button.CreateSimpleButton("button", "button");
+            texture.addControl(button);
+            button._currentMeasure.copyFromFloats(0, 0, 256, 256);
+            const heard = observe2D(button);
+            const sceneHeard: string[] = [];
+            scene.onPointerObservable.add((pointerInfo) => {
+                const event = pointerInfo.event as IPointerEvent;
+                sceneHeard.push(`${pointerInfo.type === PointerEventTypes.POINTERDOWN ? "down" : "up"}${event._pressCanceled ? " canceled" : ""}`);
+            }, PointerEventTypes.POINTERDOWN | PointerEventTypes.POINTERUP);
+            scene.pointerX = 64;
+            scene.pointerY = 128;
+            const { end } = await startSession();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const controllerPointer = new TransformNode("pointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const input = {
+                uniqueId: "far-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            sessionManager.onXRSessionEnded.addOnce(() => far.detach());
+            frame();
+            component.changes = { pressed: { current: true, previous: false } };
+            component.onButtonStateChangedObservable.notifyObservers(component);
+            expect(heard).toEqual(["enter", "down"]);
+            expect(sceneHeard).toEqual([]);
+
+            end();
+
+            expect(heard).toEqual(["enter", "down", "up canceled", "out canceled"]);
+            expect(sceneHeard).toEqual([]);
+            expect(Object.keys(texture._lastControlDown)).toEqual([]);
+            expect(Object.keys(texture._lastControlOver)).toEqual([]);
+            expect([...(texture as any)._pointerDownsTakenFromScene]).toEqual([]);
+            expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
+            await startSession();
+            frame();
+            frame();
+            expect(heard).toEqual(["enter", "down", "up canceled", "out canceled"]);
+            far.dispose();
+            texture.dispose();
+        });
+
         it("a GUI3D button on its utility layer whose pointer down the layer consumed: one canceled pointer up when the session ends, no click, and the manager keeps nothing of the pointer", async () => {
             const manager = new GUI3DManager(scene);
             const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
@@ -555,69 +695,6 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect((manager.utilityLayer as any)._overlayPresses.size).toBe(0);
             expect((scene._inputManager as any)._simulatedPresses.size).toBe(0);
             manager.dispose();
-        });
-    });
-
-    /**
-     * A pointer that leaves everything without a pick (InputManager._simulatePointerOut, e.g. an XR controller whose input
-     * another feature took over): each hover owner retires that pointer's hover directly, whatever picking would find.
-     */
-    describe("a pointer out without a pick", () => {
-        it("a GUI3D control hovered through a utility layer with its own render camera hears the pointer leave, and the layer and manager keep nothing of it", () => {
-            const manager = new GUI3DManager(scene);
-            const layer = manager.utilityLayer!;
-            const renderCamera = new FreeCamera("renderCamera", new Vector3(0, 0, -10), scene);
-            layer.setRenderCamera(renderCamera);
-            const utilityLayerScene = layer.utilityLayerScene;
-            const control = new MeshButton3D(createBox("button", utilityLayerScene), "button");
-            manager.addControl(control);
-            control.node!.computeWorldMatrix(true);
-            const heard: string[] = [];
-            control.onPointerEnterObservable.add(() => heard.push("enter"));
-            control.onPointerOutObservable.add(() => heard.push("out"));
-            // The layer picks through its render camera at the scene's pointer coordinates: the center of the screen, on the control
-            scene.pointerX = 128;
-            scene.pointerY = 128;
-            scene.simulatePointerMove(utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
-            expect(heard).toEqual(["enter"]);
-            expect(manager._lastControlOver[pointer.pointerId]).toBe(control);
-
-            scene._inputManager._simulatePointerOut(pointer.pointerId);
-
-            expect(heard).toEqual(["enter", "out"]);
-            expect(manager._lastControlOver[pointer.pointerId]).toBeUndefined();
-            expect((layer as any)._lastPointerEvents[pointer.pointerId]).toBeUndefined();
-            // Another pointer's hover is not touched
-            scene._inputManager._simulatePointerOut(otherPointer.pointerId);
-            expect(heard).toEqual(["enter", "out"]);
-            manager.dispose();
-        });
-
-        it("a main-scene mesh and a control of a texture on a mesh, hovered by the pointer, each hear it leave once", () => {
-            const plane = MeshBuilder.CreatePlane("plane", { size: 2 }, scene);
-            plane.material = new StandardMaterial("plane", scene);
-            plane.computeWorldMatrix(true);
-            const texture = AdvancedDynamicTexture.CreateForMesh(plane, 1024, 1024);
-            texture.rootContainer._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
-            const button = Button.CreateSimpleButton("button", "button");
-            texture.addControl(button);
-            button._currentMeasure.copyFromFloats(0, 0, 1024, 1024);
-            const heard = observe2D(button);
-            const meshHeard: string[] = [];
-            plane.actionManager = new ActionManager(scene);
-            plane.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => meshHeard.push("out")));
-            scene.simulatePointerMove(scene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!, pointer);
-            expect(heard).toEqual(["enter"]);
-            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBe(plane);
-
-            scene._inputManager._simulatePointerOut(pointer.pointerId);
-            scene._inputManager._simulatePointerOut(pointer.pointerId);
-
-            expect(heard).toEqual(["enter", "out"]);
-            expect(meshHeard).toEqual(["out"]);
-            expect(texture._lastControlOver[pointer.pointerId]).toBeUndefined();
-            expect(scene._inputManager.getMeshUnderPointerByPointerId(pointer.pointerId)).toBeNull();
-            texture.dispose();
         });
     });
 
