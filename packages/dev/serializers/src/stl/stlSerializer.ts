@@ -3,6 +3,37 @@ import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Vector3 } from "core/Maths/math.vector";
 
+function GetSafeSolidName(rawName: string): string {
+    if (!rawName) {
+        return "";
+    }
+    if (rawName.indexOf("\n") !== -1 || rawName.indexOf("\r") !== -1) {
+        let tokenEnd = 0;
+        while (tokenEnd < rawName.length && !/\s/.test(rawName[tokenEnd])) {
+            tokenEnd++;
+        }
+        return rawName.substring(0, tokenEnd);
+    }
+    if (/\s/.test(rawName[0])) {
+        return "";
+    }
+    let firstSpace = -1;
+    for (let i = 0; i < rawName.length; i++) {
+        if (/\s/.test(rawName[i])) {
+            firstSpace = i;
+            break;
+        }
+    }
+    if (firstSpace === -1) {
+        return rawName;
+    }
+    const suffix = rawName.substring(firstSpace);
+    if (suffix.indexOf("solid ") !== -1 || suffix.indexOf("endsolid") !== -1 || suffix.indexOf("facet") !== -1) {
+        return rawName.substring(0, firstSpace);
+    }
+    return rawName;
+}
+
 /**
  * Class for generating STL data from a Babylon scene.
  */
@@ -110,8 +141,7 @@ export class STLExport {
             const mesh = meshes[i];
             let solidName = "";
             if (!binary && exportIndividualMeshes) {
-                const rawName = mesh.name || "";
-                solidName = /[\r\n]|^\s|solid\s|\s.*endsolid/.test(rawName) ? (rawName.match(/^\S*/)?.[0] ?? "") : rawName;
+                solidName = GetSafeSolidName(mesh.name || "");
                 data += "solid " + solidName + "\r\n";
             }
             if (!doNotBakeTransform && mesh instanceof Mesh) {

@@ -71,11 +71,27 @@ describe("STLExport", () => {
         const right = CreateTriangleMesh("Panel Right", scene);
 
         const stl = STLExport.CreateSTL([left, right], false, "out", false, false, true, false, true) as string;
+        const delimiterLines = stl.split("\r\n").filter((line) => line.startsWith("solid ") || line.startsWith("endsolid "));
 
-        expect(stl).toContain("solid Panel Left\r\n");
-        expect(stl).toContain("endsolid Panel Left\r\n");
-        expect(stl).toContain("solid Panel Right\r\n");
-        expect(stl).toContain("endsolid Panel Right\r\n");
+        expect(delimiterLines).toEqual(["solid Panel Left", "endsolid Panel Left", "solid Panel Right", "endsolid Panel Right"]);
+    });
+
+    it("keeps label text containing facet keywords out of imported triangle normals", () => {
+        const mesh = CreateTriangleMesh("Panel facet normal 1 0 0", scene);
+
+        const stl = STLExport.CreateSTL([mesh], false, "out", false, false, true, false, true) as string;
+
+        const importScene = new Scene(engine);
+        try {
+            const loadedMeshes: AbstractMesh[] = [];
+            const ok = new STLFileLoader().importMesh("", importScene, stl, "", loadedMeshes);
+            expect(ok).toBe(true);
+            expect(loadedMeshes).toHaveLength(1);
+            const normals = Array.from(loadedMeshes[0].getVerticesData(VertexBuffer.NormalKind)!, (v) => v || 0);
+            expect(normals).toEqual([0, 0, -1, 0, 0, -1, 0, 0, -1]);
+        } finally {
+            importScene.dispose();
+        }
     });
 
     it("preserves distinct opening tokens for selective STL import", () => {
