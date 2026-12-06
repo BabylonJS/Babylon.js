@@ -6,11 +6,12 @@ import "core/Buffers/buffer.align";
 import { Constants } from "core/Engines/constants";
 import { NullEngine } from "core/Engines/nullEngine";
 import { ShaderStore } from "core/Engines/shaderStore";
-import { WebGPUEngine } from "core/Engines/webgpuEngine.pure";
+import { type GlslangOptions, WebGPUEngine } from "core/Engines/webgpuEngine.pure";
 import { WebGPUTextureManager } from "core/Engines/WebGPU/webgpuTextureManager";
 import * as WebGPUConstants from "core/Engines/WebGPU/webgpuConstants";
 import { type IDecodedPixels } from "core/Engines/WebGPU/webgpuTextureHelper";
 import { WebGPUClearQuad } from "core/Engines/WebGPU/webgpuClearQuad.pure";
+import { type TwgslOptions, WebGPUTintWASM } from "core/Engines/WebGPU/webgpuTintWASM";
 import { DrawWrapper } from "core/Materials/drawWrapper";
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { Mesh } from "core/Meshes/mesh";
@@ -2110,7 +2111,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         resolveOverlapBPostSuper();
         await overlappingPublicInit;
         expect((overlapEngine as any)._device).toBe(overlapB);
-        expect(postSuperStartedDevices).toEqual([overlapA, overlapB, overlapB]);
+        expect(postSuperStartedDevices).toEqual([overlapA, overlapB]);
         expect(overlapRestoredDevices).toEqual([overlapB]);
         expect(overlapRebuildSpy).toHaveBeenCalledTimes(1);
         expect((overlapEngine as any)._contextWasLost).toBe(false);
@@ -2199,10 +2200,12 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         await vi.waitFor(() => expect(preSuperCallCount).toBe(2));
         expect(superEntryOrder).toEqual([1]);
 
-        // Start an independent public initAsync() (call 3) that reaches super.initAsync() BEFORE call 2 does.
+        // Start an independent public initAsync() while recovery (call 2) is paused before super.initAsync():
+        // the recovery gate routes the public call to join recovery without re-entering the override or stealing the attempt.
         const independentPreSuperInit = preSuperEngine.initAsync();
-        await vi.waitFor(() => expect(superEntryOrder).toEqual([1, 3]));
         await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(preSuperCallCount).toBe(2);
+        expect(superEntryOrder).toEqual([1]);
         expect(preIdx).toBe(1);
         expect(superExitOrder).toEqual([1]);
         expect(preRebuildSpy).toHaveBeenCalledTimes(0);
@@ -2210,18 +2213,292 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
         expect((preSuperEngine as any)._contextWasLost).toBe(true);
 
         // Release recovery's pre-super gate: recovery runs super.initAsync() onto B, rebuilds once,
-        // notifies restoration on B, and then the independent call settles without deadlocking or replacing B.
+        // notifies restoration on B, restores prototype initAsync lookup, and then the independent call settles.
         resolvePreSuperGate();
         await independentPreSuperInit;
-        expect(superEntryOrder).toEqual([1, 3, 2]);
-        expect(superExitOrder).toEqual([1, 2, 3]);
+        expect(superEntryOrder).toEqual([1, 2]);
+        expect(superExitOrder).toEqual([1, 2]);
         expect((preSuperEngine as any)._device).toBe(preB);
         expect(preRestoredDevices).toEqual([preB]);
         expect(preRebuildSpy).toHaveBeenCalledTimes(1);
         expect((preSuperEngine as any)._contextWasLost).toBe(false);
         expect((preSuperEngine as any)._contextLostRecovery).toBeNull();
+        expect(Object.getOwnPropertyDescriptor(preSuperEngine, "initAsync")).toBeUndefined();
         expect(preIdx).toBe(2);
         preSuperEngine.dispose();
+
+        // 17c. Recovery invokes a subclass method override with the real engine as `this` (no Proxy),
+        // so ECMAScript private fields, private methods, and WeakMap identity work on recovery as at startup.
+        let resolvePrivALost!: (info: GPUDeviceLostInfo) => void;
+        let resolvePrivGate!: () => void;
+        const privA = makeMockDevice(
+            "privA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolvePrivALost = resolve;
+            }),
+            200
+        );
+        const privB = makeMockDevice("privB", new Promise(() => {}), 200);
+        const privDevices = [privA, privB];
+        let privIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: privA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => privDevices[privIdx++]),
+                })),
+            },
+        });
+        const privIdentityMap = new WeakMap<WebGPUEngine, string>();
+        const privObservedIdentities: Array<string | undefined> = [];
+        class PrivateStateWebGPUEngine extends WebGPUEngine {
+            #state = 0;
+            #recordPhase(phase: string): void {
+                this.#state++;
+                privObservedIdentities.push(`${phase}:${privIdentityMap.get(this)}:${this.#state}`);
+            }
+            public get privateStateCount(): number {
+                return this.#state;
+            }
+            public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                this.#recordPhase("pre");
+                if (this.#state === 3) {
+                    await new Promise<void>((resolve) => {
+                        resolvePrivGate = resolve;
+                    });
+                }
+                await super.initAsync(glslangOptions, twgslOptions);
+                this.#recordPhase("post");
+            }
+        }
+        const privEngine = new PrivateStateWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        privIdentityMap.set(privEngine, "real-engine");
+        const privRebuildSpy = stubEngineHooks(privEngine);
+        const privRestoredDevices: unknown[] = [];
+        privEngine.onContextRestoredObservable.add(() => {
+            privRestoredDevices.push((privEngine as any)._device);
+        });
+
+        await privEngine.initAsync();
+        expect(privEngine.privateStateCount).toBe(2);
+        expect(privObservedIdentities).toEqual(["pre:real-engine:1", "post:real-engine:2"]);
+
+        resolvePrivALost({ reason: "destroyed", message: "lost privA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(privEngine.privateStateCount).toBe(3));
+        const privOverlappingInit = privEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(privIdx).toBe(1);
+        expect(privRestoredDevices).toEqual([]);
+
+        resolvePrivGate();
+        await privOverlappingInit;
+        expect(privEngine.privateStateCount).toBe(4);
+        expect(privObservedIdentities).toEqual(["pre:real-engine:1", "post:real-engine:2", "pre:real-engine:3", "post:real-engine:4"]);
+        expect((privEngine as any)._device).toBe(privB);
+        expect(privRestoredDevices).toEqual([privB]);
+        expect(privRebuildSpy).toHaveBeenCalledTimes(1);
+        expect(Object.getOwnPropertyDescriptor(privEngine, "initAsync")).toBeUndefined();
+        expect(privIdx).toBe(2);
+        privEngine.dispose();
+
+        // 17d. An arrow-function class field `initAsync` override keeps its lexical `this` without deadlocking
+        // on standalone recovery or when an overlapping public `initAsync()` arrives during pre-super deferral.
+        let resolveArrowALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveArrowBLost!: (info: GPUDeviceLostInfo) => void;
+        let resolveArrowCGate!: () => void;
+        const arrowA = makeMockDevice(
+            "arrowA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveArrowALost = resolve;
+            }),
+            200
+        );
+        const arrowB = makeMockDevice(
+            "arrowB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveArrowBLost = resolve;
+            }),
+            200
+        );
+        const arrowC = makeMockDevice("arrowC", new Promise(() => {}), 200);
+        const arrowDevices = [arrowA, arrowB, arrowC];
+        let arrowIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: arrowA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => arrowDevices[arrowIdx++]),
+                })),
+            },
+        });
+        class ArrowFieldWebGPUEngine extends WebGPUEngine {
+            #runs = 0;
+            public get runs(): number {
+                return this.#runs;
+            }
+            public override initAsync = async (glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> => {
+                const run = ++this.#runs;
+                if (run === 3) {
+                    await new Promise<void>((resolve) => {
+                        resolveArrowCGate = resolve;
+                    });
+                }
+                await super.initAsync(glslangOptions, twgslOptions);
+            };
+        }
+        const arrowEngine = new ArrowFieldWebGPUEngine(makeCanvas(), { doNotHandleContextLost: false });
+        const originalArrowInitAsync = arrowEngine.initAsync;
+        const arrowRebuildSpy = stubEngineHooks(arrowEngine);
+        const arrowRestoredDevices: unknown[] = [];
+        arrowEngine.onContextRestoredObservable.add(() => {
+            arrowRestoredDevices.push((arrowEngine as any)._device);
+        });
+
+        await arrowEngine.initAsync();
+        expect(arrowEngine.runs).toBe(1);
+        expect((arrowEngine as any)._device).toBe(arrowA);
+
+        // Standalone recovery (no overlapping public call): must complete onto arrowB without deadlocking.
+        resolveArrowALost({ reason: "destroyed", message: "lost arrowA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(arrowRestoredDevices).toEqual([arrowB]));
+        expect(arrowEngine.runs).toBe(2);
+        expect((arrowEngine as any)._device).toBe(arrowB);
+        expect(arrowEngine.initAsync).toBe(originalArrowInitAsync);
+
+        // Second recovery with pre-super deferral and an overlapping public call: must complete onto arrowC.
+        resolveArrowBLost({ reason: "destroyed", message: "lost arrowB" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(arrowEngine.runs).toBe(3));
+        const arrowOverlappingInit = arrowEngine.initAsync();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(arrowEngine.runs).toBe(3);
+        expect(arrowIdx).toBe(2);
+
+        resolveArrowCGate();
+        await arrowOverlappingInit;
+        expect(arrowRestoredDevices).toEqual([arrowB, arrowC]);
+        expect((arrowEngine as any)._device).toBe(arrowC);
+        expect(arrowRebuildSpy).toHaveBeenCalledTimes(2);
+        expect(arrowEngine.initAsync).toBe(originalArrowInitAsync);
+        expect(arrowIdx).toBe(3);
+        arrowEngine.dispose();
+
+        // 17e. Explicit compiler options on an overlapping public `initAsync()` joining recovery:
+        // - Before the shader compiler has been initialized (WGSL-only engine), updated options are applied
+        //   without replacing the restored device and used when GLSL compilation lazily loads the compiler.
+        // - Once the shader compiler has already been initialized, incompatible explicit options reject
+        //   instead of falsely reporting success, while compatible options join and resolve.
+        let resolveOptALost!: (info: GPUDeviceLostInfo) => void;
+        let resolveOptBLost!: (info: GPUDeviceLostInfo) => void;
+        let resolveOptBPreSuper!: () => void;
+        let resolveOptCPreSuper!: () => void;
+        const optA = makeMockDevice(
+            "optA",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveOptALost = resolve;
+            }),
+            200
+        );
+        const optB = makeMockDevice(
+            "optB",
+            new Promise<GPUDeviceLostInfo>((resolve) => {
+                resolveOptBLost = resolve;
+            }),
+            200
+        );
+        const optC = makeMockDevice("optC", new Promise(() => {}), 200);
+        const optDevices = [optA, optB, optC];
+        let optIdx = 0;
+        vi.stubGlobal("navigator", {
+            gpu: {
+                getPreferredCanvasFormat: () => "bgra8unorm",
+                requestAdapter: vi.fn(async () => ({
+                    features: new Set<string>(),
+                    limits: optA.limits,
+                    info: {},
+                    requestDevice: vi.fn(async () => optDevices[optIdx++]),
+                })),
+            },
+        });
+        let optInitCalls = 0;
+        class CompilerOptionsSubclassEngine extends WebGPUEngine {
+            public override async initAsync(glslangOptions?: GlslangOptions, twgslOptions?: TwgslOptions): Promise<void> {
+                const call = ++optInitCalls;
+                if (call === 2) {
+                    await new Promise<void>((resolve) => {
+                        resolveOptBPreSuper = resolve;
+                    });
+                } else if (call === 3) {
+                    await new Promise<void>((resolve) => {
+                        resolveOptCPreSuper = resolve;
+                    });
+                }
+                await super.initAsync(glslangOptions, twgslOptions);
+            }
+        }
+        const optEngine = new CompilerOptionsSubclassEngine(makeCanvas(), { doNotHandleContextLost: false });
+        stubEngineHooks(optEngine);
+        const optRestoredDevices: unknown[] = [];
+        optEngine.onContextRestoredObservable.add(() => {
+            optRestoredDevices.push((optEngine as any)._device);
+        });
+
+        const initialGlslang: GlslangOptions = { wasmPath: "https://example.test/initial-glslang.wasm" };
+        const initialTwgsl: TwgslOptions = { wasmPath: "https://example.test/initial-twgsl.wasm" };
+        const updatedGlslang: GlslangOptions = { wasmPath: "https://example.test/updated-glslang.wasm" };
+        const updatedTwgsl: TwgslOptions = { wasmPath: "https://example.test/updated-twgsl.wasm" };
+        const conflictingGlslang: GlslangOptions = { wasmPath: "https://example.test/conflict-glslang.wasm" };
+        const conflictingTwgsl: TwgslOptions = { wasmPath: "https://example.test/conflict-twgsl.wasm" };
+
+        await optEngine.initAsync(initialGlslang, initialTwgsl);
+        expect((optEngine as any)._device).toBe(optA);
+
+        // WGSL-only so far: compiler has not loaded yet. Lose optA and join with distinct compiler options.
+        resolveOptALost({ reason: "destroyed", message: "lost optA" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(optInitCalls).toBe(2));
+        const optUpdatedJoin = optEngine.initAsync(updatedGlslang, updatedTwgsl);
+
+        resolveOptBPreSuper();
+        await optUpdatedJoin;
+        expect((optEngine as any)._device).toBe(optB);
+        expect(optRestoredDevices).toEqual([optB]);
+        expect(optIdx).toBe(2);
+
+        // First lazy GLSL compiler load must receive the updated options from the overlapping initAsync() call.
+        const receivedGlslangOptions: Array<GlslangOptions | undefined> = [];
+        const receivedTwgslOptions: Array<TwgslOptions | undefined> = [];
+        const initGlslangSpy = vi.spyOn(optEngine as any, "_initGlslangAsync").mockImplementation(async (opts: unknown) => {
+            receivedGlslangOptions.push(opts as GlslangOptions | undefined);
+            return { compileGLSL: vi.fn() };
+        });
+        const initTwgslSpy = vi.spyOn(WebGPUTintWASM.prototype, "initTwgsl").mockImplementation(async (opts?: TwgslOptions) => {
+            receivedTwgslOptions.push(opts);
+        });
+        await optEngine.prepareGlslangAndTintAsync();
+        expect(receivedGlslangOptions).toEqual([updatedGlslang]);
+        expect(receivedTwgslOptions).toEqual([updatedTwgsl]);
+        initGlslangSpy.mockRestore();
+        initTwgslSpy.mockRestore();
+
+        // Now that the compiler is already initialized, overlapping initAsync() with distinct options must reject
+        // without disturbing active recovery, while compatible options join and resolve on optC.
+        resolveOptBLost({ reason: "destroyed", message: "lost optB" } as GPUDeviceLostInfo);
+        await vi.waitFor(() => expect(optInitCalls).toBe(3));
+        await expect(optEngine.initAsync(conflictingGlslang)).rejects.toThrow("shader compiler options");
+        await expect(optEngine.initAsync(undefined, conflictingTwgsl)).rejects.toThrow("shader compiler options");
+        const optCompatibleJoin = optEngine.initAsync({ wasmPath: "https://example.test/updated-glslang.wasm" }, { wasmPath: "https://example.test/updated-twgsl.wasm" });
+
+        resolveOptCPreSuper();
+        await optCompatibleJoin;
+        expect((optEngine as any)._device).toBe(optC);
+        expect(optRestoredDevices).toEqual([optB, optC]);
+        expect(optIdx).toBe(3);
+        optEngine.dispose();
 
         // 18. WebGPUClearQuad retires its Effect through full lifecycle across repeated recovery (with real `_rebuildEffects`),
         // `releaseEffects()`, and `engine.dispose()` without leaking observers, `_compiledEffects` entries, or uniform buffers.

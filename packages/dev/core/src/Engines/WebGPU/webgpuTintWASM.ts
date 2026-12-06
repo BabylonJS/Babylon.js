@@ -23,7 +23,8 @@ export interface TwgslOptions {
 /** @internal */
 export class WebGPUTintWASM {
     // Default twgsl options.
-    private static readonly _TwgslDefaultOptions: TwgslOptions = {
+    /** @internal */
+    public static readonly _TwgslDefaultOptions: TwgslOptions = {
         jsPath: `${Tools._DefaultCdnUrl}/twgsl/twgsl.js`,
         wasmPath: `${Tools._DefaultCdnUrl}/twgsl/twgsl.wasm`,
     };
