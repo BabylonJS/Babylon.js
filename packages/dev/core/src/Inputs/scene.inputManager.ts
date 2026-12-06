@@ -257,7 +257,7 @@ export class InputManager {
         this._unTranslatedPointerY = this._pointerY;
     }
 
-    private _processPointerMove(pickResult: Nullable<PickingInfo>, evt: IPointerEvent) {
+    private _processPointerMove(pickResult: Nullable<PickingInfo>, evt: IPointerEvent, moveOwner: Nullable<{ owner: Nullable<object>; session: Nullable<object> }> = null) {
         const scene = this._scene;
         const engine = scene.getEngine();
         const canvas = engine.getInputElement();
@@ -279,6 +279,13 @@ export class InputManager {
             pickResult = pickResult || this._pickMove(evt);
             const isMeshPicked = pickResult?.pickedMesh ? true : false;
             pickResult = step.action(this._unTranslatedPointerX, this._unTranslatedPointerY, pickResult, isMeshPicked, canvas);
+        }
+
+        if (pickResult?.hit || pickResult?.pickedSprite) {
+            this._markPointerOutSuperseded(evt.pointerId);
+            if (moveOwner !== null) {
+                this._simulatedHovers.set(evt.pointerId, moveOwner);
+            }
         }
 
         const type = evt.inputIndex >= PointerInput.MouseWheelX && evt.inputIndex <= PointerInput.MouseWheelZ ? PointerEventTypes.POINTERWHEEL : PointerEventTypes.POINTERMOVE;
@@ -758,7 +765,7 @@ export class InputManager {
         }
         this._markOuterActiveMovesSuperseded(evt.pointerId, moveDepth, true);
         this._updateHoverOwnership(evt.pointerId, moveOwner, !!pickResult?.hit || wasAccepted);
-        this._processPointerMove(pickResult, evt);
+        this._processPointerMove(pickResult, evt, moveOwner);
     }
 
     /**

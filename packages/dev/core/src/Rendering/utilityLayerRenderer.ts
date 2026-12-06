@@ -228,16 +228,20 @@ export class UtilityLayerRenderer implements IDisposable {
                 this.utilityLayerScene.pointerX = originalScene.pointerX;
                 this.utilityLayerScene.pointerY = originalScene.pointerY;
                 const pointerEvent = <IPointerEvent>prePointerInfo.event;
-                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE) {
+                const handleSupersededMove = (): boolean => {
                     const supersededStartGeneration = originalScene._inputManager._getSupersededActiveMoveStartGeneration(pointerEvent.pointerId);
-                    if (supersededStartGeneration !== -1) {
-                        const hoverGeneration = this._forwardedHoverPointers.get(pointerEvent.pointerId);
-                        if (hoverGeneration !== undefined && hoverGeneration < supersededStartGeneration) {
-                            const notifyPublicOut = !this.onlyCheckPointerDownEvents && !this.utilityLayerScene.autoClearDepthAndStencil && !this.pickUtilitySceneFirst;
-                            this._retireForwardedHover(pointerEvent.pointerId, notifyPublicOut);
-                        }
-                        return;
+                    if (supersededStartGeneration === -1) {
+                        return false;
                     }
+                    const hoverGeneration = this._forwardedHoverPointers.get(pointerEvent.pointerId);
+                    if (hoverGeneration !== undefined && hoverGeneration < supersededStartGeneration) {
+                        const notifyPublicOut = !this.onlyCheckPointerDownEvents && !this.utilityLayerScene.autoClearDepthAndStencil && !this.pickUtilitySceneFirst;
+                        this._retireForwardedHover(pointerEvent.pointerId, notifyPublicOut);
+                    }
+                    return true;
+                };
+                if (prePointerInfo.type === PointerEventTypes.POINTERMOVE && handleSupersededMove()) {
+                    return;
                 }
                 if (originalScene.isPointerCaptured(pointerEvent.pointerId)) {
                     delete this._pointerCaptures[pointerEvent.pointerId];
@@ -298,6 +302,12 @@ export class UtilityLayerRenderer implements IDisposable {
                 if (prePointerInfo.type === PointerEventTypes.POINTERMOVE) {
                     if (this.utilityLayerScene.onPrePointerObservable.hasObservers()) {
                         claimedByUtilityPrePointer = this.utilityLayerScene._inputManager._notifyForwardedPrePointerMove(pointerEvent.pointerId, this, prePointerInfo);
+                        // Recheck outer-move supersession after utility-scene pre-pointer observers run: a lower
+                        // overlay's pre-pointer listener can synchronously send a same-ID replacement move even after
+                        // an upper overlay consumed this outer move, and resuming must not retire that new hover.
+                        if (handleSupersededMove()) {
+                            return;
+                        }
                         if (claimedByUtilityPrePointer) {
                             this._forwardedHoverPointers.set(pointerEvent.pointerId, originalScene._inputManager._advanceHoverGeneration());
                             originalScene._inputManager._claimSimulatedHover(pointerEvent.pointerId);

@@ -224,7 +224,7 @@ export class GUI3DManager implements IDisposable {
             this.onPickedPointChangedObservable.notifyObservers(pickingInfo.pickedPoint);
         }
 
-        const control = <Control3D>pickingInfo.pickedMesh!.reservedDataStore?.GUI3D?.control;
+        const control = <Control3D>pickingInfo.pickedMesh?.reservedDataStore?.GUI3D?.control;
         const hoverGenerationBeforeUp = this._lastControlOverGeneration[pointerId];
         // Whether the control took the pointer's press for this pointer up, before its observers ran (see
         // Control3D._processObservables): a press they start for this pointer is a new one, which stays down.

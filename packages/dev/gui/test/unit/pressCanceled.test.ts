@@ -19,6 +19,9 @@ import { Observable } from "core/Misc/observable";
 import { TransformNode } from "core/Meshes/transformNode";
 import { UtilityLayerRenderer } from "core/Rendering/utilityLayerRenderer";
 import { Scene } from "core/scene";
+import "core/Sprites/spriteSceneComponent";
+import { Sprite } from "core/Sprites/sprite";
+import { SpriteManager } from "core/Sprites/spriteManager";
 import { WebXRControllerPointerSelection } from "core/XR/features/WebXRControllerPointerSelection";
 import { WebXRNearInteraction } from "core/XR/features/WebXRNearInteraction";
 import { WebXRSessionManager } from "core/XR/webXRSessionManager";
@@ -1808,6 +1811,218 @@ describe("GUI and a pointer up whose press was canceled", () => {
             expect(publicLayerOuts).toBe(0);
 
             far.dispose();
+            manager.dispose();
+        });
+
+        it("preserves a lower overlay's replacement hover when its utility-scene pre-pointer observer reenters after an upper overlay consumed the outer move", async () => {
+            const lowerOverlay = new UtilityLayerRenderer(scene, true, true);
+            lowerOverlay.onlyCheckPointerDownEvents = false;
+            lowerOverlay.pickUtilitySceneFirst = true;
+            const lowerMesh = createBox("lowerPreReentryMesh", lowerOverlay.utilityLayerScene);
+            lowerMesh.computeWorldMatrix(true);
+            const lowerAdt = AdvancedDynamicTexture.CreateForMesh(lowerMesh, 128, 128, true);
+            lowerAdt.rootContainer._currentMeasure.copyFromFloats(0, 0, 128, 128);
+            const lowerBtn = Button.CreateSimpleButton("lowerPreReentryBtn", "Lower");
+            lowerAdt.addControl(lowerBtn);
+            lowerBtn._currentMeasure.copyFromFloats(0, 0, 128, 128);
+
+            const higherOverlay = new UtilityLayerRenderer(scene, true, true);
+            higherOverlay.onlyCheckPointerDownEvents = false;
+            higherOverlay.pickUtilitySceneFirst = true;
+            const higherMesh = createBox("higherPreReentryMesh", higherOverlay.utilityLayerScene);
+            higherMesh.position.x = 4;
+            higherMesh.computeWorldMatrix(true);
+            const higherAdt = AdvancedDynamicTexture.CreateForMesh(higherMesh, 128, 128, true);
+            higherAdt.rootContainer._currentMeasure.copyFromFloats(0, 0, 128, 128);
+            const higherBtn = Button.CreateSimpleButton("higherPreReentryBtn", "Higher");
+            higherAdt.addControl(higherBtn);
+            higherBtn._currentMeasure.copyFromFloats(0, 0, 128, 128);
+
+            const heardLower = observe2D(lowerBtn);
+            const heardHigher = observe2D(higherBtn);
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("lowerPreReentryPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "lower-pre-reentry-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(4, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                customUtilityLayerScene: higherOverlay.utilityLayerScene,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["lower-pre-reentry-input"].id;
+
+            // When higherOverlay consumes the outer move, lowerOverlay's utility-scene pre-pointer observer
+            // synchronously sends a same-ID replacement move hitting lowerMesh on lowerOverlay.
+            const lowerRay = new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100);
+            const mainMissOnLowerRay = scene.pickWithRay(lowerRay)!;
+            let triggerOnce = true;
+            const lowerPreObs = lowerOverlay.utilityLayerScene.onPrePointerObservable.add((preInfo) => {
+                if (triggerOnce && preInfo.type === PointerEventTypes.POINTERMOVE && preInfo.skipOnPointerObservable) {
+                    triggerOnce = false;
+                    scene.simulatePointerMove(mainMissOnLowerRay, {
+                        pointerId: (preInfo.event as IPointerEvent).pointerId,
+                        pointerType: "mouse",
+                    });
+                }
+            });
+
+            frame();
+            lowerOverlay.utilityLayerScene.onPrePointerObservable.remove(lowerPreObs);
+
+            // Resuming the outer move on lowerOverlay must not retire the replacement hover it just established.
+            expect(triggerOnce).toBe(false);
+            expect(heardHigher).toEqual(["enter", "out"]);
+            expect((higherAdt as any)._lastControlOver[pointerId]).toBeUndefined();
+            expect(heardLower).toEqual(["enter"]);
+            expect((lowerAdt as any)._lastControlOver[pointerId]).toBe(lowerBtn);
+            expect((lowerOverlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+
+            // Detach must not disturb the replacement hover on lowerOverlay (assert before end()).
+            far.detach();
+            expect(heardLower).toEqual(["enter"]);
+            expect((lowerAdt as any)._lastControlOver[pointerId]).toBe(lowerBtn);
+            expect((lowerOverlay as any)._forwardedHoverPointers.has(pointerId)).toBe(true);
+
+            end();
+            expect(heardLower).toEqual(["enter"]);
+            expect((lowerAdt as any)._lastControlOver[pointerId]).toBe(lowerBtn);
+
+            far.dispose();
+            higherAdt.dispose();
+            higherOverlay.dispose();
+            lowerAdt.dispose();
+            lowerOverlay.dispose();
+        });
+
+        it.each([
+            { label: "sprite hit suppresses public layer out", spriteX: 0, expectSpriteOver: true, expectedPublicOuts: 0 },
+            { label: "true miss still emits public layer out", spriteX: 50, expectSpriteOver: false, expectedPublicOuts: 1 },
+        ])("distinguishes a direct utility-scene sprite hit from a true miss during GUI3D pointer-out ($label)", async ({ spriteX, expectSpriteOver, expectedPublicOuts }) => {
+            const manager = new GUI3DManager(scene);
+            const utilityLayer = manager.utilityLayer!;
+            const utilityLayerScene = utilityLayer.utilityLayerScene;
+
+            const buttonMesh = createBox("gui3dSpriteOutBtn", utilityLayerScene);
+            buttonMesh.computeWorldMatrix(true);
+            const button3d = new MeshButton3D(buttonMesh, "gui3dSpriteOutControl");
+            manager.addControl(button3d);
+
+            const spriteManager = new SpriteManager("utilitySpriteMgr", "", 1, 64, utilityLayerScene);
+            await vi.waitUntil(() => (spriteManager.spriteRenderer as any)._shadersLoaded === true);
+            (utilityLayerScene as any)._registerTransientComponents();
+            spriteManager.isPickable = true;
+            const sprite = new Sprite("utilitySprite", spriteManager);
+            sprite.position.set(spriteX, 0, 0);
+            sprite.size = 2;
+            sprite.isPickable = true;
+            const spriteEvents: string[] = [];
+            sprite.actionManager = new ActionManager(utilityLayerScene);
+            sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOverTrigger, () => spriteEvents.push("over")));
+            sprite.actionManager.registerAction(new ExecuteCodeAction(ActionManager.OnPointerOutTrigger, () => spriteEvents.push("out")));
+
+            const heard3d: string[] = [];
+            button3d.onPointerEnterObservable.add(() => heard3d.push("enter"));
+            button3d.onPointerOutObservable.add(() => heard3d.push("out"));
+
+            const { end } = await startSession();
+            const controllerPointer = new TransformNode("farSpriteOutPointer", scene);
+            controllerPointer.rotationQuaternion = Quaternion.Identity();
+            const component = { changes: {} as any, onButtonStateChangedObservable: new Observable<any>() };
+            const input = {
+                uniqueId: "far-sprite-out-input",
+                inputSource: { handedness: "right", targetRayMode: "tracked-pointer", gamepad: {} },
+                pointer: controllerPointer,
+                grip: null,
+                motionController: { getComponent: () => null, getMainComponent: () => component },
+                onMotionControllerInitObservable: new Observable(),
+                onDisposeObservable: new Observable(),
+                _onDisposedObservable: new Observable(),
+                getWorldPointerRayToRef: (ray: Ray) => {
+                    ray.origin.set(0, 0, -5);
+                    ray.direction.set(0, 0, 1);
+                    ray.length = 100;
+                },
+            } as any;
+            const xrInput = {
+                controllers: [input],
+                xrCamera: {},
+                onControllerAddedObservable: new Observable<any>(),
+                onControllerRemovedObservable: new Observable<any>(),
+                _onControllerDisposedObservable: new Observable<any>(),
+                _controllerBeingRemoved: null,
+            } as any;
+            const far = new WebXRControllerPointerSelection(sessionManager, {
+                xrInput,
+                customUtilityLayerScene: utilityLayerScene,
+                disablePointerUpOnTouchOut: false,
+                forceGazeMode: false,
+                disableScenePointerVectorUpdate: true,
+            });
+            far.attach();
+            const pointerId: number = (far as any)._controllers["far-sprite-out-input"].id;
+
+            // Place screen pointer at viewport center (over sprite when spriteX === 0, miss when spriteX === 50).
+            utilityLayerScene.updateTransformMatrix(true);
+            scene.pointerX = 128;
+            scene.pointerY = 128;
+            utilityLayerScene.pointerX = 128;
+            utilityLayerScene.pointerY = 128;
+            (utilityLayerScene._inputManager as any)._unTranslatedPointerX = 128;
+            (utilityLayerScene._inputManager as any)._unTranslatedPointerY = 128;
+
+            frame();
+            expect(heard3d).toEqual(["enter"]);
+            expect((manager as any)._lastControlOver[pointerId]).toBe(button3d);
+
+            let publicLayerOuts = 0;
+            utilityLayer.onPointerOutObservable.add(() => {
+                publicLayerOuts++;
+            });
+
+            // Simulate a mesh-miss move on utilityLayerScene so the existing _pointerMoveStage resolves the sprite pick.
+            button3d.onPointerOutObservable.add(() => {
+                utilityLayerScene.simulatePointerMove(new PickingInfo(), { pointerId, pointerType: "mouse" });
+            });
+
+            far.detach();
+            expect(heard3d).toEqual(["enter", "out"]);
+            expect((manager as any)._lastControlOver[pointerId]).toBeUndefined();
+            expect(spriteEvents).toEqual(expectSpriteOver ? ["over"] : []);
+            expect(utilityLayerScene.getPointerOverSprite() ?? null).toBe(expectSpriteOver ? sprite : null);
+            expect(publicLayerOuts).toBe(expectedPublicOuts);
+
+            end();
+            expect(publicLayerOuts).toBe(expectedPublicOuts);
+
+            far.dispose();
+            spriteManager.dispose();
             manager.dispose();
         });
     });
