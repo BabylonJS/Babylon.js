@@ -18,7 +18,7 @@ import { type TouchButton3D } from "./touchButton3D";
  */
 export class Control3D implements IDisposable, IBehaviorAware<Control3D> {
     private _node: Nullable<TransformNode>;
-    private _downCount = 0;
+    protected _downCount = 0;
     private _enterCount = -1;
     private _downPointerIds: { [id: number]: number } = {}; // Store number of pointer downs per ID, from near and far interactions
 
