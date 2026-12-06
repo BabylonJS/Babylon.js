@@ -1430,15 +1430,26 @@ export class GaussianSplattingMeshBase extends Mesh {
             return false;
         }
 
-        // Every camera needs its own applied index buffer: render() draws nothing for a camera without one.
-        // This holds after the first render too, since a render target with its own camera can ask for the
-        // first time later. Before the first successful render, also wait for pending refreshes; a pending
-        // refresh can use the latest completed buffer, otherwise a transform changed every frame would starve
-        // the first render. Once rendered, the render loop continuously re-sorts as the camera/world changes.
-        if (sortRequired && !this._disableDepthSort) {
-            const cameras = this._scene.activeCameras?.length ? this._scene.activeCameras : [this._scene.activeCamera!];
-            // Refreshes are only checked before the first render.
-            const worldMatrix = this._hasRenderedOnce ? null : this.computeWorldMatrix(true);
+        // render() draws nothing for a camera without its own applied index buffer. A render target with its own
+        // camera makes that camera the scene's active camera while it checks readiness and renders, so it is checked
+        // and sorted even when it is not one of the scene's active cameras.
+        if (sortRequired && !this._disableDepthSort && this._hasRenderedOnce) {
+            // Once rendered, the render loop continuously re-sorts as the camera/world changes. Only a camera that
+            // was never sorted for, such as a render target's own camera, waits: for its first sort.
+            const camera = this._scene.activeCamera;
+            if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
+                this._requestFirstSort();
+                return false;
+            }
+        } else if (sortRequired && !this._disableDepthSort) {
+            // Before the first successful render, require an applied index buffer. A pending refresh can
+            // use the latest completed buffer, otherwise a transform changed every frame would starve the
+            // first render.
+            const activeCameras = this._scene.activeCameras;
+            const passCamera = this._scene.activeCamera;
+            const cameras = activeCameras?.length ? (passCamera && activeCameras.indexOf(passCamera) < 0 ? [...activeCameras, passCamera] : activeCameras) : [passCamera];
+            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
+            const worldMatrix = this.computeWorldMatrix(true);
             let sortBufferMissing = false;
             let sortRefreshPending = false;
             let worldMatrixDirty = false;
@@ -1448,12 +1459,8 @@ export class GaussianSplattingMeshBase extends Mesh {
                 }
 
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
-                if (!cameraViewInfo || !cameraViewInfo.splatIndexBufferSet || cameraViewInfo.sortAppliedId === 0) {
+                if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
-                    continue;
-                }
-
-                if (!worldMatrix) {
                     continue;
                 }
 
@@ -1477,7 +1484,6 @@ export class GaussianSplattingMeshBase extends Mesh {
                 // A single-camera scene may use its latest completed sort while a transform refresh is
                 // pending, which prevents continuously changing transforms from starving the first render.
                 // Multi-camera scenes must wait because each viewport needs its own refreshed ordering.
-                const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
                 if (sortBufferMissing || !canRenderWithPendingRefresh) {
                     return false;
                 }
@@ -1579,6 +1585,26 @@ export class GaussianSplattingMeshBase extends Mesh {
             !Scalar.WithinEpsilon(cameraViewInfo.sortCameraPosition.y, cameraPosition.y, this.viewUpdateThreshold) ||
             !Scalar.WithinEpsilon(cameraViewInfo.sortCameraPosition.z, cameraPosition.z, this.viewUpdateThreshold)
         );
+    }
+
+    // Whether a view has its own applied index buffer, i.e. whether render() draws for its camera.
+    private _hasAppliedSort(cameraViewInfo: ICameraViewInfo | undefined): boolean {
+        return !!cameraViewInfo && cameraViewInfo.splatIndexBufferSet && cameraViewInfo.sortAppliedId !== 0;
+    }
+
+    // Requests the first sort of the active camera's view after the first render, without invalidating the sorted views.
+    private _requestFirstSort(): void {
+        if (!this._gpuMode) {
+            // A never-sorted view is posted before the others.
+            this._postToWorker(true);
+            return;
+        }
+        // Not forced: a forced GPU sort would re-sort every view.
+        this._postToGpuSort(false);
+        // A screenshot or a render target can poll readiness while the scene does not render: sort now when compute work can be dispatched.
+        if (this._gpuMode && !this._scene._isInRenderingMeshEvaluation() && !this._scene.getEngine()._currentRenderTarget) {
+            this._runGpuSort();
+        }
     }
 
     /** @internal */
@@ -1717,12 +1743,17 @@ export class GaussianSplattingMeshBase extends Mesh {
     private _collectActiveViewInfos(frameId: number, stampFrame: boolean, out: ICameraViewInfo[]): void {
         out.length = 0;
         const activeCameras = this._scene.activeCameras;
+        const passCamera = this._scene.activeCamera;
         if (activeCameras && activeCameras.length) {
             for (let i = 0; i < activeCameras.length; i++) {
                 this._collectCameraViewInfo(activeCameras[i], frameId, stampFrame, out);
             }
+            // A render target with its own camera makes it the scene's active camera while it checks readiness and renders.
+            if (passCamera && activeCameras.indexOf(passCamera) < 0) {
+                this._collectCameraViewInfo(passCamera, frameId, stampFrame, out);
+            }
         } else {
-            this._collectCameraViewInfo(this._scene.activeCamera, frameId, stampFrame, out);
+            this._collectCameraViewInfo(passCamera, frameId, stampFrame, out);
         }
     }
 

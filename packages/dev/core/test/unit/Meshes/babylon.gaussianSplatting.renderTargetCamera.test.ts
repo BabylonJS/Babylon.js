@@ -4,7 +4,9 @@ import "core/Materials/GaussianSplatting/gaussianSplattingMaterial";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
 import { Matrix, Vector3 } from "core/Maths/math.vector";
 import { Mesh } from "core/Meshes/mesh";
+import { GaussianSplattingGpuSorter } from "core/Meshes/GaussianSplatting/gaussianSplattingGpuSorter";
 import { GaussianSplattingMesh } from "core/Meshes/GaussianSplatting/gaussianSplattingMesh";
+import { GaussianSplattingMeshBase } from "core/Meshes/GaussianSplatting/gaussianSplattingMeshBase";
 import { Scene } from "core/scene";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,6 +16,21 @@ interface ICameraViewInfo {
     sortAppliedId: number;
 }
 
+const createSplatData = (count: number): ArrayBuffer => {
+    const data = new ArrayBuffer(count * 32);
+    const floats = new Float32Array(data);
+    const bytes = new Uint8Array(data);
+    for (let i = 0; i < count; i++) {
+        floats[i * 8 + 0] = i;
+        floats[i * 8 + 3] = 0.5;
+        floats[i * 8 + 4] = 0.5;
+        floats[i * 8 + 5] = 0.5;
+        bytes.fill(255, i * 32 + 24, i * 32 + 28);
+        bytes.fill(128, i * 32 + 29, i * 32 + 32);
+    }
+    return data;
+};
+
 describe("GaussianSplatting render target camera after the first render", () => {
     let engine: NullEngine;
     let scene: Scene;
@@ -22,6 +39,8 @@ describe("GaussianSplatting render target camera after the first render", () => 
         engine = new NullEngine();
         (engine.getCaps() as { maxVertexUniformVectors: number }).maxVertexUniformVectors = 256;
         scene = new Scene(engine);
+        // The material compiles under NullEngine only in a real draw: report the base mesh ready, so only the splat's own check is tested.
+        vi.spyOn(Mesh.prototype, "isReady").mockReturnValue(true);
     });
 
     afterEach(() => {
@@ -30,15 +49,8 @@ describe("GaussianSplatting render target camera after the first render", () => 
         engine.dispose();
     });
 
-    it("is not ready for a render target camera it has never sorted for", () => {
-        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
-        scene.activeCamera = camera;
-        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
-
-        // The splat has been sorted for, and rendered by, the scene camera.
-        const mesh = new GaussianSplattingMesh("splat", null, scene);
-        const cameraViewInfos = Reflect.get(mesh, "_cameraViewInfos") as Map<number, ICameraViewInfo>;
-        cameraViewInfos.set(camera.uniqueId, {
+    const sortedView = (camera: FreeCamera) =>
+        ({
             camera,
             cameraDirection: Vector3.Zero(),
             sortWorldMatrix: Matrix.Identity(),
@@ -46,23 +58,49 @@ describe("GaussianSplatting render target camera after the first render", () => 
             sortCameraPosition: Vector3.Zero(),
             sortRequestId: 1,
             sortAppliedId: 1,
-            mesh: new Mesh("cameraMesh", scene),
+            mesh: new Mesh(camera.name + "Mesh", scene),
             frameIdLastUpdate: scene.getFrameId(),
             splatIndexBufferSet: true,
-        } as ICameraViewInfo);
+        }) as ICameraViewInfo;
+
+    // A splat sorted for, and rendered by, the given scene cameras, with a scripted sort worker.
+    const renderedWorkerSplat = (cameras: FreeCamera[]) => {
+        const mesh = new GaussianSplattingMesh("splat", null, scene);
+        const cameraViewInfos = Reflect.get(mesh, "_cameraViewInfos") as Map<number, ICameraViewInfo>;
+        for (const camera of cameras) {
+            cameraViewInfos.set(camera.uniqueId, sortedView(camera));
+        }
         mesh.setEnabled(true); // as once its data has loaded
-        // The material compiles under NullEngine only in a real draw: report the base mesh ready, so only the splat's own check is tested.
-        vi.spyOn(Mesh.prototype, "isReady").mockReturnValue(true);
         Reflect.set(mesh, "_readyToDisplay", true);
         Reflect.set(mesh, "_hasRenderedOnce", true);
         const depthMix = new BigInt64Array(16);
         Reflect.set(mesh, "_depthMix", depthMix);
         const postMessage = vi.fn();
         Reflect.set(mesh, "_worker", { postMessage, terminate: vi.fn() });
+        return { mesh, cameraViewInfos, postMessage, depthMix };
+    };
 
+    const captureOf = (mesh: GaussianSplattingMesh, camera: FreeCamera) => {
         const rtt = new RenderTargetTexture("rtt", 64, scene);
-        rtt.activeCamera = captureCamera;
+        rtt.activeCamera = camera;
         rtt.renderList = [mesh];
+        return rtt;
+    };
+
+    it.each([
+        { title: "a scene camera", viewports: 0 },
+        { title: "scene active cameras that exclude it", viewports: 2 },
+    ])("is not ready for a render target camera it has never sorted for, with $title", ({ viewports }) => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const sceneCameras = [camera];
+        if (viewports) {
+            scene.activeCameras = Array.from({ length: viewports }, (_, i) => new FreeCamera("viewport" + i, new Vector3(i, 0, -10), scene));
+            sceneCameras.push(...scene.activeCameras);
+        }
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        const { mesh, cameraViewInfos, postMessage, depthMix } = renderedWorkerSplat(sceneCameras);
+        const rtt = captureOf(mesh, captureCamera);
 
         // render() draws nothing for a camera without its own index buffer, so the RTT must wait for its sort.
         expect(rtt.isReadyForRendering()).toBe(false);
@@ -75,5 +113,52 @@ describe("GaussianSplatting render target camera after the first render", () => 
         captureViewInfo.sortAppliedId = captureViewInfo.sortRequestId;
 
         expect(rtt.isReadyForRendering()).toBe(true);
+    });
+
+    it("keeps drawing in the sorted viewports while a new viewport camera waits for its first sort", () => {
+        const sorted = new FreeCamera("sorted", new Vector3(0, 0, -10), scene);
+        const added = new FreeCamera("added", new Vector3(0, 0, 10), scene);
+        const { mesh } = renderedWorkerSplat([sorted]);
+        scene.activeCameras = [sorted, added];
+
+        // The scene evaluates each viewport with its camera active.
+        scene.activeCamera = sorted;
+        expect(mesh.isReady()).toBe(true);
+        scene.activeCamera = added;
+        expect(mesh.isReady()).toBe(false);
+    });
+
+    it("sorts a render target camera on the GPU while readiness is polled without rendering the scene", () => {
+        const originalUseGpuSort = GaussianSplattingMeshBase.UseGpuSort;
+        GaussianSplattingMeshBase.UseGpuSort = true;
+        try {
+            vi.spyOn(GaussianSplattingGpuSorter, "IsSupported").mockReturnValue(true);
+            vi.spyOn(GaussianSplattingGpuSorter, "GetMaxSupportedSplatCount").mockReturnValue(1000);
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+            scene.activeCamera = camera;
+            const mesh = new GaussianSplattingMesh("splat", null, scene);
+            mesh.updateData(createSplatData(40));
+            const output = { buffersVersion: 1, vertexBuffers: [], paddedCount: 16, instanceCount: 1, dispose: vi.fn() };
+            const sort = vi.fn((_output: unknown, _world: Matrix, _view: Matrix) => true);
+            const sorter = { setSource: vi.fn(() => true), setIntervals: vi.fn(() => true), setPartMatrices: vi.fn(), createOutput: vi.fn(() => output), sort, dispose: vi.fn() };
+            Reflect.set(mesh, "_gpuSorter", sorter);
+            vi.spyOn(mesh as any, "_ensureGpuSorter").mockReturnValue(true);
+            // Sorted for the scene camera, then rendered.
+            mesh._postToWorker(true);
+            expect(sort).toHaveBeenCalledOnce();
+            Reflect.set(mesh, "_hasRenderedOnce", true);
+            sort.mockClear();
+
+            const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+            const rtt = captureOf(mesh, captureCamera);
+
+            expect(rtt.isReadyForRendering()).toBe(false);
+            // Only the capture camera's view is sorted: the scene camera's sort is still valid.
+            expect(sort).toHaveBeenCalledOnce();
+            expect(sort.mock.calls[0][2].m).toEqual(captureCamera.getViewMatrix().m);
+            expect(rtt.isReadyForRendering()).toBe(true);
+        } finally {
+            GaussianSplattingMeshBase.UseGpuSort = originalUseGpuSort;
+        }
     });
 });
