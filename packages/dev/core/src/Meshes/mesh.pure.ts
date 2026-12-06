@@ -1725,7 +1725,10 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             instanceDataStorage.visibleInstances[renderId] = new Array<InstancedMesh>();
         }
 
-        instanceDataStorage.visibleInstances[renderId].push(instance);
+        const list = instanceDataStorage.visibleInstances[renderId];
+        if (this._scene._frameGraphFreezeRenderId !== renderId || list.indexOf(instance) === -1) {
+            list.push(instance);
+        }
         return this;
     }
 
