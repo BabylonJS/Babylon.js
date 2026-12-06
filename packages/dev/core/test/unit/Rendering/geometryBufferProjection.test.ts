@@ -1606,6 +1606,242 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("keeps unready and throwing frozen replacements pending across render-pass switches until accepted", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("pendingReplaceA", 64, scene);
+            const outputB = new RenderTargetTexture("pendingReplaceB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const meshA = CreatePlane("unreadyQueuedMesh", { size: 1 }, scene);
+            meshA.material = new StandardMaterial("unreadyMatA", scene);
+
+            const meshB = CreatePlane("passSkippedMesh", { size: 1 }, scene);
+            meshB.position.x = 1.5;
+            const matB = new StandardMaterial("unreadyMatB", scene);
+            meshB.material = matB;
+            const skipMultiMat = new MultiMaterial("pendingSkipMulti", scene);
+            skipMultiMat.subMaterials = [null];
+            meshB.setMaterialForRenderPass(outputA.renderPassId, skipMultiMat);
+            meshB.setMaterialForRenderPass(outputB.renderPassId, matB);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDrawA = meshA._draw;
+            const origDrawB = meshB._draw;
+            vi.spyOn(meshA, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawA.call(this, sm, fillMode, instancesCount);
+            });
+            vi.spyOn(meshB, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDrawB.call(this, sm, fillMode, instancesCount);
+            });
+
+            // 1. Unready replacements (both queued meshA and pass-skipped meshB) must stay unqueued across a pass switch.
+            let ready = false;
+            const origReadyA = meshA.isReady;
+            const origReadyB = meshB.isReady;
+            vi.spyOn(meshA, "isReady").mockImplementation((completeCheck?: boolean) => ready && origReadyA.call(meshA, completeCheck));
+            vi.spyOn(meshB, "isReady").mockImplementation((completeCheck?: boolean) => ready && origReadyB.call(meshB, completeCheck));
+
+            meshA.setIndices([0, 1, 2, 0, 2, 3]);
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const unreadySubA = meshA.subMeshes[0];
+            const unreadySubB = meshB.subMeshes[0];
+
+            // Rejected on pass A: neither draws.
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(unreadySubA);
+            expect(drawnSubMeshes).not.toContain(unreadySubB);
+
+            // Switch to pass B while still unready: pass rebuild must not requeue rejected replacements.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).not.toContain(unreadySubA);
+            expect(drawnSubMeshes).not.toContain(unreadySubB);
+
+            // Once ready on pass B, both replacements are accepted and draw.
+            ready = true;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(unreadySubA);
+            expect(drawnSubMeshes).toContain(unreadySubB);
+
+            // 2. A one-time exception in getActiveSubMeshCandidates for a pass-skipped mesh must preserve its replacement marker.
+            camera.outputRenderTarget = outputA;
+            scene.render();
+
+            meshB.setIndices([0, 1, 2, 0, 2, 3]);
+            const retriedSubB = meshB.subMeshes[0];
+            expect(retriedSubB).not.toBe(unreadySubB);
+
+            const origGetCandidates = scene.getActiveSubMeshCandidates;
+            let throwOnce = true;
+            scene.getActiveSubMeshCandidates = (mesh) => {
+                if (mesh === meshB && throwOnce) {
+                    throwOnce = false;
+                    throw new Error("one-time candidate selector failure");
+                }
+                return origGetCandidates(mesh);
+            };
+
+            try {
+                expect(() => scene.render()).toThrow("one-time candidate selector failure");
+                expect(throwOnce).toBe(false);
+
+                // Switching to pass B retries the pending replacement and draws the new submesh.
+                camera.outputRenderTarget = outputB;
+                drawnSubMeshes.length = 0;
+                scene.render();
+                expect(drawnSubMeshes).toContain(retriedSubB);
+            } finally {
+                scene.getActiveSubMeshCandidates = origGetCandidates;
+            }
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("captures a fresh frozen submesh selection on an empty-to-populated re-freeze across render-pass switches", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("camera", new Vector3(0, 0, -5), scene);
+            const outputA = new RenderTargetTexture("emptyRefreezeA", 64, scene);
+            const outputB = new RenderTargetTexture("emptyRefreezeB", 64, scene);
+            camera.outputRenderTarget = outputA;
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("delayedMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("delayedMat", scene);
+            mesh.setEnabled(false);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // First freeze sees no active meshes.
+            scene.freezeActiveMeshes();
+            expect(scene.getActiveMeshes().length).toBe(0);
+
+            // Enable the mesh and explicitly re-freeze: full evaluation runs and must capture the new selection.
+            mesh.setEnabled(true);
+            scene.freezeActiveMeshes();
+            expect(scene.getActiveMeshes().length).toBe(1);
+
+            const drawnSubMeshes: SubMesh[] = [];
+            const origDraw = mesh._draw;
+            vi.spyOn(mesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawnSubMeshes.push(sm);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // Switching output passes must draw the newly frozen mesh rather than retaining the initial empty set.
+            camera.outputRenderTarget = outputB;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            // A subsequent re-freeze that takes the early return must keep the populated selection intact.
+            scene.freezeActiveMeshes();
+            camera.outputRenderTarget = outputA;
+            drawnSubMeshes.length = 0;
+            scene.render();
+            expect(drawnSubMeshes).toContain(mesh.subMeshes[0]);
+
+            outputA.dispose();
+            outputB.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("avoids frozen-selection scans and unrelated scene submesh mask writes on steady multi-camera pass switches", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("steadyCam1", new Vector3(0, 0, -5), scene);
+            const camera2 = new FreeCamera("steadyCam2", new Vector3(0, 0, -5), scene);
+            const outputTarget = new RenderTargetTexture("steadyPassTarget", 64, scene);
+            camera2.outputRenderTarget = outputTarget;
+            scene.activeCameras = [camera1, camera2];
+            scene.activeCamera = camera1;
+
+            const activeMesh = CreatePlane("activeSteadyMesh", { size: 1 }, scene);
+            activeMesh.material = new StandardMaterial("activeSteadyMat", scene);
+
+            const unrelatedMesh = CreatePlane("unrelatedSteadyMesh", { size: 1 }, scene);
+            unrelatedMesh.material = new StandardMaterial("unrelatedSteadyMat", scene);
+            unrelatedMesh.setEnabled(false);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+            scene.freezeActiveMeshes();
+
+            const frozenSelection = (scene as unknown as { _frozenSubMeshes: Set<SubMesh> })._frozenSubMeshes;
+            expect(frozenSelection).toBeInstanceOf(Set);
+            let selectionIterations = 0;
+            const origIterator = frozenSelection[Symbol.iterator];
+            frozenSelection[Symbol.iterator] = function (this: Set<SubMesh>) {
+                selectionIterations++;
+                return origIterator.call(this);
+            };
+
+            const unrelatedSubMesh = unrelatedMesh.subMeshes[0];
+            let unrelatedMaskValue = unrelatedSubMesh._queuedMask;
+            let unrelatedMaskWrites = 0;
+            Object.defineProperty(unrelatedSubMesh, "_queuedMask", {
+                configurable: true,
+                get: () => unrelatedMaskValue,
+                set: (value: number) => {
+                    unrelatedMaskWrites++;
+                    unrelatedMaskValue = value;
+                },
+            });
+
+            const drawPasses: number[] = [];
+            const origDraw = activeMesh._draw;
+            vi.spyOn(activeMesh, "_draw").mockImplementation(function (this: Mesh, sm: SubMesh, fillMode: number, instancesCount?: number) {
+                drawPasses.push(engine.currentRenderPassId);
+                return origDraw.call(this, sm, fillMode, instancesCount);
+            });
+
+            for (let frame = 0; frame < 3; frame++) {
+                scene.render();
+            }
+
+            expect(selectionIterations).toBe(0);
+            expect(unrelatedMaskWrites).toBe(0);
+            expect(drawPasses).toContain(camera1.renderPassId);
+            expect(drawPasses).toContain(outputTarget.renderPassId);
+
+            outputTarget.dispose();
+        } finally {
+            scene.unfreezeActiveMeshes();
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

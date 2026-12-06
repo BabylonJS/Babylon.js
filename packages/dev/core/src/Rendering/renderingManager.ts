@@ -173,6 +173,8 @@ export class RenderingManager {
         // the meshes of _replacedMeshes, and those the owner evaluates again in a refresh
         replaced: Set<AbstractMesh>;
         evaluated: Set<AbstractMesh>;
+        // optional frozen submesh selection tracked for release detection alongside queued entries (e.g. pass-skipped submeshes)
+        selection: Nullable<Set<SubMesh>>;
         // the count of the bit of the manager when the queues were last searched for released entries
         searched: number;
         // submeshes claimed by this manager's refresh in progress and their source index (kept per manager so overlapping
@@ -552,6 +554,65 @@ export class RenderingManager {
                 }
             }
         }
+        this._claimCurrentQueues();
+        const selection = this._frozen?.selection;
+        if (selection) {
+            for (const subMesh of selection) {
+                if (subMesh._isDisposed && subMesh._isRetired()) {
+                    if (this._refreshesReleases) {
+                        this._recordReleased(subMesh);
+                    }
+                } else {
+                    subMesh._queuedMask |= mask;
+                }
+            }
+        }
+    }
+
+    /**
+     * @internal
+     * Resets rendering groups for an in-place render-pass rebuild while limiting queue-mask cleanup
+     * to entries currently held by this manager's queues (avoiding full-scene scans on steady pass switches).
+     */
+    public _resetForPassRebuild(): void {
+        const clearMasks = this._refreshesReleases && !this._scene._releaseBitsShared;
+        const mask = this._releaseMask;
+        const selection = this._frozen?.selection ?? null;
+        for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
+            const group = this._renderingGroups[index];
+            if (!group) {
+                continue;
+            }
+            if (clearMasks) {
+                for (const queue of group._queues) {
+                    const data = queue.data;
+                    for (let read = 0; read < queue.length; read++) {
+                        const subMesh = data[read];
+                        if (!selection || !selection.has(subMesh)) {
+                            subMesh._queuedMask &= ~mask;
+                        }
+                    }
+                }
+            }
+            group.prepare();
+        }
+    }
+
+    /**
+     * @internal
+     * Claims release-bit ownership for the queues populated by an in-place render-pass rebuild without scanning
+     * the scene or the frozen selection.
+     */
+    public _claimRebuiltQueues(): void {
+        if (this._refreshing) {
+            this._frozen!.claimDeferred = true;
+            return;
+        }
+        this._claimCurrentQueues();
+    }
+
+    private _claimCurrentQueues(): void {
+        const mask = this._releaseMask;
         for (let index = RenderingManager.MIN_RENDERINGGROUPS; index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
             const group = this._renderingGroups[index];
             if (group) {
@@ -578,6 +639,36 @@ export class RenderingManager {
 
     /**
      * @internal
+     * Updates this manager's frozen selection for a mesh whose replacement evaluation completed,
+     * transferring release-bit ownership from removed entries to newly captured ones.
+     * @param mesh the mesh whose selection entries are replaced
+     * @param replacementCaptured the live submeshes captured by the replacement evaluation, or null if the mesh is gone
+     */
+    public _replaceFrozenSelection(mesh: AbstractMesh, replacementCaptured: Nullable<Set<SubMesh>>): void {
+        const selection = this._frozen?.selection;
+        if (!this._refreshing || !selection) {
+            return;
+        }
+        const mask = this._releaseMask;
+        const clearMask = !this._scene._releaseBitsShared;
+        for (const existing of selection) {
+            if (existing.getMesh() === mesh && (!replacementCaptured || !replacementCaptured.has(existing))) {
+                selection.delete(existing);
+                if (clearMask) {
+                    existing._queuedMask &= ~mask;
+                }
+            }
+        }
+        if (replacementCaptured) {
+            for (const added of replacementCaptured) {
+                selection.add(added);
+                added._queuedMask |= mask;
+            }
+        }
+    }
+
+    /**
+     * @internal
      * The owner of the queues froze them (frozen active meshes): from now on it refreshes them after releases instead of filling them again.
      * Records the frozen evaluation: its sources (the active meshes, in their order) and the mesh each one dispatched the submeshes of (itself, a
      * level of detail, the mesh a custom selector chose, a mirrored instance itself). The entries of a mesh have the place of its first source in
@@ -585,8 +676,9 @@ export class RenderingManager {
      * The mesh of a source is the one the evaluation recorded when it activated the source (see _recordRendered), whatever camera it selected
      * it with; the source itself if the evaluation recorded nothing.
      * @param activeMeshes the active meshes of the evaluation
+     * @param frozenSelection optional frozen submesh selection tracked for release detection alongside queued entries
      */
-    public _freezeQueues(activeMeshes: SmartArray<AbstractMesh>): void {
+    public _freezeQueues(activeMeshes: SmartArray<AbstractMesh>, frozenSelection: Nullable<Set<SubMesh>> = null): void {
         const frozen = (this._frozen ??= {
             sources: [],
             rendered: [],
@@ -594,6 +686,7 @@ export class RenderingManager {
             first: new Map(),
             replaced: new Set(),
             evaluated: new Set(),
+            selection: null,
             searched: 0,
             claimedSubMeshes: new Map(),
             changed: false,
@@ -642,6 +735,7 @@ export class RenderingManager {
         const recorded = this._recordedCount === activeMeshes.length ? this._recorded : null;
         this._recordedCount = 0;
         this._clearFrozenState();
+        frozen.selection = frozenSelection;
         this._refreshesReleases = true;
         this._recordsEvaluation = true;
         const { sources, rendered, next, first, ready, rejected } = frozen;
@@ -714,6 +808,7 @@ export class RenderingManager {
             frozen.first.clear();
             frozen.replaced.clear();
             frozen.evaluated.clear();
+            frozen.selection = null;
             frozen.claimedSubMeshes.clear();
             frozen.edgeGroups.clear();
             frozen.partial.clear();
@@ -810,6 +905,13 @@ export class RenderingManager {
                         if (subMesh._isDisposed && subMesh._isRetired()) {
                             this._recordReleased(subMesh);
                         }
+                    }
+                }
+            }
+            if (frozen.selection) {
+                for (const subMesh of frozen.selection) {
+                    if (subMesh._isDisposed && subMesh._isRetired()) {
+                        this._recordReleased(subMesh);
                     }
                 }
             }

@@ -4920,8 +4920,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
             // a render of its own: the instances it activates are not added to those the last frame registered (Mesh._preActivate)
             this.incrementRenderId();
-            const capturedFrozenSubMeshes = !this._activeMeshesFrozen ? new Set<SubMesh>() : null;
-            this._frozenSubMeshCaptureTarget = capturedFrozenSubMeshes;
             try {
                 this._evaluateActiveMeshes();
             } catch (e) {
@@ -4929,14 +4927,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                     renderingManager._unfreezeQueues();
                 }
                 throw e;
-            } finally {
-                this._frozenSubMeshCaptureTarget = null;
-            }
-            if (capturedFrozenSubMeshes) {
-                this._frozenSubMeshes = capturedFrozenSubMeshes;
             }
             if (!renderingManager._refreshesReleases) {
-                renderingManager._freezeQueues(this._activeMeshes);
+                renderingManager._freezeQueues(this._activeMeshes, this._frozenSubMeshes);
+                if (renderingManager._replacedMeshes.length > 0) {
+                    this._evaluatedReleasedSubMeshCount = -1;
+                }
                 this._captureFrozenFrustum();
             }
             this._activeMeshesFrozen = true;
@@ -5032,7 +5028,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             if (this._evaluatedReleasedSubMeshCount !== released) {
                 this._evaluatedReleasedSubMeshCount = this._dispatchReplacementSubMeshes() ? -1 : released;
             }
-            this._syncDisposedFrozenSubMeshes();
         }
 
         // Derive the pass's draw queues from the frozen submesh selection captured at freezeActiveMeshes()
@@ -5044,10 +5039,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         if (wasMaintainingState) {
             this._renderingManager.maintainStateBetweenFrames = false;
         }
-        this._renderingManager.reset();
-        if (wasMaintainingState) {
-            this._renderingManager.maintainStateBetweenFrames = true;
-        }
+        this._renderingManager._resetForPassRebuild();
         this._processedMaterials.reset();
         this._materialsRenderTargets.reset();
 
@@ -5117,8 +5109,10 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             (frozenMeshes[i] as Mesh)._freeze();
         }
 
-        if (this._activeMeshesFrozen && this._renderingManager._refreshesReleases) {
-            this._renderingManager._claimQueues();
+        if (wasMaintainingState) {
+            this._renderingManager.maintainStateBetweenFrames = true;
+        } else if (this._activeMeshesFrozen && this._renderingManager._refreshesReleases) {
+            this._renderingManager._claimRebuiltQueues();
         }
 
         this._evaluatedColorRenderPassId = this._engine.currentRenderPassId;
@@ -5195,87 +5189,99 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         // Check each mesh
         const len = meshes.length;
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
-        for (let i = 0; i < len; i++) {
-            const mesh = meshes.data[i];
-            let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
-            if (currentLOD) {
-                currentLOD[1] = -1;
-            } else {
-                currentLOD = [mesh, -1];
-                mesh._internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
-            }
-            if (mesh.isBlocked) {
-                continue;
-            }
-
-            this._totalVertices.addCount(mesh.getTotalVertices(), false);
-
-            if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {
-                continue;
-            }
-
-            mesh.computeWorldMatrix();
-
-            // Intersections
-            if (mesh.actionManager && mesh.actionManager.hasSpecificTriggers2(Constants.ACTION_OnIntersectionEnterTrigger, Constants.ACTION_OnIntersectionExitTrigger)) {
-                this._meshesForIntersections.pushNoDuplicate(mesh);
-            }
-
-            // Switch to current LOD
-            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
-            currentLOD[0] = meshToRender;
-            currentLOD[1] = this._frameId;
-            if (meshToRender === undefined || meshToRender === null) {
-                continue;
-            }
-
-            // Compute world matrix if LOD is billboard
-            if (meshToRender !== mesh && meshToRender.billboardMode !== 0) {
-                meshToRender.computeWorldMatrix();
-            }
-
-            mesh._preActivate();
-
-            if (
-                mesh.isVisible &&
-                mesh.visibility > 0 &&
-                (mesh.layerMask & this.activeCamera.layerMask) !== 0 &&
-                (this._skipFrustumClipping || mesh.alwaysSelectAsActiveMesh || mesh.isInFrustum(this._frustumPlanes))
-            ) {
-                this._activeMeshes.push(mesh);
-                this.activeCamera._activeMeshes.push(mesh);
-                if (recordsEvaluation) {
-                    this._renderingManager._recordRendered(meshToRender, this._activeMeshes.length - 1);
+        const capturedFrozenSubMeshes = recordsEvaluation ? new Set<SubMesh>() : null;
+        this._frozenSubMeshCaptureTarget = capturedFrozenSubMeshes;
+        try {
+            for (let i = 0; i < len; i++) {
+                const mesh = meshes.data[i];
+                let currentLOD = mesh._internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
+                if (currentLOD) {
+                    currentLOD[1] = -1;
+                } else {
+                    currentLOD = [mesh, -1];
+                    mesh._internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
+                }
+                if (mesh.isBlocked) {
+                    continue;
                 }
 
-                if (meshToRender !== mesh) {
-                    meshToRender._activate(this._renderId, false);
+                this._totalVertices.addCount(mesh.getTotalVertices(), false);
+
+                if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {
+                    continue;
                 }
 
-                for (const step of this._preActiveMeshStage) {
-                    step.action(mesh);
+                mesh.computeWorldMatrix();
+
+                // Intersections
+                if (mesh.actionManager && mesh.actionManager.hasSpecificTriggers2(Constants.ACTION_OnIntersectionEnterTrigger, Constants.ACTION_OnIntersectionExitTrigger)) {
+                    this._meshesForIntersections.pushNoDuplicate(mesh);
                 }
 
-                if (mesh._activate(this._renderId, false)) {
-                    if (!mesh.isAnInstance) {
-                        meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
-                    } else {
-                        if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
-                            meshToRender = mesh;
-                        }
+                // Switch to current LOD
+                let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
+                currentLOD[0] = meshToRender;
+                currentLOD[1] = this._frameId;
+                if (meshToRender === undefined || meshToRender === null) {
+                    continue;
+                }
+
+                // Compute world matrix if LOD is billboard
+                if (meshToRender !== mesh && meshToRender.billboardMode !== 0) {
+                    meshToRender.computeWorldMatrix();
+                }
+
+                mesh._preActivate();
+
+                if (
+                    mesh.isVisible &&
+                    mesh.visibility > 0 &&
+                    (mesh.layerMask & this.activeCamera.layerMask) !== 0 &&
+                    (this._skipFrustumClipping || mesh.alwaysSelectAsActiveMesh || mesh.isInFrustum(this._frustumPlanes))
+                ) {
+                    this._activeMeshes.push(mesh);
+                    this.activeCamera._activeMeshes.push(mesh);
+                    if (recordsEvaluation) {
+                        this._renderingManager._recordRendered(meshToRender, this._activeMeshes.length - 1);
                     }
-                    meshToRender._internalAbstractMeshDataInfo._isActive = true;
-                    this._activeMesh(mesh, meshToRender);
-                }
 
-                mesh._postActivate();
+                    if (meshToRender !== mesh) {
+                        meshToRender._activate(this._renderId, false);
+                    }
+
+                    for (const step of this._preActiveMeshStage) {
+                        step.action(mesh);
+                    }
+
+                    if (mesh._activate(this._renderId, false)) {
+                        if (!mesh.isAnInstance) {
+                            meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
+                        } else {
+                            if (mesh._internalAbstractMeshDataInfo._actAsRegularMesh) {
+                                meshToRender = mesh;
+                            }
+                        }
+                        meshToRender._internalAbstractMeshDataInfo._isActive = true;
+                        this._activeMesh(mesh, meshToRender);
+                    }
+
+                    mesh._postActivate();
+                }
             }
+        } finally {
+            this._frozenSubMeshCaptureTarget = null;
         }
-        if (this._renderingManager._recordsEvaluation && this._activeMeshes.length) {
-            // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
-            // evaluation on, as it dispatched, whatever its observers change after (the camera)
-            this._renderingManager._freezeQueues(this._activeMeshes);
-            this._captureFrozenFrustum();
+        if (capturedFrozenSubMeshes && this._renderingManager._recordsEvaluation) {
+            this._frozenSubMeshes = capturedFrozenSubMeshes;
+            if (this._activeMeshes.length) {
+                // evaluated to freeze, or again while frozen (the active meshes were freed by a dispose): the queues are refreshed from this
+                // evaluation on, as it dispatched, whatever its observers change after (the camera)
+                this._renderingManager._freezeQueues(this._activeMeshes, this._frozenSubMeshes);
+                if (this._renderingManager._replacedMeshes.length > 0) {
+                    this._evaluatedReleasedSubMeshCount = -1;
+                }
+                this._captureFrozenFrustum();
+            }
         }
 
         this.onAfterActiveMeshesEvaluationObservable.notifyObservers(this);
@@ -5396,27 +5402,12 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                         this._frozenSubMeshCaptureTarget = null;
                     }
                     manager._endMeshReplacement(mesh, drawsItself, false);
-                    if (this._frozenSubMeshes && replacementCaptured) {
-                        // Prune only submeshes no longer attached to `mesh` (disposed/replaced) so surviving
-                        // entries merely skipped by a pass's material override remain in the frozen selection.
-                        for (const existing of this._frozenSubMeshes) {
-                            if (existing.getMesh() === mesh && (!mesh.subMeshes || mesh.subMeshes.indexOf(existing) === -1)) {
-                                this._frozenSubMeshes.delete(existing);
-                            }
-                        }
-                        for (const added of replacementCaptured) {
-                            this._frozenSubMeshes.add(added);
-                        }
+                    if (replacementCaptured) {
+                        manager._replaceFrozenSelection(mesh, replacementCaptured);
                     }
                 } else if (!drawn) {
                     manager._replaceMesh(mesh);
-                    if (this._frozenSubMeshes) {
-                        for (const existing of this._frozenSubMeshes) {
-                            if (existing.getMesh() === mesh) {
-                                this._frozenSubMeshes.delete(existing);
-                            }
-                        }
-                    }
+                    manager._replaceFrozenSelection(mesh, null);
                 }
             }
         } catch (error) {
@@ -5518,59 +5509,6 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
         } finally {
             mutableBounds.boundingBox = savedBox;
             mutableBounds.boundingSphere = savedSphere;
-        }
-    }
-
-    private _syncDisposedFrozenSubMeshes(): void {
-        const frozenSubMeshes = this._frozenSubMeshes;
-        if (!frozenSubMeshes || frozenSubMeshes.size === 0) {
-            return;
-        }
-        let replacedMeshes: Set<AbstractMesh> | null = null;
-        for (const subMesh of frozenSubMeshes) {
-            if (subMesh._isDisposed) {
-                frozenSubMeshes.delete(subMesh);
-                const mesh = subMesh.getMesh();
-                if (mesh && !mesh.isDisposed()) {
-                    (replacedMeshes ??= new Set<AbstractMesh>()).add(mesh);
-                }
-            }
-        }
-        if (!replacedMeshes) {
-            return;
-        }
-        const frustumPlanes = this._frozenFrustumPlanes;
-        for (const mesh of replacedMeshes) {
-            if (!mesh.subMeshes || mesh.subMeshes.length === 0) {
-                continue;
-            }
-            RenderingManager._SyncReplacementBounds(mesh);
-            const subMeshes = this.getActiveSubMeshCandidates(mesh);
-            const len = subMeshes.length;
-            const forcePush =
-                mesh.hasInstances ||
-                mesh.isAnInstance ||
-                this.dispatchAllSubMeshesOfActiveMeshes ||
-                this._skipFrustumClipping ||
-                this._activeMeshesFrozenButKeepClipping ||
-                mesh.alwaysSelectAsActiveMesh ||
-                !frustumPlanes ||
-                len === 1;
-            const transformMesh = mesh._masterMesh ?? mesh;
-            const currentWorldMatrix = transformMesh.worldMatrixFromCache;
-            const frozenWorldMatrix = !forcePush ? (this._frozenMeshWorldMatrices?.get(mesh) ?? null) : null;
-            const useFrozenWorldSpace = !!frozenWorldMatrix && !frozenWorldMatrix.equals(currentWorldMatrix);
-            for (let i = 0; i < len; i++) {
-                const subMesh = subMeshes.data[i];
-                const inFrustum = forcePush
-                    ? true
-                    : useFrozenWorldSpace && frustumPlanes
-                      ? this._isSubMeshInFrozenWorldFrustum(subMesh, mesh, frustumPlanes, frozenWorldMatrix)
-                      : subMesh.isInFrustum(frustumPlanes);
-                if (inFrustum) {
-                    frozenSubMeshes.add(subMesh);
-                }
-            }
         }
     }
 
