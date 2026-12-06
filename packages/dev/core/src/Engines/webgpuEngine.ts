@@ -12,6 +12,7 @@ import "./AbstractEngine/abstractEngine.renderPass";
 import "./AbstractEngine/abstractEngine.texture";
 import "./AbstractEngine/abstractEngine.loadFile";
 import "./AbstractEngine/abstractEngine.textureLoaders";
+import "./AbstractEngine/abstractEngine.lazyClear";
 import "../Audio/audioEngine";
 import "./WebGPU/Extensions/engine.alpha";
 import "./WebGPU/Extensions/engine.alphaToCoverage";

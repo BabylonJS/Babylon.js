@@ -56,6 +56,18 @@ export interface IDiagnosticInfo {
     column: number;
 }
 
+export interface IRunOptions {
+    /** Skip TypeScript diagnostics for this run (e.g. initial snippet hydration). */
+    skipDiagnostics?: boolean;
+}
+
+export interface IGetRunnableOptions extends IRunOptions {
+    /** Returns false once the requesting run has been superseded or has failed. */
+    isRunActive?: () => boolean;
+    /** Optional abort signal to cancel in-flight compilation when runnable preparation times out or fails. */
+    signal?: AbortSignal;
+}
+
 /**
  * The Inspector v2 UMD module shape, combining its legacy and main exports.
  */
@@ -69,7 +81,7 @@ export class GlobalState {
     public currentCode!: string;
 
     // eslint-disable-next-line @typescript-eslint/naming-convention
-    public getRunnable: () => Promise<V2Runner> = async () => {
+    public getRunnable: (options?: IGetRunnableOptions) => Promise<V2Runner> = async () => {
         throw new Error("Must be set in runtime");
     };
     public getDiagnostics: () => IDiagnosticInfo[] = () => [];
@@ -104,7 +116,7 @@ export class GlobalState {
     public onActiveEditorChangedObservable: Observable<void> = new Observable<void>();
 
     public onEngineChangedObservable = new Observable<string | void>();
-    public onRunRequiredObservable = new Observable<void>();
+    public onRunRequiredObservable = new Observable<IRunOptions | void>();
     public onRunExecutedObservable = new Observable<void>();
     public onSavedObservable = new Observable<void>();
     public onNewRequiredObservable = new Observable<void>();

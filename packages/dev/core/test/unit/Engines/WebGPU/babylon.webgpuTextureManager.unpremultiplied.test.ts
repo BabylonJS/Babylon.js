@@ -260,6 +260,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             releaseBuffer: vi.fn(),
         };
         const manager = Object.create(WebGPUTextureManager.prototype) as any;
+        manager._engine = engine;
         manager._device = fakeDevice;
         manager._bufferManager = fakeBufferManager;
         manager._enabledExtensions = [];
@@ -309,6 +310,7 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
             releaseBuffer: vi.fn(),
         };
         const manager = Object.create(WebGPUTextureManager.prototype) as any;
+        manager._engine = engine;
         manager._device = fakeDevice;
         manager._bufferManager = fakeBufferManager;
         manager._enabledExtensions = [];

@@ -129,6 +129,7 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         format: number = Constants.TEXTUREFORMAT_DEPTH32_FLOAT,
         label?: string
     ): InternalTexture {
+        this._flushLazyClear();
         if (this._depthStencilBuffer) {
             const engine = this._engine as ThinEngine;
             // Dispose previous depth/stencil render buffers and clear the corresponding attachment.
@@ -307,9 +308,13 @@ export class WebGLRenderTargetWrapper extends RenderTargetWrapper {
         const gl = this._context;
         gl.bindFramebuffer(gl.FRAMEBUFFER, currentFramebuffer);
         engine._currentFramebuffer = currentFramebuffer;
+        if (engine._lazyClearPending) {
+            engine._updateLazyClearArmed();
+        }
     }
 
     public override dispose(disposeOnlyFramebuffers = this._disposeOnlyFramebuffers): void {
+        this._flushLazyClear();
         const gl = this._context;
 
         if (!disposeOnlyFramebuffers) {
