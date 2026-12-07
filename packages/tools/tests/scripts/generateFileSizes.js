@@ -15,9 +15,15 @@ for (const key in flags) {
 // their percentage headroom, so any single PR that grows them past the cap
 // fails the build. The thin engine is the strictest: it may not grow by more
 // than 2 KB in a single PR.
+// The percentage thresholds compare against the last release (production CDN),
+// but the caps compare against the latest master build. Otherwise all growth
+// merged since the last release counts against every PR.
 const absoluteGrowthCaps = {
     thinEngineOnly: 2000,
 };
+
+const releaseBaselineUrl = "https://cdn.babylonjs.com/fileSizes.json";
+const masterBaselineUrl = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/heads/master/fileSizes.json";
 
 const sizes = {};
 glob.globSync("./dist/*").forEach((file) => {
@@ -50,68 +56,116 @@ glob.globSync("./dist/*").forEach((file) => {
 
 writeFileSync("./dist/fileSizes.json", JSON.stringify(sizes, null, 2));
 
-// download file sizes from the cdn
 const https = require("https");
-const { read } = require("fs");
-https.get("https://cdn.babylonjs.com/fileSizes.json", (res) => {
-    let data = "";
-    res.on("data", (chunk) => {
-        data += chunk;
-    });
-    res.on("end", () => {
-        const fileSizes = JSON.parse(data);
-        let error = false;
-        // compare file sizes. Therer are two use-cases. One is the legacy case where we have a single file and the key ends in .js
-        // The other is the new case where we have two files, one for the main and one for the async. The key is just the test case with two entries: main and async
-        for (const filename in fileSizes) {
-            const caseName = filename.replace(".js", "");
-            if (!sizes[caseName]) {
-                console.log(`##[warn] Case ${caseName} not found in the new file sizes`);
-                continue;
-            }
-            const currentMainSize = sizes[caseName].main;
-            const currentAsyncSize = sizes[caseName].async;
-            let loadedMainSize = -1;
-            let loadedAsyncSize = -1;
-            if (filename.endsWith(".js")) {
-                loadedMainSize = fileSizes[filename];
-            } else {
-                loadedMainSize = fileSizes[filename].main;
-                loadedAsyncSize = fileSizes[filename].async;
-            }
-            if (loadedMainSize < currentMainSize) {
-                const errorThreshold = Number.parseFloat(process.env.errorThreshold || "1.1");
-                const warningThreshold = Number.parseFloat(process.env.warningThreshold || "1.05");
-                const growth = currentMainSize - loadedMainSize;
-                const absoluteCap = absoluteGrowthCaps[caseName];
-                if (absoluteCap !== undefined && growth > absoluteCap) {
-                    // This case has a hard per-PR byte budget that is stricter than the percentage thresholds.
-                    console.log(
-                        `##[error] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize} - grew ${growth} bytes, more than the ${absoluteCap} byte cap for this case`
-                    );
-                    error = true;
-                } else if (currentMainSize > loadedMainSize * errorThreshold) {
-                    console.log(
-                        `##[error] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize} - more than ${Math.floor((errorThreshold - 1) * 100)}%`
-                    );
-                    error = true;
-                } else if (currentMainSize > loadedMainSize * warningThreshold) {
-                    console.log(
-                        `##[warn] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize} - more than ${Math.floor((warningThreshold - 1) * 100)}%`
-                    );
-                } else {
-                    console.log(`##[info] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize}`);
+
+function fetchJson(url) {
+    return new Promise((resolve, reject) => {
+        https
+            .get(url, (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    reject(new Error(`GET ${url} returned ${res.statusCode}`));
+                    return;
                 }
+                let data = "";
+                res.on("data", (chunk) => {
+                    data += chunk;
+                });
+                res.on("end", () => {
+                    try {
+                        resolve(JSON.parse(data));
+                    } catch (e) {
+                        reject(new Error(`Invalid JSON from ${url}: ${e.message}`));
+                    }
+                });
+            })
+            .on("error", reject);
+    });
+}
+
+// Two formats exist. The legacy one has a single file per case, keyed by "<case>.js".
+// The current one is keyed by the case name, with a main and an async entry.
+function getBaselineSizes(fileSizes, filename) {
+    if (filename.endsWith(".js")) {
+        return { main: fileSizes[filename], async: -1 };
+    }
+    return { main: fileSizes[filename].main, async: fileSizes[filename].async };
+}
+
+async function compareFileSizesAsync() {
+    const [releaseResult, masterResult] = await Promise.allSettled([fetchJson(releaseBaselineUrl), fetchJson(masterBaselineUrl)]);
+    if (releaseResult.status === "rejected") {
+        throw releaseResult.reason;
+    }
+    const fileSizes = releaseResult.value;
+    let masterFileSizes = null;
+    if (masterResult.status === "fulfilled") {
+        masterFileSizes = masterResult.value;
+    } else {
+        console.log(`##[warn] Could not load the master file sizes (${masterResult.reason.message}); growth caps use the release file sizes`);
+    }
+
+    let error = false;
+    for (const filename in fileSizes) {
+        const caseName = filename.replace(".js", "");
+        if (!sizes[caseName]) {
+            console.log(`##[warn] Case ${caseName} not found in the new file sizes`);
+            continue;
+        }
+        const currentMainSize = sizes[caseName].main;
+        const currentAsyncSize = sizes[caseName].async;
+        const { main: loadedMainSize, async: loadedAsyncSize } = getBaselineSizes(fileSizes, filename);
+
+        const absoluteCap = absoluteGrowthCaps[caseName];
+        if (absoluteCap !== undefined) {
+            const capBaselineSize = masterFileSizes?.[caseName] ? masterFileSizes[caseName].main : loadedMainSize;
+            const capBaselineName = masterFileSizes?.[caseName] ? "master" : "release";
+            const growth = currentMainSize - capBaselineSize;
+            if (growth > absoluteCap) {
+                // This case has a hard per-PR byte budget that is stricter than the percentage thresholds.
+                console.log(
+                    `##[error] File size for ${filename} has increased from ${capBaselineSize} (${capBaselineName}) to ${currentMainSize} - grew ${growth} bytes, more than the ${absoluteCap} byte cap for this case`
+                );
+                error = true;
             } else {
-                console.log(`##[info] File size for ${filename} has decreased from ${loadedMainSize} to ${currentMainSize}`);
-            }
-            // just warn about async for now
-            if (loadedAsyncSize && currentAsyncSize && loadedAsyncSize !== -1 && loadedAsyncSize < currentAsyncSize) {
-                console.log(`##[warn] File size for ${filename} async has increased from ${loadedAsyncSize} to ${currentAsyncSize}`);
+                console.log(`##[info] File size for ${filename} changed by ${growth} bytes compared to ${capBaselineName} (cap: ${absoluteCap} bytes)`);
             }
         }
-        if (error) {
+
+        if (loadedMainSize < currentMainSize) {
+            const errorThreshold = Number.parseFloat(process.env.errorThreshold || "1.1");
+            const warningThreshold = Number.parseFloat(process.env.warningThreshold || "1.05");
+            if (currentMainSize > loadedMainSize * errorThreshold) {
+                console.log(
+                    `##[error] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize} - more than ${Math.floor((errorThreshold - 1) * 100)}%`
+                );
+                error = true;
+            } else if (currentMainSize > loadedMainSize * warningThreshold) {
+                console.log(
+                    `##[warn] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize} - more than ${Math.floor((warningThreshold - 1) * 100)}%`
+                );
+            } else {
+                console.log(`##[info] File size for ${filename} has increased from ${loadedMainSize} to ${currentMainSize}`);
+            }
+        } else {
+            console.log(`##[info] File size for ${filename} has decreased from ${loadedMainSize} to ${currentMainSize}`);
+        }
+        // just warn about async for now
+        if (loadedAsyncSize && currentAsyncSize && loadedAsyncSize !== -1 && loadedAsyncSize < currentAsyncSize) {
+            console.log(`##[warn] File size for ${filename} async has increased from ${loadedAsyncSize} to ${currentAsyncSize}`);
+        }
+    }
+    return !error;
+}
+
+compareFileSizesAsync().then(
+    (passed) => {
+        if (!passed) {
             process.exit(1);
         }
-    });
-});
+    },
+    (e) => {
+        console.log(`##[error] ${e.message}`);
+        process.exit(1);
+    }
+);
