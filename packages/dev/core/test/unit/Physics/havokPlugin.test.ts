@@ -4,7 +4,7 @@ import { Observable } from "core/Misc/observable";
 import { type TransformNode } from "core/Meshes/transformNode";
 import { type IBasePhysicsCollisionEvent, type IPhysicsCollisionEvent, PhysicsEventType, PhysicsMotionType, PhysicsPrestepType } from "core/Physics/v2/IPhysicsEnginePlugin";
 import { HavokPlugin } from "core/Physics/v2/Plugins/havokPlugin";
-import { type PhysicsBody } from "core/Physics/v2/physicsBody";
+import { PhysicsBody } from "core/Physics/v2/physicsBody";
 import { PhysicsRaycastResult } from "core/Physics/physicsRaycastResult";
 import { ProximityCastResult } from "core/Physics/proximityCastResult";
 import { ShapeCastResult } from "core/Physics/shapeCastResult";
@@ -76,6 +76,20 @@ function createBody(worldRegion: TestWorldRegion, bodyId: bigint = 1n): PhysicsB
         _pluginData: { hpBodyId: [bodyId], worldRegion },
         _pluginDataInstances: [],
     } as unknown as PhysicsBody;
+}
+
+// Gives the body the real dispose() of PhysicsBody, which removes it from the plugin and releases it.
+function makeDisposable(plugin: HavokPlugin, body: PhysicsBody): PhysicsBody {
+    return Object.assign(Object.setPrototypeOf(body, PhysicsBody.prototype) as PhysicsBody, {
+        _isDisposed: false,
+        _collisionCBEnabled: false,
+        _collisionEndedCBEnabled: false,
+        _nodeDisposeObserver: null,
+        _physicsEngine: { removeBody: vi.fn() },
+        _physicsPlugin: plugin,
+        transformNode: {},
+        shape: null,
+    });
 }
 
 describe("HavokPlugin world region configuration", () => {
@@ -298,7 +312,7 @@ describe("HavokPlugin per-body collision observables", () => {
         event[2] = 1;
         event[18] = 2;
         hknp.HP_World_GetCollisionEvents.mockReturnValue([0, eventAddress]);
-        Object.assign(hknp, { EventType: eventType, HEAPU8: { buffer }, HP_World_GetNextCollisionEvent: vi.fn(() => 0) });
+        Object.assign(hknp, { EventType: eventType, HEAPU8: { buffer }, HP_Body_Release: vi.fn(), HP_World_GetNextCollisionEvent: vi.fn(() => 0) });
         const onCollisionObservable = new Observable<IPhysicsCollisionEvent>();
         const onCollisionEndedObservable = new Observable<IBasePhysicsCollisionEvent>();
         Object.assign(plugin, { world: region.world, onCollisionObservable, onCollisionEndedObservable, _tmpVec3: [new Vector3()] });
@@ -348,9 +362,10 @@ describe("HavokPlugin per-body collision observables", () => {
         ["finished", eventType.COLLISION_FINISHED.value, (plugin: HavokPlugin, body: PhysicsBody) => plugin.getCollisionEndedObservable(body)],
     ] as const;
 
-    it.each(bodyObservables)("does not notify a body that the observer of the other body removes (%s event)", (_, nativeType, getObservable) => {
+    it.each(bodyObservables)("does not notify a body that the observer of the other body disposes (%s event)", (_, nativeType, getObservable) => {
         const { plugin, bodyA, bodyB } = createCollision(nativeType);
-        const onA = vi.fn(() => plugin.removeBody(bodyB));
+        makeDisposable(plugin, bodyB);
+        const onA = vi.fn(() => bodyB.dispose());
         const onB = vi.fn();
         getObservable(plugin, bodyA).add(onA);
         getObservable(plugin, bodyB).add(onB);
