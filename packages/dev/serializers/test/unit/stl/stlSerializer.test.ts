@@ -76,14 +76,14 @@ describe("STLExport", () => {
         expect(delimiterLines).toEqual(["solid Panel Left", "endsolid Panel Left", "solid Panel Right", "endsolid Panel Right"]);
     });
 
-    it("preserves distinct full labels when facet appears without facet data", () => {
-        const left = CreateTriangleMesh("Bracket faceted left", scene);
-        const right = CreateTriangleMesh("Bracket faceted right", scene);
+    it.each(["Bracket faceted", "Bracket faceted vertex", "Bracket faceted normal"])("preserves distinct full labels for %s without facet data", (prefix) => {
+        const left = CreateTriangleMesh(`${prefix} left`, scene);
+        const right = CreateTriangleMesh(`${prefix} right`, scene);
 
         const stl = STLExport.CreateSTL([left, right], false, "out", false, false, true, false, true) as string;
         const delimiterLines = stl.split("\r\n").filter((line) => line.startsWith("solid ") || line.startsWith("endsolid "));
 
-        expect(delimiterLines).toEqual(["solid Bracket faceted left", "endsolid Bracket faceted left", "solid Bracket faceted right", "endsolid Bracket faceted right"]);
+        expect(delimiterLines).toEqual([`solid ${prefix} left`, `endsolid ${prefix} left`, `solid ${prefix} right`, `endsolid ${prefix} right`]);
     });
 
     it("keeps label text containing facet keywords out of imported triangle normals", () => {

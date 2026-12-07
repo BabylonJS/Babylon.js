@@ -3,6 +3,11 @@ import { InstancedMesh } from "core/Meshes/instancedMesh";
 import { VertexBuffer } from "core/Buffers/buffer";
 import { Vector3 } from "core/Maths/math.vector";
 
+const FacetNormalPattern =
+    /normal[\s]+([-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/;
+const FacetVertexPattern =
+    /vertex[\s]+([-+]?[0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[\s]+([-+]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/;
+
 function GetSafeSolidName(rawName: string): string {
     if (!rawName) {
         return "";
@@ -29,9 +34,8 @@ function GetSafeSolidName(rawName: string): string {
     }
     const suffix = rawName.substring(firstSpace);
     const facetIndex = suffix.indexOf("facet");
-    const hasFacetData =
-        facetIndex !== -1 &&
-        (suffix.indexOf("normal", facetIndex + 5) !== -1 || suffix.indexOf("vertex", facetIndex + 5) !== -1 || suffix.indexOf("endfacet", facetIndex + 5) !== -1);
+    const facetSuffix = facetIndex !== -1 ? suffix.substring(facetIndex + 5) : "";
+    const hasFacetData = facetIndex !== -1 && (FacetNormalPattern.test(facetSuffix) || FacetVertexPattern.test(facetSuffix));
     if (suffix.indexOf("solid ") !== -1 || suffix.indexOf("endsolid") !== -1 || hasFacetData) {
         return rawName.substring(0, firstSpace);
     }
