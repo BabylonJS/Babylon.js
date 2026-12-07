@@ -3118,6 +3118,22 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             expect(targetWorldM[13]).toBeCloseTo(2);
             expect(targetWorldM[14]).toBeCloseTo(0);
 
+            // An in-place position edit during onBeforeDrawPhaseObservable (same renderId, dirtying only the vector)
+            // must be reflected in the billboard LOD's submitted transform without clobbering targetMesh.
+            packedBySubMesh.length = 0;
+            scene.onBeforeDrawPhaseObservable.addOnce(() => {
+                inst.position.x = 12;
+            });
+            scene.render();
+            expect(packedBySubMesh).toHaveLength(2);
+            for (const entry of packedBySubMesh) {
+                expect(entry.slot0Tx).toBeCloseTo(-4);
+                expect(entry.slot0Ty).toBeCloseTo(2);
+                expect(entry.slot1Tx).toBeCloseTo(12);
+                expect(entry.slot1Ty).toBeCloseTo(-3);
+            }
+            expect(targetMesh.getWorldMatrix().m[12]).toBeCloseTo(-4);
+
             inst.dispose();
         } finally {
             vi.restoreAllMocks();
@@ -3137,7 +3153,7 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             const sourceMesh = CreatePlane("overrideSource", { size: 1 }, scene);
             sourceMesh.material = new StandardMaterial("overrideSourceMat", scene);
-            sourceMesh.isVisible = false;
+            sourceMesh.isVisible = true;
 
             class CustomWorldInstancedMesh extends InstancedMesh {
                 public customWorldMatrix = Matrix.Translation(11, -6, 3);
@@ -3160,21 +3176,69 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
 
             await vi.waitFor(() => expect(scene.isReady()).toBe(true));
 
-            // Hardware-instanced draw path: packed buffer must receive the overridden world matrices.
+            // Hardware-instanced draw path: packed buffer must receive the overridden world matrices (slot 0 is sourceMesh).
             scene.render();
             const storage = (sourceMesh as any)._instanceDataStorage.dataStorageRenderPass;
-            expect(storage.instancesData[12]).toBeCloseTo(11);
-            expect(storage.instancesData[13]).toBeCloseTo(-6);
-            expect(storage.instancesData[14]).toBeCloseTo(3);
-            expect(storage.instancesData[16 + 12]).toBeCloseTo(-9);
-            expect(storage.instancesData[16 + 13]).toBeCloseTo(4);
-            expect(storage.instancesData[16 + 14]).toBeCloseTo(2);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(11);
+            expect(storage.instancesData[16 + 13]).toBeCloseTo(-6);
+            expect(storage.instancesData[16 + 14]).toBeCloseTo(3);
+            expect(storage.instancesData[32 + 12]).toBeCloseTo(-9);
+            expect(storage.instancesData[32 + 13]).toBeCloseTo(4);
+            expect(storage.instancesData[32 + 14]).toBeCloseTo(2);
 
-            // Updating the custom matrix on a frozen source mesh must be picked up by _havePackedInstanceInputsChanged.
-            sourceMesh.freezeWorldMatrix();
+            // Updating the custom matrix before freezing active meshes must be picked up on the frozen batch's first draw.
             instDirect.customWorldMatrix = Matrix.Translation(15, 0, 0);
+            scene.freezeActiveMeshes();
+            await vi.waitFor(() => expect((sourceMesh as any)._instanceDataStorage.isFrozen).toBe(true));
             scene.render();
-            expect(storage.instancesData[12]).toBeCloseTo(15);
+            expect(storage._packedInFrozenMode).toBe(true);
+            expect(storage.instancesData[16 + 12]).toBeCloseTo(15);
+            scene.unfreezeActiveMeshes();
+
+            // An override that uses super.getWorldMatrix() must resolve against the explicit draw mesh (sourceMesh)
+            // rather than a stale billboard _currentLOD left behind by another camera.
+            const sideCam = new FreeCamera("overrideSideCam", new Vector3(10, 0, 0), scene);
+            sideCam.setTarget(Vector3.Zero());
+            const billboardLod = CreatePlane("overrideBillboardLod", { size: 1 }, scene);
+            billboardLod.material = sourceMesh.material;
+            billboardLod.billboardMode = Mesh.BILLBOARDMODE_ALL;
+            billboardLod.isVisible = false;
+            const superSource = CreatePlane("overrideSuperSource", { size: 1 }, scene);
+            superSource.material = sourceMesh.material;
+            superSource.isVisible = false;
+
+            class SuperUsingInstancedMesh extends InstancedMesh {
+                private _offsetWorld = new Matrix();
+
+                public override getWorldMatrix(): Matrix {
+                    const base = super.getWorldMatrix();
+                    this._offsetWorld.copyFrom(base);
+                    this._offsetWorld.setTranslationFromFloats(base.m[12] + 10, base.m[13], base.m[14]);
+                    return this._offsetWorld;
+                }
+            }
+
+            const superInst = new SuperUsingInstancedMesh("overrideSuperLodInst", superSource);
+            superInst.position.set(3, 0, 0);
+            // Simulate a stale billboard _currentLOD cached by another camera while drawing on superSource.
+            (superInst as any)._currentLOD = billboardLod;
+            scene.activeCamera = sideCam;
+            scene.customLODSelector = (mesh) => (mesh === superInst ? superSource : mesh);
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.render();
+            const superData: Float32Array = (superSource as any)._instanceDataStorage.dataStorageRenderPass.instancesData;
+            // Non-billboard identity rotation from superSource + custom +10 X offset (tx = 13).
+            expect(Math.abs(superData[0])).toBeGreaterThan(0.99);
+            expect(Math.abs(superData[2])).toBeLessThan(0.01);
+            expect(superData[12]).toBeCloseTo(13);
+
+            scene.customLODSelector = null as any;
+            scene.activeCamera = camera;
+            superInst.dispose();
+            superSource.dispose();
+            billboardLod.dispose();
+            sideCam.dispose();
 
             // Fallback (non-hardware-instanced) draw path must also submit the overridden matrices.
             engine.getCaps().instancedArrays = false;
@@ -3207,6 +3271,100 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
         } finally {
             vi.restoreAllMocks();
             scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("keeps alternate-LOD packed-instance unlinking safe across nested scene repacks and throwing world-matrix getters", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene1 = new Scene(engine);
+        const scene2 = new Scene(engine);
+        try {
+            const cam1 = new FreeCamera("nestedCam1", new Vector3(0, 0, -5), scene1);
+            cam1.setTarget(Vector3.Zero());
+            scene1.activeCamera = cam1;
+
+            const cam2 = new FreeCamera("nestedCam2", new Vector3(0, 0, -5), scene2);
+            cam2.setTarget(Vector3.Zero());
+            scene2.activeCamera = cam2;
+
+            const isTracking = (inst: any, mesh: Mesh): boolean => inst._packedAlternateMesh === mesh || !!inst._packedAlternateMeshes?.has(mesh);
+
+            const makePair = (scene: Scene, prefix: string) => {
+                const src = CreatePlane(`${prefix}Src`, { size: 1 }, scene);
+                src.material = new StandardMaterial(`${prefix}SrcMat`, scene);
+                src.isVisible = false;
+                const alt = CreatePlane(`${prefix}Alt`, { size: 1 }, scene);
+                alt.material = new StandardMaterial(`${prefix}AltMat`, scene);
+                alt.isVisible = false;
+                return { src, alt };
+            };
+
+            const { src: src1, alt: alt1 } = makePair(scene1, "outer");
+            const { src: src2, alt: alt2 } = makePair(scene2, "inner");
+
+            let triggerNestedRender = false;
+            let throwOnGetWorld = false;
+            class ReentrantInstancedMesh extends InstancedMesh {
+                public override getWorldMatrix(): Matrix {
+                    if (throwOnGetWorld) {
+                        throw new Error("boom in getWorldMatrix");
+                    }
+                    if (triggerNestedRender) {
+                        triggerNestedRender = false;
+                        scene2.render();
+                    }
+                    return super.getWorldMatrix();
+                }
+            }
+
+            const outerA = src1.createInstance("outerA");
+            const outerB = new ReentrantInstancedMesh("outerB", src1);
+            const innerA = src2.createInstance("innerA");
+            const innerB = src2.createInstance("innerB");
+
+            let outerAOnAlt = true;
+            let innerAOnAlt = true;
+            scene1.customLODSelector = (mesh) => (mesh === outerB || (mesh === outerA && outerAOnAlt) ? alt1 : mesh);
+            scene2.customLODSelector = (mesh) => (mesh === innerB || (mesh === innerA && innerAOnAlt) ? alt2 : mesh);
+
+            await vi.waitFor(() => expect(scene1.isReady() && scene2.isReady()).toBe(true));
+
+            // Frame 1: warm both alternate LOD meshes with A and B.
+            scene1.render();
+            scene2.render();
+            expect(isTracking(outerA, alt1)).toBe(true);
+            expect(isTracking(outerB, alt1)).toBe(true);
+            expect(isTracking(innerA, alt2)).toBe(true);
+            expect(isTracking(innerB, alt2)).toBe(true);
+
+            // Frame 2: drop A from both alternate LODs, and render scene2 from inside outerB.getWorldMatrix() during alt1's repack.
+            outerAOnAlt = false;
+            innerAOnAlt = false;
+            triggerNestedRender = true;
+            expect(() => scene1.render()).not.toThrow();
+            expect(isTracking(outerA, alt1)).toBe(false);
+            expect(isTracking(outerB, alt1)).toBe(true);
+            expect(isTracking(innerA, alt2)).toBe(false);
+            expect(isTracking(innerB, alt2)).toBe(true);
+
+            // Frame 3: throwing getter during repack must leave packed state cleanly cleared and unlink outerB.
+            throwOnGetWorld = true;
+            expect(() => scene1.render()).toThrow("boom in getWorldMatrix");
+            const alt1Storage = (alt1 as any)._instanceDataStorage.dataStorageRenderPass;
+            expect(alt1Storage._packedInstances?.length ?? 0).toBe(0);
+            expect(alt1Storage._packedEpoch).toBe(0);
+            expect(isTracking(outerB, alt1)).toBe(false);
+
+            outerA.dispose();
+            outerB.dispose();
+            innerA.dispose();
+            innerB.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene1.dispose();
+            scene2.dispose();
             engine.dispose();
         }
     });

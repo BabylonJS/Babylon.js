@@ -307,7 +307,6 @@ const MeshCreationOptions: MeshCreationOptions = {
  */
 export class Mesh extends AbstractMesh implements IGetSetVerticesData {
     // Consts
-    private static _TmpPreviousPackedInstances: Array<InstancedMesh> = [];
 
     /**
      * Mesh side orientation : usually the external or front surface
@@ -2527,57 +2526,78 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);
                 const packedFlags = instanceStorage._packedMatrixFlags ?? (instanceStorage._packedMatrixFlags = []);
-                let previousPackedCount = 0;
+                let previousPacked: Nullable<Array<InstancedMesh>> = null;
                 if (this._instanceDataStorage._trackedAlternateInstances && packedInstances.length > 0) {
-                    previousPackedCount = packedInstances.length;
-                    const tmpPrevious = Mesh._TmpPreviousPackedInstances;
-                    tmpPrevious.length = previousPackedCount;
-                    for (let i = 0; i < previousPackedCount; i++) {
-                        tmpPrevious[i] = packedInstances[i];
-                    }
+                    previousPacked = packedInstances.slice();
                 }
-                packedInstances.length = visibleInstanceCount;
-                packedFlags.length = visibleInstanceCount;
                 const packedEpoch = visibleInstanceCount > 0 ? ++_NextPackedInstancesEpoch : 0;
-                instanceStorage._packedEpoch = packedEpoch;
-                instanceStorage._packedInstanceLookup = null;
+                let writtenCount = 0;
+                let packSucceeded = false;
+                try {
+                    packedInstances.length = visibleInstanceCount;
+                    packedFlags.length = visibleInstanceCount;
+                    instanceStorage._packedEpoch = packedEpoch;
+                    instanceStorage._packedInstanceLookup = null;
 
-                for (let instanceIndex = 0; instanceIndex < visibleInstances.length; instanceIndex++) {
-                    const instance = visibleInstances[instanceIndex];
-                    const matrix = instance._getWorldMatrixForLOD(this);
-                    packedInstances[instanceIndex] = instance;
-                    instance._packedInstancesEpoch = packedEpoch;
-                    if (this !== instance.sourceMesh) {
-                        instance._trackPackedAlternateMesh(this);
-                    }
-                    packedFlags[instanceIndex] = matrix.updateFlag;
-                    matrix.copyToArray(instanceStorage.instancesData, offset);
-
-                    if (this._scene.needsPreviousWorldMatrices) {
-                        if (!instance._previousWorldMatrix) {
-                            instance._previousWorldMatrix = matrix.clone();
-                            instance._previousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
-                        } else {
-                            instance._previousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
-                            instance._previousWorldMatrix.copyFrom(matrix);
+                    for (let instanceIndex = 0; instanceIndex < visibleInstances.length; instanceIndex++) {
+                        const instance = visibleInstances[instanceIndex];
+                        const matrix = instance._getWorldMatrixForLOD(this);
+                        packedInstances[instanceIndex] = instance;
+                        writtenCount = instanceIndex + 1;
+                        instance._packedInstancesEpoch = packedEpoch;
+                        if (this !== instance.sourceMesh) {
+                            instance._trackPackedAlternateMesh(this);
                         }
+                        packedFlags[instanceIndex] = matrix.updateFlag;
+                        matrix.copyToArray(instanceStorage.instancesData, offset);
+
+                        if (this._scene.needsPreviousWorldMatrices) {
+                            if (!instance._previousWorldMatrix) {
+                                instance._previousWorldMatrix = matrix.clone();
+                                instance._previousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
+                            } else {
+                                instance._previousWorldMatrix.copyToArray(instanceStorage.instancesPreviousData, offset);
+                                instance._previousWorldMatrix.copyFrom(matrix);
+                            }
+                        }
+
+                        // Apply floatingOriginOffset to underlying data sent to buffer.
+                        // Subtract from Float64 source to preserve precision at large coordinates.
+                        const matrixM = matrix.asArray();
+                        instanceStorage.instancesData[offset + 12] = matrixM[12] - floatingOriginOffset.x;
+                        instanceStorage.instancesData[offset + 13] = matrixM[13] - floatingOriginOffset.y;
+                        instanceStorage.instancesData[offset + 14] = matrixM[14] - floatingOriginOffset.z;
+
+                        offset += 16;
+                        instancesCount++;
                     }
-
-                    // Apply floatingOriginOffset to underlying data sent to buffer.
-                    // Subtract from Float64 source to preserve precision at large coordinates.
-                    const matrixM = matrix.asArray();
-                    instanceStorage.instancesData[offset + 12] = matrixM[12] - floatingOriginOffset.x;
-                    instanceStorage.instancesData[offset + 13] = matrixM[13] - floatingOriginOffset.y;
-                    instanceStorage.instancesData[offset + 14] = matrixM[14] - floatingOriginOffset.z;
-
-                    offset += 16;
-                    instancesCount++;
-                }
-
-                if (previousPackedCount > 0) {
-                    const tmpPrevious = Mesh._TmpPreviousPackedInstances;
-                    this._untrackPackedInstancesDroppedFromPass(tmpPrevious, previousPackedCount, packedEpoch, instanceStorage);
-                    tmpPrevious.length = 0;
+                    packSucceeded = true;
+                } finally {
+                    if (!packSucceeded) {
+                        instanceStorage._packedEpoch = 0;
+                        instanceStorage._packedInstanceLookup = null;
+                        instanceStorage._packedValidatedRevision = -1;
+                        instanceStorage._packedValidatedArray = null;
+                        if (this._instanceDataStorage._trackedAlternateInstances) {
+                            if (!this._hasAnyPackedInstances()) {
+                                this._untrackTrackedAlternateInstances();
+                            } else {
+                                if (writtenCount > 0) {
+                                    this._untrackPackedInstancesDroppedFromPass(packedInstances, writtenCount, 0, instanceStorage);
+                                }
+                                if (previousPacked) {
+                                    this._untrackPackedInstancesDroppedFromPass(previousPacked, previousPacked.length, 0, instanceStorage);
+                                }
+                            }
+                        }
+                        packedInstances.length = 0;
+                        packedFlags.length = 0;
+                    } else if (previousPacked) {
+                        this._untrackPackedInstancesDroppedFromPass(previousPacked, previousPacked.length, packedEpoch, instanceStorage);
+                    }
+                    if (previousPacked) {
+                        previousPacked.length = 0;
+                    }
                 }
             } else {
                 const packedInstances = instanceStorage._packedInstances ?? (instanceStorage._packedInstances = []);

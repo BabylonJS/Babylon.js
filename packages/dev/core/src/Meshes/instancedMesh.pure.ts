@@ -29,7 +29,7 @@ export class InstancedMesh extends AbstractMesh {
     private _sourceMesh: Mesh;
     private _currentLOD: Mesh;
     private _billboardWorldMatrix: Matrix;
-    private _computingBillboardWorldMatrix = false;
+    private _activeDrawLOD: Nullable<Mesh> | undefined = undefined;
     private _packedAlternateMesh: Nullable<Mesh> = null;
     private _packedAlternateMeshes: Nullable<Set<Mesh>> = null;
 
@@ -527,10 +527,8 @@ export class InstancedMesh extends AbstractMesh {
 
     /** @internal */
     public override getWorldMatrix(): Matrix {
-        if (this._computingBillboardWorldMatrix) {
-            return super.getWorldMatrix();
-        }
-        return this._computeWorldMatrixForLOD(this._currentLOD);
+        const lodMesh = this._activeDrawLOD !== undefined ? this._activeDrawLOD : this._currentLOD;
+        return this._computeWorldMatrixForLOD(lodMesh);
     }
 
     /** @internal */
@@ -540,7 +538,13 @@ export class InstancedMesh extends AbstractMesh {
         }
 
         if (this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix) {
-            return this.getWorldMatrix();
+            const previousDrawLOD = this._activeDrawLOD;
+            this._activeDrawLOD = lodMesh;
+            try {
+                return this.getWorldMatrix();
+            } finally {
+                this._activeDrawLOD = previousDrawLOD;
+            }
         }
 
         return super.getWorldMatrix();
@@ -554,18 +558,36 @@ export class InstancedMesh extends AbstractMesh {
         return super.getWorldMatrix();
     }
 
+    private _needsWorldMatrixForceRefresh(): boolean {
+        if (!this.isSynchronized()) {
+            return true;
+        }
+        let parent = this.parent;
+        while (parent) {
+            if (!parent.isSynchronized()) {
+                return true;
+            }
+            parent = parent.parent;
+        }
+        return false;
+    }
+
     private _computeBillboardWorldMatrixForLOD(lodMesh: Mesh): Matrix {
         const hasCustomGetWorldMatrix = this.getWorldMatrix !== InstancedMesh.prototype.getWorldMatrix;
         let parentWorldMatrix: Matrix;
         if (hasCustomGetWorldMatrix) {
-            this._computingBillboardWorldMatrix = true;
+            if (this._needsWorldMatrixForceRefresh()) {
+                super.computeWorldMatrix(true);
+            }
+            const previousDrawLOD = this._activeDrawLOD;
+            this._activeDrawLOD = null;
             try {
                 parentWorldMatrix = this.getWorldMatrix();
             } finally {
-                this._computingBillboardWorldMatrix = false;
+                this._activeDrawLOD = previousDrawLOD;
             }
         } else {
-            parentWorldMatrix = super.computeWorldMatrix(false);
+            parentWorldMatrix = super.computeWorldMatrix(this._needsWorldMatrixForceRefresh());
         }
 
         const scratch = InstancedMesh._TmpBillboardWorldMatrix;
