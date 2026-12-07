@@ -1436,7 +1436,7 @@ export class GaussianSplattingMeshBase extends Mesh {
         if (sortRequired && !this._disableDepthSort && this._hasRenderedOnce) {
             // Once rendered, the render loop continuously re-sorts as the camera/world changes. Only a camera that
             // was never sorted for, such as a render target's own camera, waits: for its first sort.
-            const camera = this._scene.activeCamera;
+            const camera = this._getRenderingCamera();
             if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
                 this._requestFirstSort();
                 return false;
@@ -1445,19 +1445,19 @@ export class GaussianSplattingMeshBase extends Mesh {
             // Before the first successful render, require an applied index buffer. A pending refresh can
             // use the latest completed buffer, otherwise a transform changed every frame would starve the
             // first render.
+            // The scene's active cameras, then the rendering camera when it is not one of them.
             const activeCameras = this._scene.activeCameras;
-            const passCamera = this._scene.activeCamera;
-            const cameras = activeCameras?.length ? (passCamera && activeCameras.indexOf(passCamera) < 0 ? [...activeCameras, passCamera] : activeCameras) : [passCamera];
-            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameras.filter((camera) => camera !== null).length === 1;
+            const listCount = activeCameras?.length ?? 0;
+            const renderingCamera = this._getRenderingCamera();
+            const extraCamera = renderingCamera && (!listCount || activeCameras!.indexOf(renderingCamera) < 0) ? renderingCamera : null;
+            const cameraCount = listCount + (extraCamera ? 1 : 0);
+            const canRenderWithPendingRefresh = this._scene._isInRenderingMeshEvaluation() && cameraCount === 1;
             const worldMatrix = this.computeWorldMatrix(true);
             let sortBufferMissing = false;
             let sortRefreshPending = false;
             let worldMatrixDirty = false;
-            for (const camera of cameras) {
-                if (!camera) {
-                    continue;
-                }
-
+            for (let i = 0; i < cameraCount; i++) {
+                const camera = i < listCount ? activeCameras![i] : extraCamera!;
                 const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
                 if (!cameraViewInfo || !this._hasAppliedSort(cameraViewInfo)) {
                     sortBufferMissing = true;
@@ -1739,21 +1739,33 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
-    // Fills `out` with the view infos of the active cameras, creating the missing ones.
+    // The camera being rendered, or checked for rendering. A scene with active cameras renders only them, but during a pass
+    // the scene's active camera is the one it draws with: a render target's own camera, or a rig camera. Outside a pass,
+    // the active camera of such a scene may be parked and never render: null.
+    private _getRenderingCamera(): Nullable<Camera> {
+        const scene = this._scene;
+        const camera = scene.activeCamera;
+        const activeCameras = scene.activeCameras;
+        if (!camera || !activeCameras?.length || scene._isInRenderingMeshEvaluation() || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
+            return camera;
+        }
+        return activeCameras.indexOf(camera) >= 0 ? camera : null;
+    }
+
+    // Fills `out` with the view infos of the active cameras and of the rendering camera, creating the missing ones.
     private _collectActiveViewInfos(frameId: number, stampFrame: boolean, out: ICameraViewInfo[]): void {
         out.length = 0;
         const activeCameras = this._scene.activeCameras;
-        const passCamera = this._scene.activeCamera;
+        const renderingCamera = this._getRenderingCamera();
         if (activeCameras && activeCameras.length) {
             for (let i = 0; i < activeCameras.length; i++) {
                 this._collectCameraViewInfo(activeCameras[i], frameId, stampFrame, out);
             }
-            // A render target with its own camera makes it the scene's active camera while it checks readiness and renders.
-            if (passCamera && activeCameras.indexOf(passCamera) < 0) {
-                this._collectCameraViewInfo(passCamera, frameId, stampFrame, out);
+            if (renderingCamera && activeCameras.indexOf(renderingCamera) < 0) {
+                this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
             }
         } else {
-            this._collectCameraViewInfo(passCamera, frameId, stampFrame, out);
+            this._collectCameraViewInfo(renderingCamera, frameId, stampFrame, out);
         }
     }
 

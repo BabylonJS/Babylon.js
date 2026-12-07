@@ -115,6 +115,31 @@ describe("GaussianSplatting render target camera after the first render", () => 
         expect(rtt.isReadyForRendering()).toBe(true);
     });
 
+    it.each([
+        { title: "before", rendered: false },
+        { title: "after", rendered: true },
+    ])("ignores a scene camera parked outside the active cameras, but sorts a render target camera, $title the first render", ({ rendered }) => {
+        const parked = new FreeCamera("parked", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = parked;
+        const viewport = new FreeCamera("viewport", new Vector3(1, 0, -10), scene);
+        scene.activeCameras = [viewport];
+        const { mesh, cameraViewInfos, postMessage, depthMix } = renderedWorkerSplat([viewport]);
+        Reflect.set(mesh, "_hasRenderedOnce", rendered);
+
+        // The scene renders only its active cameras: the parked camera gets no view and holds nothing back.
+        expect(mesh.isReady()).toBe(true);
+        mesh._postToWorker(true);
+        expect(cameraViewInfos.has(parked.uniqueId)).toBe(false);
+        Reflect.set(mesh, "_canPostToWorker", true); // that sort lands
+
+        // A render target's own camera is checked and sorted during its pass.
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        const rtt = captureOf(mesh, captureCamera);
+        expect(rtt.isReadyForRendering()).toBe(false);
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ cameraId: captureCamera.uniqueId }), [depthMix.buffer]);
+        expect(cameraViewInfos.has(parked.uniqueId)).toBe(false);
+    });
+
     it("keeps drawing in the sorted viewports while a new viewport camera waits for its first sort", () => {
         const sorted = new FreeCamera("sorted", new Vector3(0, 0, -10), scene);
         const added = new FreeCamera("added", new Vector3(0, 0, 10), scene);
