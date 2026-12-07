@@ -2337,6 +2337,93 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("records retained sprite and particle membership only after group insertion succeeds and allocates no membership sets on the default path", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("throwMembershipCam", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("throwMembershipMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("throwMembershipMat", scene);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            // Default (non-retained) render path must not allocate retained membership sets.
+            scene.render();
+            const renderingManager = (scene as unknown as { _renderingManager: { _dispatchedSprites: unknown; _dispatchedParticles: unknown } })._renderingManager;
+            expect(renderingManager._dispatchedSprites).toBeNull();
+            expect(renderingManager._dispatchedParticles).toBeNull();
+
+            // Enable Aggressive retention and test one-shot renderingGroupId getter throws for both particles and sprites.
+            scene.performancePriority = ScenePerformancePriority.Aggressive;
+
+            const particleSystem = new ParticleSystem("throwGroupPS", 4, scene);
+            particleSystem.emitter = Vector3.Zero();
+            vi.spyOn(particleSystem, "isReady").mockReturnValue(true);
+            vi.spyOn(particleSystem, "animate").mockImplementation(() => {});
+            let particleDraws = 0;
+            vi.spyOn(particleSystem, "render").mockImplementation(() => {
+                particleDraws++;
+                return 0;
+            });
+            let throwParticleGroupOnce = true;
+            Object.defineProperty(particleSystem, "renderingGroupId", {
+                configurable: true,
+                get: () => {
+                    if (throwParticleGroupOnce) {
+                        throwParticleGroupOnce = false;
+                        throw new Error("one-shot particle renderingGroupId failure");
+                    }
+                    return 0;
+                },
+            });
+            particleSystem.start();
+
+            const spriteManager = new SpriteManager("throwGroupSpriteMgr", "", 1, 16, scene);
+            new Sprite("throwGroupSprite", spriteManager);
+            let spriteDraws = 0;
+            vi.spyOn(spriteManager, "render").mockImplementation(() => {
+                spriteDraws++;
+            });
+            let throwSpriteGroupOnce = true;
+            Object.defineProperty(spriteManager, "renderingGroupId", {
+                configurable: true,
+                get: () => {
+                    if (throwSpriteGroupOnce) {
+                        throwSpriteGroupOnce = false;
+                        throw new Error("one-shot sprite renderingGroupId failure");
+                    }
+                    return 0;
+                },
+            });
+
+            // First Aggressive render throws while dispatching the particle system; membership must not be recorded.
+            expect(() => scene.render()).toThrow("one-shot particle renderingGroupId failure");
+            expect(throwParticleGroupOnce).toBe(false);
+            expect(particleDraws).toBe(0);
+
+            // Second Aggressive render dispatches the particle system cleanly, then throws on the sprite manager.
+            expect(() => scene.render()).toThrow("one-shot sprite renderingGroupId failure");
+            expect(throwSpriteGroupOnce).toBe(false);
+            expect(spriteDraws).toBe(0);
+
+            // Third Aggressive render on the same pass must draw both the particle system and the sprite manager once.
+            particleDraws = 0;
+            spriteDraws = 0;
+            scene.render();
+            expect(particleDraws).toBe(1);
+            expect(spriteDraws).toBe(1);
+
+            particleSystem.dispose();
+            spriteManager.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {
