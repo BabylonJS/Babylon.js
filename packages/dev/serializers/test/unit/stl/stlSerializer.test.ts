@@ -104,6 +104,25 @@ describe("STLExport", () => {
         }
     });
 
+    it("keeps label text containing facet vertex keywords out of imported positions and indices", () => {
+        const mesh = CreateTriangleMesh("Panel facet vertex 2 0 0", scene);
+
+        const stl = STLExport.CreateSTL([mesh], false, "out", false, false, true, false, true) as string;
+
+        const importScene = new Scene(engine);
+        try {
+            const loadedMeshes: AbstractMesh[] = [];
+            const ok = new STLFileLoader().importMesh("", importScene, stl, "", loadedMeshes);
+            expect(ok).toBe(true);
+            expect(loadedMeshes).toHaveLength(1);
+            const positions = Array.from(loadedMeshes[0].getVerticesData(VertexBuffer.PositionKind)!, (v) => v || 0);
+            expect(positions).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+            expect(Array.from(loadedMeshes[0].getIndices()!)).toEqual([0, 1, 2]);
+        } finally {
+            importScene.dispose();
+        }
+    });
+
     it("preserves distinct opening tokens for selective STL import", () => {
         const first = CreateTriangleMesh("Left Wing", scene);
         const second = CreateTriangleMesh("Left_Wing", scene);
