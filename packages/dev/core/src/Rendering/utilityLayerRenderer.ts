@@ -557,7 +557,7 @@ export class UtilityLayerRenderer implements IDisposable {
         const notifyPublicLayerOut = notifyPublicOut
             ? () => {
                   if (!this._lastPointerEvents[pointerId] && !this._forwardedHoverPointers.has(pointerId)) {
-                      this.onPointerOutObservable.notifyObservers(pointerId);
+                      this.onPointerOutObservable.notifyObservers(pointerId, -1, this);
                   }
               }
             : undefined;

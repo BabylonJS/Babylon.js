@@ -1026,6 +1026,31 @@ describe("GUI and a pointer up whose press was canceled", () => {
             manager.dispose();
         });
 
+        it("releases a held GUI3D control on a manually notified pointer out without pointer info", () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const mesh = createBox("manualPointerOut", layer.utilityLayerScene);
+                const button = new MeshButton3D(mesh, "button");
+                manager.addControl(button);
+                mesh.computeWorldMatrix(true);
+                const pick = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pointer = { pointerId: 315, pointerType: "xr" };
+                const up = vi.fn();
+                button.onPointerUpObservable.add(up);
+                scene.simulatePointerMove(pick, pointer);
+                scene.simulatePointerDown(pick, pointer);
+                expect((manager as any)._lastControlDown[pointer.pointerId]).toBe(button);
+
+                layer.onPointerOutObservable.notifyObservers(pointer.pointerId);
+
+                expect(up).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[pointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+            }
+        });
+
         it("delivers pickless GUI3D pointer-out once so a synchronous replacement move and press onto another control stays intact", () => {
             const manager = new GUI3DManager(scene);
             const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;

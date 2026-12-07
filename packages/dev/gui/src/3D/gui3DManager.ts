@@ -130,14 +130,14 @@ export class GUI3DManager implements IDisposable {
         // Events
         this._pointerOutObserver = this._utilityLayer.onPointerOutObservable.add((pointerId, eventState) => {
             const pointerInfo = eventState.userInfo as Nullable<PointerInfoBase>;
-            if (!pointerInfo) {
+            if (!pointerInfo && eventState.target === this._utilityLayer) {
                 // Pickless simulated pointer-out is handled once via _utilityLayer._onSimulatedPointerOutObservable so
                 // public onPointerOutObservable subscribers throwing or setting skipNextObservers cannot block cleanup.
                 return;
             }
             // The layer notifies this before it forwards the pointer event that moved the pointer out. If that event is the
             // pointer up of a canceled press, the control the pointer holds is released here: without a click or a toggle.
-            this._handlePointerOut(pointerId, true, !(pointerInfo.event as IPointerEvent)._pressCanceled);
+            this._handlePointerOut(pointerId, true, !(pointerInfo?.event as IPointerEvent | undefined)?._pressCanceled);
         });
         this._simulatedPointerOutObserver = this._utilityLayer._onSimulatedPointerOutObservable.add((pointerId, eventState) => {
             const maxGeneration = typeof eventState.userInfo === "number" ? eventState.userInfo : undefined;
