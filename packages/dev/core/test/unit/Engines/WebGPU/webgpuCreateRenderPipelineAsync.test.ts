@@ -342,6 +342,67 @@ describe("WebGPUEngine.createRenderPipelineAsync", () => {
         expect(prewarmTargets[2].blend).toEqual(prewarmTargets[0].blend);
     });
 
+    it("resolves winding before installing temporary cache state and refreshes scratch secondary MRT blend settings per entry", async () => {
+        RegisterEnginesWebGPUExtensionsEngineAlpha();
+        RegisterAbstractEngineStates();
+        const { engine, device, mesh, draw } = createEngine(true);
+        const effect = createEffect([]);
+
+        const makeAttachment = (format: string) => ({ _hardwareTexture: { format } }) as unknown as InternalTexture;
+        (engine as any)._cacheRenderPipeline.setMRT([makeAttachment("bgra8unorm"), makeAttachment("rgba8unorm")]);
+
+        // Live MRT state: target 0 = COMBINE, target 1 = ADD.
+        engine.setAlphaMode(Constants.ALPHA_COMBINE, false, 0);
+        engine.setAlphaMode(Constants.ALPHA_ADD, false, 1);
+
+        // First entry warms a different primary mode (SUBTRACT) and its world-matrix observer changes target 1 from ADD to ONEONE.
+        const firstMesh = {
+            geometry: mesh.geometry,
+            subMeshes: [
+                {
+                    effect,
+                    getMaterial: () => ({ _isReverseSide: () => false }),
+                    getRenderingMesh: () => ({ _getDrawSideOrientation: () => 0 }),
+                },
+            ],
+            computeWorldMatrix: () => {
+                engine.setAlphaMode(Constants.ALPHA_ONEONE, false, 1);
+            },
+        } as unknown as AbstractMesh;
+
+        await Promise.all(
+            engine.createRenderPipelineAsync([
+                { effect, mesh: firstMesh, alphaMode: Constants.ALPHA_SUBTRACT, depthWrite: false },
+                { effect, mesh, alphaMode: Constants.ALPHA_MULTIPLY, depthWrite: false },
+            ])
+        );
+
+        expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(2);
+        const firstTargets = (device.createRenderPipelineAsync.mock.calls[0][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        const secondTargets = (device.createRenderPipelineAsync.mock.calls[1][0] as GPURenderPipelineDescriptor).fragment?.targets as GPUColorTargetState[];
+        const expectedOneOneBlend = {
+            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+        };
+        // Winding resolved before installing temporary cache state -> entry 1 keeps SUBTRACT on target 0 and both entries see target 1 = ONEONE.
+        expect(firstTargets[0].blend).toEqual({
+            color: { srcFactor: "zero", dstFactor: "one-minus-src", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        });
+        expect(firstTargets[1].blend).toEqual(expectedOneOneBlend);
+        expect(secondTargets[0].blend).toEqual({
+            color: { srcFactor: "dst", dstFactor: "zero", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        });
+        expect(secondTargets[1].blend).toEqual(expectedOneOneBlend);
+
+        // Matching draw with target 0 = MULTIPLY and target 1 = ONEONE must hit the warmed pipeline without synchronous compilation.
+        engine.setAlphaMode(Constants.ALPHA_MULTIPLY, false, 0);
+        engine.setAlphaMode(Constants.ALPHA_ONEONE, false, 1);
+        draw(effect, {});
+        expect(device.createRenderPipeline).not.toHaveBeenCalled();
+    });
+
     it("rejects out-of-range writeMask values at the prewarm boundary regardless of cache state", async () => {
         RegisterEnginesWebGPUExtensionsEngineAlpha();
         RegisterAbstractEngineStates();

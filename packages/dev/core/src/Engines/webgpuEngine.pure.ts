@@ -5068,11 +5068,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
         try {
             for (let i = 0; i < entries.length; i++) {
                 const entry = entries[i];
+
+                // Resolve winding before installing temporary cache state so any world-matrix observer
+                // side effects (e.g. changing live blend state or detaching geometry) settle first.
+                const frontFace = entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh);
+
                 // Render target formats
                 cache.setColorFormat(entry.colorFormat ?? this._colorFormat);
                 cache.setDepthStencilFormat(entry.depthStencilFormat ?? this._depthTextureFormat);
 
-                // Vertex / index buffers from mesh (re-check live geometry in case an earlier entry's winding observer detached it)
+                // Vertex / index buffers from mesh (re-check live geometry in case an observer detached it)
                 const geometry = entry.mesh.geometry;
                 if (!geometry) {
                     throw new Error("WebGPUEngine.createRenderPipelineAsync: mesh has no geometry to derive vertex/index buffers from.");
@@ -5092,12 +5097,18 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                         // The cache retains these arrays by reference. Don't change the live blend factors or depth mask to build a pipeline key.
                         if (!prewarmAlphaState) {
                             prewarmAlphaState = new AlphaState(this._caps.blendParametersPerTarget);
-                            if (hasSecondaryTargetBlend) {
-                                prewarmAlphaState._alphaBlend = liveAlpha._alphaBlend.slice();
-                                prewarmAlphaState._numTargetEnabled = liveAlpha._numTargetEnabled;
-                                prewarmAlphaState._blendFunctionParameters = liveAlpha._blendFunctionParameters.slice();
-                                prewarmAlphaState._blendEquationParameters = liveAlpha._blendEquationParameters.slice();
-                            }
+                        }
+                        // Refresh every target slot from liveAlpha per entry so secondary-target changes
+                        // (e.g. from an earlier entry's world-matrix observer) never leave stale scratch settings.
+                        for (let t = 0; t < liveAlpha._alphaBlend.length; t++) {
+                            prewarmAlphaState._alphaBlend[t] = liveAlpha._alphaBlend[t];
+                        }
+                        prewarmAlphaState._numTargetEnabled = liveAlpha._numTargetEnabled;
+                        for (let p = 0; p < liveAlpha._blendFunctionParameters.length; p++) {
+                            prewarmAlphaState._blendFunctionParameters[p] = liveAlpha._blendFunctionParameters[p];
+                        }
+                        for (let e = 0; e < liveAlpha._blendEquationParameters.length; e++) {
+                            prewarmAlphaState._blendEquationParameters[e] = liveAlpha._blendEquationParameters[e];
                         }
                         alpha = prewarmAlphaState;
                         alpha.setAlphaBlend(wantTarget0Blend, 0);
@@ -5117,7 +5128,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
                 // Rasterization state
                 cache.setCullEnabled(entry.cullEnabled ?? true);
                 cache.setCullFace(entry.cullFace ?? 1);
-                cache.setFrontFace(entry.frontFace ?? this._getMeshFrontFace(entry.mesh, entry.effect, entry.subMesh));
+                cache.setFrontFace(frontFace);
 
                 // Write mask (use the value validated during preflight)
                 cache.setWriteMask(validatedWriteMasks[i]);
