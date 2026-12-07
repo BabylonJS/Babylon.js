@@ -3117,11 +3117,19 @@ export class ThinNativeEngine extends ThinEngine {
         // establish the file extension, if possible
         const lastDot = url.lastIndexOf(".");
         let extension = forcedExtension ? forcedExtension : lastDot > -1 ? url.substring(lastDot).toLowerCase() : "";
-        const usesTextureLoader = (ext: string) => ext.endsWith(".ies") || ext.endsWith(".basis") || ext.endsWith(".ktx") || ext.endsWith(".ktx2");
-        // a query string (e.g. "texture.ktx2?v=2") hides the extension of the path
-        if (!forcedExtension && !usesTextureLoader(extension)) {
+        // a query string (e.g. "texture.ktx2?v=2") hides the extension of the path.
+        // Only when nothing below would match (no loader extension, no KTX mime type), use an exact loader extension of the path.
+        if (
+            !forcedExtension &&
+            !extension.endsWith(".ies") &&
+            !extension.endsWith(".basis") &&
+            !extension.endsWith(".ktx") &&
+            !extension.endsWith(".ktx2") &&
+            mimeType !== "image/ktx" &&
+            mimeType !== "image/ktx2"
+        ) {
             const pathExtension = GetExtensionFromUrl(url);
-            if (usesTextureLoader(pathExtension)) {
+            if (pathExtension === ".ies" || pathExtension === ".basis" || pathExtension === ".ktx" || pathExtension === ".ktx2") {
                 extension = pathExtension;
             }
         }
