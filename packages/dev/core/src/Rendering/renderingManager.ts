@@ -831,6 +831,22 @@ export class RenderingManager {
 
     /**
      * @internal
+     * Returns the freeze-time rendered mesh recorded for `source` at `index` (e.g. its selected LOD),
+     * or null when no frozen evaluation entry matches.
+     * @param index the index in the frozen active meshes
+     * @param source the active mesh at `index`
+     * @returns the recorded rendered mesh, or null
+     */
+    public _getFrozenRenderedMesh(index: number, source: AbstractMesh): Nullable<AbstractMesh> {
+        const frozen = this._frozen;
+        if (frozen && frozen.sources[index] === source) {
+            return frozen.rendered[index];
+        }
+        return null;
+    }
+
+    /**
+     * @internal
      * The owner of the queues fills them again from now on (also called when an initial freeze fails: drops any staged recording state)
      */
     public _unfreezeQueues(): void {

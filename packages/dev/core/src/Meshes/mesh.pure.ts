@@ -2292,6 +2292,8 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             if (!batchCache.visibleInstances[subMeshId] && defaultRenderId) {
                 batchCache.visibleInstances[subMeshId] = visibleInstances[defaultRenderId];
             }
+        } else if (!isReplacementMode && this.instances.length === 0 && (instanceDataStorage._packedInstances || instanceDataStorage._packedValidatedArray)) {
+            this._clearPackedInstancesState(instanceDataStorage);
         }
         batchCache.hardwareInstancedRendering[subMeshId] =
             !isReplacementMode &&
@@ -2801,6 +2803,31 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
         return this;
     }
 
+    private _clearPackedInstancesState(dataStorage?: _InstanceDataStorageRenderPass, releaseArrays = false): void {
+        if (dataStorage) {
+            dataStorage._packedValidatedRevision = -1;
+            dataStorage._packedValidatedArray = null;
+            if (releaseArrays) {
+                dataStorage._packedInstances = null;
+                dataStorage._packedUnsortedInstances = null;
+                dataStorage._packedMatrixFlags = null;
+            } else {
+                if (dataStorage._packedInstances) {
+                    dataStorage._packedInstances.length = 0;
+                }
+                if (dataStorage._packedUnsortedInstances) {
+                    dataStorage._packedUnsortedInstances.length = 0;
+                }
+                if (dataStorage._packedMatrixFlags) {
+                    dataStorage._packedMatrixFlags.length = 0;
+                }
+            }
+            dataStorage._packedUnsortedInstancesValid = false;
+            dataStorage._packedTransparentSorted = false;
+            dataStorage._packedInFrozenMode = false;
+        }
+    }
+
     private _disposeInstanceDataStorageRenderPass(dataStorage?: _InstanceDataStorageRenderPass, dispose = false) {
         if (dataStorage?.instancesBuffer) {
             // Dispose instance buffer to be recreated in _renderWithInstances when rendered
@@ -2815,16 +2842,7 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
             }
             dataStorage.instancesPreviousBuffer = null;
         }
-        if (dataStorage) {
-            dataStorage._packedValidatedRevision = -1;
-            dataStorage._packedValidatedArray = null;
-            dataStorage._packedInstances = null;
-            dataStorage._packedUnsortedInstances = null;
-            dataStorage._packedUnsortedInstancesValid = false;
-            dataStorage._packedMatrixFlags = null;
-            dataStorage._packedTransparentSorted = false;
-            dataStorage._packedInFrozenMode = false;
-        }
+        this._clearPackedInstancesState(dataStorage, true);
     }
 
     /**
@@ -6052,6 +6070,12 @@ export class Mesh extends AbstractMesh implements IGetSetVerticesData {
 
             instance._indexInSourceMeshInstanceArray = -1;
             this.instances.pop();
+
+            // Release references to the removed instance from packed-instance caches across all render passes.
+            for (const renderPassId in this._instanceDataStorage.renderPasses) {
+                this._clearPackedInstancesState(this._instanceDataStorage.renderPasses[renderPassId]);
+            }
+            this._clearPackedInstancesState(this._instanceDataStorage.dataStorageRenderPass);
         }
     }
 

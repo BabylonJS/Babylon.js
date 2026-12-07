@@ -2424,6 +2424,95 @@ describe("GeometryBufferRenderer rasterizes the same coverage as the color pass"
             engine.dispose();
         }
     });
+
+    it("reuses the freeze-time rendered LOD mesh during a pass rebuild for a second camera with no cached LOD entry", async () => {
+        const engine = new NullEngine();
+        const scene = new Scene(engine);
+        try {
+            const camera1 = new FreeCamera("lodCam1", new Vector3(0, 0, -20), scene);
+            const camera2 = new FreeCamera("lodCam2", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = camera1;
+
+            const sourceMesh = CreatePlane("lodSource", { size: 1 }, scene);
+            const lodMesh = CreatePlane("lodFar", { size: 1 }, scene);
+            sourceMesh.material = new StandardMaterial("lodSourceMat", scene);
+            lodMesh.material = new StandardMaterial("lodFarMat", scene);
+            sourceMesh.addLODLevel(10, lodMesh);
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.freezeActiveMeshes();
+            expect(sourceMesh._internalAbstractMeshDataInfo._currentLOD.get(camera1)?.[0]).toBe(lodMesh);
+            expect(sourceMesh._internalAbstractMeshDataInfo._currentLOD.get(camera2)).toBeUndefined();
+
+            const secondPassTarget = new RenderTargetTexture("lodCam2Pass", 64, scene);
+            camera2.outputRenderTarget = secondPassTarget;
+            scene.activeCamera = camera2;
+
+            let lodDraws = 0;
+            const originalLodRender = lodMesh.render;
+            vi.spyOn(lodMesh, "render").mockImplementation((...args) => {
+                lodDraws++;
+                return originalLodRender.apply(lodMesh, args);
+            });
+
+            scene.render();
+            expect(lodDraws).toBe(1);
+
+            camera2.outputRenderTarget = null;
+            secondPassTarget.dispose();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
+
+    it("clears packed instance cache references when instances are disposed so source-only draws do not retain disposed InstancedMeshes", async () => {
+        const engine = new NullEngine();
+        engine.getCaps().instancedArrays = true;
+        const scene = new Scene(engine);
+        try {
+            const camera = new FreeCamera("packedClearCam", new Vector3(0, 0, -5), scene);
+            scene.activeCamera = camera;
+
+            const mesh = CreatePlane("packedClearMesh", { size: 1 }, scene);
+            mesh.material = new StandardMaterial("packedClearMat", scene);
+            const inst1 = mesh.createInstance("packedInst1");
+            const inst2 = mesh.createInstance("packedInst2");
+
+            await vi.waitFor(() => expect(scene.isReady()).toBe(true));
+
+            scene.render();
+            const storage = mesh._getInstanceDataStorage();
+            expect(storage._packedInstances).toEqual([inst1, inst2]);
+            expect(storage._packedValidatedArray).not.toBeNull();
+
+            inst1.dispose();
+            inst2.dispose();
+            expect(mesh.instances.length).toBe(0);
+
+            expect(storage._packedInstances?.length ?? 0).toBe(0);
+            expect(storage._packedValidatedArray).toBeNull();
+            expect(storage._packedUnsortedInstances?.length ?? 0).toBe(0);
+
+            // Source-only render after all instances are disposed must still draw cleanly and retain nothing
+            let drawCalls = 0;
+            const origDraw = engine.drawElementsType;
+            vi.spyOn(engine, "drawElementsType").mockImplementation((...args) => {
+                drawCalls++;
+                return origDraw.apply(engine, args);
+            });
+            scene.render();
+            expect(drawCalls).toBe(1);
+            expect(storage._packedInstances?.length ?? 0).toBe(0);
+            expect(storage._packedValidatedArray).toBeNull();
+        } finally {
+            vi.restoreAllMocks();
+            scene.dispose();
+            engine.dispose();
+        }
+    });
 });
 
 function IsBalanced(expression: string): boolean {

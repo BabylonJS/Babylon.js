@@ -5054,8 +5054,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 // Reset per-pass active/instance flags and clear stale per-pass frozen batches before re-registering instances.
                 for (let i = 0; i < len; i++) {
                     const mesh = this._activeMeshes.data[i];
-                    const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
-                    const meshToRender = lodEntry?.[0] ?? mesh;
+                    const frozenRendered = this._activeMeshesFrozen ? this._renderingManager._getFrozenRenderedMesh(i, mesh) : null;
+                    const lodEntry = frozenRendered ? null : mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+                    const meshToRender = frozenRendered ?? lodEntry?.[0] ?? mesh;
                     mesh._internalAbstractMeshDataInfo._isActive = false;
                     meshToRender._internalAbstractMeshDataInfo._isActive = false;
                     meshToRender._internalAbstractMeshDataInfo._onlyForInstances = false;
@@ -5081,8 +5082,9 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
                 // Re-register instances and re-dispatch active submeshes under the new currentRenderPassId.
                 for (let i = 0; i < len; i++) {
                     const mesh = this._activeMeshes.data[i];
-                    const lodEntry = mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
-                    let meshToRender = lodEntry?.[0] ?? mesh;
+                    const frozenRendered = this._activeMeshesFrozen ? this._renderingManager._getFrozenRenderedMesh(i, mesh) : null;
+                    const lodEntry = frozenRendered ? null : mesh._internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+                    let meshToRender = frozenRendered ?? lodEntry?.[0] ?? mesh;
 
                     mesh._preActivate();
                     if (meshToRender !== mesh) {
