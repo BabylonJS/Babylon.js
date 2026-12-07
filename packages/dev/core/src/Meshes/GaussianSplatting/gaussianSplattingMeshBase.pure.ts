@@ -240,6 +240,8 @@ interface ICameraViewInfo {
     gpuAppliedRevision: number;
     gpuBuffersVersion: number;
     gpuLastSortFrameId: number;
+    // Worker sort only: the frame in which a pass last waited for this view's missing sort.
+    missingSortFrameId: number;
 }
 /**
  * Representation of the types
@@ -1437,7 +1439,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             // sort, a viewport camera added later, or any camera after a GPU sort output rebuild or a sort mode switch.
             const camera = this._getRenderingCamera();
             if (camera && !this._hasAppliedSort(this._cameraViewInfos.get(camera.uniqueId))) {
-                this._requestMissingSort();
+                this._requestMissingSort(camera);
                 return false;
             }
         } else if (sortRequired && !this._disableDepthSort) {
@@ -1592,10 +1594,14 @@ export class GaussianSplattingMeshBase extends Mesh {
     }
 
     // Requests a sort for the rendering camera's view after the first render, without invalidating the sorted views.
-    private _requestMissingSort(): void {
+    private _requestMissingSort(camera: Camera): void {
         if (!this._gpuMode) {
-            // A never-sorted view is posted before the others.
+            // A never-sorted view is posted before the others. The worker may be busy: the next pass posts it then.
             this._postToWorker(true);
+            const cameraViewInfo = this._cameraViewInfos.get(camera.uniqueId);
+            if (cameraViewInfo) {
+                cameraViewInfo.missingSortFrameId = this._scene.getFrameId();
+            }
             return;
         }
         // Not forced: a forced GPU sort would re-sort every view.
@@ -1634,9 +1640,9 @@ export class GaussianSplattingMeshBase extends Mesh {
         const activeViewInfos: ICameraViewInfo[] = [];
         this._collectActiveViewInfos(frameId, false, activeViewInfos);
         // A render target's own camera is collected only during its pass, when another camera's sort may hold the worker.
-        // Its view waits for its first sort, so it is posted from the next pass.
+        // A view that a pass waited for in the last frame is posted from the next pass.
         this._cameraViewInfos.forEach((cameraViewInfos) => {
-            if (cameraViewInfos.sortAppliedId === 0 && activeViewInfos.indexOf(cameraViewInfos) < 0) {
+            if (cameraViewInfos.sortAppliedId === 0 && frameId - cameraViewInfos.missingSortFrameId <= 1 && activeViewInfos.indexOf(cameraViewInfos) < 0) {
                 activeViewInfos.push(cameraViewInfos);
             }
         });
@@ -1750,18 +1756,18 @@ export class GaussianSplattingMeshBase extends Mesh {
         }
     }
 
-    // The camera being rendered or checked for rendering, or null. A scene with active cameras renders only them, but
-    // during a pass the scene's active camera is the camera the pass draws with, such as a render target's own camera
-    // or a rig camera. Outside a pass, the active camera of such a scene may be a parked camera that never renders.
-    // An object renderer (a render target) sets _viewPassId from initRender() to finishRender().
+    // The camera being rendered or checked for rendering, or null. A scene with active cameras renders only them and
+    // their rig cameras, but a render target's own camera is the scene's active camera during its pass (an object renderer
+    // sets _viewPassId from initRender() to finishRender()). Otherwise, the active camera of such a scene may be a parked
+    // camera that never renders.
     private _getRenderingCamera(): Nullable<Camera> {
         const scene = this._scene;
         const camera = scene.activeCamera;
         const activeCameras = scene.activeCameras;
-        if (!camera || !activeCameras?.length || scene._isInRenderingMeshEvaluation() || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
+        if (!camera || !activeCameras?.length || scene._viewPassId !== Constants.RENDERPASS_MAIN) {
             return camera;
         }
-        return activeCameras.indexOf(camera) >= 0 ? camera : null;
+        return activeCameras.indexOf(camera.rigParent ?? camera) >= 0 ? camera : null;
     }
 
     // Fills `out` with the view infos of the active cameras and of the rendering camera, creating the missing ones.
@@ -1829,6 +1835,7 @@ export class GaussianSplattingMeshBase extends Mesh {
             gpuAppliedRevision: 0,
             gpuBuffersVersion: 0,
             gpuLastSortFrameId: 0,
+            missingSortFrameId: Number.NEGATIVE_INFINITY,
         };
         out.push(newViewInfos);
         this._cameraViewInfos.set(cameraId, newViewInfos);

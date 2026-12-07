@@ -140,6 +140,21 @@ describe("GaussianSplatting render target camera after the first render", () => 
         expect(cameraViewInfos.has(parked.uniqueId)).toBe(false);
     });
 
+    it("ignores a parked scene camera when the splat is updated before the render targets select their cameras", () => {
+        const parked = new FreeCamera("parked", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = parked;
+        const viewport = new FreeCamera("viewport", new Vector3(1, 0, -10), scene);
+        scene.activeCameras = [viewport];
+        const { mesh, cameraViewInfos } = renderedWorkerSplat([viewport]);
+        vi.spyOn(mesh as any, "_drawColorPass").mockImplementation((cameraMesh: any) => cameraMesh);
+        // A synchronous update, as from new splat data.
+        scene.onBeforeRenderTargetsRenderObservable.add(() => mesh._postToWorker(true));
+
+        scene.render();
+
+        expect(cameraViewInfos.has(parked.uniqueId)).toBe(false);
+    });
+
     it("sorts a render target camera rendered after a moving viewport", () => {
         const moving = new FreeCamera("moving", new Vector3(0, 0, -10), scene);
         const viewport = new FreeCamera("viewport", new Vector3(1, 0, -10), scene);
@@ -149,12 +164,14 @@ describe("GaussianSplatting render target camera after the first render", () => 
         viewport.customRenderTargets.push(captureOf(mesh, captureCamera));
         vi.spyOn(mesh as any, "_drawColorPass").mockImplementation((cameraMesh: any) => cameraMesh);
 
+        const postedCameraIds: number[] = [];
         for (let frame = 0; frame < 3; frame++) {
             moving.position.x += 1;
             scene.render();
             // The worker's reply lands between frames.
             const posted = postMessage.mock.lastCall?.[0];
             if (posted) {
+                postedCameraIds.push(posted.cameraId);
                 const viewInfo = cameraViewInfos.get(posted.cameraId)!;
                 viewInfo.splatIndexBufferSet = true;
                 viewInfo.sortAppliedId = viewInfo.sortRequestId;
@@ -163,8 +180,28 @@ describe("GaussianSplatting render target camera after the first render", () => 
             }
         }
 
-        // The moving viewport's sort, posted first in each frame, must not hold the capture camera's first sort back.
-        expect(cameraViewInfos.get(captureCamera.uniqueId)?.sortAppliedId).not.toBe(0);
+        // The moving viewport takes the worker first, then the capture camera's waiting first sort is posted and applied.
+        expect(postedCameraIds[0]).toBe(moving.uniqueId);
+        expect(postedCameraIds).toContain(captureCamera.uniqueId);
+        expect(cameraViewInfos.get(captureCamera.uniqueId)!.sortAppliedId).toBeGreaterThan(0);
+    });
+
+    it("gives the worker to the visible camera, not to a render target view that is no longer rendered, after a sort mode switch", () => {
+        const camera = new FreeCamera("camera", new Vector3(0, 0, -10), scene);
+        scene.activeCamera = camera;
+        const captureCamera = new FreeCamera("captureCamera", new Vector3(0, 0, 10), scene);
+        const { mesh, cameraViewInfos, postMessage } = renderedWorkerSplat([captureCamera, camera]);
+        // Leaving the GPU sort mode drops every view's sort; the capture view, rendered long ago, is still cached.
+        for (const viewInfo of cameraViewInfos.values()) {
+            viewInfo.splatIndexBufferSet = false;
+            viewInfo.sortAppliedId = 0;
+        }
+        cameraViewInfos.get(captureCamera.uniqueId)!.frameIdLastUpdate = -10;
+
+        mesh._postToWorker(true);
+
+        expect(postMessage).toHaveBeenCalledOnce();
+        expect(postMessage.mock.calls[0][0].cameraId).toBe(camera.uniqueId);
     });
 
     it("stays ready for the sorted viewports while a new viewport camera waits for its first sort", () => {
