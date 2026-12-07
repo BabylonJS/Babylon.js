@@ -360,6 +360,9 @@ class _InternalAbstractMeshDataInfo {
      */
     public _pipelineWaitOwner: Nullable<_InternalAbstractMeshDataInfo> = null;
     public _instancedBuffers: any = undefined;
+    public _edgesShareWithInstances: any = undefined;
+    public _thinInstanceEnablePicking: any = undefined;
+    public _thinInstanceAllowAutomaticStaticBufferRecreation: any = undefined;
 }
 
 /**
@@ -411,6 +414,18 @@ export abstract class AbstractMesh extends TransformNode implements IDisposable,
      *  If not, apply the Bounding Sphere Only strategy. No Bounding Box is tested here.
      */
     public static readonly CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY = Constants.MESHES_CULLINGSTRATEGY_OPTIMISTIC_INCLUSION_THEN_BSPHERE_ONLY;
+
+    /**
+     * Object used to store instanced buffers defined by user
+     * @see https://doc.babylonjs.com/features/featuresDeepDive/mesh/copies/instances#custom-buffers
+     */
+    public get instancedBuffers(): { [key: string]: any } {
+        return this._internalAbstractMeshDataInfo._instancedBuffers;
+    }
+
+    public set instancedBuffers(value: { [key: string]: any }) {
+        this._internalAbstractMeshDataInfo._instancedBuffers = value;
+    }
 
     /**
      * No billboard
@@ -3122,9 +3137,6 @@ if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "occlusionForRender
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "decalMap")) {
     Object.defineProperty(AbstractMesh.prototype, "decalMap", _MissingSideEffectProperty("AbstractMesh", "decalMap"));
-}
-if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "instancedBuffers")) {
-    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", _MissingSideEffectProperty("AbstractMesh", "instancedBuffers"));
 }
 if (!Object.getOwnPropertyDescriptor(AbstractMesh.prototype, "physicsImpostor")) {
     Object.defineProperty(AbstractMesh.prototype, "physicsImpostor", _MissingSideEffectProperty("AbstractMesh", "physicsImpostor"));

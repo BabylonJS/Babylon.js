@@ -5048,18 +5048,16 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
         // Check each mesh
         const len = meshes.length;
-        const activeCamera = this.activeCamera;
-        const activeCameraLayerMask = activeCamera.layerMask;
         const recordsEvaluation = this._renderingManager._recordsEvaluation;
         for (let i = 0; i < len; i++) {
             const mesh = meshes.data[i];
             const internalAbstractMeshDataInfo = mesh._internalAbstractMeshDataInfo;
-            let currentLOD = internalAbstractMeshDataInfo._currentLOD.get(activeCamera);
+            let currentLOD = internalAbstractMeshDataInfo._currentLOD.get(this.activeCamera);
             if (currentLOD) {
                 currentLOD[1] = -1;
             } else {
                 currentLOD = [mesh, -1];
-                internalAbstractMeshDataInfo._currentLOD.set(activeCamera, currentLOD);
+                internalAbstractMeshDataInfo._currentLOD.set(this.activeCamera, currentLOD);
             }
             if (mesh.isBlocked) {
                 continue;
@@ -5079,7 +5077,7 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
             }
 
             // Switch to current LOD
-            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, activeCamera) : mesh.getLOD(activeCamera);
+            let meshToRender = this.customLODSelector ? this.customLODSelector(mesh, this.activeCamera) : mesh.getLOD(this.activeCamera);
             currentLOD[0] = meshToRender;
             currentLOD[1] = this._frameId;
             if (meshToRender === undefined || meshToRender === null) {
@@ -5093,10 +5091,11 @@ export class Scene implements IAnimatable, IClipPlanesHolder, IAssetContainer {
 
             mesh._preActivate();
 
+            const activeCamera = this.activeCamera;
             if (
                 mesh.isVisible &&
                 mesh.visibility > 0 &&
-                (internalAbstractMeshDataInfo._layerMask & activeCameraLayerMask) !== 0 &&
+                (mesh.layerMask & activeCamera.layerMask) !== 0 &&
                 (this._skipFrustumClipping || mesh.alwaysSelectAsActiveMesh || mesh.isInFrustum(this._frustumPlanes))
             ) {
                 this._activeMeshes.push(mesh);

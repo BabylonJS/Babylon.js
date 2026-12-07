@@ -680,28 +680,6 @@ export function RegisterInstancedMesh(): void {
     }
     _Registered = true;
 
-    Object.defineProperty(AbstractMesh.prototype, "instancedBuffers", {
-        get: function (this: AbstractMesh) {
-            return this._internalAbstractMeshDataInfo._instancedBuffers;
-        },
-        set: function (this: AbstractMesh, value: { [key: string]: any }) {
-            this._internalAbstractMeshDataInfo._instancedBuffers = value;
-        },
-        enumerable: true,
-        configurable: true,
-    });
-
-    Object.defineProperty(Mesh.prototype, "edgesShareWithInstances", {
-        get: function (this: Mesh) {
-            return this._instanceDataStorage.edgesShareWithInstances;
-        },
-        set: function (this: Mesh, value: boolean) {
-            this._instanceDataStorage.edgesShareWithInstances = value;
-        },
-        enumerable: true,
-        configurable: true,
-    });
-
     Mesh._instancedMeshFactory = (name: string, mesh: Mesh): InstancedMesh => {
         const instance = new InstancedMesh(name, mesh);
 
@@ -902,9 +880,11 @@ export function RegisterInstancedMesh(): void {
             this.instances[0].dispose();
         }
 
-        for (const kind in this.instancedBuffers) {
-            if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
-                this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+        if (this._userInstancedBuffersStorage) {
+            for (const kind in this.instancedBuffers) {
+                if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+                    this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
+                }
             }
         }
 
