@@ -1,16 +1,25 @@
 interface IShaderCodeScan {
     parenthesisDepth: number;
-    inBlockComment: boolean;
-    inLineComment: boolean;
+    blockCommentDepth: number;
+    /** Where the line comment starts in the last scanned fragment, -1 if there is none */
+    lineCommentIndex: number;
 }
 
 /** @internal */
 export class ShaderCodeCursor {
     private _lines: string[] = [];
+    private _comments = new Set<number>();
+    /** Block comments nest in WGSL, not in GLSL. To be set before the lines */
+    nestedBlockComments = false;
     lineIndex: number;
 
     get currentLine(): string {
         return this._lines[this.lineIndex];
+    }
+
+    /** The current line is a line comment that followed code: text to write out, not to read */
+    get currentLineIsComment(): boolean {
+        return this._comments.has(this.lineIndex);
     }
 
     get canRead(): boolean {
@@ -19,7 +28,8 @@ export class ShaderCodeCursor {
 
     set lines(value: string[]) {
         this._lines.length = 0;
-        let inBlockComment = false;
+        this._comments.clear();
+        let blockCommentDepth = 0;
 
         for (const line of value) {
             // Skip empty lines
@@ -28,10 +38,10 @@ export class ShaderCodeCursor {
             }
 
             // Block comments can span lines, so track them across every line
-            const startsInBlockComment = inBlockComment;
-            const lineScan: IShaderCodeScan = { parenthesisDepth: 0, inBlockComment: startsInBlockComment, inLineComment: false };
-            ShaderCodeCursor._ScanCode(lineScan, line);
-            inBlockComment = lineScan.inBlockComment;
+            const startBlockCommentDepth = blockCommentDepth;
+            const lineScan: IShaderCodeScan = { parenthesisDepth: 0, blockCommentDepth: startBlockCommentDepth, lineCommentIndex: -1 };
+            this._scanCode(lineScan, line);
+            blockCommentDepth = lineScan.blockCommentDepth;
 
             // Prevent removing line break in macros.
             if (line[0] === "#") {
@@ -67,15 +77,20 @@ export class ShaderCodeCursor {
                 // Semicolon in the middle of the line
                 const split = line.split(";");
                 // Parentheses are only counted in this line, so a kept semicolon always goes back right after the fragment it followed in the source.
-                const scan = { parenthesisDepth: 0, inBlockComment: startsInBlockComment, inLineComment: false };
+                const scan: IShaderCodeScan = { parenthesisDepth: 0, blockCommentDepth: startBlockCommentDepth, lineCommentIndex: -1 };
 
                 for (let index = 0; index < split.length; index++) {
                     let subLine = split[index];
-                    ShaderCodeCursor._ScanCode(scan, subLine);
+                    this._scanCode(scan, subLine);
 
-                    if (scan.inLineComment) {
-                        // The rest of the line is a comment: its semicolons end no statement
-                        this._lines.push(split.slice(index).join(";").trim());
+                    if (scan.lineCommentIndex !== -1) {
+                        // The rest of the line is a comment: it goes in one piece, apart from the code before it
+                        const code = subLine.substring(0, scan.lineCommentIndex).trim();
+                        if (code) {
+                            this._lines.push(code);
+                        }
+                        this._comments.add(this._lines.length);
+                        this._lines.push([subLine.substring(scan.lineCommentIndex), ...split.slice(index + 1)].join(";").trim());
                         break;
                     }
 
@@ -84,7 +99,7 @@ export class ShaderCodeCursor {
                     if (!subLine) {
                         // An empty statement inside parentheses belongs to a for loop header, as in "for (;;)":
                         // keep its semicolon on the previous fragment of this line, or the header loses one.
-                        if (scan.parenthesisDepth > 0 && !scan.inLineComment && index !== split.length - 1) {
+                        if (scan.parenthesisDepth > 0 && index !== split.length - 1) {
                             this._lines[this._lines.length - 1] += ";";
                         }
                         continue;
@@ -97,19 +112,20 @@ export class ShaderCodeCursor {
     }
 
     // Updates the parenthesis depth with a fragment of a line, skipping comments.
-    private static _ScanCode(scan: IShaderCodeScan, code: string): void {
-        for (let i = 0; i < code.length && !scan.inLineComment; i++) {
+    private _scanCode(scan: IShaderCodeScan, code: string): void {
+        for (let i = 0; i < code.length; i++) {
             const char = code[i];
-            if (scan.inBlockComment) {
+            if (char === "/" && code[i + 1] === "*" && (scan.blockCommentDepth === 0 || this.nestedBlockComments)) {
+                scan.blockCommentDepth++;
+                i++;
+            } else if (scan.blockCommentDepth > 0) {
                 if (char === "*" && code[i + 1] === "/") {
-                    scan.inBlockComment = false;
+                    scan.blockCommentDepth--;
                     i++;
                 }
-            } else if (char === "/" && code[i + 1] === "*") {
-                scan.inBlockComment = true;
-                i++;
             } else if (char === "/" && code[i + 1] === "/") {
-                scan.inLineComment = true;
+                scan.lineCommentIndex = i;
+                return;
             } else if (char === "(") {
                 scan.parenthesisDepth++;
             } else if (char === ")") {

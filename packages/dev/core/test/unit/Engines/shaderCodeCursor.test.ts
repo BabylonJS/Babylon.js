@@ -54,7 +54,7 @@ describe("ShaderCodeCursor", () => {
 
     it("keeps a line comment that holds a semicolon in one piece", () => {
         expect(cursorLines("let a = b; // past the border; its copy across")).toEqual(["let a = b;", "// past the border; its copy across"]);
-        expect(cursorLines("foo( // first; second")).toEqual(["foo( // first; second"]);
+        expect(cursorLines("foo( // first; second")).toEqual(["foo(", "// first; second"]);
     });
 
     it("still splits the statements before a line comment", () => {

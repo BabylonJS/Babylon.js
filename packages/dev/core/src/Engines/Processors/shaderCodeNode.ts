@@ -9,6 +9,8 @@ export class ShaderCodeNode {
     children: ShaderCodeNode[] = [];
     additionalDefineKey?: string;
     additionalDefineValue?: string;
+    /** The line is a comment: written out as it is */
+    isComment = false;
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     isValid(preprocessors: { [key: string]: string }): boolean {
@@ -19,7 +21,7 @@ export class ShaderCodeNode {
         let result = "";
         if (this.line) {
             let value: string = this.line;
-            const processor = options.processor;
+            const processor = this.isComment ? null : options.processor;
             if (processor) {
                 // This must be done before other replacements to avoid mistakenly changing something that was already changed.
                 if (processor.lineProcessor) {
