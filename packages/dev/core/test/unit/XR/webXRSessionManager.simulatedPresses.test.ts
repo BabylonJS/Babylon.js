@@ -715,4 +715,77 @@ describe("WebXRSessionManager and the simulated presses of its session", () => {
             }
         }
     });
+
+    it("notifies late onXRSessionEnded listeners when notifyIfTriggered is enabled, with or without existing/throwing observers", async () => {
+        const runSessionWithLateListener = async (configureObservers: (manager: WebXRSessionManager) => void, expectThrow: boolean) => {
+            let endListener: (() => void) | undefined;
+            const session: any = {
+                addEventListener: (type: string, listener: any) => {
+                    if (type === "end") {
+                        endListener = listener;
+                    }
+                },
+                removeEventListener: vi.fn(),
+                requestReferenceSpace: vi.fn().mockResolvedValue({}),
+                updateRenderState: vi.fn(),
+                end: vi.fn(async () => {
+                    endListener?.();
+                }),
+            };
+            const prevXrDescriptor = Object.getOwnPropertyDescriptor(navigator, "xr");
+            Object.defineProperty(navigator, "xr", {
+                value: { isSessionSupported: vi.fn().mockResolvedValue(true), requestSession: vi.fn().mockResolvedValue(session) },
+                configurable: true,
+            });
+            try {
+                const manager = new WebXRSessionManager(scene);
+                await manager.initializeAsync();
+                manager.onXRSessionEnded.notifyIfTriggered = true;
+                configureObservers(manager);
+                await manager.initializeSessionAsync("immersive-vr");
+
+                let thrownError: unknown = null;
+                try {
+                    endListener!();
+                } catch (error) {
+                    thrownError = error;
+                }
+                expect(thrownError instanceof Error ? thrownError.message : thrownError).toBe(expectThrow ? "observer boom" : null);
+
+                const lateCalls: Array<unknown> = [];
+                manager.onXRSessionEnded.add((data) => {
+                    lateCalls.push(data);
+                });
+                expect(lateCalls).toEqual([null]);
+                manager.dispose();
+            } finally {
+                if (prevXrDescriptor) {
+                    Object.defineProperty(navigator, "xr", prevXrDescriptor);
+                } else {
+                    delete (navigator as any).xr;
+                }
+            }
+        };
+
+        // 1. Existing listener present (default manager mandatory listener + app listener).
+        const existingCalls: Array<unknown> = [];
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.add((data) => {
+                existingCalls.push(data);
+            });
+        }, false);
+        expect(existingCalls).toEqual([null]);
+
+        // 2. Existing listener throws during session end.
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.add(() => {
+                throw new Error("observer boom");
+            });
+        }, true);
+
+        // 3. Zero observers registered on onXRSessionEnded.
+        await runSessionWithLateListener((manager) => {
+            manager.onXRSessionEnded.clear();
+        }, false);
+    });
 });

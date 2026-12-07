@@ -1,5 +1,5 @@
 import { Logger } from "../Misc/logger";
-import { EventState, type Observer, Observable } from "../Misc/observable";
+import { EventState, Observer, Observable } from "../Misc/observable";
 import { type Nullable } from "../types";
 import { type IDisposable, type Scene } from "../scene";
 import { type RenderTargetTexture } from "../Materials/Textures/renderTargetTexture";
@@ -23,8 +23,16 @@ import {
 import { type AbstractEngine } from "../Engines/abstractEngine";
 
 // Notifies every observer of an observable in order while preserving Observable.notifyObservers dispatch semantics
-// (scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer; returns the first error thrown, if any.
+// (notifyIfTriggered, scope, mask, unregisterOnNextCall, skipNextObservers) and continuing past a throwing observer;
+// returns the first error thrown, if any.
 function NotifyEveryObserver<T>(observable: Observable<T>, eventData: T, mandatoryObservers?: WeakSet<Observer<any>>, mask: number = -1): Nullable<{ error: unknown }> {
+    if (observable.notifyIfTriggered) {
+        // Record triggered state on the observable before dispatching observers (matching Observable.notifyObservers),
+        // using notifyObserver with an already-unregistered marker so no callback runs here and late subscribers still see the event.
+        const marker = new Observer<T>(() => {}, 0);
+        marker._willBeUnregistered = true;
+        observable.notifyObserver(marker, eventData, mask);
+    }
     let failure: Nullable<{ error: unknown }> = null;
     if (!observable.hasObservers()) {
         return null;
