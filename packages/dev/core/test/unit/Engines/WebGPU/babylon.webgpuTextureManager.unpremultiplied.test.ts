@@ -174,6 +174,7 @@ function installBrowserImageGlobals(options: {
 
     vi.stubGlobal("HTMLImageElement", FakeHTMLImageElement);
     vi.stubGlobal("Image", FakeHTMLImageElement);
+    vi.stubGlobal("WebGLRenderingContext", function FakeWebGLRenderingContext() {});
     vi.stubGlobal("document", mockDocument);
     vi.spyOn(URL, "createObjectURL").mockImplementation(createObjectURL);
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(revokeObjectURL);
@@ -190,6 +191,27 @@ describe("WebGPUEngine unpremultiplied alpha-zero image preservation", () => {
     afterEach(() => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
+    });
+
+    it("decodes transparent PNGs without a DOM image in a WebGPU-only host even when the alpha probe detects loss", async () => {
+        const env = installBrowserImageGlobals({ imageOutcome: "load" });
+        vi.stubGlobal("WebGLRenderingContext", undefined);
+        vi.stubGlobal("WebGL2RenderingContext", undefined);
+        const { engine, fakeBitmap } = createMinimalEngineForLoadImage(true);
+        const image = await new Promise<ImageBitmap>((resolve, reject) => {
+            engine._loadTextureImage(
+                new Blob([RgbaPngBytes], { type: "image/png" }),
+                resolve,
+                (message: string, error: unknown) => reject(error ?? new Error(message)),
+                null,
+                "image/png"
+            );
+        });
+
+        expect(image).toBe(fakeBitmap);
+        expect(engine.createImageBitmap).toHaveBeenCalledTimes(1);
+        expect(env.getImageConstructCount()).toBe(0);
+        expect(env.createObjectURL).not.toHaveBeenCalled();
     });
 
     it("unpacks RGBA PNGs with alpha=0 via WebGL into IDecodedPixels and uploads exact bytes without copyExternalImageToTexture", async () => {

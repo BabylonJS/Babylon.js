@@ -2174,6 +2174,8 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             type === Constants.TEXTURETYPE_FLOAT;
         if (
             !this._hasUnpremultipliedImageBitmapBug ||
+            // A WebGPU-only host can provide an Image shim without supporting the WebGL unpack path.
+            (typeof WebGLRenderingContext === "undefined" && typeof WebGL2RenderingContext === "undefined") ||
             typeof HTMLImageElement === "undefined" ||
             typeof Blob === "undefined" ||
             !isSupportedFormat ||
