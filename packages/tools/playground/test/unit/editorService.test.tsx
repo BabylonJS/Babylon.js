@@ -250,8 +250,10 @@ describe("PlaygroundEditorService", () => {
             }
         );
         const documentService = createDocumentService(imports);
+        documentService.updateDocument({ ...documentService.document, runtime: "classic" });
         const service = new PlaygroundEditorService(documentService);
         const initialReads = importMapReads;
+        expect(initialReads).toBeGreaterThan(0);
 
         documentService.setFileContent("index.ts", "export const changed = true;");
 
