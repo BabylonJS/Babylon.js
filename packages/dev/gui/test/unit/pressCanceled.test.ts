@@ -1447,6 +1447,146 @@ describe("GUI and a pointer up whose press was canceled", () => {
             }
         });
 
+        it("preserves notifyIfTriggered replay and subclass notifyObservers overrides on a replacement onPointerOutObservable", async () => {
+            const manager = new GUI3DManager(scene);
+            try {
+                const layer = manager.utilityLayer!;
+                const meshA = createBox("replayObsOuter", layer.utilityLayerScene);
+                const meshB = createBox("replayObsInner", layer.utilityLayerScene);
+                const meshC = createBox("replayObsPromise", layer.utilityLayerScene);
+                meshB.position.x = 4;
+                meshC.position.x = -4;
+                meshA.computeWorldMatrix(true);
+                meshB.computeWorldMatrix(true);
+                meshC.computeWorldMatrix(true);
+
+                const buttonA = new MeshButton3D(meshA, "buttonA");
+                const buttonB = new MeshButton3D(meshB, "buttonB");
+                const buttonC = new MeshButton3D(meshC, "buttonC");
+                manager.addControl(buttonA);
+                manager.addControl(buttonB);
+                manager.addControl(buttonC);
+
+                const pickA = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(0, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickB = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const pickC = layer.utilityLayerScene.pickWithRay(new Ray(new Vector3(-4, 0, -5), new Vector3(0, 0, 1), 100))!;
+                const outerPointer = { pointerId: 327, pointerType: "xr" };
+                const innerPointer = { pointerId: 328, pointerType: "xr" };
+                const promisePointer = { pointerId: 329, pointerType: "xr" };
+                const xrOwner = { kind: "xr-controller" };
+                const xrSession = { kind: "xr-session" };
+
+                const upA = vi.fn();
+                const upB = vi.fn();
+                const upC = vi.fn();
+                buttonA.onPointerUpObservable.add(upA);
+                buttonB.onPointerUpObservable.add(upB);
+                buttonC.onPointerUpObservable.add(upC);
+
+                // Part 1: plain Observable replacement with notifyIfTriggered = true, listeners before and after exit
+                const plainReplay = new Observable<number>(undefined, true);
+                for (const obs of layer.onPointerOutObservable.observers) {
+                    if (!obs._willBeUnregistered) {
+                        plainReplay.observers.push(obs);
+                    }
+                }
+                layer.onPointerOutObservable = plainReplay;
+                // Record an older pointer ID first so a missed update would replay the stale ID instead
+                plainReplay.notifyObservers(999);
+
+                const preExitHeard: number[] = [];
+                let nestedPromise: Promise<number> | undefined;
+                plainReplay.add(
+                    (pointerId) => {
+                        preExitHeard.push(pointerId);
+                        if (pointerId === outerPointer.pointerId) {
+                            plainReplay.notifyObservers(innerPointer.pointerId);
+                            nestedPromise = plainReplay.notifyObserversWithPromise(promisePointer.pointerId);
+                        }
+                    },
+                    -1,
+                    true
+                );
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene.simulatePointerMove(pickB, innerPointer);
+                scene.simulatePointerDown(pickB, innerPointer);
+                scene.simulatePointerMove(pickC, promisePointer);
+                scene.simulatePointerDown(pickC, promisePointer);
+
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(preExitHeard).toContain(outerPointer.pointerId);
+                expect(upB).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[innerPointer.pointerId]).toBeUndefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                await nestedPromise;
+                expect(upC).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[promisePointer.pointerId]).toBeUndefined();
+                expect(upA).not.toHaveBeenCalled();
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                // A listener added after the pickless exit must replay outerPointer (not stale 999)
+                // Note: the nested manual notifyObservers(innerPointer) updated lastNotifiedValue during the outer exit,
+                // so also test a clean pickless exit with no nested notification right after.
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(1);
+
+                const cleanReplay = new Observable<number>(undefined, true);
+                cleanReplay.observers.push((manager as any)._pointerOutObserver);
+                layer.onPointerOutObservable = cleanReplay;
+                cleanReplay.notifyObservers(888);
+
+                const cleanPreExit: number[] = [];
+                cleanReplay.add((pointerId) => cleanPreExit.push(pointerId), -1, true);
+                expect(cleanPreExit).toEqual([888]);
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(cleanPreExit).toEqual([888, outerPointer.pointerId]);
+                expect(upA).toHaveBeenCalledTimes(1);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                const postExitReplayed: number[] = [];
+                cleanReplay.add((pointerId) => postExitReplayed.push(pointerId));
+                expect(postExitReplayed).toEqual([outerPointer.pointerId]);
+
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(2);
+
+                // Part 2: replacement Observable subclass overriding notifyObservers must have its override called
+                const subclassCalls: number[] = [];
+                class TrackingObservable extends Observable<number> {
+                    public override notifyObservers(eventData: number, mask?: number, target?: any, currentTarget?: any, userInfo?: any): boolean {
+                        subclassCalls.push(eventData);
+                        return super.notifyObservers(eventData, mask, target, currentTarget, userInfo);
+                    }
+                }
+                const customObs = new TrackingObservable();
+                customObs.observers.push((manager as any)._pointerOutObserver);
+                layer.onPointerOutObservable = customObs;
+
+                scene._inputManager._simulatePointerMove(pickA, outerPointer, xrOwner, xrSession);
+                scene.simulatePointerDown(pickA, outerPointer);
+                scene._inputManager._simulatePointerOut(outerPointer.pointerId, xrOwner);
+
+                expect(subclassCalls).toEqual([outerPointer.pointerId]);
+                expect(upA).toHaveBeenCalledTimes(2);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBe(buttonA);
+
+                scene.simulatePointerUp(pickA, outerPointer);
+                expect(upA).toHaveBeenCalledTimes(3);
+                expect((manager as any)._lastControlDown[outerPointer.pointerId]).toBeUndefined();
+            } finally {
+                manager.dispose();
+            }
+        });
+
         it("delivers pickless GUI3D pointer-out once so a synchronous replacement move and press onto another control stays intact", () => {
             const manager = new GUI3DManager(scene);
             const utilityLayerScene = manager.utilityLayer!.utilityLayerScene;
