@@ -24,6 +24,10 @@ const absoluteGrowthCaps = {
 
 const releaseBaselineUrl = "https://cdn.babylonjs.com/fileSizes.json";
 const masterBaselineUrl = "https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/heads/master/fileSizes.json";
+// Master runs (BuildName is the Azure Pipelines snapshot path) skip the caps. A batched master
+// run can combine several PRs that each passed, and failing it would skip the upload of the
+// master file sizes, leaving a stale cap baseline for every later PR.
+const isMasterBuild = process.env.BUILDNAME === "refs/heads/master";
 
 const sizes = {};
 glob.globSync("./dist/*").forEach((file) => {
@@ -62,6 +66,7 @@ function fetchJson(url) {
     return new Promise((resolve, reject) => {
         https
             .get(url, (res) => {
+                res.on("error", reject);
                 if (res.statusCode !== 200) {
                     res.resume();
                     reject(new Error(`GET ${url} returned ${res.statusCode}`));
@@ -117,7 +122,7 @@ async function compareFileSizesAsync() {
         const { main: loadedMainSize, async: loadedAsyncSize } = getBaselineSizes(fileSizes, filename);
 
         const absoluteCap = absoluteGrowthCaps[caseName];
-        if (absoluteCap !== undefined) {
+        if (absoluteCap !== undefined && !isMasterBuild) {
             const capBaselineSize = masterFileSizes?.[caseName] ? masterFileSizes[caseName].main : loadedMainSize;
             const capBaselineName = masterFileSizes?.[caseName] ? "master" : "release";
             const growth = currentMainSize - capBaselineSize;
