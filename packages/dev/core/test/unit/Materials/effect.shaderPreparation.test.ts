@@ -783,4 +783,35 @@ void main() {
         expect(effect.isReady()).toBe(false);
         expect(effect.allFallbacksProcessed()).toBe(true);
     });
+
+    it("stops waiting for the compilation once an asynchronous pipeline preparation failure is reported", async () => {
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(engine, "_preparePipelineContextAsync").mockImplementation(async () => {
+                throw new Error("FRAGMENT SHADER ERROR: unresolved call target 'mixx'");
+            });
+            const onError = vi.fn();
+            engine.onEffectErrorObservable.add(onError);
+            const onCompiled = vi.fn();
+
+            // Waits for the pipeline context while the shader code is processed
+            const effect = createEffect({ fallbacks: null, extraInitializationsAsync: async () => await new Promise<void>((resolve) => setTimeout(resolve, 10)) });
+            effect.executeWhenCompiled(onCompiled);
+            // Longer than the timeout of the wait, which would report a timeout error replacing the compilation error
+            await vi.advanceTimersByTimeAsync(130000);
+
+            expect(onError).toHaveBeenCalledOnce();
+            expect(effect.getCompilationError()).toContain("unresolved call target 'mixx'");
+            expect(effect.isReady()).toBe(false);
+            expect(onCompiled).not.toHaveBeenCalled();
+
+            // A later wait does not time out either
+            effect.executeWhenCompiled(onCompiled);
+            await vi.advanceTimersByTimeAsync(130000);
+
+            expect(onError).toHaveBeenCalledOnce();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });

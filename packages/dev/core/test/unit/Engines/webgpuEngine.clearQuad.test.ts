@@ -19,7 +19,7 @@ function MockWebGPU() {
         createCommandEncoder: vi.fn(),
         createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn() })),
         createSampler: vi.fn(),
-        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({})),
+        createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({ getCompilationInfo: async () => ({ messages: [] }) })),
         destroy: vi.fn(),
         queue: { writeBuffer: vi.fn() },
     };

@@ -115,11 +115,19 @@ describe("WebGPUEngine.releaseEffects", () => {
 });
 
 describe("WebGPUEngine._preparePipelineContextAsync", () => {
+    function CreateShaderModule(messages: Partial<GPUCompilationMessage>[] = []): GPUShaderModule {
+        return { getCompilationInfo: async () => ({ messages }) } as unknown as GPUShaderModule;
+    }
+
+    function CreateStages(vertexModule = CreateShaderModule(), fragmentModule = CreateShaderModule()) {
+        return { vertexStage: { module: vertexModule, entryPoint: "main" }, fragmentStage: { module: fragmentModule, entryPoint: "main" } };
+    }
+
     // A GLSL effect waits for glslang and twgsl to load before its stages are compiled and onReady() builds its resources
     function CreateLoadingEngine(): { engine: WebGPUEngine; translatorsLoaded: () => void; compileStages: ReturnType<typeof vi.fn> } {
         let translatorsLoaded!: () => void;
         const loading = new Promise<void>((resolve) => (translatorsLoaded = resolve));
-        const compileStages = vi.fn(() => ({}));
+        const compileStages = vi.fn(() => CreateStages());
         const engine = {
             _compiledEffects: {},
             _deletePipelineContext: WebGPUEngine.prototype._deletePipelineContext,
@@ -131,12 +139,31 @@ describe("WebGPUEngine._preparePipelineContextAsync", () => {
         return { engine, translatorsLoaded, compileStages };
     }
 
-    async function PrepareAsync(engine: WebGPUEngine, pipelineContext: WebGPUPipelineContext, onReady: () => void): Promise<void> {
-        await WebGPUEngine.prototype._preparePipelineContextAsync.call(engine, pipelineContext, "vertex", "fragment", false, "", "", null, null, null, "", onReady);
+    function CreateWGSLEngine(stages: ReturnType<typeof CreateStages>): WebGPUEngine {
+        return {
+            dbgShowShaderCode: false,
+            _compilePipelineStageDescriptor: () => stages,
+            _getWGSLShader: (WebGPUEngine.prototype as unknown as { _getWGSLShader: unknown })._getWGSLShader,
+        } as unknown as WebGPUEngine;
+    }
+
+    async function PrepareAsync(
+        engine: WebGPUEngine,
+        pipelineContext: WebGPUPipelineContext,
+        onReady: () => void,
+        vertex = "vertex",
+        fragment = "fragment",
+        defines: string | null = null
+    ): Promise<void> {
+        await WebGPUEngine.prototype._preparePipelineContextAsync.call(engine, pipelineContext, vertex, fragment, false, "", "", null, defines, null, "", onReady);
     }
 
     function CreateGLSLPipelineContext(engine: WebGPUEngine): WebGPUPipelineContext {
         return new WebGPUPipelineContext({ shaderLanguage: ShaderLanguage.GLSL } as WebGPUShaderProcessingContext, engine);
+    }
+
+    function CreateWGSLPipelineContext(engine: WebGPUEngine): WebGPUPipelineContext {
+        return new WebGPUPipelineContext({ shaderLanguage: ShaderLanguage.WGSL } as WebGPUShaderProcessingContext, engine);
     }
 
     it("does not complete the compilation of an effect released while the shader translators are loading", async () => {
@@ -166,5 +193,55 @@ describe("WebGPUEngine._preparePipelineContextAsync", () => {
 
         expect(compileStages).toHaveBeenCalledOnce();
         expect(onReady).toHaveBeenCalledOnce();
+    });
+
+    it("does not report ready and rejects with the errors of the stage when a module fails to compile", async () => {
+        const vertexModule = CreateShaderModule([{ type: "warning", message: "unused variable", lineNum: 1, linePos: 1 }]);
+        const fragmentModule = CreateShaderModule([{ type: "error", message: "unresolved call target 'mixx'", lineNum: 4, linePos: 12 }]);
+        const engine = CreateWGSLEngine(CreateStages(vertexModule, fragmentModule));
+        const pipelineContext = CreateWGSLPipelineContext(engine);
+        const onReady = vi.fn();
+
+        // The defines are prepended as comments to the code of the modules, which shifts the lines the compiler reports
+        const preparation = PrepareAsync(engine, pipelineContext, onReady, "vertex code", "fn main() {\n    return mixx(a, b);\n}", "#define A\n#define B");
+
+        await expect(preparation).rejects.toThrow("FRAGMENT SHADER ERROR: 4:12: unresolved call target 'mixx'\nOffending line [4] in fragment code:     return mixx(a, b);");
+        await expect(preparation).rejects.not.toThrow("VERTEX");
+        expect(pipelineContext.stages).toBeFalsy();
+        expect(pipelineContext.isReady).toBe(false);
+        expect(onReady).not.toHaveBeenCalled();
+    });
+
+    it("reports ready once the modules compiled with warnings only", async () => {
+        const vertexModule = CreateShaderModule([{ type: "warning", message: "unused variable", lineNum: 1, linePos: 1 }]);
+        const engine = CreateWGSLEngine(CreateStages(vertexModule));
+        const pipelineContext = CreateWGSLPipelineContext(engine);
+        const onReady = vi.fn(() => expect(pipelineContext.isReady).toBe(true));
+
+        await PrepareAsync(engine, pipelineContext, onReady);
+
+        expect(onReady).toHaveBeenCalledOnce();
+    });
+
+    it("does not complete the compilation of an effect released while its modules compile", async () => {
+        let compiled!: () => void;
+        const compiling = new Promise<void>((resolve) => (compiled = resolve));
+        const fragmentModule = {
+            getCompilationInfo: async () => {
+                await compiling;
+                return { messages: [{ type: "error", message: "unresolved call target 'mixx'", lineNum: 1, linePos: 1 }] };
+            },
+        } as unknown as GPUShaderModule;
+        const engine = CreateWGSLEngine(CreateStages(undefined, fragmentModule));
+        const pipelineContext = CreateWGSLPipelineContext(engine);
+        const onReady = vi.fn();
+
+        const preparation = PrepareAsync(engine, pipelineContext, onReady);
+        pipelineContext.dispose();
+        compiled();
+
+        await expect(preparation).resolves.toBeUndefined();
+        expect(pipelineContext.stages).toBeFalsy();
+        expect(onReady).not.toHaveBeenCalled();
     });
 });

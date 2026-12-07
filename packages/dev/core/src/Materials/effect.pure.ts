@@ -321,6 +321,9 @@ export class Effect implements IDisposable {
      */
     public _shaderSourceLoadFailed = false;
 
+    // True when the asynchronous preparation of the current pipeline context failed and no other preparation was started since
+    private _pipelinePreparationFailed = false;
+
     /**
      * True when the effect has shader sources it can be compiled from (rebuilt after a context loss for instance).
      * An effect whose initial shader file loading failed has none; one whose reprocessing failed keeps the sources it was compiled from.
@@ -757,7 +760,7 @@ export class Effect implements IDisposable {
             func(effect);
         });
 
-        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._shaderSourceLoadFailed) {
+        if ((!this._pipelineContext || this._pipelineContext.isAsync) && !this._shaderSourceLoadFailed && !this._pipelinePreparationFailed) {
             this._checkIsReady(null);
         }
     }
@@ -765,8 +768,8 @@ export class Effect implements IDisposable {
     private _checkIsReady(previousPipelineContext: Nullable<IPipelineContext>) {
         _RetryWithInterval(
             () => {
-                // A shader file that failed to load already reported its error: the effect will not get ready
-                return this._isReadyInternal() || this._isDisposed || this._shaderSourceLoadFailed;
+                // A shader file that failed to load or a pipeline context that failed to prepare already reported its error: the effect will not get ready
+                return this._isReadyInternal() || this._isDisposed || this._shaderSourceLoadFailed || this._pipelinePreparationFailed;
             },
             () => {
                 // no-op - done in the _isReadyInternal call
@@ -941,6 +944,7 @@ export class Effect implements IDisposable {
         const previousPipelineContext = this._pipelineContext;
 
         this._isReady = false;
+        this._pipelinePreparationFailed = false;
 
         try {
             const overrides = !!(this._vertexSourceCodeOverride && this._fragmentSourceCodeOverride);
@@ -988,6 +992,8 @@ export class Effect implements IDisposable {
                         // eslint-disable-next-line github/no-then
                         preparation.catch((e) => {
                             if (this._pipelineContext === pipelineContext && !this._isDisposed) {
+                                // Set first: a fallback compiled by the error processing starts a new preparation, which clears it
+                                this._pipelinePreparationFailed = true;
                                 this._processCompilationErrors(e, previousPipelineContext);
                             }
                         });

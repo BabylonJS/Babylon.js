@@ -337,6 +337,28 @@ function ToGPUIntegerCoordinate(value: number): number {
     return integer >= 0 && integer <= 0xffffffff ? integer : -1;
 }
 
+// Adds the errors of a shader module compilation to errors. getModuleCode returns the code given to the module, or null when unknown
+function CollectShaderModuleCompilationErrors(info: GPUCompilationInfo, stageName: string, getModuleCode: () => Nullable<string>, errors: string[]): void {
+    let lines: Nullable<string[]> = null;
+
+    for (const message of info.messages) {
+        if (message.type !== "error") {
+            continue;
+        }
+
+        if (message.lineNum > 0) {
+            errors.push(`${stageName.toUpperCase()} SHADER ERROR: ${message.lineNum}:${message.linePos}: ${message.message}`);
+
+            lines ??= getModuleCode()?.split("\n") ?? null;
+            if (lines && message.lineNum <= lines.length) {
+                errors.push(`Offending line [${message.lineNum}] in ${stageName} code: ${lines[message.lineNum - 1]}`);
+            }
+        } else {
+            errors.push(`${stageName.toUpperCase()} SHADER ERROR: ${message.message}`);
+        }
+    }
+}
+
 /**
  * The web GPU engine class provides support for WebGPU version of babylon.js.
  * @since 5.0.0
@@ -2977,11 +2999,32 @@ export class WebGPUEngine extends ThinWebGPUEngine {
             rawFragment: rawFragmentSourceCode,
         };
 
-        if (createAsRaw) {
-            webGpuContext.stages = this._compileRawPipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, shaderLanguage);
-        } else {
-            webGpuContext.stages = this._compilePipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, defines, shaderLanguage);
+        const stages = createAsRaw
+            ? this._compileRawPipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, shaderLanguage)
+            : this._compilePipelineStageDescriptor(vertexSourceCode, fragmentSourceCode, defines, shaderLanguage);
+
+        // The context must not report ready before the modules are known to be valid, else every draw would use an invalid pipeline
+        const [vertexInfo, fragmentInfo] = await Promise.all([stages.vertexStage.module.getCompilationInfo(), stages.fragmentStage?.module.getCompilationInfo()]);
+
+        if (webGpuContext.isDisposed) {
+            return;
         }
+
+        // The code given to the modules is only known for WGSL (GLSL is converted by Tint)
+        const getModuleCode = (sourceCode: string, type: string) =>
+            shaderLanguage !== ShaderLanguage.WGSL ? null : createAsRaw ? sourceCode : this._getWGSLShader(sourceCode, type, defines);
+
+        const errors: string[] = [];
+        CollectShaderModuleCompilationErrors(vertexInfo, "vertex", () => getModuleCode(vertexSourceCode, "vertex"), errors);
+        if (fragmentInfo) {
+            CollectShaderModuleCompilationErrors(fragmentInfo, "fragment", () => getModuleCode(fragmentSourceCode, "fragment"), errors);
+        }
+
+        if (errors.length) {
+            throw new Error(errors.join("\n"));
+        }
+
+        webGpuContext.stages = stages;
 
         onReady();
     }
