@@ -530,8 +530,8 @@ export class ShadowDepthWrapper {
         if (material._getMaterialBlockUniformBuffer()?.useUbo) {
             return false;
         }
-        // the source material binds a Material buffer, but the variant of its shaders the depth program is built from may compile out
-        // the block
+        // the material bound for the pass has no Material buffer the wrapper can see: one must be bound during the draw only if the
+        // depth program has the block, which the variant of the source material's shaders it is built from may compile out
         if (!effect._isUniformBlockActive("Material")) {
             return false;
         }

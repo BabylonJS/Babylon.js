@@ -1094,17 +1094,14 @@ export class Effect implements IDisposable {
     }
 
     /**
-     * Gets whether the linked program of the effect has a uniform block: false when the effect does not list the block, or when the
-     * block is not active in the program, its declaration being compiled out of the selected variant (WebGL2). True when the engine
-     * cannot tell
+     * Gets whether the linked program of the effect has a uniform block: false when the block is not active in the program, its
+     * declaration being compiled out of the selected variant (WebGL2). The program is asked even for a block the effect does not
+     * list, its list being binding metadata and not the blocks of the program. True when the engine cannot tell
      * @param name Name of the uniform block
      * @returns false if no buffer needs to be bound to the block for a draw
      * @internal
      */
     public _isUniformBlockActive(name: string): boolean {
-        if (this._uniformBuffersNames[name] === undefined) {
-            return false;
-        }
         return this._pipelineContext?._isUniformBlockActive?.(name) ?? true;
     }
 

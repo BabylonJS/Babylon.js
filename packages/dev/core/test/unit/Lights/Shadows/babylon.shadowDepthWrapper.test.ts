@@ -856,13 +856,23 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
         ["observer", "active"],
         ["none", "active"],
         ["none", "inactive"],
+        ["none", "unlisted"],
     ])(
         "draws a render pass ShaderMaterial with the displacement shader only if a buffer is bound to its Material block when the depth program reads it (binding: %s, block: %s)",
         async (binding, block) => {
             const { sphere, wrapper, generator, shadowMap } = await createDisplacedCaster();
             shadowMap.refreshRate = 0;
             // the null engine links no program: stand in for a WebGL2 depth program whose variant compiles out the Material block
-            const blockQueries = vi.spyOn(WebGLPipelineContext.prototype, "_isUniformBlockActive").mockImplementation((name) => block === "active" || name !== "Material");
+            const blockQueries = vi.spyOn(WebGLPipelineContext.prototype, "_isUniformBlockActive").mockImplementation((name) => block !== "inactive" || name !== "Material");
+            if (block === "unlisted") {
+                // the list of the depth effect is binding metadata, not the blocks of the linked program: a ShaderMaterial can register its
+                // Material buffer after its effect is compiled, and the depth effect then lacks the block its program has
+                const startCheck = ShadowDepthWrapper.prototype._startMaterialBlockCheck;
+                vi.spyOn(ShadowDepthWrapper.prototype, "_startMaterialBlockCheck").mockImplementation(function (this: ShadowDepthWrapper, subMesh, effect) {
+                    delete effect._uniformBuffersNames["Material"];
+                    return startCheck.call(this, subMesh, effect);
+                });
+            }
 
             // the depth effect is built from the shaders of the source material, which read its Material block
             const layoutMaterial = new StandardMaterial("layout", scene);
@@ -900,8 +910,8 @@ describe("ShadowDepthWrapper (non-standalone)", () => {
             }
             await generator.forceCompilationAsync();
 
-            // without a buffer, the draw is skipped only when the linked depth program reads the block
-            const skipped = binding === "none" && block === "active";
+            // without a buffer, the draw is skipped only when the linked depth program reads the block, listed by the depth effect or not
+            const skipped = binding === "none" && block !== "inactive";
             expect(shadowMapRenders).toBe(1);
             expect(draws > 0).toBe(!skipped);
             expect(warnings.mock.calls.filter(([message]) => String(message).includes("ShadowDepthWrapper")).length).toBe(skipped ? 1 : 0);
